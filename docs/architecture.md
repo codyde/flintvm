@@ -163,7 +163,7 @@ sees a normal Ethernet NIC at `10.0.2.15/24`, gateway/DNS at
 `10.0.2.2`/`10.0.2.3`, and host ports are forwarded to guest ports. Because it
 is ordinary host sockets owned by the VMM, there is no root daemon, no vmnet
 entitlement, and no network-extension. A DHCP server covers images that ignore
-the kernel cmdline. Measured throughput is ~714 MiB/s. `socket_vmnet` mode
+the kernel cmdline. Measured throughput is ~556–714 MiB/s. `socket_vmnet` mode
 exists for users who want a real LAN address and are willing to install its
 privileged daemon; IPv6 is not implemented in the userspace stack.
 

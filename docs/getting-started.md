@@ -140,8 +140,9 @@ flint ls
 
 A snapshot saves CPU state, GIC state, guest RAM and a disk clone. A fork boots
 copies in parallel; they share clean memory pages copy-on-write and get their
-own disk clones, MAC and clock/RNG reseed. On the M1 Pro testbed, a 2 vCPU /
-512 MiB VM snapshots in 37–100 ms and `flint fork -n 8` lands in ~110–130 ms.
+own disk clones, MAC and clock/RNG reseed. On the M1 Pro testbed, restore →
+guest reply is 18.9 ms p50, a 2 vCPU / 512 MiB VM snapshots in 37–100 ms, and
+`flint fork -n 8` lands in ~110–130 ms.
 See [snapshots-and-forks.md](snapshots-and-forks.md).
 
 Snapshot and fork take labels:
@@ -182,7 +183,7 @@ default.
 The VMM includes a userspace IPv4 NAT (slirp-style) next to virtio-net: outbound
 TCP/UDP/DNS/ICMP and host→guest port forwarding work without sudo, and a
 built-in DHCP server covers images that ignore the kernel command line.
-Measured throughput is ~714 MiB/s.
+Measured throughput is ~556–714 MiB/s.
 
 ```sh
 flint run -d --name web -p 8080:80 nginx

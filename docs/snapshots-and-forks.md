@@ -62,8 +62,11 @@ Restore does not re-run the boot path:
 4. Let the agent reseed the guest clock and RNG (`sync` op), and re-establish
    vsock/net connections.
 
-Most of restore is page-table setup, not booting Linux; the guest agent
-re-seeds the clock/RNG and sets the clone's hostname in the same restore sync.
+Most of restore is page-table setup, not booting Linux: the VMM's internal
+restore takes ~5–7 ms, and restore → first agent reply is **18.9 ms p50**
+(19.9 ms p90, n=50) on the M1 Pro, after devices re-assert their IRQ lines
+post-GIC-restore. The guest agent re-seeds the clock/RNG and sets the clone's
+hostname in the same restore sync.
 The vsock transport is explicitly reset on restore, so every clone starts with
 a clean agent connection. Forked clones are restored in parallel with staggered
 starts and tight readiness retries.
@@ -85,10 +88,12 @@ Measured on the M1 Pro testbed:
 
 | Measurement | Result |
 |---|---|
+| Restore → first agent reply | 18.9 ms p50 (p90 19.9 ms, n=50) |
+| Fork fan-out (raw VMM) 1 / 8 / 16 / 32 | 18.5 / 37 / 72 / 115 ms |
+| Fork 8 via the CLI | ~110–130 ms |
 | Snapshot (2 vCPU, 512 MiB, sparse disk) | 37–100 ms |
-| Fork 8 VMs via the CLI | ~110–130 ms (parallel restore) |
-| Idle density | 64 of 64 clones, 393 MiB total footprint |
-| Idle clone CPU | ~0.007% per VM |
+| Idle density | 64 of 64 clones in 395.5 MiB total (~6.1 MiB each) |
+| Idle clone CPU | 0.25% p50, 1.4% max per VM |
 
 Numbers vary with host load, disk state and image size. The CLI banner includes
 daemon and APFS clone work; VMM-level numbers are lower.
@@ -127,6 +132,9 @@ was restored from (as long as that parent is immutable).
 - **Snapshots are plaintext.** `memory.bin` can contain keys, tokens and
   customer data; `disk.img` contains the guest filesystem. Protect `~/.flint`
   like you protect a VM disk. There is no encryption at rest yet.
+- **Restore outliers.** The first restore after the snapshot memory file leaves
+  the page cache takes 0.2–1.2 s, and about one restore in 500 shows a ~1 s
+  first reply (under investigation; medians are unaffected).
 - **Entropy and time.** The agent reseeds the kernel RNG and sets the clock on
   restore. If the guest cannot be reached, the VMM logs a warning and continues;
   the clone shares the restored CRNG state until the kernel reseeds on its own.

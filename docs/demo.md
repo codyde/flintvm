@@ -97,8 +97,9 @@ for 8 VMs); the first run above included the 1566 ms image pull.
 
 ## Do not say
 
-- "Instant" without the number; say "cold boot p50 122 ms (1 vCPU) / 146 ms
-  (2 vCPU), ~200 ms from the CLI, fork 8 in ~110–130 ms".
+- "Instant" without the number; say "cold boot p50 122 ms (1 vCPU) / 151 ms
+  (2 vCPU), restore → reply 18.9 ms p50, ~200 ms from the CLI, fork 8 in
+  ~110–130 ms".
 - "Secure isolation" — 1.0 is for trusted workloads.
 - "Docker replacement" — it is a machine where Docker runs, not a container
   manager.

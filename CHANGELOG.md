@@ -48,11 +48,8 @@ workloads. See the limitations at the end.
   Linux and the tarball on macOS.
 - **Docs**: README, getting started, architecture, snapshots/forks, FAQ, CLI and
   API reference, networking guide, security policy, contributing (DCO), code of
-  conduct, benchmark methodology and an official benchmark run, a 60-second demo
-  script, and a first-run DX review.
-- **Benchmarks**: `bench/` harness (cold boot, restore, fork fan-out, density,
-  soak, 4-vCPU soak, network) with a publishable-window gate and an HTML/feed
-  report generator.
+  conduct, benchmark methodology, a 60-second demo script, and a first-run DX
+  review.
 
 ### Changed (since RC1)
 
@@ -67,6 +64,13 @@ workloads. See the limitations at the end.
   still cached after the first boot.
 - **`cp` streams directories raw.** Directory copies stream a tar over the
   guest exec channel (no 2 MB JSON-frame limit), so trees of any size work.
+- **Restore latency fixed.** Virtio devices now re-assert their IRQ lines
+  after the GIC state is restored, taking restore → first agent reply from
+  225 ms to **18.9 ms p50** (n=50; p90 19.9 ms). The benchmark harness and the
+  official 2026-12-14 run (`docs/benchmarks.md`, `bench/results/`) are in tree:
+  cold boot 122 ms (1 vCPU) / 151 ms (2 vCPU) p50, fork fan-out 8/16/32 in
+  37/72/115 ms, 64/64 idle clones in 395.5 MiB, 556–714 MiB/s network, and
+  0 failures across ~1,800 VM lifecycles.
 - **Robustness.** Failed VM creates remove their half-created directories; a
   race in concurrent name reservation is fixed; fork refuses mismatched
   vCPU/memory overrides and snapshots refuse VMs with more than 2 actual vCPUs
@@ -108,6 +112,9 @@ workloads. See the limitations at the end.
   4-vCPU restore soak passes 200 sequential + 4×16 concurrent restores, but
   the CLI guard stays for this release).
 - Userspace networking is IPv4-only; port forwards are host-loopback only.
+- Restore outliers: the first restore after the snapshot memory file leaves
+  the page cache takes 0.2–1.2 s, and about one restore in 500 shows a ~1 s
+  first reply (under investigation; medians are unaffected).
 - The daemon API is a unix socket; no TCP listener or bearer token yet.
 - Diff snapshots are implemented in the snapshot layer but not exposed by the
   CLI; snapshots are full memory + disk images.
