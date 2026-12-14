@@ -14,6 +14,9 @@
 #   FLINT_INSTALL_FROM   local tarball path or URL instead of a GitHub release
 #   FLINT_REPO           GitHub repository (default: codyde/flint)
 #   FLINT_RELEASE_BASE   full release download base URL (overrides FLINT_REPO)
+#   FLINT_DIST_URL       self-hosted distribution root serving `latest` and
+#                        `v<version>/<tarball>[.sha256]` (default below); set it
+#                        to `github` to use GitHub releases of FLINT_REPO instead
 #   FLINT_ALLOW_UNVERIFIED=1  accept a tarball with no .sha256 (not recommended)
 #
 # What it does: checks macOS 15+ on arm64, downloads the tarball, verifies its
@@ -27,6 +30,8 @@ PREFIX="${FLINT_PREFIX:-$HOME/.flint}"
 FROM="${FLINT_INSTALL_FROM:-}"
 ALLOW_UNVERIFIED="${FLINT_ALLOW_UNVERIFIED:-0}"
 RELEASE_BASE="${FLINT_RELEASE_BASE:-}"
+DIST_URL="${FLINT_DIST_URL-https://flint-build.hatchway.run/dist}"
+[ "$DIST_URL" = "github" ] && DIST_URL=""
 
 usage() {
   sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
@@ -101,6 +106,13 @@ command -v shasum >/dev/null || die "shasum is required to verify the download"
 
 # --- resolve version -------------------------------------------------------
 
+if [ -z "$FROM" ] && [ -z "$VERSION" ] && [ -n "$DIST_URL" ] && [ -z "$RELEASE_BASE" ]; then
+  note "finding the latest flint release"
+  VERSION="$(curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$DIST_URL/latest" 2>/dev/null | tr -d '[:space:]')" || \
+    die "cannot reach $DIST_URL/latest
+       Check your network, or pass --version X.Y.Z."
+  [ -n "$VERSION" ] || die "could not read the latest version from $DIST_URL/latest"
+fi
 if [ -z "$FROM" ] && [ -z "$VERSION" ]; then
   note "finding the latest flint release"
   API="https://api.github.com/repos/$REPO/releases/latest"
@@ -129,7 +141,13 @@ TARBALL=""
 SHA_FILE=""
 case "$FROM" in
   "")
-    BASE="${RELEASE_BASE:-https://github.com/$REPO/releases/download/v$VERSION}"
+    if [ -n "$RELEASE_BASE" ]; then
+      BASE="$RELEASE_BASE"
+    elif [ -n "$DIST_URL" ]; then
+      BASE="$DIST_URL/v$VERSION"
+    else
+      BASE="https://github.com/$REPO/releases/download/v$VERSION"
+    fi
     URL="$BASE/$NAME.tar.gz"
     note "downloading $NAME.tar.gz"
     TARBALL="$TMP/$NAME.tar.gz"
