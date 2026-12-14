@@ -338,6 +338,7 @@ impl Daemon {
                 BuildImageRequest {
                     tag: BUILTIN_AGENT.into(),
                     recipe: agent_flintfile(),
+                    mem_mib: Some(1024),
                     context_dir: None,
                     labels: BTreeMap::from([("flint.builtin".into(), BUILTIN_AGENT.into())]),
                     ..BuildImageRequest::default()

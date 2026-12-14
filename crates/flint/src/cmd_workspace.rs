@@ -245,7 +245,7 @@ fn parse_mounts(items: &[String]) -> Result<Vec<WorkspaceMount>, CliError> {
                 .hint("use HOST:GUEST[:ro] with an absolute guest path, e.g. ./src:/work/src"));
         }
         out.push(WorkspaceMount {
-            host: host.to_string(),
+            host: local_path(host)?,
             guest: guest.to_string(),
             read_only,
         });
@@ -257,6 +257,13 @@ fn looks_like_url(s: &str) -> bool {
     s.contains("://")
         || s.starts_with("git@")
         || (s.ends_with(".git") && !PathBuf::from(s).exists())
+}
+
+// The daemon may have started in a completely different directory.
+fn local_path(path: &str) -> Result<String, CliError> {
+    std::fs::canonicalize(path)
+        .map(|p| p.display().to_string())
+        .map_err(|e| CliError::new(format!("{path}: {e}")))
 }
 
 fn current_git_repo() -> Option<String> {
@@ -283,12 +290,32 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
     let secrets = parse_secrets(&args.secrets)?;
     let mounts = parse_mounts(&args.mounts)?;
     let ports = parse_ports(&args.ports)?;
-    let host_repo = args.host_repo.clone().or_else(|| {
-        args.repo
-            .as_deref()
-            .filter(|r| looks_like_url(r))
-            .and_then(|_| current_git_repo())
-    });
+    let host_repo = args
+        .host_repo
+        .as_deref()
+        .map(local_path)
+        .transpose()?
+        .or_else(|| {
+            args.repo
+                .as_deref()
+                .filter(|r| looks_like_url(r))
+                .and_then(|_| current_git_repo())
+        });
+    let repo = match args.repo.as_deref() {
+        Some(path) if !looks_like_url(path) => {
+            let path = local_path(path)?;
+            let head = std::process::Command::new("git")
+                .args(["-C", &path, "rev-parse", "--verify", "HEAD"])
+                .output()
+                .map_err(|e| CliError::new(format!("cannot run host git: {e}")))?;
+            if !head.status.success() {
+                return Err(CliError::new(String::from_utf8_lossy(&head.stderr).trim())
+                    .hint("use --repo with a Git checkout that has at least one commit, or omit --repo"));
+            }
+            Some(path)
+        }
+        _ => args.repo,
+    };
     // `agent` is built from the bundled Flintfile on first use, with progress.
     if let Some(image) = args.image.as_deref() {
         crate::cmd_build::ensure_agent_for_run(ctx, image)?;
@@ -296,7 +323,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
     let req = WorkspaceCreateRequest {
         name: args.name.clone(),
         image: args.image.clone(),
-        repo: args.repo.clone(),
+        repo,
         cpus: args.cpus,
         mem_mib,
         mounts,
@@ -307,10 +334,18 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
         host_repo,
         idle_secs: args.idle,
     };
-    let ws = ctx
-        .client
-        .create_workspace(&req)
-        .map_err(CliError::from_client)?;
+    let ws = match ctx.client.create_workspace(&req) {
+        Err(e)
+            if e.status() == Some(404)
+                && e.hint().is_some_and(|h| h.starts_with("run `flint pull ")) =>
+        {
+            crate::cmd_system::pull_missing(ctx, req.image.as_deref())?;
+            ctx.client
+                .create_workspace(&req)
+                .map_err(CliError::from_client)?
+        }
+        result => result.map_err(CliError::from_client)?,
+    };
     if ctx.json {
         return ctx.by_json(&ws);
     }
@@ -340,7 +375,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
             ctx.ui.dim(&meta)
         ));
         ctx.ui.status(&ctx.ui.dim(&format!(
-            "guest workdir {} · stop with `flint workspace stop {}` (warm resume)",
+            "Open {}: flint workspace shell {}",
             ws.workdir, ws.name
         )));
     }

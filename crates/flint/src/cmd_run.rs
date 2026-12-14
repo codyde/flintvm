@@ -67,14 +67,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
                 if let Some(s) = spinner.take() {
                     s.stop();
                 }
-                if !ctx.quiet {
-                    ctx.ui.status(&ctx.ui.dim(&format!(
-                        "image {} is not local; pulling it",
-                        req.image.clone().unwrap_or_else(|| "alpine".into())
-                    )));
-                }
-                let image = req.image.clone().unwrap_or_else(|| "alpine".into());
-                crate::cmd_system::pull_into(ctx, &image)?;
+                crate::cmd_system::pull_missing(ctx, req.image.as_deref())?;
                 ctx.client.create_vm(&req).map_err(CliError::from_client)?
             } else {
                 return Err(CliError::from_client(e));

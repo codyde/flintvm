@@ -215,7 +215,8 @@ fi
 
 # 10. import a prebuilt disk (round-trip through the store) ----------------
 begin "images import"
-MKE2FS=$(command -v mke2fs 2>/dev/null || true)
+MKE2FS="$(dirname "$FLINT")/../share/flint/mke2fs"
+[ -x "$MKE2FS" ] || MKE2FS=$(command -v mke2fs 2>/dev/null || true)
 [ -n "$MKE2FS" ] || MKE2FS=$(ls /opt/homebrew/opt/e2fsprogs/sbin/mke2fs 2>/dev/null || true)
 truncate -s 16m "$TMP/import.ext4"
 "$MKE2FS" -q -t ext4 -F "$TMP/import.ext4" >/dev/null 2>&1

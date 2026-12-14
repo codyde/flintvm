@@ -320,7 +320,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
             Ok(images) => {
                 let total: u64 = images.iter().map(|i| i.meta.disk_bytes).sum();
                 let detail = if images.is_empty() {
-                    "no images yet".to_string()
+                    "empty cache · first run downloads the image".to_string()
                 } else {
                     format!(
                         "{} image{} · {} logical · {}",
@@ -330,14 +330,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                         crate::cmd_vm::shorten(&image_store.display().to_string())
                     )
                 };
-                checks.push(Check::soft(
-                    "images",
-                    !images.is_empty(),
-                    detail,
-                    images
-                        .is_empty()
-                        .then(|| "flint pull alpine (or python:3.12-slim)".into()),
-                ));
+                checks.push(Check::soft("images", true, detail, None));
             }
             Err(e) => checks.push(Check::soft(
                 "images",
@@ -365,7 +358,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         Err(e) => checks.push(Check::fail(
             "e2fsprogs",
             format!("{e}"),
-            "HOMEBREW_NO_AUTO_UPDATE=1 brew install e2fsprogs",
+            "reinstall flint for bundled tools; source builds need e2fsprogs",
         )),
     }
 
@@ -402,14 +395,17 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                 crate::cmd_vm::shorten(&info.socket)
             ),
         )),
-        None => checks.push(Check::soft(
+        None if socket.exists() => checks.push(Check::soft(
             "flintd",
             false,
-            format!(
-                "not running on {}",
-                crate::cmd_vm::shorten(&socket.display().to_string())
-            ),
-            Some("any flint command starts it, or run `flint daemon start`".into()),
+            format!("not responding on {}", socket.display()),
+            Some("check `flint daemon status`".into()),
+        )),
+        None => checks.push(Check::soft(
+            "flintd",
+            true,
+            "idle · starts automatically when needed",
+            None,
         )),
     }
 
@@ -433,7 +429,9 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         println!("{}", ui.bold("flint doctor"));
         let name_width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
         for c in &checks {
-            let (mark, name) = if c.ok {
+            let (mark, name) = if c.ok && c.soft {
+                (ui.dim("·"), ui.bold(c.name))
+            } else if c.ok {
                 (ui.green("✓"), ui.bold(c.name))
             } else if c.soft {
                 (ui.yellow("!"), ui.bold(c.name))
@@ -472,12 +470,20 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                     "{hard_failures} check{} failed{}",
                     if hard_failures == 1 { "" } else { "s" },
                     if soft_failures > 0 {
-                        format!(", {soft_failures} optional warning")
+                        format!(
+                            ", {soft_failures} optional warning{}",
+                            if soft_failures == 1 { "" } else { "s" }
+                        )
                     } else {
                         String::new()
                     }
                 ))
             );
+        }
+        if hard_failures == 0 {
+            println!("Next: flint run alpine -- uname -a");
+        } else {
+            println!("After the fixes: flint doctor");
         }
     }
     let hard_failures = checks.iter().filter(|c| !c.ok && !c.soft).count();

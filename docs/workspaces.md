@@ -11,7 +11,9 @@ Alpine image (`--image ws-git`) to keep the captures fast; the built-in
 `flint run agent`). It is built from the bundled Flintfile on first use
 (~2m10s–2m44s, then cached) and contains Ubuntu 24.04 with git, Node 22,
 Python 3.12 + uv, Go, Docker CLI and the Claude Code, Codex and opencode CLIs.
-Any image with `git` and `tar` works for clone mode.
+For clone mode, use an image with `git`, `mktemp`, `tar` and writable `/work`.
+Run `flint pull agent` to prepare the built-in image ahead of time (~3 GB on
+disk). For a first fork through branch pull, see [Getting started](getting-started.md#agent-workspaces-the-agent-image-and-host-mounts).
 
 ## Create a workspace from a repo
 
@@ -173,6 +175,10 @@ snapshot stays until the last dependent clone is removed (then it is GC'd, and
 `flint snapshots prune` / `flint workspace gc` also clean orphans).
 
 ## Inspect and pull the best attempt
+
+Forks are VMs. You can use `workspace exec`, `workspace diff` and
+`workspace pull` with their names. After checking the result, remove a fork
+with `flint rm -f NAME` before removing its parent workspace.
 
 ```sh
 flint workspace diff task-clever-swan

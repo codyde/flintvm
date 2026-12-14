@@ -10,29 +10,34 @@ a clean Mac to a booted VM, a snapshot, a fork, and Docker inside a guest.
 | Mac | Apple silicon (M1 or newer). Intel Macs are not supported. |
 | macOS | 15 (Sequoia) or newer. The VMM uses the in-kernel GICv3 API. |
 | Disk | ~2 GB for the binaries, kernel and first image; snapshots use more. |
-| Network | Only to download releases and pull OCI images. |
+| Network | Download releases, pull OCI images and build the optional agent image. |
 | sudo | Never. flint installs into your home directory and uses no helper daemons. |
 
 You do **not** need Xcode, Homebrew, Docker, or a Linux VM to run flint. You do
-need Xcode Command Line Tools if you build from source.
+need Git for host repo operations (the macOS Git stub may prompt to install
+Command Line Tools), and Command Line Tools if you build from source.
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh
+curl -fsSL https://flint-build.hatchway.run/install.sh | sh
 ```
 
 The installer:
 
 1. checks macOS 15+ and arm64 (with a clear message if you are in a Rosetta
    shell),
-2. downloads `flint-<version>-darwin-arm64.tar.gz` from GitHub Releases,
+2. downloads `flint-<version>-darwin-arm64.tar.gz` from the distribution host,
 3. verifies its sha256,
 4. installs `flint`, `flintd` and `flint-vmm` into `~/.flint/bin`, and the guest
-   kernel and agent into `~/.flint/share/flint`,
+   kernel, agent and standalone ext4 tools into `~/.flint/share/flint`,
 5. re-applies the ad-hoc hypervisor signature to `flint-vmm` if macOS or a
    download stripped it,
-6. prints the `PATH` line to add.
+6. announces and adds the PATH entry for new terminals (zsh, login bash or
+   fish, default prefix). Paste the final command in your current terminal;
+   an installer running in a pipe cannot change its parent's environment.
+   Use `sh -s -- --no-modify-path` or `FLINT_NO_MODIFY_PATH=1 sh` on the
+   right side of the pipe to skip shell edits.
 
 Install somewhere else (for example a Homebrew prefix) with:
 
@@ -61,18 +66,19 @@ flint doctor
 ✓ flint-vmm               ~/.flint/bin/flint-vmm
 ✓ hypervisor entitlement  com.apple.security.hypervisor present
 ✓ kernel                  ~/.flint/share/flint/vmlinux · 17.4 MiB
-✓ flint-agent             ~/.flint/share/flint/flint-agent · 769.6 KiB
-✓ images                  1 image · 2.00 GiB logical · ~/.flint/images
-✓ e2fsprogs               mke2fs · /opt/homebrew/opt/e2fsprogs/sbin/mke2fs
+✓ flint-agent             ~/.flint/share/flint/flint-agent · 787.9 KiB
+· images                  empty cache · first run downloads the image
+✓ e2fsprogs               mke2fs · ~/.flint/share/flint/mke2fs
 ✓ disk space              17 GiB free
-✓ flintd                  0.1.1 (process) on ~/.flint/flintd.sock
+· flintd                  idle · starts automatically when needed
 
 all 10 checks passed
+Next: flint run alpine -- uname -a
 ```
 
 `flint doctor` exits non-zero if a hard requirement is missing, and every
-failure includes a `fix:` line. Optional checks (no images yet, a stopped
-daemon) print `!` and still exit 0. `flint doctor --json` is machine-readable.
+failure includes a `fix:` line. An empty cache and idle daemon are normal.
+`!` indicates an optional warning. `flint doctor --json` is machine-readable.
 
 Assets are found at `<exe>/../share/flint` (the release layout), then
 `$FLINT_ASSETS`, then `~/.flint/assets`. A tarball install needs no environment
@@ -85,7 +91,7 @@ it), then boots:
 
 ```console
 $ flint run alpine -- uname -a
-image alpine is not local; pulling it
+First use: downloading alpine and preparing its Linux disk. Later runs use the local copy.
 resolve: resolving alpine
 download: 1 of 1 layers need download
 verify: verified 9da433b04da5
@@ -226,16 +232,22 @@ a machine where Docker works.
 
 A workspace is a persistent microVM for agent work: a repo under `/work`,
 warm stop/resume, forks, secrets, ports and git diff/pull.
+Start in a Git repo with at least one commit. The first agent build takes
+about 2–3 minutes on an M1 Pro and uses ~3 GB (12 GiB logical sparse disk).
+`flint pull agent` can do this ahead of time. Later workspaces share the cache.
 
 ```sh
-flint run agent                                   # builds the bundled agent image on first use
 flint workspace create demo --image agent --repo .   # isolated copy of the repo
-flint workspace exec demo -- sh -c 'cd /work && ls'
-flint workspace fork demo -n 4 --name-prefix task-
-flint workspace diff task-… ; flint workspace pull task-… --branch attempt-1
+flint workspace fork demo --clone-name trial
+flint workspace exec trial -- sh -c 'cd /work && echo hello > flint-example.txt'
+flint workspace diff trial
+flint workspace pull trial --branch attempt-1
+git show attempt-1:flint-example.txt
+flint rm -f trial                                 # forks are VMs
 flint workspace stop demo                         # warm snapshot; `start` resumes
-flint mcp                                         # stdio MCP server for agents
 ```
+
+`flint mcp` starts a stdio server for an MCP client; it waits for requests.
 
 Prefer live edits on the host directory? Use `--mount` (virtio-fs):
 
@@ -275,7 +287,7 @@ The API is HTTP/JSON on `~/.flint/flintd.sock` (mode 0600); see
 ```
 ~/.flint/
   bin/                 flint, flintd, flint-vmm (installer)
-  share/flint/         vmlinux, flint-agent (installer; found natively)
+  share/flint/         kernel, guest agent, presets, Flintfile, ext4 tools and source
   flintd.sock          API socket (0600)
   state.db             SQLite: VMs, snapshots, images
   config.json          optional daemon settings
@@ -290,6 +302,9 @@ The API is HTTP/JSON on `~/.flint/flintd.sock` (mode 0600); see
 `FLINT_DATA_DIR` moves the whole tree.
 
 ## Upgrading and uninstalling
+
+If the installer added a `# flint` PATH entry, remove that block from the
+shell startup file it reported when uninstalling.
 
 Re-run the installer to upgrade; it replaces the binaries and assets and leaves
 `~/.flint` state (VMs, snapshots, images) alone.
