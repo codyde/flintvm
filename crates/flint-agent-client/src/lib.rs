@@ -686,6 +686,61 @@ pub fn ready_socket_path(vsock_uds: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Read one frame body from a nonblocking socket, bounded by `timeout`.
+fn read_frame_deadline(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> io::Result<Option<Vec<u8>>> {
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut need: Option<usize> = None;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() && buf.len() >= 4 {
+                    let len =
+                        u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    if len > flint_proto::MAX_FRAME {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("frame of {len} bytes exceeds the limit"),
+                        ));
+                    }
+                    need = Some(4 + len);
+                }
+                if let Some(total) = need {
+                    if buf.len() >= total {
+                        // Include the length prefix: read_message expects a frame.
+                        return Ok(Some(buf[..total].to_vec()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out reading a readiness frame",
+                    ));
+                }
+                let ms = (deadline - now).as_millis().min(50) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(stream),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut pfd, 1, ms) };
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Listen on `<vsock_uds>_5253` until `expected` ready frames arrive or
 /// `timeout` expires. This is the host side flintd needs; returned events are
 /// in arrival order.
@@ -711,30 +766,39 @@ pub fn listen_ready(
         ));
     }
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    listener.set_nonblocking(true)?;
+    let listener = UnixListener::bind(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| io::Error::new(e.kind(), format!("set_nonblocking(listener): {e}")))?;
     let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
 
     while events.len() < expected {
         match listener.accept() {
-            Ok((stream, _)) => {
-                // Accepted sockets inherit O_NONBLOCK on macOS; timeouts need a
-                // blocking socket.
-                stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                let mut rd = BufReader::new(stream);
-                match read_message::<_, Event>(&mut rd) {
-                    Ok(Some(Event::Ready {
-                        version: Some(version),
-                        uptime_ms: Some(uptime_ms),
-                        boot_id: Some(boot_id),
-                    })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
-                    Ok(Some(other)) => {
-                        eprintln!("ready-listen: ignoring {}", describe(&other));
+            Ok((mut stream, _)) => {
+                // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
+                // macOS, so bound the read with poll instead.
+                match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
+                    Ok(Some(body)) => {
+                        match read_message::<_, Event>(&mut &body[..]) {
+                            Ok(Some(Event::Ready {
+                                version: Some(version),
+                                uptime_ms: Some(uptime_ms),
+                                boot_id: Some(boot_id),
+                            })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
+                            Ok(Some(other)) => {
+                                eprintln!("ready-listen: ignoring {}", describe(&other));
+                            }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                        }
                     }
                     Ok(None) => {}
-                    Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        eprintln!("ready-listen: peer stalled mid-frame")
+                    }
+                    Err(e) => eprintln!("ready-listen: read: {e}"),
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -793,7 +857,10 @@ mod round2_tests {
         write_message(&mut s, &Event::agent_ready(AGENT_VERSION, 17, "boot-abc")).unwrap();
         drop(s);
 
-        let events = handle.join().unwrap().unwrap();
+        let events = match handle.join().unwrap() {
+            Ok(ev) => ev,
+            Err(e) => panic!("listen_ready failed: {e}"),
+        };
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].version, AGENT_VERSION);
         assert_eq!(events[0].uptime_ms, 17);

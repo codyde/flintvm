@@ -12,3 +12,4 @@ path = "src/bin/flint-agent-client.rs"
 
 [dependencies]
 flint-proto = { path = "../flint-proto" }
+libc = "0.2"
