@@ -16,19 +16,31 @@ PCI, virtio-pci, vsock, virtio console, balloon built in). Initramfs: 238 KB.
 | `start` completion | ~130 ms |
 | `stop` | ~1.4 ms |
 | Host-initiated vsock connect | works; dup'd fd used as a plain stream |
-| Save/restore | **fails** with "permission denied" — see below |
+| Save, 512 MiB / 2 GiB guest | 250 ms / 0.9–1.1 s; files 11 MiB / 22 MiB (touched pages only) |
+| Restore → resume → guest reply, 512 MiB | 205–226 ms (resume ~0.2 ms, agent reply <1 ms) |
+| Restore → resume → guest reply, 2 GiB | 378–430 ms |
+| Pause | ~0.3 ms |
+| Restore requires | the saved `VZGenericMachineIdentifier`; a fresh platform config fails with "invalid argument" |
 
-## Save/restore blocker (open)
+## Save/restore depends on the screen lock
 
-`saveMachineStateToURL` fails with "permission denied". The unified log shows the
-VZ XPC service generating a Secure Enclave key for the save file and failing with
-`errSecInteractionNotAllowed`. At the time the console session was logged in but
-the screen was locked (`CGSSessionScreenIsLocked = true`).
+VZ encrypts save files with a Secure Enclave key (unified log: `SecKeyCreateRandomKey`
+in `com.apple.Virtualization.VirtualMachine`). Observed on 2026-12-14:
 
-Hypothesis: VZ save files are encrypted with a key that can only be created (and
-probably used) while the user session is unlocked. If true, VZ snapshots are not
-usable on a headless or locked Mac, which affects fork/nap/checkpoint design.
-Next: repeat with the screen unlocked, then test restore after re-locking.
+| Screen state | Cold boot | Save | Restore |
+|---|---|---|---|
+| Locked for a long time, before any save this session | works | **fails** "permission denied" (`errSecInteractionNotAllowed`) | n/a |
+| Unlocked | works | works | works |
+| Locked a few seconds earlier | works | works | works (probably a grace period) |
+| Locked several minutes | works | works | **fails** "permission denied", single or parallel |
+
+So restoring a VZ snapshot needs an unlocked console session. A headless runner
+can only rely on VZ restore if the Mac is set up with auto-login and no screen
+lock, which is a security trade-off for a dedicated host and not acceptable on
+a laptop. Pause/resume (no file) is unaffected and takes well under 1 ms.
+
+Untested: behaviour after a reboot with auto-login; restoring into a cloned disk;
+concurrent restores while unlocked (the parallel run happened while locked).
 
 ## Gotchas
 

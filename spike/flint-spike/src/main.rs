@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
-use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSFileHandle, NSRunLoop, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSError, NSFileHandle, NSRunLoop, NSString, NSURL};
 use objc2_virtualization::*;
 
 const AGENT_PORT: u32 = 1024;
@@ -33,7 +33,10 @@ fn url(path: &str) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(abs.to_str().unwrap()))
 }
 
-fn config(kernel: &str, initrd: &str) -> Retained<VZVirtualMachineConfiguration> {
+/// `machine_id` must be the saved VM's identifier when restoring: VZ refuses a
+/// restore into any configuration that differs, and a new generic platform gets
+/// a random identifier.
+fn config(kernel: &str, initrd: &str, machine_id: Option<&[u8]>) -> Retained<VZVirtualMachineConfiguration> {
     let console_path = std::env::var("FLINT_CONSOLE").unwrap_or_else(|_| "console.log".into());
     let cmdline = std::env::var("FLINT_CMDLINE").unwrap_or_else(|_| "console=hvc0 rdinit=/init quiet".into());
     unsafe {
@@ -42,7 +45,14 @@ fn config(kernel: &str, initrd: &str) -> Retained<VZVirtualMachineConfiguration>
         boot.setCommandLine(&NSString::from_str(&cmdline));
 
         let cfg = VZVirtualMachineConfiguration::new();
-        cfg.setPlatform(&VZGenericPlatformConfiguration::new());
+        let platform = VZGenericPlatformConfiguration::new();
+        if let Some(bytes) = machine_id {
+            let data = NSData::with_bytes(bytes);
+            let id = VZGenericMachineIdentifier::initWithDataRepresentation(VZGenericMachineIdentifier::alloc(), &data)
+                .expect("bad machine identifier");
+            platform.setMachineIdentifier(&id);
+        }
+        cfg.setPlatform(&platform);
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(env_or("FLINT_CPUS", 2) as usize);
         cfg.setMemorySize(env_or("FLINT_MEM_MIB", 512) << 20);
@@ -163,15 +173,15 @@ fn new_vm(cfg: &VZVirtualMachineConfiguration) -> Retained<VZVirtualMachine> {
     unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), cfg) }
 }
 
-fn boot(kernel: &str, initrd: &str) -> (Retained<VZVirtualMachine>, UnixStream, [Duration; 3]) {
+fn boot(kernel: &str, initrd: &str) -> (Retained<VZVirtualMachine>, Retained<VZVirtualMachineConfiguration>, UnixStream, [Duration; 3]) {
     let t0 = Instant::now();
-    let cfg = config(kernel, initrd);
+    let cfg = config(kernel, initrd, None);
     let vm = new_vm(&cfg);
     let created = t0.elapsed();
     let started = call(|b| unsafe { vm.startWithCompletionHandler(b) }, "start");
     let (stream, reply, ready) = ping_until_ready(&vm);
     println!("boot: create={created:?} start={started:?} agent={ready:?} total={:?} guest={reply}", t0.elapsed());
-    (vm, stream, [created, started, t0.elapsed()])
+    (vm, cfg, stream, [created, started, t0.elapsed()])
 }
 
 fn stop(vm: &VZVirtualMachine) -> Duration {
@@ -194,7 +204,7 @@ fn main() {
     }
     match mode {
         "boot" => {
-            let (vm, s, _) = boot(kernel, initrd);
+            let (vm, _, s, _) = boot(kernel, initrd);
             println!("guest meminfo: {}", request(&s, "meminfo"));
             println!("stop: {:?}", stop(&vm));
         }
@@ -202,7 +212,7 @@ fn main() {
             let n: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(10);
             let mut totals = Vec::new();
             for _ in 0..n {
-                let (vm, _s, t) = boot(kernel, initrd);
+                let (vm, _, _s, t) = boot(kernel, initrd);
                 stop(&vm);
                 totals.push(t[2]);
             }
@@ -212,7 +222,10 @@ fn main() {
         }
         "save" => {
             let state = args.get(4).expect(usage);
-            let (vm, _s, _) = boot(kernel, initrd);
+            let (vm, cfg, _s, _) = boot(kernel, initrd);
+            let platform: Retained<VZGenericPlatformConfiguration> = unsafe { Retained::cast_unchecked(cfg.platform()) };
+            let id = unsafe { platform.machineIdentifier().dataRepresentation() };
+            std::fs::write(format!("{state}.id"), id.to_vec()).expect("write machine id");
             let paused = call(|b| unsafe { vm.pauseWithCompletionHandler(b) }, "pause");
             let _ = std::fs::remove_file(state);
             let saved = call(|b| unsafe { vm.saveMachineStateToURL_completionHandler(&url(state), b) }, "save");
@@ -223,7 +236,8 @@ fn main() {
         "restore" => {
             let state = args.get(4).expect(usage);
             let t0 = Instant::now();
-            let cfg = config(kernel, initrd);
+            let id = std::fs::read(format!("{state}.id")).expect("read machine id");
+            let cfg = config(kernel, initrd, Some(&id));
             unsafe { cfg.validateSaveRestoreSupportWithError() }
                 .unwrap_or_else(|e| panic!("save/restore unsupported: {}", e.localizedDescription()));
             let vm = new_vm(&cfg);
