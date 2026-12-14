@@ -1,5 +1,7 @@
 # Epics
 
+Epic 1 is the primary goal of the project. Epic 2 reuses its pieces.
+
 ## Epic 1 — Local agent workspaces
 
 > As a user, I want to be able to create isolated agent workspaces in
