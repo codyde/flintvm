@@ -4,6 +4,61 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-14
+
+First-run experience release: install, doctor, first boot and the first agent
+workspace now work on a clean Mac without Homebrew.
+
+### Changed
+
+- **No Homebrew needed.** flint ships standalone arm64 `mke2fs` and `debugfs`
+  (statically linked against everything but `libSystem`) plus `mke2fs.conf`,
+  their notice and the GPL-2.0 e2fsprogs 1.47.3 corresponding source and
+  reproducible build script in `share/flint/`. The image builder prefers the
+  bundled tools over host installations, so `flint pull`, `flint run`,
+  `flint build` and workspace creation no longer need `e2fsprogs` from
+  Homebrew. `NOTICE` updated.
+- **Installer PATH setup.** `install.sh` adds one idempotent `# flint` block to
+  the shell startup file (`~/.zshrc`, `~/.bash_profile` or fish config) for the
+  default `~/.flint` prefix and prints one pasteable command for the current
+  terminal (`--no-modify-path` / `FLINT_NO_MODIFY_PATH=1` opt out). It also
+  defaults to the self-hosted distribution (`FLINT_DIST_URL`, default
+  `https://flint-build.hatchway.run/dist`, reading `latest` and
+  `v<version>/<tarball>[.sha256]`; set `FLINT_DIST_URL=github` for GitHub
+  releases).
+- **Clearer doctor and first-run guidance.** `flint doctor` shows an empty
+  image cache and an idle daemon as informational rows (`·`) instead of
+  warnings, points at the bundled ext4 tools, and ends with a concrete next
+  step; bare `flint` prints three getting-started examples instead of the full
+  command list; `flint run` explains the first image pull; `flint workspace
+  create` auto-pulls a missing image like `flint run` and prints how to open
+  `/work`; zero-total progress phases show their description rather than a
+  misleading 0% bar.
+- **Agent build progress.** The one-time built-in `agent` image build
+  announces its ~2–3 minute / ~3 GB cost up front and prints named step
+  progress on stderr (e.g. `[4/15 · 5s] Installing Git, compilers, Python and
+  Go`), using the daemon's serialized build so concurrent creates cannot build
+  twice; cached builds report immediately.
+
+### Fixed
+
+- **Relative `--repo` paths and non-root checkouts.** The CLI resolves
+  `--repo .`/relative paths against the client's working directory before
+  calling the daemon (it could otherwise select the daemon's own directory) and
+  validates that the path is a git checkout with a commit. The workspace repo
+  tar is now created and extracted as the image user (writing to the guest
+  user's private temp file and extracting with `-o`), so `--image agent` with
+  its non-root `agent` user works instead of failing on `/root`; images without
+  git get a clear hint to use `--image agent` instead of an `ENOENT`.
+- **Image capacity and ext4 tool diagnostics.** Sparse disk capacity is labelled
+  as logical, and invalid `mke2fs` override paths are diagnosed before
+  `debugfs` runs.
+- **Tests and docs.** Added `tests/ftue-mac.sh` (clean-home, PATH-without-
+  Homebrew first-install journey through agent build, fork, diff and pull) and
+  `docs/ftue-audit.md` (ranked audit with before/after transcripts); the
+  getting-started quickstart now walks fork → diff → branch with copy-pasteable
+  commands.
+
 ## [0.1.1] - 2026-12-14
 
 First release. flint runs real ARM64 Linux microVMs on Apple silicon Macs:
@@ -215,4 +270,4 @@ workloads — there is no security boundary between guest and host yet.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
 
-[0.1.1]: https://github.com/codyde/flint/releases/tag/v0.1.1
+[0.1.2]: https://github.com/codyde/flint/releases/tag/v0.1.2

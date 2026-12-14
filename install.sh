@@ -1,12 +1,12 @@
 #!/bin/sh
 # Install flint on Apple silicon macOS — no sudo, no package manager.
 #
-#   curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh -s -- --version 0.1.1
+#   curl -fsSL https://flint.hatchway.run/install.sh | sh
+#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.1.2
 #
 # Installer for a local tarball (used by the release test):
 #
-#   FLINT_INSTALL_FROM=./dist/flint-0.1.1-darwin-arm64.tar.gz sh install.sh
+#   FLINT_INSTALL_FROM=./dist/flint-0.1.2-darwin-arm64.tar.gz sh install.sh
 #
 # Environment:
 #   FLINT_VERSION        version to install (default: the latest GitHub release)
@@ -32,7 +32,7 @@ FROM="${FLINT_INSTALL_FROM:-}"
 ALLOW_UNVERIFIED="${FLINT_ALLOW_UNVERIFIED:-0}"
 NO_PATH="${FLINT_NO_MODIFY_PATH:-0}"
 RELEASE_BASE="${FLINT_RELEASE_BASE:-}"
-DIST_URL="${FLINT_DIST_URL-https://flint-build.hatchway.run/dist}"
+DIST_URL="${FLINT_DIST_URL-https://flint.hatchway.run/dist}"
 [ "$DIST_URL" = "github" ] && DIST_URL=""
 
 usage() {
@@ -366,3 +366,4 @@ if [ "$NEED_PATH" = 1 ]; then
   fi
 fi
 printf '\nNext (in this terminal):\n  %s\n' "$NEXT"
+printf 'Docs: https://flint.hatchway.run/\n'

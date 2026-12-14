@@ -1,5 +1,7 @@
 # flint CLI and daemon
 
+Install: `curl -fsSL https://flint.hatchway.run/install.sh | sh` · Website: <https://flint.hatchway.run/>
+
 `flint` is the human interface; `flintd` is the daemon that owns VMs. The CLI
 auto-starts `flintd` on first use, so `flint run` works with no setup beyond a
 kernel and rootfs.
