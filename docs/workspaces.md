@@ -286,7 +286,9 @@ shell loop creating **2,000 files** in `/work` (host wall time, median of 7 runs
 | Live mount (`--mount .:/work`, virtio-fs → APFS) | **532 ms** (484–535 ms) | ~0.26 ms |
 | Clone mode (`--repo`, guest ext4) | **27 ms** (21–27 ms) | ~0.011 ms |
 
-That matches the VMM lane's ~0.2–0.3 ms per FUSE metadata op. Large sequential
+Measured with host load ~4 and another lane's build VM running (the per-file
+cost matches the VMM lane's quiet-window ~0.2–0.3 ms per FUSE metadata op, so
+the comparison is conservative). Large sequential
 I/O is the opposite: the VMM lane measured 1–2 GiB/s write+fsync and 5+ GiB/s
 direct read from the host page cache. If a workload creates thousands of tiny
 files (`npm install`, `cargo fetch`, build caches), clone mode — or a cache mount
