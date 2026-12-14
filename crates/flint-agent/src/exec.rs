@@ -42,7 +42,7 @@ pub fn run(
 ) -> io::Result<()> {
     /// How long to keep draining pipes after the main child exits.
     const EXIT_GRACE: Duration = Duration::from_millis(100);
-    /// How long to wait for the pumps to notice the stop signal.
+    /// How long to wait for the pump to notice the stop signal.
     const PUMP_STOP_WAIT: Duration = Duration::from_millis(200);
 
     if argv.is_empty() {
@@ -81,17 +81,26 @@ pub fn run(
     let rows = opts.rows.unwrap_or(24).max(1);
     let cols = opts.cols.unwrap_or(80).max(1);
 
-    let spawned = spawn(SpawnCmd {
-        prog,
-        argv: cargv,
-        envp: cenv,
-        cwd,
-        cred,
-        tty: opts.tty,
-        rows,
-        cols,
-    })?;
+    // The reaper writes the raw wait status straight into this pipe, so the
+    // connection thread can poll it without a dedicated waiter thread.
+    let (exit_r, exit_w) = make_pipe()?;
+    let spawned = spawn(
+        SpawnCmd {
+            prog,
+            argv: cargv,
+            envp: cenv,
+            cwd,
+            cred,
+            tty: opts.tty,
+            rows,
+            cols,
+        },
+        exit_w,
+    )?;
     let pid = spawned.pid;
+    // stdin is written inline by the connection thread; it must never block on a
+    // child that is not reading (the frame loop would stop servicing the client).
+    set_nonblocking(spawned.stdin.as_raw_fd());
 
     // `started` goes out before any output pump can write a byte.
     if !out.send(&Event::Started { pid: pid as u32 }) {
@@ -99,8 +108,7 @@ pub fn run(
         return Ok(());
     }
 
-    // Separate stop pipes: stopping stdin must not also stop the output pumps
-    // before they have drained the child's last bytes.
+    // One pump thread for both output streams (a PTY has just one).
     let (pump_stop_r, pump_stop_w) = match make_pipe() {
         Ok(p) => p,
         Err(e) => {
@@ -108,22 +116,20 @@ pub fn run(
             return Err(e);
         }
     };
-    let (stdin_stop_r, stdin_stop_w) = match make_pipe() {
-        Ok(p) => p,
-        Err(e) => {
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            return Err(e);
-        }
-    };
-
     let (done_tx, done_rx) = mpsc::channel::<()>();
-    let mut pump_handles = Vec::new();
+    let mut pump_handle = None;
     let mut pumps = 0usize;
-    if let Some(fd) = spawned.stdout {
-        match pump(out.clone(), fd, false, dup_owned(pump_stop_r.as_raw_fd())?, done_tx.clone()) {
+    if spawned.stdout.is_some() || spawned.stderr.is_some() {
+        match pump_combined(
+            out.clone(),
+            spawned.stdout,
+            spawned.stderr,
+            dup_owned(pump_stop_r.as_raw_fd())?,
+            done_tx,
+        ) {
             Ok(h) => {
-                pump_handles.push(h);
-                pumps += 1;
+                pump_handle = Some(h);
+                pumps = 1;
             }
             Err(e) => {
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -131,113 +137,195 @@ pub fn run(
             }
         }
     }
-    if let Some(fd) = spawned.stderr {
-        match pump(out.clone(), fd, true, dup_owned(pump_stop_r.as_raw_fd())?, done_tx.clone()) {
-            Ok(h) => {
-                pump_handles.push(h);
-                pumps += 1;
-            }
-            Err(e) => {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-                return Err(e);
-            }
-        }
-    }
-    drop(done_tx);
 
-    // Stdin writer: owns the pipe write end, or a dup of the PTY master.
-    let (stdin_tx, stdin_handle, control_fd) = match spawn_stdin_writer(
-        spawned.stdin,
-        opts.tty,
-        dup_owned(stdin_stop_r.as_raw_fd())?,
-    ) {
-        Ok((tx, h, ctl)) => (tx, h, ctl),
-        Err(e) => {
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            return Err(e);
-        }
+    // stdin is written inline and non-blocking; no per-exec writer thread. A PTY
+    // master is duplicated for writes so the pump can own the read side.
+    let tty = opts.tty;
+    let control_fd = if tty {
+        Some(dup_owned(spawned.stdin.as_raw_fd())?)
+    } else {
+        None
     };
+    let mut stdin_fd = Some(spawned.stdin);
+    let mut stdin_pending: VecDeque<u8> = VecDeque::new();
+    let mut stdin_closed = false;
+    let mut saw_stdin_data = false;
 
-    // Wake the poll loop as soon as the reaper delivers the exit status.
-    let rx = spawned.exit;
-    let mut exit_pipe = [0i32; 2];
-    if unsafe { libc::pipe2(exit_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 returned two fresh, uniquely owned descriptors.
-    let exit_r = unsafe { OwnedFd::from_raw_fd(exit_pipe[0]) };
-    let exit_w = unsafe { OwnedFd::from_raw_fd(exit_pipe[1]) };
-    let waiter = match thread::Builder::new().name("exec-wait".into()).spawn(move || {
-        let status = rx.recv().ok();
-        let byte = 1u8;
-        unsafe { libc::write(exit_w.as_raw_fd(), &byte as *const u8 as *const libc::c_void, 1) };
-        status
-    }) {
-        Ok(h) => h,
-        Err(e) => {
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            return Err(e);
-        }
-    };
-
-    let mut disconnected = false;
     let conn_fd = rd.get_ref().as_raw_fd();
+    let mut child_status: Option<i32> = None;
+    let mut disconnected = false;
+    let mut exit_buf = [0u8; 4];
+    let mut exit_have = 0usize;
 
     loop {
         if out.failed() {
             disconnected = true;
             break;
         }
-        // Prefer events already buffered by BufReader over polling.
-        if rd.buffer().is_empty() {
-            let mut fds = [
-                libc::pollfd { fd: conn_fd, events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: exit_r.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            ];
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-            if n < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+        if child_status.is_some() {
+            // The child is gone. Drain frames the client already put on the wire
+            // (a large stdin burst may still be in flight) so its writes do not
+            // fail with EPIPE; stop as soon as nothing is immediately readable.
+            if rd.buffer().is_empty() {
+                // A client that was still streaming stdin when the child died may
+                // have frames in flight; give it a short bounded window (only in
+                // that case) so its writes do not fail with EPIPE.
+                let wait_ms = if !stdin_closed && saw_stdin_data { 5 } else { 0 };
+                let mut pfd = libc::pollfd {
+                    fd: conn_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, wait_ms) } <= 0 {
+                    break;
+                }
+            }
+            match read_message::<_, Request>(rd) {
+                Ok(Some(req)) => {
+                    handle_request(
+                        req,
+                        &mut stdin_closed,
+                        &mut stdin_pending,
+                        &mut saw_stdin_data,
+                        tty,
+                        control_fd.as_ref(),
+                        pid,
+                        true,
+                    );
                     continue;
                 }
-                disconnected = true;
-                break;
+                _ => break,
             }
-            if n == 0 {
+        }
+        if !rd.buffer().is_empty() {
+            match read_message::<_, Request>(rd) {
+                Ok(Some(req)) => {
+                    handle_request(
+                        req,
+                        &mut stdin_closed,
+                        &mut stdin_pending,
+                        &mut saw_stdin_data,
+                        tty,
+                        control_fd.as_ref(),
+                        pid,
+                        child_status.is_some(),
+                    );
+                    continue;
+                }
+                Ok(None) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(_) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        flush_pending(&mut stdin_fd, &mut stdin_pending);
+        if stdin_closed && stdin_pending.is_empty() {
+            // Dropping a pipe write end gives the child EOF. The PTY got ^D
+            // appended when StdinClose arrived.
+            stdin_fd = None;
+        }
+
+        let conn_buffered = !rd.buffer().is_empty();
+        let want_stdin = stdin_fd.is_some() && !stdin_pending.is_empty();
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3);
+        let mut i_conn = usize::MAX;
+        let mut i_stdin = usize::MAX;
+        if !conn_buffered {
+            i_conn = pfds.len();
+            pfds.push(libc::pollfd { fd: conn_fd, events: libc::POLLIN, revents: 0 });
+        }
+        let i_exit = pfds.len();
+        pfds.push(libc::pollfd {
+            fd: exit_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if want_stdin {
+            i_stdin = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: stdin_fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1),
+                events: libc::POLLOUT,
+                revents: 0,
+            });
+        }
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            // The waiter writes (or the pipe closes) as soon as the child exits.
-            if fds[1].revents != 0 {
-                break;
+            disconnected = true;
+            break;
+        }
+        if n == 0 {
+            continue;
+        }
+
+        if i_stdin != usize::MAX && pfds[i_stdin].revents & libc::POLLOUT != 0 {
+            flush_pending(&mut stdin_fd, &mut stdin_pending);
+        }
+
+        if pfds[i_exit].revents != 0 {
+            while exit_have < 4 {
+                let r = unsafe {
+                    libc::read(
+                        exit_r.as_raw_fd(),
+                        exit_buf[exit_have..].as_mut_ptr() as *mut libc::c_void,
+                        4 - exit_have,
+                    )
+                };
+                if r > 0 {
+                    exit_have += r as usize;
+                } else if r == 0 {
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
             }
-            if fds[0].revents & libc::POLLIN == 0 {
-                disconnected = true; // POLLHUP/POLLERR: client went away
+            if exit_have == 4 {
+                child_status = Some(i32::from_le_bytes(exit_buf));
+                // The child is gone; discard stdin and drain the rest of the
+                // request frames at the top of the loop before finishing.
+                stdin_fd = None;
+                stdin_pending.clear();
+            }
+            if pfds[i_exit].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 break;
             }
         }
 
+        let conn_ready = conn_buffered
+            || (i_conn != usize::MAX && pfds[i_conn].revents & libc::POLLIN != 0);
+        if !conn_ready {
+            if i_conn != usize::MAX
+                && pfds[i_conn].revents & (libc::POLLHUP | libc::POLLERR) != 0
+            {
+                disconnected = true;
+                break;
+            }
+            continue;
+        }
+
         match read_message::<_, Request>(rd) {
-            Ok(Some(Request::Stdin { data })) => {
-                // Garbage or unbounded stdin must never tear down the child;
-                // the writer thread does the blocking work.
-                if let Ok(bytes) = b64_decode(&data) {
-                    let _ = stdin_tx.send(StdinMsg::Data(bytes));
-                }
+            Ok(Some(req)) => {
+                handle_request(
+                    req,
+                    &mut stdin_closed,
+                    &mut stdin_pending,
+                    &mut saw_stdin_data,
+                    tty,
+                    control_fd.as_ref(),
+                    pid,
+                    false,
+                )
             }
-            Ok(Some(Request::StdinClose)) => {
-                let _ = stdin_tx.send(StdinMsg::Close);
-            }
-            Ok(Some(Request::Resize { rows, cols })) => {
-                if let Some(fd) = control_fd.as_ref() {
-                    set_winsize(fd.as_raw_fd(), rows, cols);
-                }
-            }
-            Ok(Some(Request::Signal { signal })) => {
-                if signal > 0 && signal < 128 {
-                    unsafe { libc::kill(-pid, signal) };
-                }
-            }
-            Ok(Some(_)) => {} // not meaningful during exec
             Ok(None) => {
                 disconnected = true;
                 break;
@@ -252,12 +340,36 @@ pub fn run(
     if disconnected || out.failed() {
         // Nobody is left to read the exit frame; do not leave the child behind.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
+        // Wait briefly for the reaper to deliver the kill's status.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while child_status.is_none() && Instant::now() < deadline {
+            let mut pfd = libc::pollfd {
+                fd: exit_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let n = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if n > 0 {
+                while exit_have < 4 {
+                    let r = unsafe {
+                        libc::read(
+                            exit_r.as_raw_fd(),
+                            exit_buf[exit_have..].as_mut_ptr() as *mut libc::c_void,
+                            4 - exit_have,
+                        )
+                    };
+                    if r > 0 {
+                        exit_have += r as usize;
+                    } else {
+                        break;
+                    }
+                }
+                if exit_have == 4 {
+                    child_status = Some(i32::from_le_bytes(exit_buf));
+                }
+            }
+        }
     }
-
-    // Stop stdin first so the child can finish, then drain output briefly.
-    drop(stdin_tx);
-    signal_stop(stdin_stop_w.as_raw_fd());
-    let _ = stdin_handle.join();
 
     let mut pumps_done = 0usize;
     let deadline = Instant::now() + EXIT_GRACE;
@@ -286,12 +398,11 @@ pub fn run(
             }
         }
     }
-    for h in pump_handles {
+    if let Some(h) = pump_handle {
         let _ = h.join();
     }
 
-    let status = waiter.join().ok().flatten();
-    let Some(raw) = status else {
+    let Some(raw) = child_status else {
         return Err(io::Error::other("lost child exit status"));
     };
     let ev = if libc::WIFEXITED(raw) {
@@ -306,6 +417,178 @@ pub fn run(
     out.seal();
     let _ = out.send_final(&ev);
     Ok(())
+}
+
+/// Apply one in-exec request frame. `child_gone` is set while draining frames
+/// after the child exited: stdin bytes are discarded (writing would EPIPE).
+fn handle_request(
+    req: Request,
+    stdin_closed: &mut bool,
+    stdin_pending: &mut VecDeque<u8>,
+    saw_stdin_data: &mut bool,
+    tty: bool,
+    control_fd: Option<&OwnedFd>,
+    pid: libc::pid_t,
+    child_gone: bool,
+) {
+    match req {
+        Request::Stdin { data } => {
+            if !*stdin_closed && !child_gone {
+                if let Ok(bytes) = b64_decode(&data) {
+                    *saw_stdin_data = true;
+                    stdin_pending.extend(bytes);
+                }
+            }
+        }
+        Request::StdinClose => {
+            *stdin_closed = true;
+            if tty && !child_gone {
+                stdin_pending.push_back(0x04); // terminal EOF
+            }
+        }
+        Request::Resize { rows, cols } => {
+            if let Some(fd) = control_fd {
+                set_winsize(fd.as_raw_fd(), rows, cols);
+            }
+        }
+        Request::Signal { signal } => {
+            if signal > 0 && signal < 128 {
+                unsafe { libc::kill(-pid, signal) };
+            }
+        }
+        _ => {} // not meaningful during exec
+    }
+}
+
+/// Write as much pending stdin as the non-blocking fd accepts right now.
+fn flush_pending(fd: &mut Option<OwnedFd>, pending: &mut VecDeque<u8>) {
+    let Some(f) = fd.as_ref() else { return };
+    let mut failed = false;
+    while !pending.is_empty() {
+        pending.make_contiguous();
+        let (front, _) = pending.as_slices();
+        let w = unsafe {
+            libc::write(f.as_raw_fd(), front.as_ptr() as *const libc::c_void, front.len())
+        };
+        if w > 0 {
+            pending.drain(..w as usize);
+        } else if w < 0 {
+            let e = io::Error::last_os_error();
+            match e.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return,
+                _ => {
+                    failed = true;
+                    break;
+                }
+            }
+        } else {
+            return;
+        }
+    }
+    if failed {
+        *fd = None;
+        pending.clear();
+    }
+}
+
+/// Poll both child output fds (or one PTY master) on a single thread.
+fn pump_combined(
+    out: Arc<Out>,
+    stdout: Option<OwnedFd>,
+    stderr: Option<OwnedFd>,
+    stop_fd: OwnedFd,
+    done: mpsc::Sender<()>,
+) -> io::Result<thread::JoinHandle<()>> {
+    if let Some(f) = &stdout {
+        set_nonblocking(f.as_raw_fd());
+    }
+    if let Some(f) = &stderr {
+        set_nonblocking(f.as_raw_fd());
+    }
+    thread::Builder::new().name("exec-out".into()).spawn(move || {
+        let mut fds: Vec<(OwnedFd, bool)> = Vec::new();
+        if let Some(f) = stdout {
+            fds.push((f, false));
+        }
+        if let Some(f) = stderr {
+            fds.push((f, true));
+        }
+        let mut buf = vec![0u8; PUMP_BUF];
+        while !fds.is_empty() {
+            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(fds.len() + 1);
+            pfds.push(libc::pollfd {
+                fd: stop_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for (f, _) in &fds {
+                pfds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            }
+            let n = unsafe {
+                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 1000)
+            };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                continue;
+            }
+            if pfds[0].revents != 0 {
+                break;
+            }
+            let mut keep: Vec<(OwnedFd, bool)> = Vec::with_capacity(fds.len());
+            for (i, (f, is_stderr)) in fds.into_iter().enumerate() {
+                let re = pfds[i + 1].revents;
+                if re == 0 {
+                    keep.push((f, is_stderr));
+                    continue;
+                }
+                let mut eof = false;
+                loop {
+                    let r = unsafe {
+                        libc::read(
+                            f.as_raw_fd(),
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
+                    };
+                    if r > 0 {
+                        let chunk = &buf[..r as usize];
+                        let ev = if is_stderr {
+                            Event::stderr(chunk)
+                        } else {
+                            Event::stdout(chunk)
+                        };
+                        if !out.send(&ev) {
+                            return; // client gone
+                        }
+                    } else if r == 0 {
+                        eof = true;
+                        break;
+                    } else {
+                        let e = io::Error::last_os_error();
+                        match e.kind() {
+                            io::ErrorKind::Interrupted => continue,
+                            io::ErrorKind::WouldBlock => break,
+                            _ => {
+                                eof = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !eof && re & (libc::POLLHUP | libc::POLLERR) == 0 {
+                    keep.push((f, is_stderr));
+                }
+            }
+            fds = keep;
+        }
+        let _ = done.send(());
+    })
 }
 
 fn signal_stop(fd: libc::c_int) {
@@ -625,14 +908,13 @@ struct Spawned {
     stdin: OwnedFd,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
-    exit: std::sync::mpsc::Receiver<i32>,
 }
 
 fn clamp_dim(v: u16) -> u16 {
     v.max(1).min(4096)
 }
 
-fn spawn(cmd: SpawnCmd) -> io::Result<Spawned> {
+fn spawn(cmd: SpawnCmd, exit_w: OwnedFd) -> io::Result<Spawned> {
     let SpawnCmd { prog, argv, envp, cwd, cred, tty, rows, cols } = cmd;
 
     // Pointer arrays built before fork: the child may only run syscalls.
@@ -761,7 +1043,7 @@ fn spawn(cmd: SpawnCmd) -> io::Result<Spawned> {
         }
     };
 
-    let (pid, exit) = init::fork_registered(child)?;
+    let pid = init::fork_registered_with_status(child, exit_w)?;
 
     // Parent: keep only its own ends.
     let owned = |fd: libc::c_int| -> OwnedFd {
@@ -786,7 +1068,6 @@ fn spawn(cmd: SpawnCmd) -> io::Result<Spawned> {
             stdin: owned(fds.tty_master),
             stdout: Some(owned(read_fd)),
             stderr: None,
-            exit,
         })
     } else {
         unsafe {
@@ -799,7 +1080,6 @@ fn spawn(cmd: SpawnCmd) -> io::Result<Spawned> {
             stdin: owned(fds.in_write),
             stdout: Some(owned(fds.out_read)),
             stderr: Some(owned(fds.err_read)),
-            exit,
         })
     }
 }
@@ -836,152 +1116,6 @@ fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
 /// Drain one child output fd into `out` until EOF, a hard error, or the stop
 /// pipe. Non-blocking reads + poll mean the thread always exits promptly when
 /// a grandchild keeps the pipe open after the main child exits.
-fn pump(
-    out: Arc<Out>,
-    fd: OwnedFd,
-    is_stderr: bool,
-    stop_fd: OwnedFd,
-    done: mpsc::Sender<()>,
-) -> io::Result<thread::JoinHandle<()>> {
-    set_nonblocking(fd.as_raw_fd());
-    thread::Builder::new()
-        .name(if is_stderr { "exec-stderr".into() } else { "exec-stdout".into() })
-        .spawn(move || {
-            let mut buf = vec![0u8; PUMP_BUF];
-            'outer: loop {
-                let mut fds = [
-                    libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                    libc::pollfd { fd: stop_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                ];
-                let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
-                if n < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if fds[1].revents != 0 {
-                    break;
-                }
-                if fds[0].revents == 0 {
-                    continue;
-                }
-                loop {
-                    let r = unsafe {
-                        libc::read(
-                            fd.as_raw_fd(),
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
-                    };
-                    if r > 0 {
-                        let chunk = &buf[..r as usize];
-                        let ev =
-                            if is_stderr { Event::stderr(chunk) } else { Event::stdout(chunk) };
-                        if !out.send(&ev) {
-                            break 'outer;
-                        }
-                    } else if r == 0 {
-                        break 'outer; // EOF
-                    } else {
-                        let e = io::Error::last_os_error();
-                        match e.kind() {
-                            io::ErrorKind::Interrupted => continue,
-                            io::ErrorKind::WouldBlock => break,
-                            // EIO on a PTY master means every slave fd closed.
-                            _ => break 'outer,
-                        }
-                    }
-                }
-                if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                    break;
-                }
-            }
-            let _ = done.send(());
-        })
-}
-
-enum StdinMsg {
-    Data(Vec<u8>),
-    Close,
-}
-
-/// Write client stdin into the child without ever blocking the frame loop.
-///
-/// For pipes this thread owns the write end, so `Close` (or the stop signal)
-/// delivers a clean EOF. For a PTY it writes a dup of the master and turns
-/// `Close` into the terminal EOF character (0x04); the caller keeps the master
-/// fd for `TIOCSWINSZ`.
-fn spawn_stdin_writer(
-    fd: OwnedFd,
-    tty: bool,
-    stop_fd: OwnedFd,
-) -> io::Result<(mpsc::Sender<StdinMsg>, thread::JoinHandle<()>, Option<OwnedFd>)> {
-    let (tx, rx) = mpsc::channel::<StdinMsg>();
-    let (write_fd, control_fd) = if tty {
-        // The main thread keeps the master for resize ioctls.
-        let dup = dup_owned(fd.as_raw_fd())?;
-        (dup, Some(fd))
-    } else {
-        (fd, None)
-    };
-    set_nonblocking(write_fd.as_raw_fd());
-    let handle = thread::Builder::new().name("exec-stdin".into()).spawn(move || {
-        let mut queue: VecDeque<u8> = VecDeque::new();
-        let mut closing = false;
-        loop {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    StdinMsg::Data(data) if !closing => queue.extend(data),
-                    StdinMsg::Data(_) => {}
-                    StdinMsg::Close => {
-                        closing = true;
-                        if tty {
-                            queue.push_back(0x04);
-                        }
-                    }
-                }
-            }
-            if closing && queue.is_empty() {
-                return; // dropping a pipe write end gives the child EOF
-            }
-            let mut fds = [
-                libc::pollfd { fd: write_fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 },
-                libc::pollfd { fd: stop_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            ];
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 100) };
-            if n < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return;
-            }
-            if fds[1].revents != 0 {
-                return;
-            }
-            if fds[0].revents & libc::POLLOUT == 0 || queue.is_empty() {
-                continue;
-            }
-            queue.make_contiguous();
-            let (front, _) = queue.as_slices();
-            let take = front.len().min(4096);
-            let w = unsafe {
-                libc::write(write_fd.as_raw_fd(), front.as_ptr() as *const libc::c_void, take)
-            };
-            if w > 0 {
-                queue.drain(..w as usize);
-            } else if w < 0 {
-                let e = io::Error::last_os_error();
-                match e.kind() {
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
-                    _ => return,
-                }
-            }
-        }
-    })?;
-    Ok((tx, handle, control_fd))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

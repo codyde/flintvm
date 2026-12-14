@@ -54,6 +54,12 @@ pub trait VirtioDevice: Send {
         false
     }
 
+    /// Complete one posted transport-event buffer per pending event (vsock EVQ).
+    /// Default: no-op.
+    fn fill_events(&mut self, _ev_vq: &mut Virtqueue, _mem: &GuestRam) -> bool {
+        false
+    }
+
     /// Reactor entry for async-RX devices (vsock): read host-side data and fill the
     /// RX virtqueue. Default: no-op.
     fn fill_rx(&mut self, _rx_vq: &mut Virtqueue, _mem: &GuestRam) -> bool {
@@ -277,8 +283,9 @@ impl VirtioMmio {
     }
 
     fn notify(&mut self, queue_idx: u32) {
+
         let idx = queue_idx as usize;
-        let serviced = {
+        let (serviced, suppressed) = {
             let Some(q) = self.queues.get_mut(idx) else {
                 return;
             };
@@ -288,9 +295,10 @@ impl VirtioMmio {
             let Some(vq) = q.vq.as_mut() else {
                 return;
             };
-            self.dev.handle_notify(idx, vq, &self.mem)
+            let suppressed = vq.interrupts_suppressed(&self.mem);
+            (self.dev.handle_notify(idx, vq, &self.mem), suppressed)
         };
-        if serviced {
+        if serviced && !suppressed {
             self.raise();
         }
         // A guest kick on any non-RX queue (e.g. vsock TX) can also mean the guest
@@ -350,21 +358,27 @@ impl VirtioMmio {
     /// Reactor hook: drive the device's async RX (queue 0) and raise the used IRQ if
     /// anything was delivered. Builds/saves the RX queue exactly as inject_rx does.
     pub fn poll_vsock_rx(&mut self) -> bool {
-        let Some(q) = self.queues.get_mut(0) else {
-            return false;
-        };
-        if q.ready == 0 {
-            return false;
+        let mut rx = false;
+        if let Some(q) = self.queues.get_mut(0)
+            && q.ready != 0
+            && let Some(vq) = q.vq.as_mut()
+        {
+            rx = self.dev.fill_rx(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
         }
-        let Some(vq) = q.vq.as_mut() else {
-            return false;
-        };
-        let delivered = self.dev.fill_rx(vq, &self.mem);
-        if delivered {
+        // Transport events (EVQ, queue 2): a restored device queues a reset and
+        // the guest may already have buffers posted from before the snapshot.
+        let mut ev = false;
+        if let Some(q) = self.queues.get_mut(2)
+            && q.ready != 0
+            && let Some(vq) = q.vq.as_mut()
+        {
+            ev = self.dev.fill_events(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
+        }
+        if rx || ev {
             self.interrupt_status |= INT_STATUS_USED;
             self.irq.set_spi(true);
         }
-        delivered
+        rx || ev
     }
 
     /// vsock reactor support: the host fds the device wants polled (empty for others).

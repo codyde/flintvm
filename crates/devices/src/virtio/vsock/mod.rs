@@ -4,6 +4,7 @@ pub mod connection;
 pub mod muxer;
 pub mod packet;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use super::guest_ram::GuestRam;
@@ -16,15 +17,62 @@ const RXQ: usize = 0;
 const TXQ: usize = 1;
 const EVQ: usize = 2;
 
+/// The only event defined by virtio-vsock: reset every connection of the
+/// transport (sent after a snapshot restore, where host peers are gone).
+pub const EVENT_TRANSPORT_RESET: u32 = 0;
+
 pub struct VsockDevice {
     muxer: Muxer,
+    /// Event IDs waiting for a guest-posted event buffer.
+    pending_events: VecDeque<u32>,
 }
 
 impl VsockDevice {
     pub fn new(uds_base: PathBuf) -> VsockDevice {
         VsockDevice {
             muxer: Muxer::new(uds_base),
+            pending_events: VecDeque::new(),
         }
+    }
+
+    /// Ask the device to report a transport reset to the guest.
+    pub fn queue_transport_reset(&mut self) {
+        self.pending_events.push_back(EVENT_TRANSPORT_RESET);
+    }
+
+    /// Complete one posted event buffer per pending event. Returns true when a
+    /// used element was published. `struct virtio_vsock_event { __le32 id; }`.
+    fn service_events(&mut self, evq: &mut Virtqueue, mem: &GuestRam) -> bool {
+        let mut delivered = false;
+        while !self.pending_events.is_empty() {
+            let Some(chain) = evq.pop_avail(mem) else { break };
+            let cap: usize = chain
+                .descriptors
+                .iter()
+                .filter(|d| d.writable)
+                .map(|d| d.len as usize)
+                .sum();
+            if cap < 4 {
+                // A guest buffer smaller than one event is unusable; return it
+                // unused and stop rather than spin.
+                evq.push_used(mem, chain.head, 0);
+                break;
+            }
+            let id = self.pending_events.pop_front().unwrap();
+            let bytes = id.to_le_bytes();
+            let mut written = 0usize;
+            for d in chain.descriptors.iter().filter(|d| d.writable) {
+                if written == 4 {
+                    break;
+                }
+                let take = std::cmp::min(d.len as usize, 4 - written);
+                mem.write_slice(d.addr, &bytes[written..written + take]);
+                written += take;
+            }
+            evq.push_used(mem, chain.head, 4);
+            delivered = true;
+        }
+        delivered
     }
 
     fn handle_tx(&mut self, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
@@ -161,15 +209,13 @@ impl VirtioDevice for VsockDevice {
             TXQ => self.handle_tx(vq, mem),
             RXQ => self.fill_guest_rx(vq, mem),
             EVQ => {
-                // The transport event queue only carries events the device actually
-                // generates (none today). Completing posted buffers with a zero
-                // length the moment the guest offers them makes the Linux driver
-                // refill + kick again immediately: a 100%-CPU interrupt storm
-                // (~130k IRQs/s) that only stops when the vsock device is absent.
-                // Leave the buffers posted; an event, when we grow one, will
-                // complete exactly its own buffer.
-                let _ = mem;
-                false
+                // Event-queue buffers are DEVICE-owned until the device has a real
+                // event to report. Completing them with len=0 the moment the guest
+                // posts them makes Linux read event id 0 (TRANSPORT_RESET), refill
+                // and kick again: a 100%-CPU interrupt storm (~130k IRQs/s) that
+                // only stops when the vsock device is absent. Only an actual event
+                // completes exactly one buffer (`fill_events`).
+                self.service_events(vq, mem)
             }
             _ => false,
         }
@@ -178,6 +224,9 @@ impl VirtioDevice for VsockDevice {
         self.muxer.poll_controls();
         self.muxer.service();
         self.fill_guest_rx(rx_vq, mem)
+    }
+    fn fill_events(&mut self, ev_vq: &mut Virtqueue, mem: &GuestRam) -> bool {
+        self.service_events(ev_vq, mem)
     }
     fn vsock_poll_set(&self) -> Vec<std::os::unix::io::RawFd> {
         self.muxer.poll_set()
@@ -189,7 +238,12 @@ impl VirtioDevice for VsockDevice {
         self.muxer.accept_control(stream);
     }
     fn save(&self) -> serde_json::Value {
-        serde_json::json!({ "conns": self.muxer.save_conns() })
+        let mut v = serde_json::json!({ "conns": self.muxer.save_conns() });
+        if !self.pending_events.is_empty() {
+            v["events"] =
+                serde_json::json!(self.pending_events.iter().copied().collect::<Vec<u32>>());
+        }
+        v
     }
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
         let conns = v
@@ -215,6 +269,15 @@ impl VirtioDevice for VsockDevice {
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.muxer.seed_rst(keys);
+        // A restored transport has no live host peers: tell the guest to reset
+        // every vsock connection (the canonical Firecracker behaviour). Any
+        // events saved with the snapshot are re-queued too.
+        if let Some(events) = v.get("events").and_then(|e| e.as_array()) {
+            for id in events.iter().filter_map(|x| x.as_u64()) {
+                self.pending_events.push_back(id as u32);
+            }
+        }
+        self.queue_transport_reset();
         Ok(())
     }
 }
@@ -256,6 +319,41 @@ mod tests {
         );
         assert_eq!(mem.read_u16(0x3002), Some(0), "used ring must stay empty");
         assert_eq!(mem.read_u16(0x2002), Some(1), "avail.idx must be untouched");
+    }
+
+    fn evq_with_one_buffer(backing: &mut [u8]) -> (GuestRam, Virtqueue) {
+        let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), 0);
+        // desc[0]: writable 64-byte buffer at 0x200
+        mem.write_slice(0x1000, &0x200u64.to_le_bytes());
+        mem.write_u32(0x1008, 64);
+        mem.write_u16(0x100c, 2); // VIRTQ_DESC_F_WRITE
+        mem.write_u16(0x100e, 0);
+        mem.write_u16(0x2002, 1); // avail.idx = 1
+        mem.write_u16(0x2004, 0); // ring[0] = desc 0
+        (mem, Virtqueue::new(8, 0x1000, 0x2000, 0x3000))
+    }
+
+    #[test]
+    fn transport_reset_event_completes_exactly_one_buffer() {
+        let mut backing = vec![0u8; 0x4000];
+        let (mem, mut queue) = evq_with_one_buffer(&mut backing);
+        let mut dev = VsockDevice::new(PathBuf::from("/tmp/ign-evq-reset/vsock"));
+        dev.queue_transport_reset();
+        assert!(dev.handle_notify(EVQ, &mut queue, &mem));
+        assert_eq!(mem.read_u16(0x3002), Some(1), "one used element");
+        assert_eq!(mem.read_u32(0x3004), Some(0), "used id = chain head");
+        assert_eq!(mem.read_u32(0x3008), Some(4), "event payload length");
+        assert_eq!(mem.read_u32(0x200), Some(EVENT_TRANSPORT_RESET));
+    }
+
+    #[test]
+    fn restore_queues_a_transport_reset_for_the_guest() {
+        let mut backing = vec![0u8; 0x4000];
+        let (mem, mut queue) = evq_with_one_buffer(&mut backing);
+        let mut dev = VsockDevice::new(PathBuf::from("/tmp/ign-evq-restore/vsock"));
+        dev.restore(&serde_json::json!({"conns": []})).unwrap();
+        assert!(dev.handle_notify(EVQ, &mut queue, &mem));
+        assert_eq!(mem.read_u32(0x200), Some(EVENT_TRANSPORT_RESET));
     }
 
     #[test]
