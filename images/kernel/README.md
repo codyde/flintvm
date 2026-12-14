@@ -81,7 +81,7 @@ control socket:
 | Image size | 18,061,824 B | 17,111,552 B (+5.5 %) |
 | boot → `FLINT_READY` | 150 ms (median of 3; 149–168) | 272 ms (median; 240–302) |
 | boot → vsock `pong` | 157 ms (median; 150–168) | 282 ms (median; 244–306) |
-| snapshot (512 MiB) | 496–683 ms | 735–1779 ms |
+| snapshot (512 MiB) | 0.5–1.1 s | 0.7–1.8 s |
 | restore → ping, 10× | 16–59 ms, mean 21.4 ms | – |
 
 The kernel prints `Linux version 6.18.67-flint (flint@flint) (Ubuntu clang
