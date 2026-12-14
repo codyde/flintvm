@@ -28,6 +28,12 @@ pub enum Error {
     #[error("no linux/arm64 (v8) image in {0}")]
     NoArm64(String),
 
+    #[error("image {reference} has no linux/arm64 variant; available: {available}")]
+    NoArm64Variant {
+        reference: String,
+        available: String,
+    },
+
     #[error("image not found: {0}")]
     NotFound(String),
 
@@ -46,5 +52,22 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn other(msg: impl Into<String>) -> Self {
         Error::Other(msg.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_arm64_error_is_actionable() {
+        let e = Error::NoArm64Variant {
+            reference: "docker.io/library/amd64alpine:3.21".into(),
+            available: "amd64, arm/v7".into(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "image docker.io/library/amd64alpine:3.21 has no linux/arm64 variant; available: amd64, arm/v7"
+        );
     }
 }

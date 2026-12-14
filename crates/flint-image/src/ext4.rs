@@ -13,12 +13,20 @@
 //!
 //! `debugfs` writes inodes directly and recomputes checksums, so the result is
 //! byte-identical in ownership terms to a root-run extraction.
+//!
+//! Default APFS is case-insensitive, so an image containing both `FOO` and
+//! `foo` cannot be staged in a directory. Those images (the golang official
+//! image has case-differing kernel headers) use a second backend: create an
+//! empty ext4 and populate it entirely through `debugfs` (`mkdir`, `write`,
+//! `symlink`, `ln`, `mknod`, `sif`, `ea_set`). Names never touch the host
+//! filesystem, so case collisions and other APFS name restrictions disappear.
+//! `FLINT_DEBUGFS_POPULATE=1` forces this backend for testing.
 
 use std::collections::HashSet;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -107,6 +115,8 @@ struct Fixup {
 
 pub struct Ext4Build {
     pub entries: usize,
+    /// `mke2fs-d` or `debugfs` (the case-collision fallback).
+    pub backend: &'static str,
     pub mke2fs_ms: u64,
     pub fixup_ms: u64,
     pub disk_bytes: u64,
@@ -131,10 +141,34 @@ pub fn build_ext4(
         file.sync_all().ok();
     }
 
+    let force_debugfs = std::env::var_os("FLINT_DEBUGFS_POPULATE").is_some();
+    let use_debugfs = force_debugfs || (cfg!(target_os = "macos") && has_case_collisions(tar)?);
+
+    if use_debugfs {
+        let mke2fs_start = Instant::now();
+        run_mke2fs(&tools.mke2fs, None, disk)?;
+        let mke2fs_ms = mke2fs_start.elapsed().as_millis() as u64;
+
+        let fixup_start = Instant::now();
+        let entries = populate_with_debugfs(tar, disk, staging, tools)?;
+        let fixup_ms = fixup_start.elapsed().as_millis() as u64;
+
+        let mut perms = fs::metadata(disk)?.permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(disk, perms)?;
+        return Ok(Ext4Build {
+            entries,
+            backend: "debugfs",
+            mke2fs_ms,
+            fixup_ms,
+            disk_bytes,
+        });
+    }
+
     let (fixups, entries) = extract_flattened(tar, staging, xattr_dir)?;
 
     let mke2fs_start = Instant::now();
-    run_mke2fs(&tools.mke2fs, staging, disk)?;
+    run_mke2fs(&tools.mke2fs, Some(staging), disk)?;
     let mke2fs_ms = mke2fs_start.elapsed().as_millis() as u64;
 
     let fixup_start = Instant::now();
@@ -148,33 +182,33 @@ pub fn build_ext4(
 
     Ok(Ext4Build {
         entries,
+        backend: "mke2fs-d",
         mke2fs_ms,
         fixup_ms,
         disk_bytes,
     })
 }
 
-fn run_mke2fs(mke2fs: &Path, staging: &Path, disk: &Path) -> Result<()> {
-    let output = Command::new(mke2fs)
-        .args([
-            "-t",
-            "ext4",
-            "-F",
-            "-q",
-            "-b",
-            "4096",
-            "-I",
-            "256",
-            "-m",
-            "0",
-            "-O",
-            "^has_journal",
-            "-d",
-        ])
-        .arg(staging)
-        .arg(disk)
-        .output()
-        .map_err(Error::Io)?;
+fn run_mke2fs(mke2fs: &Path, staging: Option<&Path>, disk: &Path) -> Result<()> {
+    let mut command = Command::new(mke2fs);
+    command.args([
+        "-t",
+        "ext4",
+        "-F",
+        "-q",
+        "-b",
+        "4096",
+        "-I",
+        "256",
+        "-m",
+        "0",
+        "-O",
+        "^has_journal",
+    ]);
+    if let Some(staging) = staging {
+        command.arg("-d").arg(staging);
+    }
+    let output = command.arg(disk).output().map_err(Error::Io)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("__populate_fs_from_tar") {
@@ -196,6 +230,236 @@ fn run_mke2fs(mke2fs: &Path, staging: &Path, disk: &Path) -> Result<()> {
                     .join("\n")
             ),
         });
+    }
+    Ok(())
+}
+
+/// True when two distinct tar paths differ only by ASCII/Unicode case.
+fn has_case_collisions(tar_path: &Path) -> Result<bool> {
+    let file = File::open(tar_path)?;
+    let mut archive = tar::Archive::new(BufReader::new(file));
+    let mut exact: HashSet<String> = HashSet::new();
+    let mut folded: HashSet<String> = HashSet::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let raw = entry.path()?.to_string_lossy().into_owned();
+        let Some(rel) = normalize_path(&raw)? else {
+            continue;
+        };
+        if !exact.insert(rel.clone()) {
+            continue;
+        }
+        if !folded.insert(rel.to_lowercase()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Populate an empty ext4 entirely with `debugfs`, so image paths never touch
+/// the host filesystem. Used when staging would collide on case-insensitive
+/// APFS (and forced by `FLINT_DEBUGFS_POPULATE=1`).
+fn populate_with_debugfs(
+    tar_path: &Path,
+    disk: &Path,
+    work: &Path,
+    tools: &ToolPaths,
+) -> Result<usize> {
+    let files_dir = work.join("files");
+    let xattr_dir = work.join("xattrs");
+    fs::create_dir_all(&files_dir)?;
+    fs::create_dir_all(&xattr_dir)?;
+
+    let mut script = String::new();
+    let mut created_dirs: HashSet<String> = HashSet::new();
+    created_dirs.insert("/".to_string());
+    let mut entries = 0usize;
+    let mut file_counter = 0usize;
+    let mut xattr_counter = 0usize;
+
+    let file = File::open(tar_path)?;
+    let mut archive = tar::Archive::new(BufReader::with_capacity(1024 * 1024, file));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let raw = entry.path()?.to_string_lossy().into_owned();
+        let Some(rel) = normalize_path(&raw)? else {
+            continue;
+        };
+        let path = format!("/{rel}");
+        ensure_parents(&mut script, &mut created_dirs, &path)?;
+        entries += 1;
+
+        let header = entry.header();
+        let etype = header.entry_type();
+        let mode = header.mode().unwrap_or(0o644) & 0o7777;
+        let uid = header.uid().unwrap_or(0) as u32;
+        let gid = header.gid().unwrap_or(0) as u32;
+        let mtime = header.mtime().unwrap_or(0);
+        let major = header.device_major().ok().flatten().unwrap_or(0);
+        let minor = header.device_minor().ok().flatten().unwrap_or(0);
+        let xattrs = read_xattrs(&mut entry)?;
+        let mut xattr_files = Vec::new();
+        for (name, value) in xattrs {
+            let host = xattr_dir.join(format!("{xattr_counter}.bin"));
+            xattr_counter += 1;
+            fs::write(&host, &value)?;
+            xattr_files.push((name, host));
+        }
+        let q = quote_debugfs_path(&path)?;
+
+        if etype.is_dir() {
+            if created_dirs.insert(path.clone()) {
+                script.push_str(&format!("mkdir {q}\n"));
+            }
+            push_meta(
+                &mut script,
+                &path,
+                0o040000 | mode,
+                uid,
+                gid,
+                mtime,
+                &xattr_files,
+            )?;
+        } else if etype.is_symlink() {
+            let target = entry
+                .link_name()?
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            script.push_str(&format!("symlink {q} {}\n", quote_debugfs_path(&target)?));
+            push_meta(&mut script, &path, 0o120000 | mode, uid, gid, mtime, &[])?;
+        } else if etype.is_hard_link() {
+            let target = entry
+                .link_name()?
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Some(target) = normalize_path(&target)? else {
+                continue;
+            };
+            let target = format!("/{target}");
+            script.push_str(&format!("ln {} {q}\n", quote_debugfs_path(&target)?));
+        } else if etype.is_file() || etype.is_contiguous() {
+            let host = files_dir.join(format!("{file_counter}"));
+            file_counter += 1;
+            let mut out = File::create(&host)?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.flush().ok();
+            drop(out);
+            script.push_str(&format!("write {} {q}\n", shell_quote_path(&host)));
+            push_meta(
+                &mut script,
+                &path,
+                0o100000 | mode,
+                uid,
+                gid,
+                mtime,
+                &xattr_files,
+            )?;
+        } else if etype.is_character_special() {
+            script.push_str(&format!("mknod {q} c {major} {minor}\n"));
+            push_meta(
+                &mut script,
+                &path,
+                0o020000 | mode,
+                uid,
+                gid,
+                mtime,
+                &xattr_files,
+            )?;
+        } else if etype.is_block_special() {
+            script.push_str(&format!("mknod {q} b {major} {minor}\n"));
+            push_meta(
+                &mut script,
+                &path,
+                0o060000 | mode,
+                uid,
+                gid,
+                mtime,
+                &xattr_files,
+            )?;
+        } else if etype.is_fifo() {
+            // debugfs's `mknod NAME p` allocates an inode without a directory
+            // entry, so create an empty file and switch its type bits.
+            let host = files_dir.join("empty-fifo");
+            if !host.is_file() {
+                File::create(&host)?;
+            }
+            script.push_str(&format!("write {} {q}\n", shell_quote_path(&host)));
+            push_meta(
+                &mut script,
+                &path,
+                0o010000 | mode,
+                uid,
+                gid,
+                mtime,
+                &xattr_files,
+            )?;
+        } else {
+            // Sockets cannot be represented in a base image.
+            continue;
+        }
+    }
+
+    let script_path = work.join("populate.debugfs");
+    fs::write(&script_path, script)?;
+    let output = Command::new(&tools.debugfs)
+        .arg("-w")
+        .arg("-f")
+        .arg(&script_path)
+        .arg(disk)
+        .output()
+        .map_err(Error::Io)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        || stdout.contains("File exists")
+        || stdout.contains("File not found")
+        || stdout.contains("Invalid argument")
+        || stdout.contains("while trying to open")
+    {
+        return Err(Error::Tool {
+            tool: tools.debugfs.clone(),
+            stderr: format!("{stderr}\n{}", tail(&stdout, 25)),
+        });
+    }
+    Ok(entries)
+}
+
+fn ensure_parents(script: &mut String, created: &mut HashSet<String>, path: &str) -> Result<()> {
+    let rel = path.trim_start_matches('/');
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut current = String::new();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        current.push('/');
+        current.push_str(part);
+        if created.insert(current.clone()) {
+            let q = quote_debugfs_path(&current)?;
+            script.push_str(&format!("mkdir {q}\n"));
+            push_meta(script, &current, 0o040755, 0, 0, 0, &[])?;
+        }
+    }
+    Ok(())
+}
+
+fn push_meta(
+    script: &mut String,
+    path: &str,
+    mode_with_type: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+    xattrs: &[(String, PathBuf)],
+) -> Result<()> {
+    let q = quote_debugfs_path(path)?;
+    script.push_str(&format!("sif {q} mode 0{mode_with_type:o}\n"));
+    script.push_str(&format!("sif {q} uid {uid}\n"));
+    script.push_str(&format!("sif {q} gid {gid}\n"));
+    script.push_str(&format!("sif {q} mtime {mtime}\n"));
+    for (name, host) in xattrs {
+        script.push_str(&format!(
+            "ea_set -f {} {q} {}\n",
+            shell_quote_path(host),
+            name
+        ));
     }
     Ok(())
 }
@@ -492,6 +756,131 @@ mod tests {
     #[test]
     fn rejects_too_small_request() {
         assert!(choose_disk_size(1024 * 1024 * 1024, Some(64 * 1024 * 1024), 0, 0).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs e2fsprogs and writes a sparse image"]
+    fn debugfs_populator_handles_case_collisions_hardlinks_and_xattrs() {
+        use crate::tarwrite::{Kind, TarEntry, TarWriter};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tar_path = tmp.path().join("rootfs.tar");
+        let mut writer = TarWriter::new(File::create(&tar_path).unwrap());
+        let foo = b"foo";
+        let upper = b"FOO";
+        let mut foo_reader: &[u8] = foo;
+        let mut upper_reader: &[u8] = upper;
+        writer
+            .append(TarEntry {
+                path: "a",
+                kind: Kind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                link: None,
+                xattrs: &[],
+                device: None,
+                data: None,
+                size: 0,
+            })
+            .unwrap();
+        writer
+            .append(TarEntry {
+                path: "a/foo",
+                kind: Kind::Regular,
+                mode: 0o640,
+                uid: 1000,
+                gid: 1000,
+                mtime: 1_700_000_000,
+                link: None,
+                xattrs: &[("user.test".to_string(), b"v".to_vec())],
+                device: None,
+                data: Some(&mut foo_reader),
+                size: foo.len() as u64,
+            })
+            .unwrap();
+        writer
+            .append(TarEntry {
+                path: "a/FOO",
+                kind: Kind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                link: None,
+                xattrs: &[],
+                device: None,
+                data: Some(&mut upper_reader),
+                size: upper.len() as u64,
+            })
+            .unwrap();
+        writer
+            .append(TarEntry {
+                path: "a/link",
+                kind: Kind::Symlink,
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                link: Some("foo"),
+                xattrs: &[],
+                device: None,
+                data: None,
+                size: 0,
+            })
+            .unwrap();
+        writer
+            .append(TarEntry {
+                path: "a/hard",
+                kind: Kind::Hardlink,
+                mode: 0o640,
+                uid: 1000,
+                gid: 1000,
+                mtime: 1_700_000_000,
+                link: Some("a/foo"),
+                xattrs: &[],
+                device: None,
+                data: None,
+                size: 0,
+            })
+            .unwrap();
+        writer.finish().unwrap();
+
+        let tools = ToolPaths::discover().unwrap();
+        let disk = tmp.path().join("disk.ext4");
+        let file = File::create(&disk).unwrap();
+        file.set_len(32 * 1024 * 1024).unwrap();
+        drop(file);
+        run_mke2fs(&tools.mke2fs, None, &disk).unwrap();
+        populate_with_debugfs(&tar_path, &disk, &tmp.path().join("work"), &tools).unwrap();
+
+        let run = |request: &str| {
+            let output = Command::new(&tools.debugfs)
+                .arg("-R")
+                .arg(request)
+                .arg(&disk)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let listing = run("ls -l /a");
+        assert!(listing.contains("foo"), "{listing}");
+        assert!(listing.contains("FOO"), "{listing}");
+        assert!(listing.contains("link"), "{listing}");
+        let foo_stat = run("stat /a/foo");
+        let hard_stat = run("stat /a/hard");
+        let inode = |text: &str| -> String {
+            text.split("Inode:")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(inode(&foo_stat), inode(&hard_stat));
+        assert!(foo_stat.contains("Mode:  0640"), "{foo_stat}");
+        let attrs = run("ea_list /a/foo");
+        assert!(attrs.contains("user.test"), "{attrs}");
     }
 
     #[test]

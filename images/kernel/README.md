@@ -133,6 +133,20 @@ kernel driver binds to it) before we can rely on it for fork entropy.
    `crates/flint-image/src/assets.rs` (`KERNEL_*` constants).
 5. Test on the M1 (boot, snapshot, restore, ping) before publishing the asset.
 
+## Source bundle
+
+`SOURCE.md` is the GPL corresponding-source statement for the shipped Image
+(upstream URL + sha256, config, build command, no local patches).
+`source-bundle.sh` assembles the release artifact:
+
+```bash
+./source-bundle.sh                  # unmodified tarball + build recipe (~148 MiB)
+./source-bundle.sh --metadata-only  # URL + sha + recipe for a written source offer
+```
+
+Both print the bundle sha256; attach the full bundle (or the metadata one plus
+the pinned URL) next to any published kernel Image.
+
 ## License
 
 The Linux kernel is GPL-2.0. The `Image` produced here is a Linux kernel
