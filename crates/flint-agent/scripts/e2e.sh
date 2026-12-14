@@ -143,8 +143,13 @@ ok "sync accepted"
 say "exec round-trip latency (p50 over 50 runs of true)"
 "$CLIENT" --uds "$VSOCK" bench --runs 50 --cmd true | tee "$WORK/bench.txt"
 
-say "shutdown"
-"$CLIENT" --uds "$VSOCK" shutdown || true
+if [ "${E2E_STOP:-shutdown}" = sigterm ]; then
+  say "SIGTERM to PID 1"
+  "$CLIENT" --uds "$VSOCK" exec -- kill -TERM 1 || true
+else
+  say "shutdown"
+  "$CLIENT" --uds "$VSOCK" shutdown || true
+fi
 for _ in $(seq 1 100); do
   kill -0 "$VMM_PID" 2>/dev/null || break
   sleep 0.1
@@ -153,7 +158,7 @@ if kill -0 "$VMM_PID" 2>/dev/null; then
   die "VMM still running 10s after shutdown"
 fi
 VMM_PID=
-ok "guest powered off and flint-vmm exited"
+ok "guest powered off (${E2E_STOP:-shutdown}) and flint-vmm exited"
 
 say "done"
 echo "all checks passed"

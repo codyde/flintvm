@@ -102,7 +102,17 @@ Environment overrides: `FLINT_ASSETS` (default `~/flint/assets`),
 `FLINT_VMM` (default `~/flint/work/main/target/release/flint-vmm`; built and
 signed from this worktree if missing), `WORK` (default
 `~/flint/work/agent-e2e`, kept outside the synced worktree because
-`tools/m1-sync` clears it).
+`tools/m1-sync` clears it), `E2E_STOP=sigterm` to stop the guest with
+`kill -TERM 1` instead of the `shutdown` op (tests the signal handler).
+
+Until the vsock fixes in this branch (see the e2e output) are merged into the
+main VMM, point `FLINT_VMM` at this lane's build:
+
+```sh
+cargo build --release -p flint-vmm-bin
+codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm
+FLINT_VMM=$PWD/target/release/flint-vmm crates/flint-agent/scripts/e2e.sh
+```
 
 The script never needs root: VMM vsock UDS + HVF with the hypervisor
 entitlement, and the guest agent runs as root *inside* the VM.
