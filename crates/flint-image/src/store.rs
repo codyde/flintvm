@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::OciImageConfig;
@@ -82,6 +83,14 @@ impl Image {
     pub fn command(&self) -> Vec<String> {
         self.meta.config.command()
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PruneStats {
+    pub removed_blobs: usize,
+    pub removed_bytes: u64,
+    pub kept_blobs: usize,
+    pub kept_bytes: u64,
 }
 
 pub struct Store {
@@ -339,6 +348,22 @@ impl Store {
                                 }
                             };
                             let short = short_digest(&layer.digest);
+                            sink.emit(Progress {
+                                phase: Phase::Downloading,
+                                layer_index: index,
+                                layer_count: count,
+                                layer_digest: Some(short.clone()),
+                                layer_done: 0,
+                                layer_total: layer.size,
+                                overall_done: overall(&done),
+                                overall_total: total,
+                                message: Some(format!(
+                                    "layer {}/{} {short} ({} bytes)",
+                                    index + 1,
+                                    count,
+                                    layer.size
+                                )),
+                            });
                             let mut last_emit = Instant::now() - Duration::from_secs(1);
                             let mut on_bytes = |bytes: u64| {
                                 done[index].store(bytes, Ordering::SeqCst);
@@ -586,6 +611,70 @@ impl Store {
         Ok(image)
     }
 
+    /// Delete cached layer blobs that no built image references.
+    ///
+    /// `dry_run` reports what would be removed. Incomplete `.part` downloads
+    /// are removed too; do not run prune concurrently with a pull.
+    pub fn prune(&self, dry_run: bool) -> Result<PruneStats> {
+        let mut referenced: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for image in self.list()? {
+            for layer in &image.meta.layers {
+                referenced.insert(layer.digest.clone());
+            }
+        }
+        let blob_dir = self.root.join("blobs/sha256");
+        let mut stats = PruneStats::default();
+        let entries = match fs::read_dir(&blob_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let name = entry.file_name().to_string_lossy().into_owned();
+
+            if name.ends_with(".part") {
+                // An interrupted download. Only the partial file goes; a
+                // completed blob and its marker are handled separately.
+                stats.removed_bytes += size;
+                stats.removed_blobs += 1;
+                if !dry_run {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            if let Some(base) = name.strip_suffix(".ok") {
+                let digest = format!("sha256:{base}");
+                if !referenced.contains(&digest) && !dry_run {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let digest = format!("sha256:{name}");
+                if referenced.contains(&digest) {
+                    stats.kept_blobs += 1;
+                    stats.kept_bytes += size;
+                } else {
+                    stats.removed_blobs += 1;
+                    stats.removed_bytes += size;
+                    if !dry_run {
+                        let _ = fs::remove_file(&path);
+                        let mut marker = path.as_os_str().to_os_string();
+                        marker.push(".ok");
+                        let _ = fs::remove_file(PathBuf::from(marker));
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     pub fn load_meta(&self, reference: &str) -> Result<ImageMeta> {
         let dir = self.image_dir(reference)?;
         let path = dir.join("meta.json");
@@ -688,23 +777,30 @@ fn select_arm64<'a>(manifests: &'a [Descriptor], reference: &Reference) -> Resul
     if let Some(first) = arm.first() {
         return Ok(first);
     }
-    let available: Vec<String> = manifests
+    let mut available: Vec<String> = manifests
         .iter()
         .filter_map(|d| {
-            d.platform
-                .as_ref()
-                .map(|p| format!("{}/{}", p.os, p.architecture))
+            d.platform.as_ref().and_then(|p| {
+                if p.architecture.is_empty() || p.architecture == "unknown" {
+                    return None;
+                }
+                Some(match p.variant.as_deref() {
+                    Some(v) if !v.is_empty() => format!("{}/{}", p.architecture, v),
+                    _ => p.architecture.clone(),
+                })
+            })
         })
         .collect();
-    Err(Error::NoArm64(format!(
-        "{} (available platforms: {})",
-        reference.canonical(),
-        if available.is_empty() {
-            "none".to_string()
+    available.sort();
+    available.dedup();
+    Err(Error::NoArm64Variant {
+        reference: reference.canonical(),
+        available: if available.is_empty() {
+            "unknown".to_string()
         } else {
             available.join(", ")
-        }
-    )))
+        },
+    })
 }
 
 fn resolve_agent(opts: &BuildOptions) -> Result<PathBuf> {
@@ -751,7 +847,10 @@ fn inject_flint_bits(
         ("run", 0o755),
         ("tmp", 0o1777),
     ] {
-        if !tree.is_dir(dir) {
+        // Leave an existing directory or symlink alone: merged-usr images make
+        // /sbin, /lib and friends symlinks, and replacing one with a directory
+        // breaks the image (e.g. Ubuntu's /sbin/ldconfig.real).
+        if !tree.is_dir(dir) && !tree.is_symlink(dir) {
             tree.apply_layer(
                 generation,
                 vec![MetaEntry {
@@ -769,13 +868,14 @@ fn inject_flint_bits(
 
     // Agent binary, plus /sbin/flint-init as a relative symlink for the
     // documented `init=/sbin/flint-init` boot path.
-    let dest = agent_dest
+    let raw_dest = agent_dest
         .to_string_lossy()
         .trim_start_matches('/')
         .to_string();
-    if dest.is_empty() {
+    if raw_dest.is_empty() {
         return Err(Error::Other("agent destination path is empty".into()));
     }
+    let dest = resolve_injection_path(tree, &raw_dest);
     let size = fs::metadata(agent)?.len();
     tree.apply_layer(
         generation,
@@ -811,7 +911,7 @@ fn inject_flint_bits(
     tree.apply_layer(
         generation,
         vec![MetaEntry {
-            path: "etc/resolv.conf".to_string(),
+            path: resolve_injection_path(tree, "etc/resolv.conf"),
             kind: MetaKind::Regular(DataSource::Bytes(
                 b"# flint: rewritten by flint-agent at boot\nnameserver 1.1.1.1\n".to_vec(),
             )),
@@ -825,7 +925,7 @@ fn inject_flint_bits(
     tree.apply_layer(
         generation,
         vec![MetaEntry {
-            path: "etc/hostname".to_string(),
+            path: resolve_injection_path(tree, "etc/hostname"),
             kind: MetaKind::Regular(DataSource::Bytes(b"flint\n".to_vec())),
             mode: 0o644,
             uid: 0,
@@ -835,6 +935,22 @@ fn inject_flint_bits(
         }],
     )?;
     Ok(())
+}
+
+/// Resolve symlinked parent directories for an injected path, so writing
+/// `sbin/flint-agent` follows a merged-usr `/sbin -> usr/sbin` symlink.
+fn resolve_injection_path(tree: &FsTree, path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((parent, base)) => {
+            let parent = tree.resolve_path(parent);
+            if parent.is_empty() {
+                base.to_string()
+            } else {
+                format!("{parent}/{base}")
+            }
+        }
+        None => tree.resolve_path(path),
+    }
 }
 
 fn blob_path(blob_dir: &Path, digest: &str) -> Result<PathBuf> {
@@ -884,5 +1000,84 @@ pub fn human_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_blob(dir: &Path, hex: &str, bytes: &[u8]) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(hex);
+        fs::write(&path, bytes).unwrap();
+        fs::write(dir.join(format!("{hex}.ok")), b"ok\n").unwrap();
+        path
+    }
+
+    fn write_image(store: &Store, layer_hex: &str) {
+        let dir = store.root().join("images/example");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rootfs.ext4"), b"disk").unwrap();
+        let meta = serde_json::json!({
+            "schema": 1,
+            "reference": "docker.io/library/example:1",
+            "requested": "example:1",
+            "digest": format!("sha256:{}", "d".repeat(64)),
+            "config_digest": format!("sha256:{}", "c".repeat(64)),
+            "architecture": "arm64",
+            "os": "linux",
+            "created_at": 0,
+            "content_bytes": 0,
+            "disk_bytes": 0,
+            "disk": "rootfs.ext4",
+            "config": {},
+            "layers": [{
+                "digest": format!("sha256:{layer_hex}"),
+                "size": 4,
+                "media_type": "application/vnd.oci.image.layer.v1.tar+gzip"
+            }]
+        });
+        fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_unreferenced_blobs_and_partials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let dir = tmp.path().join("blobs/sha256");
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        write_blob(&dir, &a, b"aaaa");
+        write_blob(&dir, &b, b"bbbb");
+        fs::write(dir.join(format!("{a}.part")), b"partial").unwrap();
+
+        let stats = store.prune(false).unwrap();
+        assert_eq!(stats.removed_blobs, 3, "{stats:?}");
+        assert_eq!(stats.removed_bytes, 4 + 4 + 7);
+        assert!(!dir.join(&a).exists());
+        assert!(!dir.join(&b).exists());
+        assert!(!dir.join(format!("{a}.part")).exists());
+    }
+
+    #[test]
+    fn prune_keeps_layers_of_built_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let dir = tmp.path().join("blobs/sha256");
+        let kept = "1".repeat(64);
+        let gone = "2".repeat(64);
+        write_blob(&dir, &kept, b"keep");
+        write_blob(&dir, &gone, b"gone");
+        write_image(&store, &kept);
+
+        let stats = store.prune(false).unwrap();
+        assert_eq!(stats.kept_blobs, 1);
+        assert_eq!(stats.kept_bytes, 4);
+        assert_eq!(stats.removed_blobs, 1);
+        assert!(dir.join(&kept).exists());
+        assert!(dir.join(format!("{kept}.ok")).exists());
+        assert!(!dir.join(&gone).exists());
+        assert!(!dir.join(format!("{gone}.ok")).exists());
     }
 }

@@ -181,6 +181,55 @@ impl FsTree {
         self.nodes.contains_key(path)
     }
 
+    /// Whether `path` is a symlink.
+    pub fn is_symlink(&self, path: &str) -> bool {
+        matches!(
+            self.nodes.get(path).map(|n| &n.kind),
+            Some(NodeKind::Symlink(_))
+        )
+    }
+
+    /// Resolve symlinks in an image path against the merged tree.
+    ///
+    /// Used when injecting flint files: Ubuntu/Debian use merged-usr, where
+    /// `/sbin` is a symlink to `usr/sbin`. Creating `/sbin/flint-agent`
+    /// naively would replace that symlink with a directory and break
+    /// `ldconfig.real` and friends. Resolving the path puts the agent in
+    /// `usr/sbin/flint-agent`, which `/sbin/flint-agent` still reaches.
+    pub fn resolve_path(&self, path: &str) -> String {
+        let comps: Vec<&str> = path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        self.resolve_components("", &comps, 0)
+    }
+
+    fn resolve_components(&self, current: &str, comps: &[&str], depth: usize) -> String {
+        if comps.is_empty() {
+            return current.to_string();
+        }
+        let candidate = if current.is_empty() {
+            comps[0].to_string()
+        } else {
+            format!("{current}/{}", comps[0])
+        };
+        let symlink = match self.nodes.get(&candidate).map(|n| &n.kind) {
+            Some(NodeKind::Symlink(target)) if depth < 16 => Some(target.clone()),
+            _ => None,
+        };
+        if let Some(target) = symlink {
+            let joined = join_symlink_target(current, &target);
+            let target_comps: Vec<&str> = joined
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            let resolved = self.resolve_components("", &target_comps, depth + 1);
+            return self.resolve_components(&resolved, &comps[1..], depth + 1);
+        }
+        self.resolve_components(&candidate, &comps[1..], depth)
+    }
+
     /// Apply one layer's entries in tar order.
     pub fn apply_layer(&mut self, generation: usize, entries: Vec<MetaEntry>) -> Result<()> {
         for meta in entries {
@@ -456,6 +505,24 @@ fn emit_entry<W: Write>(
         )));
     }
     Ok(())
+}
+
+fn join_symlink_target(base: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        base.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for component in target.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 fn is_descendant(key: &str, parent: &str) -> bool {
@@ -1017,6 +1084,59 @@ mod tests {
             }
         }
         assert!(found, "long path missing from flattened tar");
+    }
+
+    #[test]
+    fn resolves_merged_usr_symlinks() {
+        let mut t = FsTree::new();
+        t.apply_layer(
+            1,
+            vec![
+                dir("usr"),
+                dir("usr/sbin"),
+                dir("usr/lib"),
+                MetaEntry {
+                    path: "sbin".into(),
+                    kind: MetaKind::Symlink("usr/sbin".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    xattrs: Vec::new(),
+                },
+                MetaEntry {
+                    path: "lib".into(),
+                    kind: MetaKind::Symlink("/usr/lib".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    xattrs: Vec::new(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(t.resolve_path("sbin"), "usr/sbin");
+        assert_eq!(t.resolve_path("/sbin/flint-agent"), "usr/sbin/flint-agent");
+        assert_eq!(t.resolve_path("lib/os-release"), "usr/lib/os-release");
+        assert_eq!(t.resolve_path("etc/hostname"), "etc/hostname");
+        // A self-referential symlink must not hang.
+        let mut looped = FsTree::new();
+        looped
+            .apply_layer(
+                1,
+                vec![MetaEntry {
+                    path: "loop".into(),
+                    kind: MetaKind::Symlink("loop".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    xattrs: Vec::new(),
+                }],
+            )
+            .unwrap();
+        let _ = looped.resolve_path("loop");
     }
 
     #[test]

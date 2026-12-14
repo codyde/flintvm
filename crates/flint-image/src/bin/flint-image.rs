@@ -36,6 +36,7 @@ COMMANDS:
   info <REFERENCE>     Print an image's metadata
   resolve <REFERENCE>  Resolve a reference and print its arm64 manifest/layers
   rm <REFERENCE>       Remove a built image (layer blobs are kept)
+  prune                Remove layer blobs no built image references
   clone <REFERENCE> <DEST>
                        Clone the base disk to a writable per-VM disk
   path <REFERENCE>     Print the image's root disk path
@@ -55,6 +56,7 @@ OPTIONS:
   --from PATH          kernel fetch: install a locally built Image
   --kernel-url URL     Override the pinned kernel URL
   --kernel-sha256 HEX  Override the pinned kernel sha256
+  --dry-run            prune: report what would be removed
   --json               Machine-readable output
 
 EXAMPLES:
@@ -80,6 +82,7 @@ struct Cli {
     kernel_dir: Option<PathBuf>,
     kernel_url: Option<String>,
     kernel_sha256: Option<String>,
+    dry_run: bool,
     json: bool,
 }
 
@@ -130,6 +133,7 @@ fn run() -> Result<(), String> {
             "--kernel-sha256" => {
                 cli.kernel_sha256 = Some(args.next().ok_or("--kernel-sha256 needs a digest")?);
             }
+            "--dry-run" => cli.dry_run = true,
             "--json" => cli.json = true,
             "-V" | "--version" => {
                 println!("flint-image {}", env!("CARGO_PKG_VERSION"));
@@ -384,6 +388,31 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        "prune" => {
+            let stats = store.prune(cli.dry_run).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+                );
+            } else if cli.dry_run {
+                println!(
+                    "would remove {} blobs ({}) and keep {} ({})",
+                    stats.removed_blobs,
+                    human_bytes(stats.removed_bytes),
+                    stats.kept_blobs,
+                    human_bytes(stats.kept_bytes)
+                );
+            } else {
+                println!(
+                    "removed {} blobs ({}), kept {} ({})",
+                    stats.removed_blobs,
+                    human_bytes(stats.removed_bytes),
+                    stats.kept_blobs,
+                    human_bytes(stats.kept_bytes)
+                );
+            }
+        }
         "rm" | "remove" => {
             let reference = cli
                 .positional
@@ -453,6 +482,7 @@ struct Printer {
     tty: bool,
     last_phase: Option<Phase>,
     last_percent: i64,
+    last_message: Option<String>,
     line_open: bool,
 }
 
@@ -462,6 +492,7 @@ impl Printer {
             tty: std::io::stderr().is_terminal(),
             last_phase: None,
             last_percent: -1,
+            last_message: None,
             line_open: false,
         }
     }
@@ -473,9 +504,31 @@ impl Printer {
             let phase_changed = self.last_phase != Some(progress.phase);
             let noteworthy =
                 progress.phase == Phase::Downloading && percent >= self.last_percent + 10;
-            if phase_changed || noteworthy || progress.phase == Phase::Done {
-                let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
+            let message_changed = progress
+                .message
+                .as_ref()
+                .map(|m| self.last_message.as_deref() != Some(m.as_str()))
+                .unwrap_or(false);
+            if phase_changed || noteworthy || message_changed || progress.phase == Phase::Done {
+                let _ = writeln!(
+                    err,
+                    "[{}] {}{}",
+                    progress.phase,
+                    describe(progress),
+                    if progress.layer_count > 0 && progress.phase == Phase::Downloading {
+                        format!(
+                            "  (layer {}/{})",
+                            (progress.layer_index + 1).min(progress.layer_count),
+                            progress.layer_count
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
                 self.last_percent = percent;
+            }
+            if let Some(message) = &progress.message {
+                self.last_message = Some(message.clone());
             }
             self.last_phase = Some(progress.phase);
             return;
@@ -491,16 +544,30 @@ impl Printer {
                     "#".repeat(filled.min(width)),
                     "-".repeat(width - filled.min(width))
                 );
+                let layer = if progress.layer_count == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "  layer {}/{}",
+                        (progress.layer_index + 1).min(progress.layer_count),
+                        progress.layer_count
+                    )
+                };
+                let digest = progress
+                    .layer_digest
+                    .as_ref()
+                    .map(|d| format!("  {d}"))
+                    .unwrap_or_default();
                 let _ = write!(
                     err,
-                    "\r\x1b[2K{} [{}] {:3.0}%  {:>9}/{:<9}  layer {}/{}",
+                    "\r\x1b[2K{} [{}] {:3.0}%  {:>9}/{:<9}{}{}",
                     progress.phase,
                     bar,
                     fraction * 100.0,
                     human_bytes(progress.overall_done),
                     human_bytes(progress.overall_total),
-                    (progress.layer_index + 1).min(progress.layer_count),
-                    progress.layer_count
+                    layer,
+                    digest
                 );
                 let _ = err.flush();
                 self.line_open = true;
@@ -512,6 +579,9 @@ impl Printer {
                 }
                 let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
             }
+        }
+        if let Some(message) = &progress.message {
+            self.last_message = Some(message.clone());
         }
         self.last_phase = Some(progress.phase);
         if progress.phase == Phase::Done && self.line_open {
