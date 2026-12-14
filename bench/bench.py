@@ -421,11 +421,11 @@ class Bench:
         args = [str(self.vmm)]
         if restore:
             args += ["--restore", restore, "--store", str(self.store)]
-            # The daemon disables the VMM's vmid reseed on restore and delivers
-            # entropy through the agent `sync` op instead. Measurements follow that
-            # production path: with the reseed enabled, the FIRST clone after an
-            # idle period sporadically takes 0.5-1 s to answer (the reseed
-            # connection contends with the readiness probe; see docs/benchmarks.md).
+            # flintd passes --no-reseed and delivers entropy through the agent
+            # `sync` op instead; measurements follow that production path and keep
+            # one moving part out of the restore path. See docs/benchmarks.md for
+            # the cold-page-cache first-restore effect (the real source of the
+            # rare slow first clone).
             if not self.reseed:
                 args += ["--no-reseed"]
         else:
