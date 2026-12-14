@@ -43,6 +43,30 @@ pub async fn serve(cfg: Config) -> DResult<()> {
     let daemon = Daemon::new(cfg.clone())?;
     daemon.reconcile().await?;
 
+    // Idle workspaces: pause after their timeout (default off unless config or
+    // the workspace sets one). Next exec/shell/connect/port use resumes them.
+    let idle_daemon = Arc::clone(&daemon);
+    let mut idle_shutdown = daemon.shutdown_rx();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if idle_daemon.is_shutting_down() {
+                        break;
+                    }
+                    idle_daemon.idle_tick().await;
+                }
+                _ = idle_shutdown.changed() => {
+                    if *idle_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     // Refuse to double-start; clear a stale socket left by a crash.
     if cfg.socket.exists() {
         match tokio::net::UnixStream::connect(&cfg.socket).await {

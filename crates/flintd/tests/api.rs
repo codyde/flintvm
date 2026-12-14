@@ -93,6 +93,139 @@ fn api_create_defaults_to_net_user_like_the_cli() {
 }
 
 #[test]
+fn workspaces_lifecycle_secrets_fork_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+
+    let created = c
+        .create_workspace(&WorkspaceCreateRequest {
+            name: "ws".into(),
+            cpus: Some(2),
+            mem_mib: Some(256),
+            mounts: vec![WorkspaceMount {
+                host: "/tmp/host".into(),
+                guest: "/work/host".into(),
+            }],
+            net: Some("full".into()),
+            env: [("FOO".to_string(), "bar".to_string())].into(),
+            secrets: [
+                ("API_KEY".to_string(), "s3cret".to_string()),
+                ("OTHER".to_string(), "x".to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.name, "ws");
+    assert_eq!(created.state, VmState::Running);
+    assert_eq!(created.workdir, "/work");
+    assert_eq!(created.net, "full");
+    assert_eq!(created.secrets, vec!["API_KEY", "OTHER"]);
+    assert_eq!(created.mounts.len(), 1);
+    assert_eq!(created.repo_mode, "none");
+
+    // Secrets are never in the API payload or the state DB; they live in a
+    // 0600 file under the data dir and reach exec env + /run/secrets.
+    let listed = serde_json::to_string(&c.list_workspaces().unwrap()).unwrap();
+    assert!(!listed.contains("s3cret"), "{listed}");
+    let secret_file = dir.path().join("workspaces/ws/secrets.json");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&secret_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(
+        std::fs::read_to_string(&secret_file)
+            .unwrap()
+            .contains("s3cret")
+    );
+
+    let (out, _, code) = exec_capture(&c, "ws", &["printenv", "API_KEY"]);
+    assert_eq!(String::from_utf8_lossy(&out), "s3cret\n");
+    assert_eq!(code, 0);
+    let (out, _, code) = exec_capture(&c, "ws", &["printenv", "FOO"]);
+    assert_eq!(String::from_utf8_lossy(&out), "bar\n");
+    assert_eq!(code, 0);
+
+    // Warm stop snapshots memory+disk; start restores and re-injects secrets.
+    let stopped = c.stop_workspace("ws", false).unwrap();
+    assert_eq!(stopped.state, VmState::Stopped);
+    assert!(stopped.warm);
+    assert!(stopped.state_snapshot.is_some());
+    let started = c.start_workspace("ws").unwrap();
+    assert_eq!(started.state, VmState::Running);
+    let (out, _, _) = exec_capture(&c, "ws", &["printenv", "API_KEY"]);
+    assert_eq!(String::from_utf8_lossy(&out), "s3cret\n");
+
+    // Paused workspace resumes transparently on exec.
+    c.pause_vm("ws").unwrap();
+    assert_eq!(c.get_vm("ws").unwrap().state, VmState::Paused);
+    let (out, _, code) = exec_capture(&c, "ws", &["printenv", "API_KEY"]);
+    assert_eq!(String::from_utf8_lossy(&out), "s3cret\n");
+    assert_eq!(code, 0);
+    assert_eq!(c.get_vm("ws").unwrap().state, VmState::Running);
+
+    // Fork default: secrets cleared, even though the workspace had them.
+    let forks = c
+        .fork_workspace(
+            "ws",
+            &WorkspaceForkRequest {
+                count: Some(2),
+                name_prefix: Some("task-".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(forks.vms.len(), 2);
+    for f in &forks.vms {
+        assert_eq!(
+            f.labels.get("flint.secrets").map(String::as_str),
+            Some("clear")
+        );
+        assert_eq!(
+            f.labels.get("flint.workspace_src").map(String::as_str),
+            Some("ws")
+        );
+        assert!(!f.labels.contains_key("flint.workspace"));
+        let (out, _, code) = exec_capture(&c, &f.name, &["printenv", "API_KEY"]);
+        assert!(out.is_empty(), "default fork leaked secret: {out:?}");
+        assert_eq!(code, 1);
+    }
+    // --keep-secrets re-injects the workspace's secrets into the clone.
+    let kept = c
+        .fork_workspace(
+            "ws",
+            &WorkspaceForkRequest {
+                count: Some(1),
+                name: Some("kept".into()),
+                keep_secrets: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(kept.vms.len(), 1);
+    assert_eq!(
+        kept.vms[0].labels.get("flint.secrets").map(String::as_str),
+        Some("keep")
+    );
+    let (out, _, code) = exec_capture(&c, "kept", &["printenv", "API_KEY"]);
+    assert_eq!(String::from_utf8_lossy(&out), "s3cret\n");
+    assert_eq!(code, 0);
+
+    // Removing a workspace with forks needs --force; then logs/secrets go too.
+    assert!(c.delete_workspace("ws", false).is_err());
+    c.delete_workspace("ws", true).unwrap();
+    assert!(c.get_workspace("ws").is_err());
+    assert!(!secret_file.exists());
+    stop_daemon(&socket, handle);
+}
+
+#[test]
 fn lifecycle_exec_streams_logs_snapshots_forks() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);

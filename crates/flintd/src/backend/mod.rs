@@ -100,6 +100,9 @@ pub struct StartSpec {
     /// Restores of an agent-image snapshot must see the agent answer; bootstrap
     /// images (spike init) do not have one.
     pub expect_agent: bool,
+    /// Managed secrets to install at start/restore. `None` leaves the guest's
+    /// current set alone; `Some(map)` replaces it (empty clears, used for forks).
+    pub secrets: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default)]
