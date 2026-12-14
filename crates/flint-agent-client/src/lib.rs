@@ -314,12 +314,28 @@ impl AgentClient {
             if n == 0 {
                 break;
             }
-            self.send(&Request::chunk(&buf[..n]))?;
+            if let Err(e) = self.send(&Request::chunk(&buf[..n])) {
+                // The agent may have failed and closed the connection while we
+                // were still sending: surface its error frame if there is one.
+                return Err(self.explain_send_failure(e));
+            }
         }
-        self.send(&Request::Eof)?;
+        if let Err(e) = self.send(&Request::Eof) {
+            return Err(self.explain_send_failure(e));
+        }
         match self.recv()? {
             Event::Written { size } => Ok(size),
             other => Err(unexpected("written", &other)),
+        }
+    }
+
+    /// After a failed write, try to read the agent's error frame. Returns the
+    /// original error if the peer sent nothing readable.
+    fn explain_send_failure(&mut self, original: io::Error) -> io::Error {
+        match self.recv() {
+            Ok(_) => original,
+            Err(e) if e.to_string().contains("agent error") => e,
+            Err(_) => original,
         }
     }
 

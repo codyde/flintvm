@@ -166,7 +166,11 @@ fn serve_stream(stream: UnixStream) {
     };
 
     if let Err(e) = dispatch(&out, &mut rd, req) {
-        out.send(&Event::error(e.to_string(), error_code(&e)));
+        let code = error_code(&e);
+        // Also leave a line on the serial console: host-side clients cannot
+        // always read the error frame (e.g. they are mid-upload when we fail).
+        init::console(&format!("request failed ({code}): {e}"));
+        out.send(&Event::error(e.to_string(), code));
     }
 }
 
@@ -231,7 +235,7 @@ fn do_sync(unix_time_ns: i64, entropy_b64: &str) -> std::io::Result<()> {
         ));
     }
     let ts = libc::timespec {
-        tv_sec: unix_time_ns.div_euclid(1_000_000_000) as libc::time_t,
+        tv_sec: unix_time_ns.div_euclid(1_000_000_000),
         tv_nsec: unix_time_ns.rem_euclid(1_000_000_000) as libc::c_long,
     };
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {

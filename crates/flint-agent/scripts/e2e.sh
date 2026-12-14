@@ -13,7 +13,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 FLINT_ASSETS=${FLINT_ASSETS:-$HOME/flint/assets}
-WORK=${WORK:-$HOME/flint/work/agent/e2e}
+# Outside ~/flint/work/agent: tools/m1-sync clears everything but target/ there.
+WORK=${WORK:-$HOME/flint/work/agent-e2e}
 VMM=${FLINT_VMM:-$HOME/flint/work/main/target/release/flint-vmm}
 MKE2FS=${MKE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/mke2fs}
 CLIENT=$ROOT/target/release/flint-agent-client

@@ -101,7 +101,8 @@ tools/m1 'cd ~/flint/work/agent && crates/flint-agent/scripts/e2e.sh'
 Environment overrides: `FLINT_ASSETS` (default `~/flint/assets`),
 `FLINT_VMM` (default `~/flint/work/main/target/release/flint-vmm`; built and
 signed from this worktree if missing), `WORK` (default
-`~/flint/work/agent/e2e`).
+`~/flint/work/agent-e2e`, kept outside the synced worktree because
+`tools/m1-sync` clears it).
 
 The script never needs root: VMM vsock UDS + HVF with the hypervisor
 entitlement, and the guest agent runs as root *inside* the VM.

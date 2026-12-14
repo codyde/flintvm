@@ -21,12 +21,6 @@ pub struct BootConfig {
     pub dns: Vec<String>,
 }
 
-impl BootConfig {
-    pub fn any_net(&self) -> bool {
-        self.ip.is_some()
-    }
-}
-
 /// Parse `flint.hostname=`, `flint.ip=`, `flint.gw=` and `flint.dns=` tokens.
 /// Unknown tokens and duplicates for a key (last wins) are tolerated.
 pub fn parse_cmdline(cmdline: &str) -> BootConfig {
@@ -337,7 +331,6 @@ mod tests {
         assert_eq!(cfg.ip.as_deref(), Some("10.0.0.2/24"));
         assert_eq!(cfg.gateway.as_deref(), Some("10.0.0.1"));
         assert_eq!(cfg.dns, ["1.1.1.1", "8.8.8.8"]);
-        assert!(cfg.any_net());
     }
 
     #[test]
