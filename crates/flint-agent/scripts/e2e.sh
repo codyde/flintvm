@@ -164,7 +164,7 @@ ok "cwd/env, --user nobody (uid 65534) and --stdin all work"
 say "tcp_connect: host 18080 -> guest HTTP server 8081"
 # The Alpine minirootfs has no httpd applet; a one-request-per-iteration nc
 # responder is enough to prove the pipe.
-C exec -- sh -c 'mkdir -p /tmp/www; printf "hello-from-guest\n" > /tmp/www/index.html; (while true; do { printf "HTTP/1.0 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nhello-from-guest\n"; sleep 0.2; } | nc -l -p 8081 >/dev/null 2>&1; done) >/dev/null 2>&1 &' \
+C exec -- sh -c 'mkdir -p /tmp/www; printf "hello-from-guest\n" > /tmp/www/index.html; (while true; do { printf "HTTP/1.0 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nhello-from-guest\n"; sleep 1; } | nc -l -p 8081 >/dev/null 2>&1; done) >/dev/null 2>&1 &' \
   || die "could not start the guest nc responder"
 "$CLIENT" --uds "$VSOCK" forward --local 18080 --guest 8081 >"$WORK/fwd.log" 2>&1 &
 FWD_PID=$!

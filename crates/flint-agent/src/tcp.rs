@@ -58,15 +58,15 @@ fn bridge(vsock: UnixStream, tcp: TcpStream) {
     let Ok(mut t_read) = tcp.try_clone() else { return };
     let Ok(mut t_write) = tcp.try_clone() else { return };
 
+    // Half-close only: a full shutdown while the peer still has unread data
+    // makes it see ECONNRESET instead of a clean EOF.
     let up = thread::Builder::new().name("tcp-up".into()).spawn(move || {
         let _ = copy_until_eof(&mut v_read, &mut t_write);
-        let _ = t_write.shutdown(Shutdown::Both);
-        let _ = v_read.shutdown(Shutdown::Both);
+        let _ = t_write.shutdown(Shutdown::Write);
     });
     let down = thread::Builder::new().name("tcp-down".into()).spawn(move || {
         let _ = copy_until_eof(&mut t_read, &mut v_write);
-        let _ = v_write.shutdown(Shutdown::Both);
-        let _ = t_read.shutdown(Shutdown::Both);
+        let _ = v_write.shutdown(Shutdown::Write);
     });
     if let Ok(h) = up {
         let _ = h.join();

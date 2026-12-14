@@ -529,15 +529,17 @@ mod tests {
 /// types the bridge copies between.
 pub trait PipeEnd: Read + Write + Send + Sized + 'static {
     fn try_clone_self(&self) -> io::Result<Self>;
-    fn shutdown_both(&self);
+    /// Half-close: deliver EOF to the peer without discarding unread input
+    /// (a full shutdown with unread data can make the peer see ECONNRESET).
+    fn shutdown_write(&self);
 }
 
 impl PipeEnd for UnixStream {
     fn try_clone_self(&self) -> io::Result<Self> {
         self.try_clone()
     }
-    fn shutdown_both(&self) {
-        let _ = self.shutdown(Shutdown::Both);
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
     }
 }
 
@@ -545,8 +547,8 @@ impl PipeEnd for TcpStream {
     fn try_clone_self(&self) -> io::Result<Self> {
         self.try_clone()
     }
-    fn shutdown_both(&self) {
-        let _ = self.shutdown(Shutdown::Both);
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
     }
 }
 
@@ -559,13 +561,11 @@ pub fn bridge<A: PipeEnd, B: PipeEnd>(a: A, b: B) -> io::Result<()> {
 
     let ab = thread::spawn(move || {
         let _ = copy_until_eof(&mut a_read, &mut b_write);
-        b_write.shutdown_both();
-        a_read.shutdown_both();
+        b_write.shutdown_write();
     });
     let ba = thread::spawn(move || {
         let _ = copy_until_eof(&mut b_read, &mut a_write);
-        a_write.shutdown_both();
-        b_read.shutdown_both();
+        a_write.shutdown_write();
     });
     let _ = ab.join();
     let _ = ba.join();
