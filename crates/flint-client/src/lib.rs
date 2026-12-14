@@ -639,8 +639,37 @@ impl Client {
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        let list: WorkspaceList = self.request("GET", "/v1/workspaces")?;
+        self.list_workspaces_sized(false)
+    }
+
+    pub fn list_workspaces_sized(&self, size: bool) -> Result<Vec<WorkspaceInfo>> {
+        let path = if size {
+            "/v1/workspaces?size=1"
+        } else {
+            "/v1/workspaces"
+        };
+        let list: WorkspaceList = self.request("GET", path)?;
         Ok(list.workspaces)
+    }
+
+    pub fn gc_workspaces(&self) -> Result<WorkspaceGcResponse> {
+        self.request("POST", "/v1/workspaces/gc")
+    }
+
+    pub fn workspace_secret_names(&self, name: &str) -> Result<WorkspaceSecretsResponse> {
+        self.request("GET", &format!("/v1/workspaces/{}/secrets", percent(name)))
+    }
+
+    pub fn workspace_update_secrets(
+        &self,
+        name: &str,
+        req: &WorkspaceSecretsUpdate,
+    ) -> Result<WorkspaceSecretsResponse> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/secrets", percent(name)),
+            req,
+        )
     }
 
     pub fn get_workspace(&self, name: &str) -> Result<WorkspaceInfo> {

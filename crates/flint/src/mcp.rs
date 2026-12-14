@@ -34,6 +34,7 @@ fn tool_defs() -> Value {
                     "mem": {"type": "string", "description": "Memory size, e.g. '512m' or '2g'"},
                     "mem_mib": {"type": "integer"},
                     "mounts": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST mounts (recorded; wired when virtio-fs lands)"},
+                    "ports": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST forwards tied to the workspace lifecycle"},
                     "net": {"type": "string", "description": "full, none, or allow:domain1,domain2"},
                     "env": {"type": "object", "additionalProperties": {"type": "string"}},
                     "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret values (or @file / env:VAR); stored 0600 by flintd, never on disk"},
@@ -162,6 +163,16 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     secrets.insert(k.clone(), resolve_secret(raw)?);
                 }
             }
+            let ports = args
+                .get("ports")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter_map(|p| p.parse::<flint_api::PortMapping>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             let mounts = args
                 .get("mounts")
                 .and_then(|v| v.as_array())
@@ -190,6 +201,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 cpus: args.get("cpus").and_then(|v| v.as_u64()).map(|v| v as u32),
                 mem_mib,
                 mounts,
+                ports,
                 net: s("net"),
                 env,
                 secrets,

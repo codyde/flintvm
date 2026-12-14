@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use clap::{Args, Subcommand};
 use flint_api::{
-    VmState, WorkspaceCreateRequest, WorkspaceForkRequest, WorkspaceMount, WorkspacePullRequest,
-    format_age, format_mib, format_ms, parse_size_mib,
+    PortMapping, VmState, WorkspaceCreateRequest, WorkspaceForkRequest, WorkspaceMount,
+    WorkspacePullRequest, WorkspaceSecretsUpdate, format_age, format_mib, format_ms,
+    parse_size_mib,
 };
 
 use crate::Ctx;
@@ -27,7 +28,7 @@ pub enum WorkspaceCmd {
     Create(WorkspaceCreateArgs),
     /// List workspaces.
     #[command(visible_alias = "list")]
-    Ls,
+    Ls(WorkspaceLsArgs),
     /// Show one workspace in detail.
     Inspect(WorkspaceName),
     /// Open a shell in a workspace (starts it if needed).
@@ -46,6 +47,46 @@ pub enum WorkspaceCmd {
     Diff(WorkspaceName),
     /// Pull the guest's changes back as a branch in the host repo.
     Pull(WorkspacePullArgs),
+    /// Manage the workspace's secrets (names only in listings).
+    Secrets(WorkspaceSecretsArgs),
+    /// Delete orphan workspace-fork snapshots and report disk used.
+    Gc,
+}
+
+#[derive(Args, Debug)]
+pub struct WorkspaceLsArgs {
+    /// Include allocated disk per workspace (VM dir, snapshots, secrets).
+    #[arg(long)]
+    pub size: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct WorkspaceSecretsArgs {
+    #[command(subcommand)]
+    pub cmd: WorkspaceSecretsCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkspaceSecretsCmd {
+    /// Set secrets: NAME=VALUE, NAME=@FILE, NAME=env:VAR.
+    Set {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(value_name = "NAME=SOURCE", required = true)]
+        specs: Vec<String>,
+    },
+    /// Remove secrets by name.
+    Unset {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(value_name = "SECRET", required = true)]
+        keys: Vec<String>,
+    },
+    /// List secret names (values are never printed).
+    Ls {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -74,6 +115,9 @@ pub struct WorkspaceCreateArgs {
     /// Mount HOST:GUEST (recorded; virtio-fs wiring lands with the VMM lane).
     #[arg(long = "mount", value_name = "HOST:GUEST")]
     pub mounts: Vec<String>,
+    /// Publish a port, host:guest (repeatable). Tied to the workspace lifecycle.
+    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    pub ports: Vec<String>,
     /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
@@ -171,6 +215,17 @@ fn parse_secrets(items: &[String]) -> Result<BTreeMap<String, String>, CliError>
     Ok(out)
 }
 
+fn parse_ports(items: &[String]) -> Result<Vec<PortMapping>, CliError> {
+    let mut out = Vec::new();
+    for p in items {
+        out.push(
+            p.parse::<PortMapping>()
+                .map_err(|e| CliError::new(e).hint("use -p HOST:GUEST, e.g. -p 8080:80"))?,
+        );
+    }
+    Ok(out)
+}
+
 fn parse_mounts(items: &[String]) -> Result<Vec<WorkspaceMount>, CliError> {
     let mut out = Vec::new();
     for m in items {
@@ -219,6 +274,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
     let env = crate::parse_kv(&args.env)?;
     let secrets = parse_secrets(&args.secrets)?;
     let mounts = parse_mounts(&args.mounts)?;
+    let ports = parse_ports(&args.ports)?;
     let host_repo = args.host_repo.clone().or_else(|| {
         args.repo
             .as_deref()
@@ -232,6 +288,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
         cpus: args.cpus,
         mem_mib,
         mounts,
+        ports,
         net: args.net.clone(),
         env,
         secrets,
@@ -278,10 +335,10 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
     Ok(0)
 }
 
-fn ls(ctx: &Ctx) -> Result<i32, CliError> {
+fn ls(ctx: &Ctx, args: WorkspaceLsArgs) -> Result<i32, CliError> {
     let list = ctx
         .client
-        .list_workspaces()
+        .list_workspaces_sized(args.size)
         .map_err(CliError::from_client)?;
     if ctx.json {
         return ctx.by_json(&list);
@@ -294,22 +351,35 @@ fn ls(ctx: &Ctx) -> Result<i32, CliError> {
         );
         return Ok(0);
     }
-    let mut t =
-        Table::new(&["NAME", "STATE", "IMAGE", "CPUS", "MEM", "REPO", "AGE"]).right_align(&[3]);
+    let mut headers = vec!["NAME", "STATE", "IMAGE", "CPUS", "MEM"];
+    if args.size {
+        headers.push("SIZE");
+    }
+    headers.extend(["REPO", "AGE"]);
+    let right = if args.size { vec![3, 5] } else { vec![3] };
+    let mut t = Table::new(&headers).right_align(&right);
     for w in &list {
         let repo = match &w.repo_source {
             Some(s) => short_repo(s),
             None => "-".into(),
         };
-        t.row(vec![
+        let mut row = vec![
             ctx.ui.bold(&w.name),
             ctx.ui.state(w.state),
             short_image(&w.image),
             w.cpus.to_string(),
             format_mib(w.mem_mib),
-            repo,
-            format_age(w.created_at_ms, flint_api::now_ms()),
-        ]);
+        ];
+        if args.size {
+            row.push(
+                w.disk_bytes
+                    .map(crate::cmd_exec::human_bytes)
+                    .unwrap_or_else(|| "-".into()),
+            );
+        }
+        row.push(repo);
+        row.push(format_age(w.created_at_ms, flint_api::now_ms()));
+        t.row(row);
     }
     print!("{}", t.render());
     Ok(0)
@@ -353,6 +423,13 @@ fn inspect(ctx: &Ctx, args: WorkspaceName) -> Result<i32, CliError> {
             "mounts".into(),
             format!("{} (pending virtio-fs)", m.join(", ")),
         ));
+    }
+    if !w.ports.is_empty() {
+        let p: Vec<String> = w.ports.iter().map(|p| p.to_string()).collect();
+        lines.push(("ports".into(), p.join(", ")));
+    }
+    if let Some(bytes) = w.disk_bytes {
+        lines.push(("disk".into(), crate::cmd_exec::human_bytes(bytes)));
     }
     if !w.secrets.is_empty() {
         lines.push(("secrets".into(), w.secrets.join(", ")));
@@ -526,10 +603,117 @@ fn pull(ctx: &Ctx, args: WorkspacePullArgs) -> Result<i32, CliError> {
     Ok(0)
 }
 
+fn gc(ctx: &Ctx) -> Result<i32, CliError> {
+    let resp = ctx.client.gc_workspaces().map_err(CliError::from_client)?;
+    if ctx.json {
+        return ctx.by_json(&resp);
+    }
+    if !ctx.quiet {
+        if resp.pruned.is_empty() {
+            ctx.ui.status(&ctx.ui.dim("nothing to prune"));
+        } else {
+            ctx.ui.say(&format!(
+                "{} pruned {} ({} freed)",
+                ctx.ui.green("✓"),
+                resp.pruned.join(", "),
+                crate::cmd_exec::human_bytes(resp.freed_bytes)
+            ));
+        }
+    }
+    if !resp.workspaces.is_empty() {
+        let mut t = Table::new(&["NAME", "SIZE", "SNAPSHOTS"]).right_align(&[1, 2]);
+        for w in &resp.workspaces {
+            t.row(vec![
+                ctx.ui.bold(&w.name),
+                crate::cmd_exec::human_bytes(w.disk_bytes),
+                w.snapshots.to_string(),
+            ]);
+        }
+        print!("{}", t.render());
+    }
+    Ok(0)
+}
+
+fn secrets(ctx: &Ctx, args: WorkspaceSecretsArgs) -> Result<i32, CliError> {
+    match args.cmd {
+        WorkspaceSecretsCmd::Set { name, specs } => {
+            let set = parse_secrets(&specs)?;
+            let resp = ctx
+                .client
+                .workspace_update_secrets(
+                    &name,
+                    &WorkspaceSecretsUpdate {
+                        set,
+                        unset: Vec::new(),
+                    },
+                )
+                .map_err(CliError::from_client)?;
+            if ctx.json {
+                return ctx.by_json(&resp);
+            }
+            if !ctx.quiet {
+                ctx.ui.say(&format!(
+                    "{} {} secrets: {}",
+                    ctx.ui.green("✓"),
+                    ctx.ui.bold(&name),
+                    resp.names.join(" ")
+                ));
+            }
+            Ok(0)
+        }
+        WorkspaceSecretsCmd::Unset { name, keys } => {
+            let resp = ctx
+                .client
+                .workspace_update_secrets(
+                    &name,
+                    &WorkspaceSecretsUpdate {
+                        set: BTreeMap::new(),
+                        unset: keys,
+                    },
+                )
+                .map_err(CliError::from_client)?;
+            if ctx.json {
+                return ctx.by_json(&resp);
+            }
+            if !ctx.quiet {
+                let names = if resp.names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    resp.names.join(" ")
+                };
+                ctx.ui.say(&format!(
+                    "{} {} secrets: {}",
+                    ctx.ui.green("✓"),
+                    ctx.ui.bold(&name),
+                    names
+                ));
+            }
+            Ok(0)
+        }
+        WorkspaceSecretsCmd::Ls { name } => {
+            let resp = ctx
+                .client
+                .workspace_secret_names(&name)
+                .map_err(CliError::from_client)?;
+            if ctx.json {
+                return ctx.by_json(&resp);
+            }
+            if resp.names.is_empty() {
+                println!("{}", ctx.ui.dim("no secrets"));
+            } else {
+                for n in &resp.names {
+                    println!("{n}");
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
 pub fn run(ctx: &Ctx, args: WorkspaceArgs) -> Result<i32, CliError> {
     match args.cmd {
         WorkspaceCmd::Create(a) => create(ctx, a),
-        WorkspaceCmd::Ls => ls(ctx),
+        WorkspaceCmd::Ls(a) => ls(ctx, a),
         WorkspaceCmd::Inspect(a) => inspect(ctx, a),
         WorkspaceCmd::Shell(a) => {
             wake_target(ctx, &a.name)?;
@@ -545,6 +729,8 @@ pub fn run(ctx: &Ctx, args: WorkspaceArgs) -> Result<i32, CliError> {
         WorkspaceCmd::Fork(a) => fork(ctx, a),
         WorkspaceCmd::Diff(a) => diff(ctx, a),
         WorkspaceCmd::Pull(a) => pull(ctx, a),
+        WorkspaceCmd::Secrets(a) => secrets(ctx, a),
+        WorkspaceCmd::Gc => gc(ctx),
     }
 }
 

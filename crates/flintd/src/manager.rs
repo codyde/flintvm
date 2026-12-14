@@ -1009,6 +1009,14 @@ impl Daemon {
         row.info.state = VmState::Paused;
         self.store.update_vm(&row)?;
         self.emit("vm.state", Some(&row.info), Some(VmState::Paused), None);
+        if self.store.get_workspace_by_vm(&id)?.is_some() {
+            self.emit(
+                "workspace.paused",
+                Some(&row.info),
+                Some(VmState::Paused),
+                Some("paused (memory preserved; next use resumes)".into()),
+            );
+        }
         Ok(row.info)
     }
 
@@ -1041,6 +1049,14 @@ impl Daemon {
             Some(VmState::Running),
             Some("resumed".into()),
         );
+        if self.store.get_workspace_by_vm(&id)?.is_some() {
+            self.emit(
+                "workspace.resumed",
+                Some(&row.info),
+                Some(VmState::Running),
+                Some("resumed".into()),
+            );
+        }
         Ok(row.info)
     }
 
@@ -1085,9 +1101,16 @@ impl Daemon {
             self.store.delete_workspace(&w.name)?;
             crate::workspace::remove_secrets(&self.cfg, &w.name);
             self.workspace_activity.lock().unwrap().remove(&w.name);
+            self.emit(
+                "workspace.removed",
+                Some(&row.info),
+                None,
+                Some(format!("workspace {} removed", w.name)),
+            );
         }
         self.locks.lock().unwrap().remove(&id);
         self.emit("vm.removed", Some(&row.info), None, None);
+        self.gc_orphan_fork_snapshot(row.info.parent.as_deref())?;
         Ok(())
     }
 
@@ -1450,6 +1473,12 @@ impl Daemon {
                         }
                     }
                 }
+            }
+        }
+        let (gc, _) = self.gc_ws_fork_snapshots(dry_run)?;
+        for name in gc {
+            if !pruned.contains(&name) {
+                pruned.push(name);
             }
         }
         Ok(pruned)
@@ -2063,13 +2092,27 @@ impl Daemon {
             last_used_at_ms: w.last_used_at_ms,
             state_snapshot: w.state_snapshot.clone(),
             warm: w.state_snapshot.is_some() && vm.info.state == VmState::Stopped,
+            ports: vm.info.ports.clone(),
+            disk_bytes: None,
         })
     }
 
-    pub fn list_workspaces(&self) -> DResult<Vec<WorkspaceInfo>> {
+    fn workspace_disk_bytes(&self, w: &WorkspaceRow) -> u64 {
+        let mut bytes =
+            crate::fsutil::dir_allocated(&self.cfg.data_dir.join("workspaces").join(&w.name));
+        if let Ok(Some(vm)) = self.store.get_vm(&w.vm_id) {
+            bytes += crate::fsutil::dir_allocated(Path::new(&vm.info.vm_dir));
+        }
+        bytes
+    }
+
+    pub fn list_workspaces(&self, size: bool) -> DResult<Vec<WorkspaceInfo>> {
         let mut out = Vec::new();
         for w in self.store.list_workspaces()? {
-            if let Ok(info) = self.workspace_info_from(&w) {
+            if let Ok(mut info) = self.workspace_info_from(&w) {
+                if size {
+                    info.disk_bytes = Some(self.workspace_disk_bytes(&w));
+                }
                 out.push(info);
             }
         }
@@ -2078,7 +2121,9 @@ impl Daemon {
 
     pub fn inspect_workspace(&self, name: &str) -> DResult<WorkspaceInfo> {
         let w = self.resolve_workspace(name)?;
-        self.workspace_info_from(&w)
+        let mut info = self.workspace_info_from(&w)?;
+        info.disk_bytes = Some(self.workspace_disk_bytes(&w));
+        Ok(info)
     }
 
     /// Which secrets should a VM start/restore with?
@@ -2290,6 +2335,7 @@ impl Daemon {
             cpus: req.cpus,
             mem_mib: req.mem_mib,
             env: req.env.clone(),
+            ports: req.ports.clone(),
             labels,
             net: Some(vm_net),
             start: Some(false),
@@ -2374,13 +2420,23 @@ impl Daemon {
         }
         .await;
         if let Err(e) = result {
-            let _ = self.remove_vm(&vm_id, true).await;
+            // Clean the workspace metadata first so remove_vm does not emit a
+            // spurious workspace.removed for a create that never succeeded.
             let _ = self.store.delete_workspace(&name);
             crate::workspace::remove_secrets(&self.cfg, &name);
+            let _ = self.remove_vm(&vm_id, true).await;
             return Err(e);
         }
         self.workspace_touch(&name);
         let w = self.resolve_workspace(&name)?;
+        if let Ok(Some(vm)) = self.store.get_vm(&w.vm_id) {
+            self.emit(
+                "workspace.created",
+                Some(&vm.info),
+                Some(vm.info.state),
+                Some(format!("workspace {name} created")),
+            );
+        }
         self.workspace_info_from(&w)
     }
 
@@ -2393,6 +2449,7 @@ impl Daemon {
         match row.info.state {
             VmState::Running => {}
             VmState::Paused => {
+                // resume_vm emits workspace.resumed for workspace VMs.
                 self.resume_vm(&row.info.id).await?;
             }
             VmState::Starting | VmState::Creating => {
@@ -2401,7 +2458,18 @@ impl Daemon {
                 )));
             }
             _ => {
-                self.start_vm(&row.info.id).await?;
+                let warm = w.state_snapshot.is_some();
+                let info = self.start_vm(&row.info.id).await?;
+                self.emit(
+                    "workspace.started",
+                    Some(&info),
+                    Some(info.state),
+                    Some(if warm {
+                        "started (warm restore)".to_string()
+                    } else {
+                        "started (cold boot)".to_string()
+                    }),
+                );
             }
         }
         self.workspace_touch(name);
@@ -2516,6 +2584,18 @@ impl Daemon {
         let mut w = self.resolve_workspace(name)?;
         w.state_snapshot = if cold { None } else { Some(snap_name.clone()) };
         self.store.update_workspace(&w)?;
+        if let Ok(Some(vm)) = self.store.get_vm(&row.info.id) {
+            self.emit(
+                "workspace.stopped",
+                Some(&vm.info),
+                Some(vm.info.state),
+                Some(if cold {
+                    "cold (disk kept, memory dropped)".to_string()
+                } else {
+                    format!("warm (snapshot {snap_name})")
+                }),
+            );
+        }
         self.workspace_touch(name);
         self.workspace_info_from(&w)
     }
@@ -2556,6 +2636,12 @@ impl Daemon {
         } else {
             self.store.delete_workspace(name)?;
             crate::workspace::remove_secrets(&self.cfg, name);
+            self.emit(
+                "workspace.removed",
+                None,
+                None,
+                Some(format!("workspace {name} removed")),
+            );
         }
         self.workspace_activity.lock().unwrap().remove(name);
         Ok(())
@@ -2594,6 +2680,7 @@ impl Daemon {
         let snap = self
             .snapshot_vm(&row.info.id, Some(snap_name), BTreeMap::new())
             .await?;
+        let keep_secrets = req.keep_secrets;
         let fork_req = ForkRequest {
             count: Some(req.count.unwrap_or(1)),
             name: req.name,
@@ -2607,14 +2694,161 @@ impl Daemon {
             allow_shared_writes: None,
         };
         let result = self
-            .fork_snapshot_with_secrets(&snap.id, fork_req, req.keep_secrets)
+            .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)
             .await;
         self.workspace_touch(name);
-        if result.is_err() {
-            // No clones were left behind; drop the throwaway snapshot too.
-            self.delete_snapshot_named(&row.info.id, &snap.name);
+        match &result {
+            Ok(resp) => {
+                self.emit_snapshot(
+                    "workspace.forked",
+                    Some(&row.info),
+                    Some(row.info.state),
+                    Some(format!(
+                        "forked {} clone{} from workspace {name} (secrets {})",
+                        resp.vms.len(),
+                        if resp.vms.len() == 1 { "" } else { "s" },
+                        if keep_secrets { "kept" } else { "cleared" }
+                    )),
+                    Some(&snap.name),
+                );
+            }
+            Err(_) => {
+                // No clones were left behind; drop the throwaway snapshot too.
+                self.delete_snapshot_named(&row.info.id, &snap.name);
+            }
         }
         result
+    }
+
+    /// Delete a workspace-fork snapshot once no VM references it as parent.
+    fn gc_orphan_fork_snapshot(&self, snapshot_id: Option<&str>) -> DResult<()> {
+        let Some(pid) = snapshot_id else {
+            return Ok(());
+        };
+        let Some(snap) = self.store.get_snapshot(pid)? else {
+            return Ok(());
+        };
+        if !snap.name.starts_with("ws-fork-") {
+            return Ok(());
+        }
+        let still = self
+            .store
+            .list_vms()?
+            .iter()
+            .any(|v| v.info.parent.as_deref() == Some(pid));
+        if !still {
+            self.store.delete_snapshot(&snap.id)?;
+            let _ = std::fs::remove_dir_all(&snap.path);
+        }
+        Ok(())
+    }
+
+    /// GC internal `ws-fork-*` snapshots with no dependent forks.
+    /// Returns (pruned names, allocated bytes freed).
+    fn gc_ws_fork_snapshots(&self, dry_run: bool) -> DResult<(Vec<String>, u64)> {
+        let vms = self.store.list_vms()?;
+        let mut pruned = Vec::new();
+        let mut freed = 0u64;
+        for snap in self.store.list_snapshots(None)? {
+            if !snap.name.starts_with("ws-fork-") {
+                continue;
+            }
+            if vms
+                .iter()
+                .any(|v| v.info.parent.as_deref() == Some(snap.id.as_str()))
+            {
+                continue;
+            }
+            pruned.push(format!("{}/{}", snap.vm_name, snap.name));
+            if !dry_run {
+                freed += crate::fsutil::dir_allocated(Path::new(&snap.path));
+                self.store.delete_snapshot(&snap.id)?;
+                let _ = std::fs::remove_dir_all(&snap.path);
+            }
+        }
+        Ok((pruned, freed))
+    }
+
+    pub fn workspace_secret_names(&self, name: &str) -> DResult<WorkspaceSecretsResponse> {
+        let w = self.resolve_workspace(name)?;
+        Ok(WorkspaceSecretsResponse {
+            names: w.secret_names,
+        })
+    }
+
+    /// Live-update secrets: persist 0600 first, then push the full set to a
+    /// running (or paused, transparently resumed) workspace agent.
+    pub async fn workspace_update_secrets(
+        self: &Arc<Self>,
+        name: &str,
+        req: WorkspaceSecretsUpdate,
+    ) -> DResult<WorkspaceSecretsResponse> {
+        let mut w = self.resolve_workspace(name)?;
+        for k in req.set.keys().chain(req.unset.iter()) {
+            if !crate::workspace::valid_secret_name(k) {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid secret name {k:?}: use letters, digits and '_' (not starting with a digit)"
+                )));
+            }
+        }
+        let mut map = crate::workspace::read_secrets(&self.cfg, name);
+        for k in &req.unset {
+            map.remove(k);
+        }
+        for (k, v) in &req.set {
+            map.insert(k.clone(), v.clone());
+        }
+        crate::workspace::write_secrets(&self.cfg, name, &map)?;
+        let mut names: Vec<String> = map.keys().cloned().collect();
+        names.sort();
+        w.secret_names = names.clone();
+        self.store.update_workspace(&w)?;
+        if let Some(row) = self.store.get_vm(&w.vm_id)? {
+            if row.info.state == VmState::Paused {
+                self.resume_vm(&row.info.id).await?;
+            }
+            let row = self.store.get_vm(&w.vm_id)?.unwrap_or(row);
+            if row.info.state == VmState::Running {
+                self.set_agent_secrets(&row, map.clone()).await?;
+            }
+        }
+        self.workspace_touch(name);
+        Ok(WorkspaceSecretsResponse { names })
+    }
+
+    /// GC orphan `ws-fork-*` snapshots and stale secret dirs, and report disk
+    /// allocated per workspace.
+    pub async fn gc_workspaces(&self) -> DResult<WorkspaceGcResponse> {
+        let (mut pruned, mut freed) = self.gc_ws_fork_snapshots(false)?;
+        let rows = self.store.list_workspaces()?;
+        let known: HashSet<String> = rows.iter().map(|w| w.name.clone()).collect();
+        let ws_root = self.cfg.data_dir.join("workspaces");
+        if let Ok(entries) = std::fs::read_dir(&ws_root) {
+            for e in entries.flatten() {
+                if !e.path().is_dir() {
+                    continue;
+                }
+                let n = e.file_name().to_string_lossy().to_string();
+                if !known.contains(&n) {
+                    freed += crate::fsutil::dir_allocated(&e.path());
+                    let _ = std::fs::remove_dir_all(e.path());
+                    pruned.push(format!("secrets/{n}"));
+                }
+            }
+        }
+        let mut workspaces = Vec::new();
+        for w in &rows {
+            workspaces.push(WorkspaceUsage {
+                name: w.name.clone(),
+                disk_bytes: self.workspace_disk_bytes(w),
+                snapshots: self.store.list_snapshots(Some(&w.vm_id))?.len(),
+            });
+        }
+        Ok(WorkspaceGcResponse {
+            freed_bytes: freed,
+            pruned,
+            workspaces,
+        })
     }
 
     fn workspace_git_meta(&self, row: &VmRow) -> (Option<String>, Option<String>, String) {
@@ -3047,6 +3281,56 @@ mod tests {
 
     fn daemon(dir: &Path) -> Arc<Daemon> {
         Daemon::new(config(dir)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_lifecycle_events_are_on_the_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let mut rx = d.subscribe();
+        let ws = d
+            .create_workspace(WorkspaceCreateRequest {
+                name: "ev".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        d.stop_workspace("ev", false).await.unwrap();
+        d.start_workspace("ev").await.unwrap();
+        d.pause_vm(&ws.vm_id).await.unwrap();
+        d.resume_vm(&ws.vm_id).await.unwrap();
+        let fork = d
+            .fork_workspace(
+                "ev",
+                WorkspaceForkRequest {
+                    count: Some(1),
+                    name: Some("ev-fork".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork.vms.len(), 1);
+        d.remove_vm("ev-fork", true).await.unwrap();
+        d.remove_workspace("ev", true).await.unwrap();
+        let mut kinds = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            kinds.push(ev.kind);
+        }
+        for want in [
+            "workspace.created",
+            "workspace.started",
+            "workspace.stopped",
+            "workspace.paused",
+            "workspace.resumed",
+            "workspace.forked",
+            "workspace.removed",
+        ] {
+            assert!(
+                kinds.iter().any(|k| k == want),
+                "missing {want} in {kinds:?}"
+            );
+        }
     }
 
     #[tokio::test]

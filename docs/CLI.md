@@ -42,12 +42,14 @@ inspected.
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
 | `snapshot NAME [--name S] [--label k=v]` | snapshot a running VM with at most 2 vCPUs (1.0 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
-| `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [--mount HOST:GUEST] [--net full\|allow:…\|none] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk |
-| `workspace ls` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
+| `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p HOST:GUEST] [--mount HOST:GUEST] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace |
+| `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
 | `workspace exec NAME -- CMD` / `workspace shell NAME` | starts/resumes the workspace first; also works on forks |
 | `workspace stop NAME [--cold]` / `workspace start NAME` | default warm stop snapshots memory+disk (~20 ms resume, processes intact); `--cold` keeps only the disk |
 | `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--no-start]` | parallel clones from the workspace's current state; secrets are cleared by default |
 | `workspace diff NAME` / `workspace pull NAME [--branch B]` | git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree) |
+| `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
+| `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
 | `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
 | `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
@@ -132,8 +134,10 @@ POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": ".
 GET  /v1/snapshots?vm=NAME&label=k=v   list
 POST /v1/snapshots/prune           {"dry_run": false} → {"pruned": ["vm/name", ...]}
 DELETE /v1/snapshots/{key}?force=1 remove (refuses if live forks use it)
-GET/POST /v1/workspaces           list {"workspaces":[...]} / create {name, image?, repo?, cpus?, mem_mib?, mounts?, net?, env?, secrets?, host_repo?, idle_secs?}
+GET/POST /v1/workspaces           list (?size=1 adds disk_bytes) {"workspaces":[...]} / create {name, image?, repo?, cpus?, mem_mib?, mounts?, ports?, net?, env?, secrets?, host_repo?, idle_secs?}
+POST /v1/workspaces/gc            {freed_bytes, pruned, workspaces:[{name,disk_bytes,snapshots}]}
 GET/DELETE /v1/workspaces/{name}  inspect / remove (?force=1 survives forks)
+GET/POST /v1/workspaces/{name}/secrets   names only / {set:{...}, unset:[names]} → names
 POST /v1/workspaces/{name}/start  start or resume (warm restore or cold boot)
 POST /v1/workspaces/{name}/stop   {"cold": false} → warm snapshot+stop; {"cold": true} keeps disk only
 POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "start"} → {"vms": [...]}
@@ -168,6 +172,12 @@ One JSON object per `data:` line:
 | `vm.forked` | a clone was created from a snapshot (`snapshot` names it) |
 | `vm.error` | boot/forward failure (see `last_error`) |
 | `vm.state` | pause/resume transitions |
+| `workspace.created` | a workspace finished creating and booted (`labels.flint.workspace`) |
+| `workspace.started` | a stopped workspace cold-booted or warm-restored (`message` says which) |
+| `workspace.stopped` | a workspace stopped, warm snapshot or `--cold` (`message`) |
+| `workspace.paused` / `workspace.resumed` | idle auto-pause or explicit pause/resume; resume is also emitted on transparent wake |
+| `workspace.forked` | `workspace fork` created clones (`snapshot` names the source checkpoint) |
+| `workspace.removed` | workspace metadata and secrets deleted |
 | `snapshot.created` / `snapshot.removed` | snapshot lifecycle (`snapshot` field) |
 | `daemon` | daemon notes |
 
@@ -177,7 +187,8 @@ join on them. List commands print a plain array under `--json`.
 ## Workspaces
 
 A workspace is a persistent named VM with its own disk, a repo under `/work`,
-warm stop/resume and managed secrets. It survives `flintd` restarts (the VM is
+warm stop/resume and managed secrets. See [workspaces.md](workspaces.md) for the
+end-to-end agent workflow with real output. It survives `flintd` restarts (the VM is
 adopted if running; stopped workspaces keep their snapshot on disk) and host
 restarts (the workspace row, disk and state snapshot are on disk).
 
@@ -220,16 +231,38 @@ flint workspace rm demo --force
   scrubbed) and restores N clones in parallel; clones are regular VMs with
   `flint.workspace_src` / `flint.secrets` labels, so `workspace diff/exec/pull`
   accept fork names. Workspaces support at most 2 vCPUs in 1.0 (snapshot limit).
+- **Ports:** `-p HOST:GUEST` forwards are owned by the workspace VM: they are
+  bound on create/start, closed on stop and re-bound on resume. A connection to
+  a paused workspace's forward resumes it before the guest is contacted (the
+  same activity hook also keeps idle detection honest). Forks start without
+  forwards so siblings never contend for a host port.
+- **Live secrets:** `flint workspace secrets set NAME KEY=VALUE…` persists the
+  new set 0600 and pushes it to a running agent immediately (a paused workspace
+  is resumed for the update); `unset` clears names and `/run/secrets` files;
+  `ls` prints names only. Values never appear in `ls`, `inspect` or events.
+- **Snapshot GC:** each `workspace fork` leaves a `ws-fork-*` checkpoint so its
+  clones can restart. Removing the last dependent clone deletes that checkpoint;
+  `flint snapshots prune` and `flint workspace gc` also remove unreferenced
+  `ws-fork-*` snapshots and stale secret dirs. Warm stop snapshots (`ws-state-*`)
+  are managed by the workspace and survive until the next stop/removal.
+- **Disk report:** `flint workspace ls --size` and `flint workspace gc` show
+  allocated bytes (APFS `st_blocks`) for the VM dir, snapshots and stored
+  secrets. Logical sizes are larger because RAM/disk snapshots are sparse files.
 - **Idle handling:** with `FLINT_IDLE_PAUSE_SECS` (or config `idle_pause_secs`,
   or per-workspace `--idle N`) a workspace with no exec/shell/connect/port
   traffic for N seconds is paused (VMM control pause, <1 ms). The next exec,
   shell, connect, file op or forwarded connection resumes it transparently.
   Default is off; 1800 = 30 minutes is the recommended setting.
-- **Pending fields (no-ops until other lanes land):** `--mount HOST:GUEST` is
-  validated and recorded for virtio-fs; `--net full` maps to the user-mode NIC,
-  `--net none` disables it, and `--net allow:domain,…` is accepted/recorded as
-  policy while enforcement lands in the net lane. `--image agent` is passed
-  through as an image reference.
+- **Mounts (pending VMM lane):** `--mount HOST:GUEST` is validated and recorded
+  in the workspace metadata; virtio-fs wiring is not in main yet, so mounts are
+  a no-op until that lane lands.
+- **Network:** workspaces use the same policy grammar as `flint run` and it is
+  enforced by the userspace gateway: `full`, `none`, `dev`, `llm`,
+  `allow:<domains\|cidrs\|port:N>`, a JSON policy object or `@file`.
+- **Images:** `--image agent` is passed through as an image reference. The
+  Images lane's ready-made agent image / `flint build` is not in main yet; until
+  then use any image with `git` and `tar` for clone mode (e.g. an Ubuntu image
+  with git installed, or a prebuilt disk).
 
 ### MCP server
 
