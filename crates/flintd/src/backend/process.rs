@@ -127,8 +127,8 @@ async fn ping_until(uds: &Path, deadline: Instant) -> std::io::Result<AgentClien
     loop {
         let uds = uds.to_path_buf();
         let attempt = tokio::task::spawn_blocking(move || {
-            let mut c = AgentClient::connect(&uds)?;
-            c.set_timeout(Some(Duration::from_millis(400)))?;
+            let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(800))?;
+            c.set_timeout(Some(Duration::from_millis(600)))?;
             c.ping().map(|_| c)
         })
         .await;
@@ -323,14 +323,15 @@ impl VmmBackend for ProcessBackend {
             let name = spec.name.clone();
             let sync_deadline = Instant::now() + timeout;
             let sync = tokio::task::spawn_blocking(move || {
+                #[allow(unused_assignments)]
                 let mut last: Option<std::io::Error> = None;
                 loop {
                     let attempt = (|| -> std::io::Result<()> {
-                        let mut c = AgentClient::connect(&uds)?;
-                        c.set_timeout(Some(Duration::from_millis(500)))?;
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
+                        c.set_timeout(Some(Duration::from_secs(2)))?;
                         c.configure(Some(name.clone()), None)?;
-                        let mut c = AgentClient::connect(&uds)?;
-                        c.set_timeout(Some(Duration::from_millis(500)))?;
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
+                        c.set_timeout(Some(Duration::from_secs(2)))?;
                         c.sync()
                     })();
                     match attempt {
@@ -401,7 +402,7 @@ impl VmmBackend for ProcessBackend {
                 let name = spec.name.clone();
                 tokio::spawn(async move {
                     let check = tokio::task::spawn_blocking(move || {
-                        let mut c = AgentClient::connect(&uds)?;
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
                         c.set_timeout(Some(Duration::from_secs(2)))?;
                         c.ping()
                     })

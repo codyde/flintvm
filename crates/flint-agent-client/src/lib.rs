@@ -142,7 +142,22 @@ impl AgentClient {
 
     /// Connect to an arbitrary guest port through the same UDS.
     pub fn connect_port(uds: &Path, port: u32) -> io::Result<Self> {
+        Self::connect_port_timeout(uds, port, None)
+    }
+
+    /// Connect with a timeout covering the vsock handshake. A restored guest can
+    /// take a moment to service its vsock listener; without this the handshake
+    /// read can block forever.
+    pub fn connect_port_timeout(
+        uds: &Path,
+        port: u32,
+        timeout: Option<Duration>,
+    ) -> io::Result<Self> {
         let mut wr = UnixStream::connect(uds)?;
+        if let Some(t) = timeout {
+            wr.set_read_timeout(Some(t))?;
+            wr.set_write_timeout(Some(t))?;
+        }
         write!(wr, "CONNECT {port}\n")?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
@@ -173,7 +188,16 @@ impl AgentClient {
                 format!("unexpected vsock handshake reply: {line:?}"),
             ));
         }
+        if timeout.is_some() {
+            let _ = wr.set_read_timeout(None);
+            let _ = wr.set_write_timeout(None);
+        }
         Ok(Self { wr, rd, uds: uds.to_path_buf(), port })
+    }
+
+    /// [`AgentClient::connect`] with a bounded handshake.
+    pub fn connect_timeout(uds: &Path, timeout: Duration) -> io::Result<Self> {
+        Self::connect_port_timeout(uds, AGENT_PORT, Some(timeout))
     }
 
     /// The vsock UDS this client connected through.

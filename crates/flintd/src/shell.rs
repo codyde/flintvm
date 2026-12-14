@@ -25,6 +25,8 @@ impl RawAgent {
     /// Connect through the VMM vsock UDS and perform the CONNECT handshake.
     pub fn connect(uds: &Path) -> std::io::Result<Self> {
         let mut wr = UnixStream::connect(uds)?;
+        wr.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        wr.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
         write!(wr, "CONNECT {AGENT_PORT}\n")?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
@@ -36,6 +38,8 @@ impl RawAgent {
                 format!("vsock handshake refused: {:?}", line.trim_end()),
             ));
         }
+        let _ = wr.set_read_timeout(None);
+        let _ = wr.set_write_timeout(None);
         Ok(Self { wr, rd })
     }
 

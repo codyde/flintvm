@@ -16,26 +16,29 @@ flint logs web                     # guest console
 flint stop web && flint rm web
 ```
 
-`flint run` removes the VM when the command exits unless `--keep` is passed. If a
-command cannot be run (for example the bootstrap image has no guest agent), the VM
-is kept so its console can be inspected.
+`flint run IMAGE` with no command runs the image's default command (Entrypoint +
+Cmd) — `alpine` drops you into `/bin/sh`, `python:3.12-slim` into a Python REPL —
+or a shell when the image defines no command. `flint run -d IMAGE` only boots; use
+`flint exec`/`flint shell` afterwards. VMs are removed when the command exits
+unless `--keep` is passed. A failed exec/attach keeps the VM so its console can be
+inspected.
 
 ## Commands
 
 | Command | Notes |
 |---|---|
-| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--label`, `-t`, `-d`, `--keep` |
+| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--net user\|none`, `--label`, `-t`, `-d`, `--keep` |
 | `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error`, `--json` |
-| `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` for cwd |
-| `shell NAME [-- SHELL]` | interactive PTY (Ctrl-] detaches) |
-| `cp SRC DST` | `NAME:/path` on exactly one side; files only |
+| `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` cwd, `-u` user |
+| `shell NAME [-- SHELL]` | interactive PTY, resize forwarded (Ctrl-] detaches) |
+| `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
 | `snapshot NAME [--name S]` | snapshot a running VM |
 | `snapshots ls [--vm NAME]` / `snapshots rm KEY` | `KEY` is a name, id or `VM/NAME` |
 | `fork SOURCE [-n N] [--name X] [--no-start]` | fork a snapshot, or a VM's latest snapshot |
-| `logs NAME [-f] [--tail N]` | console log; `-f` follows until the VM stops |
-| `pull IMAGE` / `images` | local dev store resolves the configured image |
+| `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops; `--vmm` shows VMM events/diagnostics |
+| `pull IMAGE` / `images` | OCI → ext4 with progress bars; images are shared read-only bases, cloned per VM |
 | `inspect NAME` | full details, `--json` |
 | `info` | versions, host, backend, budget, capabilities, `--json` |
 | `events` | SSE stream of state changes, one line per event, `--json` |
@@ -56,8 +59,10 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
   state.db             SQLite: vms, snapshots, images
   config.json          optional: vm_budget_mib, kernel, rootfs, image, vmm_bin
   logs/flintd.log      daemon log
+  kernels/flint-kernel-6.18.67-arm64   pinned guest kernel (auto-fetched)
+  images/              OCI image store: blobs, rootfs.ext4 bases, meta.json
   vms/<id>/
-    disk.img           APFS clone of the image rootfs
+    disk.img           APFS clone of the image base (writable copy)
     console.log        VMM diagnostics + guest console
     control.sock       line-JSON VMM control
     vsock.sock         Firecracker-style vsock UDS
@@ -70,7 +75,12 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
 |---|---|
 | `FLINT_DATA_DIR` | replace `~/.flint` |
 | `FLINT_SOCKET` | API socket path |
-| `FLINT_KERNEL`, `FLINT_ROOTFS` | local dev image assets |
+| `FLINT_KERNEL` | guest kernel override (default: pinned flint kernel, cached under ~/.flint/kernels) |
+| `FLINT_AGENT` | flint-agent binary injected into images (default ~/.flint/assets/flint-agent) |
+| `FLINT_IMAGE_STORE` | OCI image store (default ~/.flint/images) |
+| `FLINT_NET` | default network mode (user, none, socket_vmnet) |
+| `FLINT_NET_SOCKET` | socket_vmnet daemon socket (only for --net socket_vmnet) |
+| `FLINT_ROOTFS` | local rootfs for the fake/dev backend |
 | `FLINT_IMAGE` | default image name |
 | `FLINT_VMM` | `flint-vmm` path |
 | `FLINTD` | `flintd` path for auto-start |
@@ -88,14 +98,14 @@ GET  /v1/vms                       {"vms": [...]}
 POST /v1/vms                       create (and boot unless start=false)
 GET/DELETE /v1/vms/{key}           ?force=1 to remove a running VM
 POST /v1/vms/{key}/start|stop|pause|resume
-POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}
+POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}; body may set env/cwd/user/stdin
 GET  /v1/vms/{key}/shell           HTTP upgrade to a raw bidirectional stream
 GET  /v1/vms/{key}/logs            ?follow=1&tail=N
 GET/PUT /v1/vms/{key}/files?path=  guest agent file access
 POST /v1/vms/{key}/snapshots       {"name": "..."}
 POST /v1/vms/{key}/fork            {"count": N, "name": "...", "start": true}
 GET  /v1/snapshots?vm=NAME         list; DELETE /v1/snapshots/{key}
-GET  /v1/images                    POST /v1/images/pull
+GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress)
 GET  /v1/events                    SSE
 POST /v1/shutdown                  graceful daemon exit
 ```
@@ -114,10 +124,11 @@ macOS 15+ on Apple silicon and a signed `flint-vmm`.
 
 ## Known limits
 
-- `exec`, `shell`, `cp` need a guest image with `flint-agent`; the bootstrap/spike
-  image only answers `ping` on vsock port 1024.
-- Interactive terminals are not resized after attach (no SIGWINCH protocol yet).
-- `cp` copies single files, not directories.
-- The local image store serves one configured image until `flint-image` lands.
-- `pause` freezes the VMM process until the VMM implements the pause op.
+- Guest port forwards (`-p`) are implemented in flintd with a vsock TCP forwarder
+  (`127.0.0.1:HOST` → guest port), not the VMM's NAT port mappings; both work, the
+  forwarder is what `flint run -p` uses. Forks start without forwards so restores
+  never contend for a host port.
+- Snapshots are full memory+disk images; dirty-tracked diff snapshots are not
+  exposed yet.
 - No TCP listener/bearer token yet (unix socket only).
+- `cp` needs `tar` in the guest for directories (busybox tar is enough).

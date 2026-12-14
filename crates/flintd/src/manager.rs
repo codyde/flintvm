@@ -437,9 +437,9 @@ impl Daemon {
             match self.start_vm(&id).await {
                 Ok(vm) => Ok(vm),
                 Err(e) => {
-                    if e.status == axum::http::StatusCode::CONFLICT {
-                        let _ = self.remove_vm(&id, true).await;
-                    }
+                    // A failed restore never produced a usable VM; keep the error
+                    // text (with the VMM tail) but don't litter `flint ls`.
+                    let _ = self.remove_vm(&id, true).await;
                     Err(e)
                 }
             }
@@ -948,7 +948,7 @@ impl Daemon {
     /// Blocking connect to the guest agent. Callers run this in `spawn_blocking`.
     pub fn connect_agent(&self, row: &VmRow) -> DResult<AgentClient> {
         let spec = self.spec_for(row)?;
-        AgentClient::connect(&spec.vsock_uds).map_err(|e| {
+        AgentClient::connect_timeout(&spec.vsock_uds, Duration::from_secs(5)).map_err(|e| {
             DaemonError::unavailable(
                 format!("cannot reach the guest agent: {e}"),
                 "is the VM still booting? `flint logs NAME` shows the console",
@@ -1021,7 +1021,9 @@ impl Daemon {
                         tracing::info!(vm = %row.info.name, "adopted running VM");
                         // Confirm the agent is alive; do not block startup for it.
                         let uds = spec.vsock_uds.clone();
-                        let client = AgentClient::connect(&uds).ok().map(|mut c| c.ping().is_ok());
+                        let client = AgentClient::connect_timeout(&uds, Duration::from_secs(2))
+                            .ok()
+                            .map(|mut c| c.ping().is_ok());
                         if client == Some(true) && !row.info.agent {
                             row.info.agent = true;
                             let _ = self.store.update_vm(&row);
