@@ -357,21 +357,21 @@ impl VirtioMmio {
     /// Reactor hook: drive the device's async RX (queue 0) and raise the used IRQ if
     /// anything was delivered. Builds/saves the RX queue exactly as inject_rx does.
     pub fn poll_vsock_rx(&mut self) -> bool {
-        let mut rx = false;
-        if let Some(q) = self.queues.get_mut(0)
-            && q.ready != 0
-            && let Some(vq) = q.vq.as_mut()
-        {
-            rx = self.dev.fill_rx(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
-        }
-        // Transport events (EVQ, queue 2): a restored device queues a reset and
-        // the guest may already have buffers posted from before the snapshot.
+        // Transport events (EVQ, queue 2) go FIRST: after a restore they reset
+        // stale connections before any newly queued RX packet is handed over.
         let mut ev = false;
         if let Some(q) = self.queues.get_mut(2)
             && q.ready != 0
             && let Some(vq) = q.vq.as_mut()
         {
             ev = self.dev.fill_events(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
+        }
+        let mut rx = false;
+        if let Some(q) = self.queues.get_mut(0)
+            && q.ready != 0
+            && let Some(vq) = q.vq.as_mut()
+        {
+            rx = self.dev.fill_rx(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
         }
         if rx || ev {
             self.interrupt_status |= INT_STATUS_USED;
