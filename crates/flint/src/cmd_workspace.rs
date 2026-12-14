@@ -225,6 +225,10 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
             .filter(|r| looks_like_url(r))
             .and_then(|_| current_git_repo())
     });
+    // `agent` is built from the bundled Flintfile on first use, with progress.
+    if let Some(image) = args.image.as_deref() {
+        crate::cmd_build::ensure_agent_for_run(ctx, image)?;
+    }
     let req = WorkspaceCreateRequest {
         name: args.name.clone(),
         image: args.image.clone(),
