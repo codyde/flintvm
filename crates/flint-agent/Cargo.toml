@@ -1,0 +1,22 @@
+[package]
+name = "flint-agent"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "flint guest agent: PID 1 init and vsock control server"
+publish = false
+
+# Own workspace: the agent cross-compiles for aarch64-unknown-linux-musl while
+# the main workspace builds for the macOS host. See README.md.
+[workspace]
+
+[dependencies]
+flint-proto = { path = "../flint-proto" }
+libc = "0.2"
+
+[dev-dependencies]
+flint-agent-client = { path = "../flint-agent-client" }
+
+[profile.release]
+opt-level = "s"
+strip = true

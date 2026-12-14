@@ -1,0 +1,141 @@
+# flint-agent
+
+The flint guest agent: a static aarch64-musl binary that runs as PID 1
+(`init=/sbin/flint-agent`) in every flint microVM and serves the host on vsock
+port **5252**. Its contract is [docs/PROTOCOL.md](../../docs/PROTOCOL.md) §1;
+the wire types are shared with host tooling through
+[`crates/flint-proto`](../flint-proto).
+
+## What it does
+
+**PID 1 duties**
+
+- mounts `devtmpfs` on `/dev`, `proc`, `sysfs`, `devpts` on `/dev/pts`,
+  `tmpfs` on `/run`, `/tmp` and `/dev/shm`; creates `/dev/ptmx`, `/dev/fd`,
+  `/dev/std{in,out,err}` when the image lacks them;
+- sets the hostname from `flint.hostname=` on the kernel cmdline;
+- brings up `lo`, and configures `eth0` from
+  `flint.ip=<cidr> flint.gw=<ip> flint.dns=<ip>[,<ip>]` using ioctls plus a
+  netlink default route (no `ip` binary, no DHCP client needed), writing
+  `/etc/resolv.conf`;
+- reaps every child (orphans included) on a dedicated thread; exec waiters get
+  their status through a pid-keyed channel so nothing is lost or double-reaped;
+- on SIGTERM/SIGINT or the `shutdown` op: `sync()` then
+  `reboot(LINUX_REBOOT_CMD_POWER_OFF)` (or `..._RESTART` for `reboot: true`);
+- prints `FLINT_AGENT_READY v=0.1.0 uptime_ms=N` to `/dev/console` (falling
+  back to `/dev/kmsg`) once the vsock listener is bound.
+
+**Protocol ops:** `ping`, `exec` (pipe and PTY modes; stdin/stdin_close/resize/
+signal frames; exit code or signal; true stdout/stderr separation in pipe
+mode), `read_file`, `write_file` (chunked, exact modes, optional mkdirs),
+`sync` (clock_settime + `RNDADDENTROPY` with full entropy credit), `configure`,
+`shutdown`.
+
+Exec is implemented with `fork`/`execve` (no tokio, no shell wrapper). The
+child gets its argv/envp resolved before the fork, so nothing allocates between
+fork and exec. A PTY exec calls `setsid` + `TIOCSCTTY`; `resize` maps to
+`TIOCSWINSZ`; `signal` targets the child's process group.
+
+## Build
+
+This crate is its own Cargo workspace because it cross-compiles for
+`aarch64-unknown-linux-musl` while the main workspace builds for the macOS host.
+It depends on `../flint-proto` by path, so that crate must stay
+OS-independent (it is).
+
+```sh
+cd crates/flint-agent
+cargo build --release --target aarch64-unknown-linux-musl
+# -> target/aarch64-unknown-linux-musl/release/flint-agent  (static, ~1 MB)
+```
+
+`.cargo/config.toml` pins `rust-lld` and `link-self-contained=yes`, same as the
+original spike init.
+
+Tests (framing, request parsing, cmdline parsing, netlink layout, and loopback
+tests that run the real serve loop and host client over a socketpair, including
+fork/exec, PTY, signal and file round-trips):
+
+```sh
+cd crates/flint-agent && cargo test
+```
+
+The agent crate only builds for Linux (`AF_VSOCK`, ioctls), so run these on a
+Linux host, not on macOS. `flint-proto`, `flint-agent-client` and
+`flint-devices` tests run on either.
+
+## Test client
+
+`crates/flint-agent-client` (main workspace) is a library plus
+`flint-agent-client` CLI that speaks the Firecracker hybrid-vsock UDS protocol:
+connect, `CONNECT 5252\n`, expect `OK <port>\n`, then frames. The library
+(`AgentClient`) is what the flint CLI should reuse for `flint exec`,
+`flint shell` and `flint cp`.
+
+```sh
+cargo build --release -p flint-agent-client
+CLI=target/release/flint-agent-client
+
+$CLI --uds /path/v.sock --timeout 10 ping
+$CLI --uds /path/v.sock exec -- uname -a
+$CLI --uds /path/v.sock exec --tty --rows 30 --cols 100 -- sh
+$CLI --uds /path/v.sock exec --stdin input.txt -- cat
+$CLI --uds /path/v.sock put ./big.bin /tmp/big.bin
+$CLI --uds /path/v.sock get /tmp/big.bin ./copy.bin
+$CLI --uds /path/v.sock sync
+$CLI --uds /path/v.sock bench --runs 50 --cmd true
+```
+
+`exec` streams the child's stdout/stderr to the local streams and exits with
+the child's code (128+signal for a signal death), so it composes with shell
+redirects.
+
+## End-to-end test on Apple silicon
+
+`scripts/e2e.sh` builds the agent and the client, builds a 256 MiB Alpine rootfs
+with the agent at `/sbin/flint-agent`, boots it with `flint-vmm` and exercises
+every op, including a 5 MiB file round trip with a sha256 match and a 50-run
+exec latency bench.
+
+```sh
+tools/m1-sync agent
+tools/m1 'cd ~/flint/work/agent && crates/flint-agent/scripts/e2e.sh'
+```
+
+Environment overrides: `FLINT_ASSETS` (default `~/flint/assets`),
+`FLINT_VMM` (default `~/flint/work/main/target/release/flint-vmm`; built and
+signed from this worktree if missing), `WORK` (default
+`~/flint/work/agent-e2e`, kept outside the synced worktree because
+`tools/m1-sync` clears it), `E2E_STOP=sigterm` to stop the guest with
+`kill -TERM 1` instead of the `shutdown` op (tests the signal handler),
+`E2E_TIMEOUT` (default 30) to bound each client operation.
+
+Until the vsock fixes in this branch (see the e2e output) are merged into the
+main VMM, point `FLINT_VMM` at this lane's build:
+
+```sh
+cargo build --release -p flint-vmm-bin
+codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm
+FLINT_VMM=$PWD/target/release/flint-vmm crates/flint-agent/scripts/e2e.sh
+```
+
+The script never needs root: VMM vsock UDS + HVF with the hypervisor
+entitlement, and the guest agent runs as root *inside* the VM.
+
+## Status
+
+`ping`, `exec` (pipe + PTY, stdin/resize/signal), `read_file`, `write_file`,
+`sync`, `configure` (hostname and static eth0) and `shutdown` are implemented
+and exercised end to end by `scripts/e2e.sh` on an M1, including SIGTERM.
+
+Known issue (VMM side, not the agent): one run out of ~7 stalled in the middle
+of a 5 MiB `read_file` upload. The guest agent thread was blocked writing to
+its vsock socket (waiting for credit), the VMM's vsock reactor was idle in
+`poll`, and the guest vCPU was spinning on vsock MMIO; a new connection could
+still `ping` but a later `exec` hung. The prime suspect is
+`Virtqueue::pop_avail` dropping a descriptor chain it cannot parse without
+returning it as used (or missing acquire fences on the avail ring), which
+permanently stalls the guest's TX queue. The VMM lane should own that
+investigation; `flint-agent-client --timeout` and the e2e's `E2E_TIMEOUT` keep
+such a stall from hanging test runs.
+

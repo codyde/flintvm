@@ -9,6 +9,9 @@ members = [
     "crates/flint-net",
     "crates/sandbox",
     "crates/flint-vmm",
+    "crates/flint-image",
+    "crates/flint-proto",
+    "crates/flint-agent-client",
 ]
 
 [workspace.package]

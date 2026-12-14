@@ -193,7 +193,14 @@ impl Muxer {
                     conn.update_peer_credit(hdr.buf_alloc, hdr.fwd_cnt);
                 }
             }
-            OP_SHUTDOWN | OP_RST => {
+            OP_SHUTDOWN => {
+                // Graceful close: flush buffered guest->host bytes before the
+                // connection is removed; abrupt truncation is a protocol bug.
+                if let Some(conn) = self.conns.get_mut(&key) {
+                    conn.shutdown_from_guest();
+                }
+            }
+            OP_RST => {
                 if let Some(mut conn) = self.conns.remove(&key) {
                     conn.close();
                     self.queue(OP_RST, guest_port, host_port, 0);
