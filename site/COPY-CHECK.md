@@ -1,0 +1,160 @@
+# Production copy check · 14 December 2026
+
+Scope: `index.html` and `benchmarks/index.html`, including FAQ, selectors, metadata,
+copy buttons and chart downloads. Counts are inventory rows, not individual data points.
+Each row covers the sentences, flags, numbers and output in that block. Repeated metadata,
+footers, chart labels and accessible versions share evidence. Changed means revised and
+checked against the cited evidence; removed records the old claim. Instructional step
+numbers and graph axes are presentation, not additional observations.
+
+## Release and sources
+
+- **I — install.** Apple M1 Pro, macOS 27.2.1, fresh temporary HOME, `env -i`, zsh,
+  PATH `/usr/bin:/bin:/usr/sbin:/sbin`, no sudo or Homebrew on PATH. Host Git available.
+  Used release lane `flint-0.1.2-darwin-arm64.tar.gz` (26,521,709 bytes, SHA-256
+  `245daefa21bb0d389d3f965579ec7ef1a0a4a195a627a65ada6e90b625c4d040`).
+  `FLINT_INSTALL_FROM="$RELEASE/dist/flint-0.1.2-darwin-arm64.tar.gz" sh install.sh`;
+  sourced the generated `.zshrc`. Confirmed version, bare `flint`, `flint doctor`,
+  `zsh -ic 'command -v flint'`, tool files and Hypervisor.framework linkage.
+  In a second fresh HOME ran the exact public curl pipeline with `FLINT_INSTALL_FROM`
+  exported to that same archive. At audit time the public script printed manual PATH
+  steps and its distribution feed still selected 0.1.1. This does **not** verify a
+  default public download of 0.1.2. The release installer added PATH automatically.
+- **A — agent.** Fresh one-commit Git repo. Alpine ran first, then demo creation.
+  First build printed named steps 4–9 of 15; elapsed 2:47.30 including checkout.
+  `workspace exec` verified Git, Node, Python, uv, Claude Code, Codex and opencode
+  versions. Opened the shell before forking and repeated with a PTY to confirm `/work`,
+  user `agent` and file `sample`. Cached `flint pull agent` returned ready.
+- **F — forks.** Ran the page commands twice with different generated names. The diff
+  contained `+hello`; `git show result-1:flint-example.txt` returned `hello` and
+  `git status --porcelain` stayed empty. The original demo lacked the new file.
+- **L — live files.** `flint workspace create web --image agent --mount .:/work`
+  mounted a root-owned directory but refused creation as agent. Retested with Alpine;
+  read `guest` on host and `host` in guest.
+- **M — MCP.** Ran Claude registration in disposable guest config. Separately sent
+  initialize and tools/list to Mac `flint mcp` (0.1.2): workspace_create, workspace_exec,
+  workspace_read_file, workspace_write_file, workspace_fork, workspace_diff,
+  workspace_pull, workspace_rm. Created checkmcp, forked mcptrial; workspace_exec
+  returned `no workspace named "mcptrial" (HTTP 404)`. Parent exec, diff and pull
+  succeeded; `git show result-mcp:sample` contained `mcptest`. No model calls.
+- **N — policies.** Ran `flint workspace create development --image agent --net dev`,
+  `flint workspace create limited --image agent --net allow:github.com,pypi.org` and
+  `flint workspace create offline --image agent --net none --secret KEY=@file --idle 1800`.
+  GitHub and PyPI resolved on dev, limited and demo. dev denied api.openai.com;
+  demo allowed it, denied example.org, and logged both. limited denied example.org.
+  Offline lookup failed; net log was unavailable there. A dummy KEY matched the file
+  in exec and was absent in a new exec on a default fork. No real credentials used.
+- **W — resume.** `sleep` PID 137 survived demo stop/start (89 ms start here).
+  JSON inspect on a separate Alpine workspace confirmed idle_secs 1800; tested actual
+  pause and exec resume using `--idle 1`, not a 30-minute wait.
+- **D — images.** Ran Docker Hub Alpine and `ghcr.io/astral-sh/uv:latest` (`/uv --version`).
+  In `docker:27-dind` an immediate request failed. After `dockerd` was ready,
+  `docker run --rm hello-world` returned `Hello from Docker!`.
+- **J — measurements.** `bench/results/2026-12-14.json` under `runs`, `bench/bench.py`,
+  and `docs/benchmarks.md`. All 11 chart series sets and associated tables checked,
+  including all 1,350 individual timing samples in run order (100 boot, 50 restore,
+  1,000 soak, 200 four-vCPU). Indexed series rows below cover every sample by reference
+  rather than duplicating those arrays. Separate tests use the named docs, not new
+  performance claims about 0.1.2. Documentation paths are relative to `docs/` on
+  main at `ddee709`. License and acknowledgements use repository root files.
+
+Cleanup: removed forks, workspaces and guests; `flint ls` reported no VMs. Stopped the
+isolated daemon, checked its PID and removed the temporary tree including both homes.
+
+## Inventory
+
+verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · removed: 9
+
+| ID | Status | Copy or values | Evidence |
+|---|---|---|---|
+| H01 | changed | v0.1.2 | I · flint --version and doctor; preview build, not a public release assertion. |
+| H02 | verified-by-running | Give each coding agent its own Linux microVM. Fork a workspace, try ideas in parallel and pull the best result back as a Git branch. | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H03 | verified-by-running | `curl -fsSL https://flint.hatchway.run/install.sh \| sh` | I · Both installers verified SHA-256. Public script fetched with a local archive override; see release caveat. |
+| H04 | changed | Apple silicon · macOS 15+ · No sudo / v0.1.2 preview · Check the installed version before continuing. | I · installer checks, doctor and getting-started.md Requirements. Tested M1 Pro, not every model. |
+| G1 | verified-in-benchmark-data | 1 · M1 Pro · 512 MiB per guest · 122 ms · 1 vCPU, cold boot to first guest reply. A 2-vCPU warm restore took 18.9 ms to first reply. Both are medians of 50 runs. | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
+| G8 | verified-in-benchmark-data | 8 · M1 Pro · 512 MiB per guest · ~110–130 ms · 8 VMs forked from a single snapshot through the CLI, including command-line overhead. | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
+| G32 | verified-in-benchmark-data | 32 · M1 Pro · 512 MiB per guest · 115.4 ms · 32 parallel restores from one snapshot. Median of 3 runs to the last reply, raw VMM. | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
+| G64 | verified-in-benchmark-data | 64 · M1 Pro · 512 MiB per guest · 395.5 MiB · 64 idle Linux VMs, each with 512 MiB of RAM. Copy-on-write keeps the physical footprint near 6 MiB per VM. | J · density.sum_footprint_mib / 64 = 6.18 MiB. snapshots-and-forks.md: shared clean pages. |
+| H05 | changed | On v0.1.2, run flint without arguments for a three-command quickstart in your terminal. | I · bare CLI printed doctor, run and workspace create examples. |
+| H06 | changed | 1. Install flint · The installer downloads the latest public release. If it’s older than v0.1.2, these steps may differ and you may need Homebrew. The v0.1.2 installer adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints. | I · new interactive zsh resolved ~/.flint/bin/flint; public script printed manual setup. ftue-audit.md describes older dependency. |
+| H07 | verified-by-running | `curl -fsSL https://flint.hatchway.run/install.sh \| sh` | I · Both installers verified SHA-256. Public script fetched with a local archive override; see release caveat. |
+| H08 | changed | 2. Boot Linux · You’ll need internet access to pull Alpine. Look for aarch64 Linux. If something looks off, run flint doctor. | I · first pull downloaded Alpine; flint doctor passed all 10 checks. |
+| H09 | verified-by-running | `flint run alpine -- uname -a` | I · guest uname, aarch64; image prepared on first use. |
+| H10 | changed | `…`<br>`Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux`<br>`…` | I · captured stdout; replaced random hostname only. Ellipses omit setup and teardown. |
+| H11 | changed | 3. Bring your repo · On your Mac, start in a Git repo with at least one commit. flint copies it to /work. The one-time agent build needs internet access and about 3 GB of disk space. Allow about 2½ minutes on an M1 Pro. Progress updates appear between steps. | A · getting-started.md + ftue-audit.md: 2–3 min, ~3 GB. Observed 2:47.30. Git checkout contained sample=base. |
+| H12 | verified-by-running | `flint workspace create demo --image agent --repo . --net llm` | A · demo ready, agent image, 2 vCPU, 512 MiB, llm. |
+| H13 | changed | 4. Open a shell · The shell opens in /work as the agent user. Claude Code, Codex and opencode are installed. Bring your own login or API key. Type exit to return to your Mac before forking. | A · PTY pwd, id -un, cat sample, exit; all three version probes. Credentials are user supplied; no paid calls. |
+| H14 | verified-by-running | `flint workspace shell demo` | A · PTY exited 0. |
+| H15 | verified-in-benchmark-data | 122 ms · Cold boot to guest reply, 1 vCPU, p50 · 18.9 ms · Warm restore to guest reply, 2 vCPUs, p50 | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
+| H16 | verified-in-benchmark-data | ~110–130 ms · Fork 8 VMs through the CLI · 115.4 ms · Restore 32 VMs in parallel, raw VMM, p50 | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
+| H17 | changed | M1 Pro, 512 MiB per VM. Boot and restore: 50 runs each. Parallel restore: 3 runs. The CLI range comes from a separate test. Across 16 idle clones sampled for two seconds, median CPU use was 0.25%. Explore the measurements → | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
+| H18 | changed | 1. Try four approaches · Run these commands on your Mac in the same repo. Each fork starts with its own copy of the workspace. Pick one of the four names it prints. | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H19 | verified-by-running | `flint workspace fork demo -n 4 --name-prefix task-` | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H20 | changed | 2. Compare the changes · Run the first command, paste your chosen fork name and press Return. Then copy the next block. This example creates a file in that fork and shows the diff against the starting commit. | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H21 | verified-by-running | `read -r trial` | F · zsh read from captured fork list rather than interactive paste. |
+| H22 | verified-by-running | `flint workspace exec "$trial" -- sh -c 'cd /work && echo hello > flint-example.txt'`<br>`flint workspace diff "$trial"` | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H23 | changed | 3. Keep the best one · Stay in the same terminal. Pull the change into a new branch named result-1. Your current working tree stays untouched. | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H24 | verified-by-running | `flint workspace pull "$trial" --branch result-1` | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
+| H25 | changed | Prebuild the agent image · You can build the agent image before creating a workspace. It includes Node.js, Python, uv and Git. If you followed the quickstart, this reuses the cached image. | A · guest version probes, build steps, getting-started.md Agent workspaces. |
+| H26 | verified-by-running | `flint pull agent` | A · cached agent ready, 12 GiB logical; no rebuild. |
+| H27 | changed | Edit files live · Share the current folder with Alpine through virtio-fs. Guest writes change your Mac’s files. On our test directory the non-root agent user could read the mount but couldn’t write to it. | L · agent write failed on 0755; Alpine bidirectional test passed. virtio-fs.md ownership. |
+| H28 | verified-by-running | `flint workspace create web --image alpine --mount .:/work` | L · vol0 type virtiofs; guest and host read each other’s writes. |
+| H29 | changed | Connect an agent · With Claude Code and flint on your Mac’s PATH, register flint mcp as a stdio server. Run this on the Mac, not in the guest. | M · registration and stdio tested independently, not a host Claude session. |
+| H30 | verified-by-running | `claude mcp add flint -- flint mcp` | M · exact registration with guest Claude CLI in temporary config. |
+| H31 | verified-by-running | A VM per workspace · Each workspace has its own Linux kernel and disk. Apple’s Hypervisor.framework runs the VM through flint’s Rust virtual machine monitor (VMM). | A/F · guest uname, independent forks, doctor entitlement, otool -L flint-vmm; faq.md + crates/flint-vmm. |
+| H32 | verified-in-benchmark-data | Copy-on-write forks · flint ships its own kernel and guest agent. Forks start from a snapshot and share unchanged memory pages until a guest writes to them. | J · density; snapshots-and-forks.md MAP_PRIVATE; I · doctor kernel and agent. |
+| H33 | verified-by-running | Network access · At creation, use --net dev for Git hosts and registries, --net llm to add model APIs, or --net none to block outbound access. For a custom list, try --net allow:github.com,pypi.org. See demo’s decisions with flint net log demo. | N · DNS probes and flint net log demo; NETWORKING.md Egress policy. |
+| H34 | changed | Secret handling · Add --secret KEY=@file at creation to read a local file named file into the guest environment as KEY. Keep the file outside your repo. New commands in forks don’t inherit it by default. Running processes can retain secrets in memory. | N · dummy file, KEY equality check; fork lacked KEY. CLI.md Secrets covers preexisting process memory. |
+| H35 | changed | You need Apple silicon, macOS 15 or newer and internet access. The v0.1.2 download is about 25 MiB, plus images. It installs under ~/.flint and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac. | I · 25,900 KiB in ftue-audit.md ≈ 25.3 MiB. getting-started.md Requirements; bundled mke2fs and debugfs present. |
+| H36 | changed | Yes. With flint mcp, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.2 test. | M · successful parent RPCs, HTTP 404 on fork exec. |
+| H37 | changed | Run flint workspace stop demo, then flint workspace start demo. A warm resume kept our running process alive. To pause after 30 idle minutes, add --idle 1800 when creating the workspace. | W · same sleep PID after resume. idle_secs 1800 = 30 min; shortened pause test. |
+| H38 | changed | Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. | D · Docker Hub Alpine, GHCR uv, Docker hello-world after daemon ready. |
+| H39 | verified-by-running | With thanks to Firecracker, libkrun and ignition. · Apache-2.0 | Both footers · git grep LICENSE, NOTICE and project README; attribution, not a runtime measurement. |
+| Meta | changed | Both titles, descriptions, OG/Twitter text, “A fleet of VMs in your Mac mini”, 64-chip drawing and one-repo/four-attempt heading. | F · Mac mini is an illustration of a supported Apple silicon Mac; tests ran on MacBook Pro. G64, J and getting-started.md. Browser rendered both pages and card. |
+| B01 | changed | v0.1.2 | I · same preview label as H01. |
+| B02 | changed | From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026. · macOS 27.2.1 with Hypervisor.framework. Linux 6.18.67-flint, Alpine ext4, 512 MiB and 2 vCPUs per guest unless noted. · The harness starts each test group below a one-minute load average of 8 with no other flint VMMs running. These are VMM measurements, excluding CLI overhead. The median is p50; p90 and p99 describe the slower tail. Separate tests are marked below. This suite predates v0.1.2. | J · env, runs.*.at/load_start/other_vmms and benchmarks.md Testbed: M1 Pro, 8 cores, 16 GiB. Harness gate per group. |
+| B-boot | verified-in-benchmark-data | Each dot represents one boot, from starting the VMM to the first guest agent reply over vsock. The 1-vCPU guest has the lower median, but also the slowest individual boot at 319.65 ms. · n = 50 per configuration / Chart JSON · cold-1cpu, cold-2cpu / Start load: 2.25 / 1.74 | J · cold-1cpu and cold-2cpu: samples_ms and stats, 50 each. |
+| T-boot-1 | verified-in-benchmark-data | Percentiles in milliseconds · Series / p50 / p90 / p99 / Max<br>1 vCPU / 122.13 / 131.7 / 231.28 / 319.65<br>2 vCPU / 151.03 / 165.01 / 178.0 / 179.39 | J · cold-1cpu and cold-2cpu: samples_ms and stats, 50 each. |
+| P0 | verified-in-benchmark-data | Time to first reply · ms · 1 vCPU 2 vCPU · series lengths 50, 50 · axis 100, 340, 60 | J · cold-1cpu and cold-2cpu: samples_ms and stats, 50 each. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-restore | changed | One warmed guest, one snapshot, 50 sequential restores. The median time to first reply was 18.85 ms. In separate runs after cache eviction, the first restore took about 0.2–1.2 seconds. · n = 50 · Chart JSON · restore / Start load: 2.90 · Why did restores get faster? · Restoring the interrupt controller erased a pending notification. The guest waited for an unrelated interrupt to notice the request. The VMM now reasserts pending interrupts before restarting the CPUs. | J · restore.samples_ms and stats; benchmarks.md IRQ fix and cold cache. Before 225 vs rounded 18.9 after. |
+| T-restore-1 | verified-in-benchmark-data | Percentiles in milliseconds · Series / p50 / p90 / p99 / Max<br>2 vCPU / 18.85 / 19.93 / 22.14 / 23.69 | J · restore.samples_ms and stats; benchmarks.md IRQ fix and cold cache. Before 225 vs rounded 18.9 after. |
+| T-restore-2 | verified-in-benchmark-data | Median reply time · ms · IRQ handling / p50 (ms)<br>Before / 225<br>After / 18.9 | J · restore.samples_ms and stats; benchmarks.md IRQ fix and cold cache. Before 225 vs rounded 18.9 after. |
+| P1 | verified-in-benchmark-data | Warm restore to reply · ms ·  · series lengths 50 · axis 17, 25, 2 | J · restore.samples_ms and stats; benchmarks.md IRQ fix and cold cache. Before 225 vs rounded 18.9 after. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| P2 | verified-in-benchmark-data | Median reply time · ms · Rounded medians · sample size and load unavailable for the earlier run · series lengths 2 · axis Before, After | J · restore.samples_ms and stats; benchmarks.md IRQ fix and cold cache. Before 225 vs rounded 18.9 after. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-fork | changed | How long until every clone answers? Starting 32 restores together took 115.4 ms at the median. This measures the raw VMM, from first spawn to last reply, without the CLI. Separately, the CLI forked eight VMs in ~110–130 ms on a quiet M1 Pro. The CLI test did not report a sample count or exact load. · 3 runs per group · 0 failures / Chart JSON · fork / Start load: 2.44 | J · fork.results, wall_ms_all, footprint_mib; snapshots-and-forks.md separate CLI. |
+| T-fork-1 | verified-in-benchmark-data | Median wall time · ms · Clones / Run 1 / Run 2 / Run 3 / Median<br>1 / 23.0 / 18.4 / 18.5 / 18.5<br>2 / 19.2 / 20.3 / 20.3 / 20.3<br>4 / 24.2 / 24.5 / 23.8 / 24.2<br>8 / 37.1 / 35.9 / 37.1 / 37.1<br>16 / 62.9 / 83.1 / 71.5 / 71.5<br>32 / 115.4 / 110.2 / 115.5 / 115.4 | J · fork.results, wall_ms_all, footprint_mib; snapshots-and-forks.md separate CLI. |
+| T-fork-2 | verified-in-benchmark-data | Physical memory per clone · MiB · Clones / p50 MiB / Max MiB<br>1 / 6.1 / 6.1<br>2 / 6.1 / 6.2<br>4 / 6.1 / 6.5<br>8 / 6.35 / 6.6<br>16 / 6.5 / 6.6<br>32 / 6.5 / 6.7 | J · fork.results, wall_ms_all, footprint_mib; snapshots-and-forks.md separate CLI. |
+| P3 | verified-in-benchmark-data | Median wall time · ms · Concurrent restores · series lengths 6 · axis 1, 2, 4, 8, 16, 32 | J · fork.results, wall_ms_all, footprint_mib; snapshots-and-forks.md separate CLI. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| P4 | verified-in-benchmark-data | Physical memory per clone · MiB · Median footprint by group size · series lengths 6 · axis 1, 2, 4, 8, 16, 32 | J · fork.results, wall_ms_all, footprint_mib; snapshots-and-forks.md separate CLI. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-density | verified-in-benchmark-data | Each clone has 512 MiB of guest RAM. Copy-on-write keeps untouched pages shared. The sum of physical footprints reached 395.5 MiB at the test cap. Memory pressure stayed normal. · One sequence · n = 64 / Chart JSON · density / Start load: 3.66 | J · density.points, running sum rounded to tenths, pressure and idle_cpu_pct including ps_axo. |
+| T-density-1 | verified-in-benchmark-data | Cumulative physical memory · MiB · Clones / Added MiB / Total MiB<br>1 / 6.1 / 6.1<br>2 / 6.1 / 12.2<br>3 / 6.0 / 18.2<br>4 / 6.1 / 24.3<br>5 / 6.1 / 30.4<br>6 / 6.1 / 36.5<br>7 / 6.1 / 42.6<br>8 / 6.1 / 48.7<br>9 / 6.1 / 54.8<br>10 / 6.1 / 60.9<br>11 / 6.1 / 67.0<br>12 / 6.1 / 73.1<br>13 / 6.1 / 79.2<br>14 / 6.1 / 85.3<br>15 / 6.0 / 91.3<br>16 / 6.0 / 97.3<br>17 / 6.1 / 103.4<br>18 / 6.1 / 109.5<br>19 / 6.5 / 116.0<br>20 / 6.1 / 122.1<br>21 / 6.1 / 128.2<br>22 / 6.0 / 134.2<br>23 / 6.5 / 140.7<br>24 / 6.1 / 146.8<br>25 / 6.1 / 152.9<br>26 / 6.1 / 159.0<br>27 / 6.1 / 165.1<br>28 / 6.1 / 171.2<br>29 / 6.1 / 177.3<br>30 / 6.1 / 183.4<br>31 / 6.1 / 189.5<br>32 / 6.5 / 196.0<br>33 / 6.1 / 202.1<br>34 / 6.1 / 208.2<br>35 / 6.1 / 214.3<br>36 / 6.1 / 220.4<br>37 / 6.2 / 226.6<br>38 / 6.1 / 232.7<br>39 / 6.5 / 239.2<br>40 / 6.5 / 245.7<br>41 / 6.2 / 251.9<br>42 / 6.2 / 258.1<br>43 / 6.5 / 264.6<br>44 / 6.2 / 270.8<br>45 / 6.1 / 276.9<br>46 / 6.2 / 283.1<br>47 / 6.5 / 289.6<br>48 / 6.2 / 295.8<br>49 / 6.1 / 301.9<br>50 / 6.1 / 308.0<br>51 / 6.5 / 314.5<br>52 / 6.5 / 321.0<br>53 / 6.1 / 327.1<br>54 / 6.1 / 333.2<br>55 / 6.5 / 339.7<br>56 / 6.2 / 345.9<br>57 / 6.1 / 352.0<br>58 / 6.5 / 358.5<br>59 / 6.1 / 364.6<br>60 / 6.6 / 371.2<br>61 / 6.0 / 377.2<br>62 / 6.1 / 383.3<br>63 / 6.1 / 389.4<br>64 / 6.1 / 395.5 | J · density.points, running sum rounded to tenths, pressure and idle_cpu_pct including ps_axo. |
+| T-density-2 | verified-in-benchmark-data | CPU usage · lifetime includes boot · Idle CPU per clone / n / Median / Mean / Max<br>2 s CPU delta / 16 / 0.25% / 0.4% / 1.4%<br>ps lifetime / 64 / — / 0.4% / 10.8% | J · density.points, running sum rounded to tenths, pressure and idle_cpu_pct including ps_axo. |
+| P5 | verified-in-benchmark-data | Cumulative physical memory · MiB · Idle clones, added one at a time · series lengths 64 · axis 0, 400, 100 | J · density.points, running sum rounded to tenths, pressure and idle_cpu_pct including ps_axo. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-soak | verified-in-benchmark-data | 500 cold boots and 500 restores on two vCPUs, with zero failures. Each cycle ends after a ping and shutdown. One restore took 1,015.56 ms. Its cause is still open. The log scale keeps that outlier visible. · Warmup excluded: 289.8 ms / Chart JSON · soak / Start load: 3.58 | J · soak.warmup_ms, boot/restore samples_ms, failures and stats. |
+| T-soak-1 | verified-in-benchmark-data | Percentiles in milliseconds · Series / p50 / p90 / p99 / Max<br>Boot / 150.11 / 162.89 / 179.28 / 196.8<br>Restore / 18.29 / 19.3 / 21.01 / 1015.56 | J · soak.warmup_ms, boot/restore samples_ms, failures and stats. |
+| P6 | verified-in-benchmark-data | Reply time by cycle · ms, log scale · Boot Restore · series lengths 500, 500 · axis 10, 1200, 0 | J · soak.warmup_ms, boot/restore samples_ms, failures and stats. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-four | changed | The harness also restored a 4-vCPU snapshot 200 times in sequence, then ran four groups of 16. All 264 guests replied. Each parallel round was timed after all 16 processes had started. The highest per-clone idle CPU reading over two seconds was 3.4%. This was a VMM test; the CLI supports snapshots with up to two vCPUs. · 200 sequential + 64 parallel / Chart JSON · soak4 / Start load: 5.47 | J · soak4.sequential, rounds, concurrent_failures, idle_cpu_pct. bench.py timer after spawn; getting-started.md snapshot limit. |
+| T-four-1 | verified-in-benchmark-data | Percentiles in milliseconds · Series / p50 / p90 / p99 / Max<br>Restore / 18.43 / 19.42 / 22.65 / 27.64 | J · soak4.sequential, rounds, concurrent_failures, idle_cpu_pct. bench.py timer after spawn; getting-started.md snapshot limit. |
+| T-four-2 | verified-in-benchmark-data | Time to last reply · ms · Round / Clones / Wall ms / Failures<br>1 / 16 / 21.2 / 0<br>2 / 16 / 18.7 / 0<br>3 / 16 / 21.8 / 0<br>4 / 16 / 26.2 / 0 | J · soak4.sequential, rounds, concurrent_failures, idle_cpu_pct. bench.py timer after spawn; getting-started.md snapshot limit. |
+| P7 | verified-in-benchmark-data | Sequential reply time by cycle · ms ·  · series lengths 200 · axis 16, 28, 3 | J · soak4.sequential, rounds, concurrent_failures, idle_cpu_pct. bench.py timer after spawn; getting-started.md snapshot limit. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| P8 | verified-in-benchmark-data | Time to last reply · ms · Round number · 16 concurrent restores each · series lengths 4 · axis 1, 2, 3, 4 | J · soak4.sequential, rounds, concurrent_failures, idle_cpu_pct. bench.py timer after spawn; getting-started.md snapshot limit. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-network | changed | The gated run downloaded 50 MiB at 555.6 MiB/s. A hundred small HTTP GETs took 70 ms, or 0.7 ms each. The separate policy tests compare an allowlist against full egress. Neither mode led consistently. · Chart JSON · net / Start load: 2.51 / Policy tests: three pairs of medians / M1 Pro · same OS and kernel · release build, sandbox on · 2 vCPU, 512 MiB · load not reported. | J · net.latency_n, latency_ms_total, latency_ms_per_request and throughput_mib_s; NETWORKING.md policy tests. |
+| T-network-1 | verified-in-benchmark-data | Guest HTTP measurements · Gated test / Result<br>50 MiB download / 555.6 MiB/s<br>100 tiny GETs / 0.7 ms/request | J · net.latency_n, latency_ms_total, latency_ms_per_request and throughput_mib_s; NETWORKING.md policy tests. |
+| T-network-2 | verified-in-benchmark-data | 50 MiB download · MiB/s · Run / Allow / Full<br>1 / 628 / 622<br>2 / 607 / 598<br>3 / 636 / 665 | J · net.latency_n, latency_ms_total, latency_ms_per_request and throughput_mib_s; NETWORKING.md policy tests. |
+| T-network-3 | verified-in-benchmark-data | Tiny GET · ms per request · Run / Allow / Full<br>1 / 0.7 / 0.71<br>2 / 0.69 / 0.67<br>3 / 0.66 / 0.67 | J · net.latency_n, latency_ms_total, latency_ms_per_request and throughput_mib_s; NETWORKING.md policy tests. |
+| P9 | verified-in-benchmark-data | 50 MiB download · MiB/s · Allow Full · medians by run · series lengths 3, 3 · axis 1, 2, 3 | J · net.latency_n, latency_ms_total, latency_ms_per_request and throughput_mib_s; NETWORKING.md policy tests. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| P10 | verified-in-benchmark-data | Tiny GET · ms per request · Allow Full · medians by run · series lengths 3, 3 · axis 1, 2, 3 | J · net.latency_n, latency_ms_total, latency_ms_per_request and throughput_mib_s; NETWORKING.md policy tests. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
+| B-files | changed | The shared directory used APFS through virtio-fs. Guest ext4 created small files faster; the shared directory had higher throughput in both sequential tests. · Separate M1 Pro tests · host timing for 2,000 files, guest timing for other rows · ¹ Host wall time, median of seven runs minus ~5 ms CLI overhead. Load ~4 with another build VM running. Ranges: 484–535 ms shared, 21–27 ms local. · Other rows: Alpine, 2 vCPU, 512 MiB, Linux 6.18.67-flint, load 3.5–5.4. Guest timings: 10,000 two-byte files; Git status averaged over 20 runs on 200 files; 64 MiB writes × 3 and direct reads × 5. | J · workspaces.md 2k host creates; virtio-fs.md Benchmarks for guest tests, original GiB/s. |
+| T-files-1 | verified-in-benchmark-data | File operations and sequential I/O · Workload / Shared / Guest ext4<br>2k creates¹ / 532 ms / 27 ms<br>10k creates / 2.0–3.4 s / 80–100 ms<br>Git status / 7–8.5 ms / 0.5–1 ms<br>Write + fsync / 1–2 GiB/s / 0.32–0.42 GiB/s<br>Direct read / 5.3–5.8 GiB/s / 0.54–0.69 GiB/s | J · workspaces.md 2k host creates; virtio-fs.md Benchmarks for guest tests, original GiB/s. |
+| B-extra | changed | These tests measure different operations. A workspace resume restores running processes, while exec sends a command into an already running guest. · Separate M1 Pro measurements. Exact loads and sample counts unavailable. · Exec round trip · 0.66 ms p50 · Median round trip over vsock to a running guest. · Warm resume · 26 ms example · The workspace guide reports a 26 ms start after a warm stop. That’s one example, not a median. | J · faq.md exec p50, workspaces.md warm stop/start transcript. W confirms process continuity, not a timing reproduction. |
+| B03 | changed | Apple silicon · macOS 15+ · No sudo / v0.1.2 preview · Check the installed version before continuing. | I · same requirements as H04. |
+| B04 | verified-by-running | `curl -fsSL https://flint.hatchway.run/install.sh \| sh` | I · Both installers verified SHA-256. Public script fetched with a local archive override; see release caveat. |
+| R1 | removed | First workspace in 60 seconds | A · 2:47.30 on a clean install. |
+| R2 | removed | Manual PATH setup always required | I · automatic in release installer. |
+| R3 | removed | MCP agent executes a different approach in each fork | M · workspace_exec on fork returned 404. |
+| R4 | removed | task-xxxx placeholders for diff and pull | F · use a real selected name and make a change first. |
+| R5 | removed | Writable agent mount on a normal checkout | L · permission denied. |
+| R6 | removed | Unqualified promise of secrets off disk | N · tested environment, not all possible guest writes. |
+| R7 | removed | 0.33 ms exec lower bound | No qualifying source. |
+| R8 | removed | 601.5 MB/s 1 GiB write | No qualifying source. |
+| R9 | removed | ~20–50 ms typical warm start | W · observed 89 ms; retain only the documented example. |

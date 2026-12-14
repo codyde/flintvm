@@ -1,0 +1,2046 @@
+<!doctype html>
+<html lang="en"
+  ><head
+    ><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title
+      >flint — Benchmarks</title
+    ><style>
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        --mono: Menlo, Consolas, "Liberation Mono", monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+        --serif: Georgia, "Times New Roman", serif;
+        --width: 1160px;
+        --gap: clamp(52px, 6vw, 88px);
+        --heading: var(--sans);
+        --radius: 8px;
+        --code: var(--ink);
+        --btn: var(--ink);
+        --bt: var(--bg);
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font: 16px/1.5 var(--sans);
+        overflow-wrap: anywhere;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      pre {
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font: 600 clamp(36px, 4vw, 58px)/1.04 var(--heading);
+        letter-spacing: -0.055em;
+        text-wrap: balance;
+      }
+      h1 {
+        font-size: clamp(50px, 6vw, 90px);
+      }
+      h3,
+      summary {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+        line-height: 1.25;
+      }
+      p {
+        color: var(--muted);
+        max-width: 62ch;
+        text-wrap: pretty;
+      }
+      p:not(:first-child) {
+        margin-top: 12px;
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 4px;
+      }
+      header a,
+      footer a {
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      button,
+      summary {
+        cursor: pointer;
+      }
+      button {
+        color: inherit;
+        background: none;
+        border: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        font: 600 14px var(--sans);
+        min-height: 44px;
+        min-width: 44px;
+        flex-shrink: 0;
+        white-space: nowrap;
+        border-radius: var(--radius);
+      }
+      button:hover {
+        box-shadow: inset 0 0 0 2px currentColor;
+      }
+      button.done {
+        font-size: 20px;
+      }
+      button.done > * {
+        display: none;
+      }
+      button.done:after {
+        content: "✓";
+      }
+      :focus-visible {
+        outline: 3px solid currentColor;
+        outline-offset: 3px;
+        box-shadow: 0 0 0 4px var(--bg);
+      }
+      .wrap {
+        width: min(90%, var(--width));
+        margin: auto;
+      }
+      header,
+      nav,
+      .logo,
+      footer,
+      .cmd,
+      summary {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer,
+      summary {
+        justify-content: space-between;
+      }
+      header {
+        height: 92px;
+      }
+      nav,
+      footer {
+        gap: 32px;
+        font-size: 15px;
+        font-weight: 500;
+      }
+      .logo {
+        font: 750 34px/1 var(--sans);
+        letter-spacing: -0.065em;
+        gap: 4px;
+      }
+      .gh {
+        border: 1px solid;
+        padding: 9px 18px;
+        border-radius: 32px;
+      }
+      .lead {
+        font-size: clamp(18px, 1.55vw, 23px);
+        line-height: 1.4;
+        letter-spacing: -0.018em;
+        max-width: 48ch;
+      }
+      .hero .lead {
+        margin: 24px 0 32px;
+      }
+      code,
+      pre {
+        font: 0.9em/1.55 var(--mono);
+      }
+      .cmd {
+        background: var(--panel);
+        color: var(--code);
+        border-radius: var(--radius);
+        padding: 6px 8px 6px 20px;
+        gap: 12px;
+        text-align: left;
+        justify-content: space-between;
+      }
+      .cmd code {
+        font-size: 14px;
+        white-space: pre-wrap;
+        min-width: 0;
+        word-break: normal;
+      }
+      .install {
+        max-width: 842px;
+        padding: 10px 10px 10px 22px;
+      }
+      .install code {
+        word-break: break-all;
+        text-wrap: balance;
+      }
+      .install button {
+        background: var(--btn);
+        color: var(--bt);
+        padding: 0 18px;
+      }
+      .req {
+        font-size: 14px;
+        margin-top: 12px;
+      }
+      pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 12px 0 0 20px;
+      }
+      section {
+        padding: var(--gap) 0;
+        border-top: 1px solid var(--line);
+      }
+      .intro,
+      #how,
+      #faq,
+      #speed,
+      article {
+        display: grid;
+        grid-template-columns: 2fr 3fr;
+        gap: 6%;
+        align-items: start;
+      }
+      .intro {
+        grid-template-columns: 3fr 2fr;
+        align-items: center;
+        margin-bottom: 44px;
+      }
+      .intro p {
+        max-width: 38ch;
+      }
+      article + article {
+        border-top: 1px solid var(--line);
+        padding-top: 28px;
+        margin-top: 28px;
+      }
+      article b {
+        display: inline-grid;
+        place-items: center;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 1px solid;
+        font: 14px var(--mono);
+        margin-right: 12px;
+        vertical-align: 2px;
+      }
+      article p {
+        max-width: 42ch;
+      }
+      .branch {
+        width: min(100%, 300px);
+        color: var(--accent);
+        justify-self: end;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 32px;
+      }
+      .chart {
+        display: grid;
+        gap: 28px;
+        align-self: center;
+        font-variant-numeric: tabular-nums;
+      }
+      .chart strong {
+        float: right;
+      }
+      .chart i {
+        display: block;
+        margin-top: 10px;
+        background: var(--panel);
+        border-radius: var(--radius);
+      }
+      .chart i:before {
+        content: "";
+        display: block;
+        height: 16px;
+        width: var(--w);
+        background: var(--accent);
+        border-radius: inherit;
+        transform-origin: left;
+      }
+      summary {
+        list-style: none;
+        gap: 12px;
+        font-weight: 500;
+        padding: 20px 0;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary:after {
+        content: "+";
+      }
+      details[open] summary:after {
+        content: "−";
+      }
+      details {
+        border-bottom: 1px solid var(--line);
+      }
+      details p:not(:first-child) {
+        margin: 0 0 24px;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 44px 0;
+        flex-wrap: wrap;
+        font-size: 14px;
+      }
+      footer span {
+        margin-right: auto;
+      }
+      #status {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--ink);
+        color: var(--bg);
+        padding: 10px 20px;
+        border-radius: 8px;
+        z-index: 5;
+      }
+      #status:empty {
+        display: none;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .active i:before {
+          animation: bar 0.75s ease-out;
+        }
+        @keyframes bar {
+          from {
+            transform: scaleX(0);
+          }
+        }
+      }
+      @media (max-width: 900px) {
+        .notes {
+          grid-template-columns: 1fr;
+        }
+        nav {
+          gap: 16px;
+        }
+        .cmd code {
+          font-size: 13px;
+        }
+        footer span {
+          order: 4;
+          width: 100%;
+        }
+      }
+      @media (max-width: 740px) {
+        header {
+          height: 72px;
+        }
+        nav a:nth-child(2),
+        nav a:nth-child(3) {
+          display: none;
+        }
+        .gh {
+          padding: 7px 12px;
+        }
+        nav {
+          font-size: 14px;
+        }
+        .logo {
+          font-size: 29px;
+        }
+        .logo svg {
+          width: 29px;
+        }
+        .intro,
+        #how,
+        #faq,
+        #speed,
+        article {
+          grid-template-columns: 100%;
+          gap: 20px;
+        }
+        .intro {
+          margin-bottom: 32px;
+        }
+        .branch {
+          justify-self: start;
+          width: 190px;
+        }
+        .cmd {
+          padding: 8px 6px 8px 12px;
+          gap: 4px;
+        }
+        .install button {
+          padding: 0 10px;
+        }
+        .install button span {
+          display: none;
+        }
+        .req {
+          font-size: 13px;
+        }
+        pre {
+          padding-left: 8px;
+          font-size: 12px;
+        }
+        article pre {
+          white-space: pre-line;
+        }
+        footer {
+          gap: 16px;
+          justify-content: start;
+        }
+        footer .logo {
+          margin-right: auto;
+        }
+        h3,
+        summary {
+          font-size: 19px;
+        }
+        .hero .lead {
+          margin: 18px 0 24px;
+        }
+      }
+      nav a:nth-child(2) {
+        display: inline;
+      }
+      header nav a:first-child {
+        display: inline;
+      }
+      @media (max-width: 560px) {
+        header nav a:first-child {
+          display: none;
+        }
+      }
+      @media (max-width: 360px) {
+        nav {
+          gap: 8px;
+        }
+        .gh {
+          padding: 6px;
+        }
+      }
+      .install code {
+        word-break: normal;
+      }
+      #tools article p {
+        min-height: 0;
+      }
+      #tools .rows {
+        display: block;
+      }
+      #tools article {
+        display: grid;
+        align-items: center;
+      }
+      #tools article + article {
+        padding-top: 24px;
+        margin-top: 24px;
+      }
+      #tools article {
+        border-top-width: 1px;
+      }
+      @media (max-width: 740px) {
+        #tools article {
+          gap: 6px;
+        }
+      }
+      html {
+        --bg: #fffaf0;
+        --ink: #112d40;
+        --muted: #445c67;
+        --panel: #eee9dd;
+        --accent: #df4a12;
+        --line: #cdc6b9;
+        --radius: 5px;
+        --heading: var(--serif);
+      }
+      h1,
+      h2 {
+        font-weight: 400;
+        letter-spacing: -0.05em;
+      }
+      .logo svg {
+        color: var(--accent);
+      }
+      header {
+        border-bottom: 1px solid var(--ink);
+      }
+      .summit {
+        display: grid;
+        grid-template-columns: 56% 44%;
+        align-items: center;
+        padding: 56px 0;
+      }
+      .summit h1 {
+        font-size: clamp(60px, 6.5vw, 99px);
+        line-height: 0.97;
+      }
+      .summit .lead {
+        max-width: 36ch;
+      }
+      .chip {
+        width: 100%;
+      }
+      .install {
+        background: var(--ink);
+        color: white;
+      }
+      .install button {
+        background: #ff803d;
+        color: #112332;
+      }
+      .req {
+        color: var(--muted);
+      }
+      article b {
+        border-color: #ed6834;
+        background: #ff8849;
+        color: #122638;
+      }
+      #speed {
+        background: var(--ink);
+        color: white;
+        padding: 48px;
+        --muted: #e1eaed;
+        --panel: #2b475a;
+        --accent: #ff833e;
+      }
+      #flow {
+        border: 0;
+      }
+      .gh {
+        background: var(--ink);
+        color: white;
+      }
+      @media (max-width: 740px) {
+        .summit {
+          display: flex;
+          flex-direction: column;
+          padding: 36px 0;
+          gap: 28px;
+        }
+        .summit h1 {
+          font-size: 12vw;
+        }
+        .chip {
+          width: 72%;
+        }
+        #speed {
+          padding: 28px;
+        }
+      }
+      html {
+        --corner: 3px;
+        --plot: #175a8e;
+        --second: #bd6512;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      .mast {
+        position: relative;
+        isolation: isolate;
+        overflow: hidden;
+      }
+      .mast .wrap {
+        padding: 68px 0 84px;
+      }
+      .mast h1 {
+        font-size: clamp(64px, 7vw, 104px);
+      }
+      .mast .lead {
+        max-width: 40ch;
+        margin: 16px 0 28px;
+        color: inherit;
+      }
+      .mast a {
+        font-weight: bold;
+        margin-right: 24px;
+      }
+      .mast .chip {
+        position: absolute;
+        right: 8%;
+        height: 90%;
+        width: 32%;
+        top: 4%;
+        z-index: -1;
+      }
+      .testbed {
+        display: grid;
+        grid-template-columns: 1fr 1.25fr;
+        gap: 48px;
+        padding: 40px 0;
+      }
+      .testbed strong {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+      }
+      .testbed p {
+        margin-top: 8px;
+      }
+      .contents {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 24px;
+        padding: 18px 0;
+        border-top: 1px solid var(--line);
+        font-size: 15px;
+      }
+      .chapter {
+        display: grid;
+        grid-template-columns: 33% 59%;
+        gap: 8%;
+        align-items: start;
+      }
+      .chapter h2 {
+        font-size: clamp(38px, 3.5vw, 54px);
+      }
+      .story {
+        position: sticky;
+        top: 32px;
+      }
+      .story p {
+        font-size: 18px;
+        margin-top: 20px;
+      }
+      .story .source,
+      .key {
+        font-size: 14px;
+        line-height: 1.65;
+        color: var(--muted);
+      }
+      .story strong {
+        color: var(--ink);
+      }
+      .plates {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 28px;
+      }
+      .plates > p {
+        margin: 0;
+      }
+      .plates figure {
+        margin: 0;
+        background: var(--paper, #edf5fc);
+        padding: 24px 28px 12px;
+        border-radius: 12px;
+      }
+      figcaption {
+        font-weight: 600;
+        font-size: 19px;
+        letter-spacing: -0.025em;
+      }
+      .plot {
+        width: 100%;
+        margin: 8px auto;
+        min-height: 100px;
+      }
+      .plot svg {
+        display: block;
+        font: 13px var(--sans);
+        font-variant-numeric: tabular-nums;
+      }
+      .key {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 16px;
+        margin: 8px 0;
+      }
+      .key span:before {
+        content: "";
+        display: inline-block;
+        width: 11px;
+        height: 11px;
+        background: var(--plot);
+        border-radius: var(--corner);
+        margin-right: 6px;
+      }
+      .key span + span:before {
+        background: var(--second);
+      }
+      details {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin-top: 16px;
+      }
+      summary {
+        font-size: 15px;
+        padding: 14px 0;
+        font-weight: 600;
+        letter-spacing: 0;
+      }
+      .scroll {
+        overflow: auto;
+        max-height: 360px;
+        margin-bottom: 12px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: right;
+        font-size: 15px;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.35;
+      }
+      td,
+      th {
+        padding: 12px 4px;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      th:first-child,
+      caption {
+        text-align: left;
+      }
+      caption {
+        font-weight: 600;
+        margin-bottom: 12px;
+      }
+      thead th {
+        color: var(--muted);
+        font-weight: 500;
+      }
+      tbody th {
+        font-weight: 500;
+      }
+      .stats td,
+      .stats th {
+        border: 0;
+        padding: 4px;
+      }
+      .stats {
+        margin-top: 16px;
+      }
+      .back {
+        display: block;
+        margin-bottom: 48px;
+        font-size: 20px;
+      }
+      .chapter a {
+        overflow-wrap: anywhere;
+      }
+      header {
+        position: relative;
+        z-index: 2;
+      }
+      @media (max-width: 900px) {
+        .chapter {
+          grid-template-columns: 35% 62%;
+          gap: 3%;
+        }
+        .plates figure {
+          padding: 20px 16px 8px;
+        }
+        .mast .lead {
+          max-width: 58%;
+        }
+        .mast .chip {
+          right: 3%;
+        }
+      }
+      @media (max-width: 740px) {
+        .mast .wrap {
+          padding: 36px 0;
+        }
+        .mast h1 {
+          font-size: clamp(42px, 12vw, 66px);
+        }
+        .mast .lead {
+          max-width: none;
+          font-size: 18px;
+          margin: 12px 0 18px;
+        }
+        .mast .chip {
+          height: 160px;
+          position: static;
+          display: block;
+          margin: auto auto 16px;
+          width: 100%;
+        }
+        .testbed,
+        .chapter {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 24px;
+        }
+        .testbed {
+          padding: 28px 0;
+        }
+        .contents {
+          gap: 10px 18px;
+        }
+        .story {
+          position: static;
+        }
+        .story p {
+          font-size: 16px;
+          margin-top: 12px;
+        }
+        .story .source {
+          font-size: 13px;
+        }
+        .plates figure {
+          margin-inline: -8px;
+          padding: 18px 12px 6px;
+        }
+        .plot svg {
+          font-size: 12px;
+        }
+        figcaption {
+          font-size: 17px;
+        }
+        th,
+        td,
+        .stats th,
+        .stats td {
+          font-size: clamp(11px, 3.45vw, 14px);
+          padding: 8px 2px;
+        }
+        caption {
+          font-size: 14px;
+        }
+        .mast a {
+          font-size: 14px;
+          margin-right: 16px;
+        }
+        .key {
+          gap: 12px;
+        }
+        .chapter {
+          padding: 40px 0;
+        }
+      }
+      html {
+        --plot: #173e55;
+        --second: #d75218;
+        --paper: #f5eddd;
+      }
+      .mast .wrap {
+        border-bottom: 1px solid;
+      }
+      .mast .chip {
+        height: 94%;
+        top: 3%;
+      }
+      .plates figure {
+        border-radius: 6px;
+      }
+      .story h2:before {
+        content: "";
+        display: block;
+        width: 48px;
+        height: 5px;
+        background: #ff752e;
+        margin-bottom: 20px;
+      }
+      @media (max-width: 740px) {
+        .mast .chip {
+          height: 180px;
+          margin: 22px auto 0;
+        }
+        .mast .wrap {
+          padding-top: 22px;
+        }
+      }
+      footer .license { margin-right: 0; order: 0; width: auto; }
+      #install {scroll-margin-top: 20vh}
+      .install code {overflow-wrap:anywhere; text-wrap:pretty}
+      @media(max-width:740px){ .install code {word-break:normal; text-wrap:balance} }
+      .begin{border-top:1px solid var(--line);padding:48px 0 24px}
+      .begin p{margin:12px 0 24px}
+    </style></head
+  ><body id="top"
+    ><header class="wrap"
+      ><a class="logo" href="../"
+        ><svg viewBox="0 0 40 40" width="36" height="36" fill="currentColor">
+          <path d="M22 1 4 20l11 2-4 17 24-24-14-1 6-13Z" />
+          <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
+        >flint</a
+      ><nav
+        ><a href="../#start">Quickstart</a><a href="../">Home</a><a href="../#faq">FAQ</a
+        ><a class="gh" href="#install">Install</a></nav
+      ></header
+    ><main
+      ><div class="mast"
+        ><svg class="chip" viewBox="0 -104 560 624" aria-hidden="true">
+          <defs>
+            <linearGradient id="edge">
+              <stop stop-color="#19334b" />
+              <stop offset=".5" stop-color="#373632" />
+              <stop offset=".5" stop-color="#0f1011" />
+              <stop offset="1" stop-color="#292727" />
+            </linearGradient>
+            <pattern id="mesh" width="8" height="8" patternUnits="userSpaceOnUse">
+              <circle cx="3" cy="3" r="1.4" fill="#999" />
+            </pattern>
+          </defs>
+          <circle cx="334" cy="29" r="125" fill="#ff702e" />
+          <path d="M20 376 280 505 540 376 280 246Z" fill="#d6bda1" />
+          <g class="layer l0" transform="translate(280 350)">
+            <path d="M-238 0V34L0 153 238 34V0Z" fill="url(#edge)" stroke="#122c3d" stroke-width="3" />
+            <path d="M-238 0 0-119 238 0 0 119Z" fill="#718997" stroke="#122c3d" stroke-width="3" />
+            <path stroke="#fd9852" stroke-width="3" d="M20 117.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M29 112.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M38 108.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M47 103.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M56 99.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M65 94.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M74 90.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M83 85.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M92 81.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M101 76.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M110 72.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M119 67.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M128 63.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M137 58.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M146 54.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M155 49.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M164 45.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M173 40.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M182 36.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M191 31.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M200 27.0v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M209 22.5v18" />
+            <path stroke="#fd9852" stroke-width="3" d="M218 18.0v18" />
+            <g transform="matrix(1 .5 -1 .5 0 -108)">
+              <rect width="216" height="216" fill="none" stroke="#222" stroke-width="2" />
+              <path d="M5 0V216M0 5H216" stroke="#211f1b" />
+              <path d="M17 0V216M0 17H216" stroke="#211f1b" />
+              <path d="M29 0V216M0 29H216" stroke="#211f1b" />
+              <path d="M41 0V216M0 41H216" stroke="#211f1b" />
+              <path d="M53 0V216M0 53H216" stroke="#211f1b" />
+              <path d="M65 0V216M0 65H216" stroke="#211f1b" />
+              <path d="M77 0V216M0 77H216" stroke="#211f1b" />
+              <path d="M89 0V216M0 89H216" stroke="#211f1b" />
+              <path d="M101 0V216M0 101H216" stroke="#211f1b" />
+              <path d="M113 0V216M0 113H216" stroke="#211f1b" />
+              <path d="M125 0V216M0 125H216" stroke="#211f1b" />
+              <path d="M137 0V216M0 137H216" stroke="#211f1b" />
+              <path d="M149 0V216M0 149H216" stroke="#211f1b" />
+              <path d="M161 0V216M0 161H216" stroke="#211f1b" />
+              <path d="M173 0V216M0 173H216" stroke="#211f1b" />
+              <path d="M185 0V216M0 185H216" stroke="#211f1b" />
+              <path d="M197 0V216M0 197H216" stroke="#211f1b" />
+              <path d="M209 0V216M0 209H216" stroke="#211f1b" />
+            </g>
+            <g transform="matrix(1 .5 0 1 -220 19)" fill="#fff4df" font-size="14" font-family="monospace">
+              <text>APPLE SILICON</text>
+              <circle cx="180" cy="-6" r="5" fill="#ff6425" />
+            </g>
+          </g>
+          <g class="layer l1" transform="translate(280 242)">
+            <path d="M-238 0V34L0 153 238 34V0Z" fill="url(#edge)" stroke="#122c3d" stroke-width="3" />
+            <path d="M-238 0 0-119 238 0 0 119Z" fill="#ff7b31" stroke="#122c3d" stroke-width="3" />
+            <path stroke="#ece7d7" stroke-width="3" d="M20 117.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M29 112.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M38 108.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M47 103.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M56 99.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M65 94.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M74 90.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M83 85.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M92 81.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M101 76.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M110 72.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M119 67.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M128 63.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M137 58.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M146 54.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M155 49.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M164 45.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M173 40.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M182 36.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M191 31.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M200 27.0v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M209 22.5v18" />
+            <path stroke="#ece7d7" stroke-width="3" d="M218 18.0v18" />
+            <g transform="matrix(1 .5 -1 .5 0 -108)">
+              <rect width="216" height="216" fill="none" stroke="#222" stroke-width="2" />
+              <path d="M5 0V216M0 5H216" stroke="#211f1b" />
+              <path d="M17 0V216M0 17H216" stroke="#211f1b" />
+              <path d="M29 0V216M0 29H216" stroke="#211f1b" />
+              <path d="M41 0V216M0 41H216" stroke="#211f1b" />
+              <path d="M53 0V216M0 53H216" stroke="#211f1b" />
+              <path d="M65 0V216M0 65H216" stroke="#211f1b" />
+              <path d="M77 0V216M0 77H216" stroke="#211f1b" />
+              <path d="M89 0V216M0 89H216" stroke="#211f1b" />
+              <path d="M101 0V216M0 101H216" stroke="#211f1b" />
+              <path d="M113 0V216M0 113H216" stroke="#211f1b" />
+              <path d="M125 0V216M0 125H216" stroke="#211f1b" />
+              <path d="M137 0V216M0 137H216" stroke="#211f1b" />
+              <path d="M149 0V216M0 149H216" stroke="#211f1b" />
+              <path d="M161 0V216M0 161H216" stroke="#211f1b" />
+              <path d="M173 0V216M0 173H216" stroke="#211f1b" />
+              <path d="M185 0V216M0 185H216" stroke="#211f1b" />
+              <path d="M197 0V216M0 197H216" stroke="#211f1b" />
+              <path d="M209 0V216M0 209H216" stroke="#211f1b" />
+            </g>
+            <g transform="matrix(1 .5 0 1 -220 19)" fill="#fff4df" font-size="14" font-family="monospace">
+              <text>RUST VMM</text>
+              <circle cx="180" cy="-6" r="5" fill="#ff6425" />
+            </g>
+          </g>
+          <g transform="translate(280 124)">
+            <path d="M-238 0V34L0 153 238 34V0Z" fill="#183044" />
+            <path d="M-238 0 0-119 238 0 0 119Z" fill="#7fb4bc" stroke="#142e40" stroke-width="3" />
+            <path
+              d="M-238 0 -151-52 -119-45 -64-87 1-175 55-94 84-109 152-46 202-21 238 0 0 118Z"
+              fill="#5f91a4"
+            />
+            <path
+              d="M-238 0 -135-23 -118-44 -73-30 1-175 -6-56 33-33 44-74 84-109 105-51 148-22 197-16 238 0 0 119Z"
+              fill="#27516a"
+            />
+            <path
+              d="M-102-57 -64-87 1-175 55-94 84-109 137-59 94-77 107-43 77-77 46-48 55-91 21-111 32-74 0-125 -33-43 -34-95Z"
+              fill="#fff9ed"
+            />
+            <path d="M-236 0Q-116-48-12 11Q103-62 237 0L0 117Z" fill="#468683" />
+            <path d="M-236 0Q-115-12 0 35Q117-5 236 0L0 119Z" fill="#174651" />
+            <path d="M-27 0Q95 19 0 46T36 100L0 119Q-111 63-12 37T-27 0" fill="#97d5da" />
+            <path fill="#122e3b" d="M-186 -4l-4 16h8Z" />
+            <path fill="#30675e" d="M-99 29l-5 19h9Z" />
+            <path fill="#102d3f" d="M-131 5l-4 14h7Z" />
+            <path fill="#122e3b" d="M199 -24l-8 29h14Z" />
+            <path fill="#102d3f" d="M-206 -25l-8 30h15Z" />
+            <path fill="#122e3b" d="M84 24l-5 18h9Z" />
+            <path fill="#102d3f" d="M166 -18l-6 22h11Z" />
+            <path fill="#122e3b" d="M-112 14l-3 11h5Z" />
+            <path fill="#102d3f" d="M-154 5l-4 14h7Z" />
+            <path fill="#30675e" d="M-154 -24l-7 27h13Z" />
+            <path fill="#122e3b" d="M153 14l-3 11h5Z" />
+            <path fill="#102d3f" d="M-91 5l-5 17h8Z" />
+            <path fill="#122e3b" d="M-159 3l-4 15h7Z" />
+            <path fill="#122e3b" d="M-195 -26l-4 14h7Z" />
+            <path fill="#102d3f" d="M-147 -6l-8 29h14Z" />
+            <path fill="#30675e" d="M157 -12l-6 24h12Z" />
+            <path fill="#122e3b" d="M94 41l-3 9h4Z" />
+            <path fill="#122e3b" d="M163 -28l-6 22h11Z" />
+            <path fill="#122e3b" d="M-176 -4l-5 20h10Z" />
+            <path fill="#30675e" d="M182 -33l-8 30h15Z" />
+            <path fill="#30675e" d="M-111 0l-6 22h11Z" />
+            <path fill="#122e3b" d="M-66 -35l-7 25h12Z" />
+            <path fill="#122e3b" d="M212 -19l-5 19h9Z" />
+            <path fill="#102d3f" d="M190 -16l-5 18h9Z" />
+            <path fill="#30675e" d="M167 -13l-7 27h13Z" />
+            <path fill="#30675e" d="M183 -14l-6 23h11Z" />
+            <path fill="#102d3f" d="M-158 2l-5 17h8Z" />
+            <path fill="#122e3b" d="M144 -18l-8 29h14Z" />
+            <path fill="#30675e" d="M130 -20l-7 28h14Z" />
+            <path fill="#122e3b" d="M102 0l-7 25h12Z" />
+            <path fill="#102d3f" d="M76 3l-2 8h4Z" />
+            <path fill="#102d3f" d="M-156 -12l-6 23h11Z" />
+            <path fill="#102d3f" d="M-111 -9l-4 16h8Z" />
+            <path fill="#122e3b" d="M-170 -2l-6 23h11Z" />
+            <path fill="#30675e" d="M121 -25l-5 19h9Z" />
+            <path fill="#122e3b" d="M-124 8l-5 18h9Z" />
+            <path fill="#102d3f" d="M-86 -8l-3 9h4Z" />
+            <path fill="#102d3f" d="M180 1l-3 10h5Z" />
+            <path fill="#122e3b" d="M-203 -35l-7 27h13Z" />
+            <path fill="#30675e" d="M-129 13l-7 28h14Z" />
+            <path fill="#122e3b" d="M67 57l-3 12h6Z" />
+            <path fill="#30675e" d="M184 -10l-6 22h11Z" />
+            <path fill="#122e3b" d="M184 -16l-7 26h13Z" />
+            <path fill="#122e3b" d="M155 -13l-5 19h9Z" />
+            <path fill="#30675e" d="M-190 -20l-4 16h8Z" />
+            <path fill="#122e3b" d="M172 -3l-5 19h9Z" />
+            <path fill="#102d3f" d="M-125 13l-7 27h13Z" />
+            <path fill="#30675e" d="M-199 -24l-4 13h6Z" />
+            <path fill="#102d3f" d="M70 -20l-4 14h7Z" />
+            <path fill="#102d3f" d="M149 -21l-4 13h6Z" />
+            <path fill="#30675e" d="M-164 11l-3 12h6Z" />
+            <path fill="#30675e" d="M81 -6l-3 10h5Z" />
+            <path fill="#30675e" d="M-109 -6l-4 13h6Z" />
+            <path fill="#122e3b" d="M-191 -14l-5 20h10Z" />
+            <path fill="#102d3f" d="M-206 -29l-6 21h10Z" />
+            <path fill="#102d3f" d="M-143 -22l-7 25h12Z" />
+            <path fill="#30675e" d="M-207 -14l-4 14h7Z" />
+            <path fill="#30675e" d="M196 -6l-2 8h4Z" />
+            <path fill="#102d3f" d="M-121 4l-7 25h12Z" />
+            <path fill="#122e3b" d="M131 17l-4 13h6Z" />
+            <path fill="#122e3b" d="M-96 27l-3 10h5Z" />
+            <path fill="#122e3b" d="M-72 39l-3 9h4Z" />
+            <path fill="#122e3b" d="M-156 17l-3 9h4Z" />
+            <path fill="#102d3f" d="M-166 -24l-7 26h13Z" />
+            <path fill="#102d3f" d="M85 38l-3 10h5Z" />
+            <path fill="#122e3b" d="M-105 33l-3 11h5Z" />
+            <path fill="#102d3f" d="M-74 -38l-8 29h14Z" />
+            <path fill="#122e3b" d="M135 -18l-6 22h11Z" />
+            <path fill="#30675e" d="M-199 -6l-4 14h7Z" />
+            <path fill="#102d3f" d="M-127 -9l-8 30h15Z" />
+            <path fill="#102d3f" d="M194 -36l-7 26h13Z" />
+            <path fill="#122e3b" d="M-154 -19l-8 30h15Z" />
+            <path fill="#30675e" d="M-69 4l-8 30h15Z" />
+            <path fill="#122e3b" d="M75 20l-3 12h6Z" />
+            <path fill="#122e3b" d="M-148 -31l-6 23h11Z" />
+            <path fill="#102d3f" d="M129 -36l-8 29h14Z" />
+            <path fill="#30675e" d="M120 -16l-3 12h6Z" />
+            <path fill="#102d3f" d="M-124 10l-5 20h10Z" />
+            <path fill="#30675e" d="M206 -24l-7 28h14Z" />
+            <path fill="#122e3b" d="M126 -21l-5 17h8Z" />
+            <path fill="#102d3f" d="M-176 -19l-4 13h6Z" />
+            <path fill="#122e3b" d="M-62 40l-4 13h6Z" />
+            <path fill="#30675e" d="M-213 -29l-6 23h11Z" />
+            <path fill="#30675e" d="M117 13l-7 28h14Z" />
+            <path fill="#30675e" d="M-179 7l-2 8h4Z" />
+            <path fill="#30675e" d="M126 -4l-3 12h6Z" />
+            <path fill="#30675e" d="M212 -28l-8 29h14Z" />
+            <path fill="#122e3b" d="M-63 14l-4 13h6Z" />
+            <path fill="#122e3b" d="M121 19l-7 28h14Z" />
+            <path fill="#122e3b" d="M-159 2l-3 12h6Z" />
+            <path fill="#30675e" d="M-195 -19l-6 23h11Z" />
+            <path fill="#102d3f" d="M213 -22l-4 16h8Z" />
+            <path fill="#122e3b" d="M-128 -13l-3 9h4Z" />
+            <path fill="#102d3f" d="M-191 -7l-3 11h5Z" />
+            <path fill="#30675e" d="M-84 -11l-4 14h7Z" />
+            <path fill="#122e3b" d="M102 6l-4 13h6Z" />
+            <path fill="#102d3f" d="M-94 27l-6 22h11Z" />
+            <path fill="#102d3f" d="M-96 32l-4 14h7Z" />
+            <path fill="#30675e" d="M99 2l-7 28h14Z" />
+            <path fill="#122e3b" d="M-132 28l-2 8h4Z" />
+            <path fill="#30675e" d="M-184 -14l-6 22h11Z" />
+            <path fill="#30675e" d="M-64 12l-3 11h5Z" />
+            <path fill="#122e3b" d="M88 23l-3 12h6Z" />
+            <path fill="#122e3b" d="M182 -9l-5 20h10Z" />
+            <path fill="#122e3b" d="M-88 26l-5 19h9Z" />
+            <path fill="#122e3b" d="M-203 -13l-4 16h8Z" />
+            <path fill="#122e3b" d="M92 9l-8 30h15Z" />
+            <path fill="#102d3f" d="M-174 -7l-4 16h8Z" />
+            <path fill="#30675e" d="M137 -8l-8 30h15Z" />
+            <path fill="#102d3f" d="M204 -35l-6 24h12Z" />
+            <path fill="#102d3f" d="M-62 32l-6 23h11Z" />
+            <path fill="#122e3b" d="M105 -26l-5 18h9Z" />
+            <path stroke="#ffce98" stroke-width="3" d="M20 117.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M29 112.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M38 108.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M47 103.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M56 99.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M65 94.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M74 90.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M83 85.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M92 81.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M101 76.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M110 72.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M119 67.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M128 63.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M137 58.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M146 54.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M155 49.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M164 45.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M173 40.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M182 36.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M191 31.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M200 27.0v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M209 22.5v18" />
+            <path stroke="#ffce98" stroke-width="3" d="M218 18.0v18" />
+            <text transform="matrix(1 .5 0 1 -220 19)" fill="white" font-size="14" font-family="monospace">
+              LINUX GUEST
+            </text>
+          </g></svg
+        ><div class="wrap"
+          ><h1>Benchmarks</h1
+          ><p class="lead"
+            >From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026.</p
+          ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart data ↓</a><a href="#method">Methodology ↓</a></div
+        ></div
+      ><div class="wrap"
+        ><div id="method" class="testbed"
+          ><div
+            ><strong>Apple M1 Pro · 8 cores · 16 GiB</strong
+            ><p
+              >macOS 27.2.1 with Hypervisor.framework. Linux 6.18.67-flint, Alpine ext4, 512 MiB and 2 vCPUs
+              per guest unless noted.</p
+            ></div
+          ><p
+            >The harness starts each run below a one-minute load average of 8 with no other flint VMMs
+            running. Times exclude CLI overhead. The median is p50; p90 and p99 describe the slower tail.
+            Separate tests are marked below.</p
+          ></div
+        ><div class="contents"
+          ><a href="#boot">Boot</a><a href="#restore">Restore</a><a href="#fork">Fork</a
+          ><a href="#density">Density</a><a href="#soak">Soak</a><a href="#four">4 vCPUs</a
+          ><a href="#network">Networking</a><a href="#files">File I/O</a
+          ><a href="#extra">Other timings</a></div
+        ><section class="chapter" id="boot"
+          ><div class="story"
+            ><h2>Cold boot</h2
+            ><p
+              >Each dot represents one boot, from starting the VMM to the first guest agent reply over vsock.
+              The 1-vCPU guest has the lower median, but also the slowest individual boot at 319.65 ms.</p
+            ><p class="source"
+              >n = 50 per configuration<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · cold-1cpu, cold-2cpu<br />Start load: 2.25 / 1.74</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Time to first reply · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="0"></div
+              ><div class="key"><span>1 vCPU</span><span>2 vCPU</span></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">1 vCPU</th><td>122.13</td><td>131.7</td><td>231.28</td
+                      ><td>319.65</td></tr
+                    ><tr
+                      ><th scope="row">2 vCPU</th><td>151.03</td><td>165.01</td><td>178.0</td
+                      ><td>179.39</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Time to first reply · ms</span></summary
+                ><div
+                  class="samplegrid"
+                  data-series="0"
+                  data-labels="1 vCPU|2 vCPU"
+                ></div></details></figure></div></section
+        ><section class="chapter" id="restore"
+          ><div class="story"
+            ><h2>Snapshot restore</h2
+            ><p
+              >One warmed guest, one snapshot, 50 sequential restores. Half replied within
+              <strong>18.9 ms</strong> after rounding. If macOS evicts the snapshot from cache, the first
+              restore can take 0.2–1.2 seconds.</p
+            ><p class="source"
+              >n = 50 ·
+              <a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a> ·
+              restore<br />Start load: 2.90<br />Cache effects and IRQ fix</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Warm restore to reply · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="1"></div><div class="key"></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">2 vCPU</th><td>18.85</td><td>19.93</td><td>22.14</td><td>23.69</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Warm restore to reply · ms</span></summary
+                ><div class="samplegrid" data-series="1" data-labels="2 vCPU"></div></details></figure
+            ><div class="fix"
+              ><h3>Where did 200 ms go?</h3
+              ><p
+                >Restoring the interrupt controller erased a pending notification. The guest waited for an
+                unrelated interrupt to notice the request. The VMM now reasserts pending interrupts before
+                restarting the CPUs.</p
+              ></div
+            ><figure
+              ><figcaption>Median reply time · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="2"></div
+              ><div class="key">Earlier suite vs. fixed run · earlier n and load not reported</div
+              ><details
+                ><summary>Data table<span class="sr">: Median reply time · ms</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Median reply time · ms</caption
+                    ><thead
+                      ><tr><th scope="col">IRQ handling</th><th scope="col">p50 (ms)</th></tr></thead
+                    ><tbody
+                      ><tr><th scope="row">Before</th><td>225</td></tr
+                      ><tr><th scope="row">After</th><td>18.9</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="fork"
+          ><div class="story"
+            ><h2>Fork fan-out</h2
+            ><p
+              >How long until every clone answers? Starting 32 restores together took
+              <strong>115.4 ms</strong> at the median. This measures the raw VMM, from first spawn to last
+              reply, without the CLI.</p
+            ><p class="source"
+              >3 runs per group · 0 failures<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · fork<br />Start load: 2.44</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Median wall time · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="3"></div
+              ><div class="key">Concurrent restores</div
+              ><details
+                ><summary>Data table<span class="sr">: Median wall time · ms</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Median wall time · ms</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Clones</th><th scope="col">Run 1</th><th scope="col">Run 2</th
+                        ><th scope="col">Run 3</th><th scope="col">Median</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>23.0</td><td>18.4</td><td>18.5</td><td>18.5</td></tr
+                      ><tr><th scope="row">2</th><td>19.2</td><td>20.3</td><td>20.3</td><td>20.3</td></tr
+                      ><tr><th scope="row">4</th><td>24.2</td><td>24.5</td><td>23.8</td><td>24.2</td></tr
+                      ><tr><th scope="row">8</th><td>37.1</td><td>35.9</td><td>37.1</td><td>37.1</td></tr
+                      ><tr><th scope="row">16</th><td>62.9</td><td>83.1</td><td>71.5</td><td>71.5</td></tr
+                      ><tr
+                        ><th scope="row">32</th><td>115.4</td><td>110.2</td><td>115.5</td><td>115.4</td></tr
+                      ></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ><figure
+              ><figcaption>Physical memory per clone · MiB</figcaption
+              ><div class="plot" aria-hidden="true" data-id="4"></div
+              ><div class="key">Median footprint by group size</div
+              ><details
+                ><summary>Data table<span class="sr">: Physical memory per clone · MiB</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Physical memory per clone · MiB</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Clones</th><th scope="col">p50 MiB</th
+                        ><th scope="col">Max MiB</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>6.1</td><td>6.1</td></tr
+                      ><tr><th scope="row">2</th><td>6.1</td><td>6.2</td></tr
+                      ><tr><th scope="row">4</th><td>6.1</td><td>6.5</td></tr
+                      ><tr><th scope="row">8</th><td>6.35</td><td>6.6</td></tr
+                      ><tr><th scope="row">16</th><td>6.5</td><td>6.6</td></tr
+                      ><tr><th scope="row">32</th><td>6.5</td><td>6.7</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="density"
+          ><div class="story"
+            ><h2>64 idle guests</h2
+            ><p
+              >Each clone has 512 MiB of guest RAM. Copy-on-write keeps untouched pages shared. The sum of
+              physical footprints reached <strong>395.5 MiB</strong> at the test cap. Memory pressure stayed
+              normal.</p
+            ><p class="source"
+              >One sequence · n = 64<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · density<br />Start load: 3.66</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Cumulative physical memory · MiB</figcaption
+              ><div class="plot" aria-hidden="true" data-id="5"></div
+              ><div class="key">Idle clones, added one at a time</div
+              ><details
+                ><summary>Data table<span class="sr">: Cumulative physical memory · MiB</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Cumulative physical memory · MiB</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Clones</th><th scope="col">Added MiB</th
+                        ><th scope="col">Total MiB</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>6.1</td><td>6.1</td></tr
+                      ><tr><th scope="row">2</th><td>6.1</td><td>12.2</td></tr
+                      ><tr><th scope="row">3</th><td>6.0</td><td>18.2</td></tr
+                      ><tr><th scope="row">4</th><td>6.1</td><td>24.3</td></tr
+                      ><tr><th scope="row">5</th><td>6.1</td><td>30.4</td></tr
+                      ><tr><th scope="row">6</th><td>6.1</td><td>36.5</td></tr
+                      ><tr><th scope="row">7</th><td>6.1</td><td>42.6</td></tr
+                      ><tr><th scope="row">8</th><td>6.1</td><td>48.7</td></tr
+                      ><tr><th scope="row">9</th><td>6.1</td><td>54.8</td></tr
+                      ><tr><th scope="row">10</th><td>6.1</td><td>60.9</td></tr
+                      ><tr><th scope="row">11</th><td>6.1</td><td>67.0</td></tr
+                      ><tr><th scope="row">12</th><td>6.1</td><td>73.1</td></tr
+                      ><tr><th scope="row">13</th><td>6.1</td><td>79.2</td></tr
+                      ><tr><th scope="row">14</th><td>6.1</td><td>85.3</td></tr
+                      ><tr><th scope="row">15</th><td>6.0</td><td>91.3</td></tr
+                      ><tr><th scope="row">16</th><td>6.0</td><td>97.3</td></tr
+                      ><tr><th scope="row">17</th><td>6.1</td><td>103.4</td></tr
+                      ><tr><th scope="row">18</th><td>6.1</td><td>109.5</td></tr
+                      ><tr><th scope="row">19</th><td>6.5</td><td>116.0</td></tr
+                      ><tr><th scope="row">20</th><td>6.1</td><td>122.1</td></tr
+                      ><tr><th scope="row">21</th><td>6.1</td><td>128.2</td></tr
+                      ><tr><th scope="row">22</th><td>6.0</td><td>134.2</td></tr
+                      ><tr><th scope="row">23</th><td>6.5</td><td>140.7</td></tr
+                      ><tr><th scope="row">24</th><td>6.1</td><td>146.8</td></tr
+                      ><tr><th scope="row">25</th><td>6.1</td><td>152.9</td></tr
+                      ><tr><th scope="row">26</th><td>6.1</td><td>159.0</td></tr
+                      ><tr><th scope="row">27</th><td>6.1</td><td>165.1</td></tr
+                      ><tr><th scope="row">28</th><td>6.1</td><td>171.2</td></tr
+                      ><tr><th scope="row">29</th><td>6.1</td><td>177.3</td></tr
+                      ><tr><th scope="row">30</th><td>6.1</td><td>183.4</td></tr
+                      ><tr><th scope="row">31</th><td>6.1</td><td>189.5</td></tr
+                      ><tr><th scope="row">32</th><td>6.5</td><td>196.0</td></tr
+                      ><tr><th scope="row">33</th><td>6.1</td><td>202.1</td></tr
+                      ><tr><th scope="row">34</th><td>6.1</td><td>208.2</td></tr
+                      ><tr><th scope="row">35</th><td>6.1</td><td>214.3</td></tr
+                      ><tr><th scope="row">36</th><td>6.1</td><td>220.4</td></tr
+                      ><tr><th scope="row">37</th><td>6.2</td><td>226.6</td></tr
+                      ><tr><th scope="row">38</th><td>6.1</td><td>232.7</td></tr
+                      ><tr><th scope="row">39</th><td>6.5</td><td>239.2</td></tr
+                      ><tr><th scope="row">40</th><td>6.5</td><td>245.7</td></tr
+                      ><tr><th scope="row">41</th><td>6.2</td><td>251.9</td></tr
+                      ><tr><th scope="row">42</th><td>6.2</td><td>258.1</td></tr
+                      ><tr><th scope="row">43</th><td>6.5</td><td>264.6</td></tr
+                      ><tr><th scope="row">44</th><td>6.2</td><td>270.8</td></tr
+                      ><tr><th scope="row">45</th><td>6.1</td><td>276.9</td></tr
+                      ><tr><th scope="row">46</th><td>6.2</td><td>283.1</td></tr
+                      ><tr><th scope="row">47</th><td>6.5</td><td>289.6</td></tr
+                      ><tr><th scope="row">48</th><td>6.2</td><td>295.8</td></tr
+                      ><tr><th scope="row">49</th><td>6.1</td><td>301.9</td></tr
+                      ><tr><th scope="row">50</th><td>6.1</td><td>308.0</td></tr
+                      ><tr><th scope="row">51</th><td>6.5</td><td>314.5</td></tr
+                      ><tr><th scope="row">52</th><td>6.5</td><td>321.0</td></tr
+                      ><tr><th scope="row">53</th><td>6.1</td><td>327.1</td></tr
+                      ><tr><th scope="row">54</th><td>6.1</td><td>333.2</td></tr
+                      ><tr><th scope="row">55</th><td>6.5</td><td>339.7</td></tr
+                      ><tr><th scope="row">56</th><td>6.2</td><td>345.9</td></tr
+                      ><tr><th scope="row">57</th><td>6.1</td><td>352.0</td></tr
+                      ><tr><th scope="row">58</th><td>6.5</td><td>358.5</td></tr
+                      ><tr><th scope="row">59</th><td>6.1</td><td>364.6</td></tr
+                      ><tr><th scope="row">60</th><td>6.6</td><td>371.2</td></tr
+                      ><tr><th scope="row">61</th><td>6.0</td><td>377.2</td></tr
+                      ><tr><th scope="row">62</th><td>6.1</td><td>383.3</td></tr
+                      ><tr><th scope="row">63</th><td>6.1</td><td>389.4</td></tr
+                      ><tr><th scope="row">64</th><td>6.1</td><td>395.5</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ><div class="scroll" tabindex="0"
+              ><table
+                ><caption>CPU usage · lifetime includes boot</caption
+                ><thead
+                  ><tr
+                    ><th scope="col">Idle CPU per clone</th><th scope="col">n</th><th scope="col">Median</th
+                    ><th scope="col">Mean</th><th scope="col">Max</th></tr
+                  ></thead
+                ><tbody
+                  ><tr
+                    ><th scope="row">2 s CPU delta</th><td>16</td><td>0.25%</td><td>0.4%</td><td>1.4%</td></tr
+                  ><tr
+                    ><th scope="row">ps lifetime</th><td>64</td><td>—</td><td>0.4%</td><td>10.8%</td></tr
+                  ></tbody
+                ></table
+              ></div
+            ></div
+          ></section
+        ><section class="chapter" id="soak"
+          ><div class="story"
+            ><h2>1,000 cycles</h2
+            ><p
+              >500 cold boots and 500 restores on two vCPUs, with <strong>zero failures</strong>. Each cycle
+              ends after a ping and shutdown. One restore took 1,015.56 ms. Its cause is still open. The log
+              scale keeps that outlier visible.</p
+            ><p class="source"
+              >Warmup excluded: 289.8 ms<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · soak<br />Start load: 3.58</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Reply time by cycle · ms, log scale</figcaption
+              ><div class="plot" aria-hidden="true" data-id="6"></div
+              ><div class="key"><span>Boot</span><span>Restore</span></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">Boot</th><td>150.11</td><td>162.89</td><td>179.28</td
+                      ><td>196.8</td></tr
+                    ><tr
+                      ><th scope="row">Restore</th><td>18.29</td><td>19.3</td><td>21.01</td
+                      ><td>1015.56</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Reply time by cycle · ms, log scale</span></summary
+                ><div
+                  class="samplegrid"
+                  data-series="6"
+                  data-labels="Boot|Restore"
+                ></div></details></figure></div></section
+        ><section class="chapter" id="four"
+          ><div class="story"
+            ><h2>Four vCPUs</h2
+            ><p
+              >The harness also restored a 4-vCPU snapshot 200 times in sequence, then ran four groups of 16.
+              All 264 guests replied. Concurrent idle CPU peaked at 3.4% per clone.</p
+            ><p class="source"
+              >200 sequential + 64 parallel<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · soak4<br />Start load: 5.47</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Sequential reply time by cycle · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="7"></div><div class="key"></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">Restore</th><td>18.43</td><td>19.42</td><td>22.65</td
+                      ><td>27.64</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Sequential reply time by cycle · ms</span></summary
+                ><div class="samplegrid" data-series="7" data-labels="Restore"></div></details></figure
+            ><figure
+              ><figcaption>Time to last reply · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="8"></div
+              ><div class="key">Round number · 16 concurrent restores each</div
+              ><details
+                ><summary>Data table<span class="sr">: Time to last reply · ms</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Time to last reply · ms</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Round</th><th scope="col">Clones</th><th scope="col">Wall ms</th
+                        ><th scope="col">Failures</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>16</td><td>21.2</td><td>0</td></tr
+                      ><tr><th scope="row">2</th><td>16</td><td>18.7</td><td>0</td></tr
+                      ><tr><th scope="row">3</th><td>16</td><td>21.8</td><td>0</td></tr
+                      ><tr><th scope="row">4</th><td>16</td><td>26.2</td><td>0</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="network"
+          ><div class="story"
+            ><h2>Guest networking</h2
+            ><p
+              >The gated run downloaded 50 MiB at <strong>555.6 MiB/s</strong>. A hundred small HTTP GETs took
+              70 ms, or 0.7 ms each. The separate policy tests compare an allowlist against full egress.
+              Neither mode led consistently.</p
+            ><p class="source"
+              ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · net<br />Start load: 2.51<br />Policy tests:
+              docs/NETWORKING.md<br />M1 Pro · same OS and kernel · release build, sandbox on · 2 vCPU, 512 MiB · load not
+              reported.</p
+            ></div
+          ><div class="plates"
+            ><div class="scroll" tabindex="0"
+              ><table
+                ><caption>tools/net-smoke.sh</caption
+                ><thead
+                  ><tr><th scope="col">Gated test</th><th scope="col">Result</th></tr></thead
+                ><tbody
+                  ><tr><th scope="row">50 MiB download</th><td>555.6 MiB/s</td></tr
+                  ><tr><th scope="row">100 tiny GETs</th><td>0.7 ms/request</td></tr></tbody
+                ></table
+              ></div
+            ><figure
+              ><figcaption>50 MiB download · MiB/s</figcaption
+              ><div class="plot" aria-hidden="true" data-id="9"></div
+              ><div class="key"><span>Allow</span><span>Full</span> · medians by run</div
+              ><details
+                ><summary>Data table<span class="sr">: 50 MiB download · MiB/s</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>50 MiB download · MiB/s</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Run</th><th scope="col">Allow</th><th scope="col">Full</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>628</td><td>622</td></tr
+                      ><tr><th scope="row">2</th><td>607</td><td>598</td></tr
+                      ><tr><th scope="row">3</th><td>636</td><td>665</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ><figure
+              ><figcaption>Tiny GET · ms per request</figcaption
+              ><div class="plot" aria-hidden="true" data-id="10"></div
+              ><div class="key"><span>Allow</span><span>Full</span> · medians by run</div
+              ><details
+                ><summary>Data table<span class="sr">: Tiny GET · ms per request</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Tiny GET · ms per request</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Run</th><th scope="col">Allow</th><th scope="col">Full</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>0.7</td><td>0.71</td></tr
+                      ><tr><th scope="row">2</th><td>0.69</td><td>0.67</td></tr
+                      ><tr><th scope="row">3</th><td>0.66</td><td>0.67</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="files"
+          ><div class="story"
+            ><h2>Shared or local?</h2
+            ><p
+              >Live mounts write straight to APFS through virtio-fs. Creating thousands of files costs a round
+              trip for each metadata operation. Guest ext4 wins on small files; the shared mount moved more
+              data in sequential tests.</p
+            ><p class="source"
+              >Separate M1 Pro tests<br />2,000-file test
+              · Guest tests</p
+            ></div
+          ><div class="plates"
+            ><div class="scroll" tabindex="0"
+              ><table
+                ><caption>Sequential speeds in MB/s, converted from GiB/s</caption
+                ><thead
+                  ><tr
+                    ><th scope="col">Workload</th><th scope="col">Shared</th
+                    ><th scope="col">Guest ext4</th></tr
+                  ></thead
+                ><tbody
+                  ><tr><th scope="row">2k creates¹</th><td>532 ms</td><td>27 ms</td></tr
+                  ><tr><th scope="row">10k creates</th><td>2.0–3.4 s</td><td>80–100 ms</td></tr
+                  ><tr><th scope="row">Git status</th><td>7–8.5 ms</td><td>0.5–1 ms</td></tr
+                  ><tr><th scope="row">Write + fsync</th><td>1,074–2,147</td><td>344–451</td></tr
+                  ><tr><th scope="row">Direct read</th><td>5,691–6,228</td><td>580–741</td></tr></tbody
+                ></table
+              ></div
+            ><p
+              >¹ Host wall time, median of seven runs minus ~5 ms CLI overhead. Load ~4 with another build VM
+              running. Ranges: 484–535 ms shared, 21–27 ms local.</p
+            ><p
+              >Other rows: Alpine, 2 vCPU, 512 MiB, Linux 6.18.67-flint, load 3.5–5.4. Guest timings: 10,000
+              two-byte files; Git status averaged over 20 runs on 200 files; 64 MiB writes × 3 and direct
+              reads × 5.</p
+            ></div
+          ></section
+        ><section class="chapter" id="extra"
+          ><div class="story"
+            ><h2>Separate timings</h2
+            ><p
+              >These tests measure different operations. A workspace resume restores running processes, while
+              exec sends a command into an already running guest.</p
+            ><p class="source">Outside the gated suite. Sample sizes were not published.</p></div
+          ><div class="plates"
+            ><div
+              ><h3>Exec round trip · 0.33–0.66 ms p50</h3
+              ><p
+                >The project results report
+                0.66 ms over vsock. The lower figure is a separately reported project measurement without
+                published samples or load data.</p
+              ></div
+            ><div
+              ><h3>Warm resume · ~20–50 ms</h3
+              ><p
+                >The
+                workspace guide
+                records a 26 ms start after a warm stop on the M1 Pro. This includes resuming the workspace.
+                Starting load was not reported.</p
+              ></div
+            ><div
+              ><h3>1 GiB write · 601.5 MB/s</h3
+              ><p
+                >The v0.1.1 release test used
+                dd with conv=fsync on Alpine, 2 vCPU and 1 GiB RAM. The shared M1 Pro was busy (load ~53).
+                Treat this as a lower bound.</p
+              ></div
+            ></div
+          ></section
+        ><div class="begin"><h2>Install flint</h2><p>Apple silicon · macOS 15+ · No sudo</p><div id="install" class="cmd install"
+              ><code>curl -fsSL https://flint-build.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+                ><svg
+                  width="19"
+                  height="19"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                >
+                  <rect x="8" y="8" width="13" height="13" rx="2" />
+                  <path d="M15 5V3H3V15H5" /></svg
+                ><span>Copy</span></button
+              ></div
+            ></div><a class="back" href="../#start">← Start your first workspace</a></div
+      ></main
+    ><div class="wrap"
+      ><footer
+        ><a href="#top" class="logo"
+          ><svg viewBox="0 0 40 40" width="36" height="36" fill="currentColor">
+            <path d="M22 1 4 20l11 2-4 17 24-24-14-1 6-13Z" />
+            <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
+          >flint</a
+        ><span>With thanks to Firecracker, libkrun and ignition.</span
+        ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
+      ></div
+    ><div id="status" role="status"></div
+    ><script>
+      const charts = [
+        {
+          kind: "strip",
+          series: [
+            [
+              319.65, 121.46, 121.74, 131.42, 111.86, 110.09, 124.67, 110.79, 121.39, 122.11, 139.3, 123.41,
+              110.77, 124.44, 124.97, 123.93, 111.55, 122.96, 122.22, 121.66, 122.2, 111.36, 111.17, 122.15,
+              123.98, 112.04, 122.37, 112.55, 121.44, 121.11, 123.23, 112.48, 111.31, 113.46, 122.58, 123.46,
+              130.39, 111.91, 123.62, 130.86, 120.41, 121.15, 121.83, 120.99, 134.22, 136.81, 128.0, 135.36,
+              128.42, 122.02,
+            ],
+            [
+              173.27, 176.56, 155.19, 145.01, 144.94, 165.28, 134.8, 149.09, 160.94, 148.62, 158.77, 144.84,
+              145.77, 144.94, 146.25, 153.95, 157.08, 154.41, 147.61, 143.88, 135.19, 143.82, 164.98, 136.16,
+              148.83, 144.18, 153.99, 144.51, 154.39, 155.12, 154.18, 154.22, 146.72, 156.44, 154.3, 147.04,
+              152.57, 154.45, 147.26, 151.39, 163.14, 153.76, 179.39, 150.68, 169.49, 147.88, 145.19, 147.12,
+              134.66, 155.26,
+            ],
+          ],
+          axis: [100, 340, 60],
+        },
+        {
+          kind: "strip",
+          series: [
+            [
+              20.53, 19.25, 18.79, 18.3, 18.14, 18.43, 18.27, 18.22, 18.26, 18.0, 18.13, 18.01, 23.69, 17.93,
+              18.92, 19.44, 19.03, 19.13, 18.91, 19.34, 20.0, 20.03, 19.32, 19.89, 19.7, 19.79, 19.5, 18.75,
+              18.35, 18.4, 18.7, 19.51, 18.96, 18.45, 19.28, 19.2, 19.53, 19.93, 20.13, 18.6, 18.71, 19.03,
+              18.4, 18.66, 18.32, 19.23, 18.19, 18.1, 17.91, 17.96,
+            ],
+          ],
+          axis: [17, 25, 2],
+        },
+        { kind: "bar", series: [[225, 18.9]], axis: ["Before", "After"] },
+        { kind: "bar", series: [[18.5, 20.3, 24.2, 37.1, 71.5, 115.4]], axis: [1, 2, 4, 8, 16, 32] },
+        { kind: "bar", series: [[6.1, 6.1, 6.1, 6.35, 6.5, 6.5]], axis: [1, 2, 4, 8, 16, 32] },
+        {
+          kind: "curve",
+          series: [
+            [
+              6.1, 12.2, 18.2, 24.3, 30.4, 36.5, 42.6, 48.7, 54.8, 60.9, 67.0, 73.1, 79.2, 85.3, 91.3, 97.3,
+              103.4, 109.5, 116.0, 122.1, 128.2, 134.2, 140.7, 146.8, 152.9, 159.0, 165.1, 171.2, 177.3,
+              183.4, 189.5, 196.0, 202.1, 208.2, 214.3, 220.4, 226.6, 232.7, 239.2, 245.7, 251.9, 258.1,
+              264.6, 270.8, 276.9, 283.1, 289.6, 295.8, 301.9, 308.0, 314.5, 321.0, 327.1, 333.2, 339.7,
+              345.9, 352.0, 358.5, 364.6, 371.2, 377.2, 383.3, 389.4, 395.5,
+            ],
+          ],
+          axis: [0, 400, 100],
+        },
+        {
+          kind: "log",
+          series: [
+            [
+              148.94, 144.1, 154.06, 149.96, 140.36, 155.65, 158.29, 145.97, 135.63, 134.75, 139.83, 161.86,
+              154.93, 144.75, 154.33, 144.53, 154.67, 145.56, 147.15, 148.09, 158.22, 155.38, 144.61, 145.45,
+              134.83, 147.58, 144.32, 146.71, 145.52, 154.82, 143.84, 155.55, 154.85, 144.73, 145.88, 156.13,
+              166.22, 149.04, 158.94, 151.87, 165.46, 156.88, 147.75, 135.54, 146.23, 155.0, 134.72, 143.81,
+              146.08, 154.06, 154.69, 164.54, 155.11, 155.1, 144.93, 146.25, 154.72, 154.3, 146.18, 159.7,
+              148.51, 144.18, 165.62, 145.72, 156.22, 153.48, 154.94, 146.13, 155.12, 144.15, 155.75, 174.59,
+              148.43, 146.19, 155.23, 144.5, 134.56, 144.73, 164.55, 154.99, 144.92, 146.39, 147.36, 145.03,
+              144.1, 153.11, 149.55, 144.43, 144.28, 157.76, 169.86, 149.6, 160.59, 168.3, 144.8, 167.02,
+              151.96, 156.77, 161.7, 158.18, 146.87, 147.96, 146.28, 146.36, 146.57, 150.54, 150.07, 167.21,
+              160.08, 156.59, 155.7, 146.24, 155.75, 155.38, 166.97, 146.28, 157.11, 145.91, 155.76, 146.11,
+              135.38, 145.48, 144.89, 155.7, 154.91, 154.92, 151.28, 156.06, 146.46, 155.92, 155.36, 145.35,
+              146.11, 156.53, 148.43, 145.18, 146.15, 148.64, 154.65, 145.57, 146.53, 147.1, 136.39, 155.08,
+              146.55, 155.64, 146.08, 155.85, 155.34, 155.65, 158.63, 168.53, 155.76, 145.28, 164.88, 147.64,
+              155.84, 146.56, 145.23, 139.88, 146.09, 155.05, 154.51, 157.84, 158.83, 155.41, 145.91, 148.01,
+              145.28, 145.0, 155.75, 137.38, 155.07, 147.66, 159.52, 164.06, 150.43, 146.9, 145.53, 167.73,
+              136.71, 145.88, 154.71, 149.42, 167.38, 162.93, 170.82, 148.21, 149.09, 151.36, 146.25, 136.95,
+              150.57, 161.62, 164.1, 150.53, 147.92, 155.62, 155.47, 149.64, 146.14, 144.91, 158.8, 145.83,
+              169.51, 156.2, 147.35, 145.77, 144.83, 157.19, 146.24, 146.24, 146.91, 144.77, 155.84, 157.7,
+              152.71, 158.27, 145.54, 155.84, 147.09, 179.26, 167.45, 145.91, 155.54, 155.3, 157.06, 156.49,
+              148.27, 155.81, 144.8, 144.59, 155.06, 145.82, 145.11, 146.69, 144.89, 134.16, 156.92, 144.95,
+              168.05, 151.94, 162.61, 158.87, 144.36, 146.27, 156.48, 144.52, 144.64, 147.75, 144.8, 155.04,
+              154.19, 156.77, 145.8, 146.12, 154.64, 144.55, 149.08, 143.76, 150.3, 161.19, 156.5, 149.92,
+              154.38, 144.82, 154.57, 146.06, 133.81, 145.02, 160.65, 148.62, 169.87, 147.41, 157.62, 169.74,
+              147.9, 196.8, 158.96, 146.0, 149.29, 176.84, 159.96, 147.44, 146.8, 157.68, 155.3, 147.76,
+              166.58, 159.66, 147.29, 157.62, 168.97, 160.6, 150.04, 150.77, 145.72, 149.01, 145.58, 165.46,
+              141.23, 147.31, 152.47, 137.75, 145.82, 148.89, 149.0, 155.31, 150.68, 152.52, 188.11, 175.17,
+              156.26, 144.48, 149.4, 149.08, 150.08, 159.85, 156.14, 147.69, 156.83, 151.32, 156.99, 145.97,
+              169.61, 165.2, 177.27, 156.88, 153.18, 160.47, 151.97, 158.27, 158.31, 159.08, 167.81, 150.13,
+              156.33, 182.38, 154.79, 169.2, 149.55, 158.45, 150.01, 178.75, 139.67, 181.6, 162.88, 152.26,
+              153.21, 148.23, 154.57, 153.19, 157.23, 161.61, 163.97, 153.82, 147.25, 149.4, 152.13, 153.57,
+              164.14, 170.22, 157.44, 149.46, 137.0, 149.13, 168.53, 159.99, 160.22, 147.36, 151.5, 151.88,
+              161.3, 149.65, 161.89, 185.04, 153.62, 151.08, 155.5, 145.72, 156.12, 162.36, 152.68, 144.91,
+              154.84, 147.46, 145.93, 165.63, 145.83, 147.8, 150.0, 149.98, 146.17, 146.77, 154.77, 145.68,
+              135.63, 147.88, 142.93, 160.38, 145.07, 150.49, 149.72, 146.75, 153.21, 155.31, 145.89, 147.7,
+              156.56, 163.09, 151.14, 146.81, 146.85, 148.06, 144.59, 145.78, 156.08, 139.32, 155.42, 144.7,
+              146.78, 155.97, 136.51, 134.63, 149.31, 146.8, 155.8, 166.47, 137.03, 149.02, 156.22, 155.18,
+              155.53, 146.54, 145.78, 144.94, 147.65, 146.81, 147.43, 144.87, 146.09, 148.75, 144.83, 149.2,
+              149.11, 136.29, 148.15, 146.88, 150.48, 146.53, 146.7, 156.23, 155.14, 146.87, 149.51, 144.88,
+              145.94, 155.08, 159.93, 160.77, 146.21, 147.17, 155.36, 145.31, 155.62, 145.42, 157.68, 146.93,
+              149.62, 161.78, 155.42, 146.58, 144.71, 155.53, 177.16, 154.53, 160.46, 145.95, 146.7, 154.75,
+              155.75, 146.06, 134.19, 135.45, 138.32, 155.46, 145.71, 165.3, 156.85, 139.93, 155.26, 145.26,
+              155.65, 156.87, 150.65, 158.42, 157.72, 146.17, 146.85, 149.64,
+            ],
+            [
+              1015.56, 51.17, 28.28, 20.69, 18.76, 18.08, 18.41, 18.43, 18.26, 18.31, 18.39, 18.27, 18.18,
+              18.04, 17.88, 17.78, 18.61, 18.93, 19.07, 19.21, 18.8, 19.59, 19.28, 19.28, 19.95, 19.55, 19.42,
+              19.49, 19.14, 18.75, 18.14, 17.8, 18.51, 18.46, 18.13, 18.37, 18.26, 19.29, 17.91, 18.05, 17.89,
+              17.79, 17.66, 17.58, 17.68, 17.55, 17.98, 18.41, 17.6, 17.63, 18.88, 17.8, 17.9, 17.53, 18.07,
+              17.72, 17.52, 17.51, 18.15, 17.96, 17.89, 17.61, 17.54, 18.44, 18.14, 17.98, 18.97, 18.42,
+              18.19, 18.26, 18.48, 18.53, 18.18, 17.84, 18.26, 18.49, 18.8, 18.77, 19.01, 18.9, 18.96, 19.4,
+              18.64, 20.13, 19.03, 18.46, 18.41, 18.25, 18.29, 18.21, 17.91, 18.56, 18.36, 18.51, 18.27,
+              18.42, 18.8, 18.29, 18.26, 18.49, 21.0, 18.25, 18.14, 17.94, 18.63, 18.36, 18.43, 18.36, 18.04,
+              18.32, 18.29, 18.34, 19.44, 18.31, 18.71, 18.3, 18.1, 18.53, 18.43, 18.76, 19.49, 18.97, 18.78,
+              18.56, 19.46, 18.27, 18.51, 18.53, 18.65, 17.8, 18.55, 18.62, 18.54, 18.2, 17.98, 18.27, 18.36,
+              18.46, 18.45, 18.33, 18.42, 18.44, 18.69, 18.42, 18.61, 19.43, 20.25, 19.23, 19.73, 19.25,
+              19.14, 18.26, 17.98, 18.76, 18.15, 18.02, 18.05, 17.9, 17.66, 18.77, 19.31, 18.28, 18.26, 18.28,
+              18.47, 18.09, 17.77, 17.53, 17.66, 17.85, 18.01, 18.38, 18.5, 17.49, 17.6, 18.09, 18.43, 18.25,
+              18.0, 18.41, 18.59, 18.3, 17.88, 17.83, 18.42, 17.91, 18.0, 18.46, 18.58, 19.29, 18.45, 17.7,
+              17.88, 17.91, 18.27, 18.38, 18.25, 18.1, 17.97, 17.56, 17.89, 17.77, 17.62, 17.74, 18.37, 18.41,
+              18.66, 18.0, 20.07, 20.18, 18.12, 18.05, 17.86, 19.14, 17.85, 18.06, 17.82, 17.78, 18.54, 18.33,
+              17.89, 17.74, 18.05, 19.56, 19.33, 17.82, 17.79, 17.53, 18.0, 18.2, 17.95, 18.4, 19.16, 17.98,
+              18.05, 18.2, 17.92, 18.56, 18.25, 18.05, 18.18, 18.19, 18.04, 18.01, 18.06, 17.94, 18.15, 17.98,
+              18.01, 20.23, 18.28, 18.66, 18.5, 17.95, 18.5, 18.91, 18.06, 19.55, 18.48, 20.0, 18.07, 18.12,
+              18.22, 18.37, 17.78, 18.06, 18.27, 18.43, 18.07, 18.21, 18.31, 17.88, 17.73, 17.78, 17.81,
+              18.03, 18.04, 18.3, 18.18, 18.31, 18.55, 18.2, 17.72, 17.65, 17.9, 18.79, 18.38, 18.02, 18.29,
+              18.1, 17.77, 18.15, 17.79, 17.61, 18.16, 18.77, 18.67, 18.31, 18.01, 17.7, 17.88, 17.82, 17.77,
+              18.16, 18.59, 19.15, 18.42, 18.85, 17.94, 19.09, 18.79, 20.11, 18.99, 18.36, 18.34, 17.89,
+              17.55, 17.33, 18.78, 17.77, 17.92, 17.55, 18.0, 19.59, 18.42, 20.09, 18.47, 17.84, 17.52, 18.76,
+              18.66, 18.37, 19.48, 20.26, 19.61, 19.3, 19.72, 21.96, 18.6, 19.59, 18.65, 18.25, 17.82, 17.57,
+              17.83, 18.22, 18.04, 17.62, 17.82, 18.11, 17.86, 18.2, 17.75, 17.66, 17.71, 17.95, 18.27, 18.4,
+              19.23, 19.12, 18.98, 19.63, 19.62, 19.16, 19.03, 18.51, 18.41, 18.25, 18.04, 17.98, 18.16,
+              18.38, 18.43, 20.36, 19.29, 19.57, 33.86, 19.64, 19.29, 18.94, 18.41, 17.85, 18.81, 19.24,
+              18.52, 18.26, 18.07, 19.74, 19.9, 19.15, 19.35, 19.0, 18.18, 19.4, 18.89, 18.28, 18.34, 17.79,
+              17.76, 18.01, 19.42, 19.07, 18.75, 19.04, 18.59, 18.47, 18.45, 17.84, 18.14, 18.15, 18.2, 17.86,
+              18.06, 18.57, 18.5, 17.76, 18.06, 18.1, 18.05, 18.88, 18.36, 19.18, 19.39, 19.73, 19.3, 18.83,
+              19.02, 18.64, 18.27, 18.15, 18.2, 18.41, 18.18, 18.19, 18.77, 19.14, 18.52, 18.42, 18.52, 17.92,
+              18.36, 18.03, 18.81, 18.22, 19.06, 18.54, 18.48, 18.46, 18.25, 18.3, 18.1, 18.4, 18.64, 17.91,
+              18.43, 18.26, 17.88, 17.64, 17.87, 18.12, 18.7, 18.18, 19.01, 18.68, 18.25, 18.44, 18.44, 18.69,
+              18.4, 17.97, 18.28, 18.25, 18.22, 18.32, 18.0, 18.31, 17.9, 18.45, 18.05, 18.29, 18.03, 17.88,
+              19.85, 18.2, 18.19, 18.4, 18.5, 18.11, 18.29, 17.95, 18.43, 18.05, 18.44, 18.22, 18.2, 18.56,
+              18.56, 18.14, 18.03, 18.24,
+            ],
+          ],
+          axis: [10, 1200, 0],
+        },
+        {
+          kind: "line",
+          series: [
+            [
+              27.64, 22.1, 21.89, 19.68, 18.46, 18.46, 18.5, 18.83, 19.2, 19.58, 19.09, 18.9, 18.89, 19.06,
+              18.62, 19.11, 19.52, 19.59, 19.86, 18.74, 19.01, 18.23, 18.29, 18.02, 18.38, 18.57, 18.31,
+              18.44, 18.42, 18.46, 18.88, 22.65, 18.9, 18.75, 17.75, 23.42, 18.46, 17.83, 18.15, 17.79, 18.06,
+              18.72, 18.52, 18.08, 18.22, 18.13, 17.78, 18.22, 18.45, 18.58, 18.53, 18.5, 18.56, 18.8, 18.22,
+              18.05, 18.18, 18.03, 17.95, 17.92, 18.17, 18.28, 18.88, 18.22, 18.14, 17.97, 18.25, 18.78,
+              17.82, 17.91, 18.54, 18.52, 18.16, 18.44, 18.62, 18.78, 19.44, 18.62, 18.47, 18.91, 18.45,
+              19.59, 19.5, 19.5, 19.41, 19.91, 19.86, 19.62, 18.65, 18.17, 18.29, 18.57, 19.1, 19.31, 19.67,
+              19.12, 18.86, 18.47, 18.19, 18.19, 18.62, 18.93, 18.63, 18.62, 18.52, 19.51, 18.94, 18.27,
+              18.38, 17.84, 18.92, 18.15, 18.04, 18.33, 18.18, 18.59, 18.45, 18.69, 18.28, 18.17, 18.45,
+              18.35, 18.31, 17.91, 17.96, 18.39, 18.48, 18.44, 17.95, 18.23, 18.3, 18.29, 18.03, 18.13, 18.05,
+              18.12, 18.28, 17.99, 19.42, 18.69, 18.0, 18.45, 18.42, 18.21, 18.4, 18.36, 18.12, 18.68, 21.04,
+              18.48, 18.38, 18.09, 18.44, 18.22, 18.12, 17.81, 18.09, 18.08, 18.18, 18.42, 17.97, 18.47,
+              18.06, 18.01, 18.12, 18.08, 17.77, 18.34, 18.23, 17.77, 18.45, 19.02, 18.1, 18.78, 17.59, 17.75,
+              18.21, 18.44, 17.97, 18.23, 19.07, 18.4, 18.26, 18.19, 18.46, 18.66, 17.93, 18.0, 17.89, 17.99,
+              17.77, 17.78, 17.87, 18.17, 18.46, 18.62, 18.86, 18.91, 18.81, 19.08,
+            ],
+          ],
+          axis: [16, 28, 3],
+        },
+        { kind: "bar", series: [[21.2, 18.7, 21.8, 26.2]], axis: [1, 2, 3, 4] },
+        {
+          kind: "bar",
+          series: [
+            [628, 607, 636],
+            [622, 598, 665],
+          ],
+          axis: ["1", "2", "3"],
+        },
+        {
+          kind: "bar",
+          series: [
+            [0.7, 0.69, 0.66],
+            [0.71, 0.67, 0.67],
+          ],
+          axis: ["1", "2", "3"],
+        },
+      ];
+      const svgNS = "http://www.w3.org/2000/svg";
+      function draw(el) {
+        const { kind, series, axis } = charts[el.dataset.id];
+        const W = el.clientWidth,
+          H = kind === "strip" ? series.length * 96 + 38 : 228;
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        function add(tag, attrs, content) {
+          const node = document.createElementNS(svgNS, tag);
+          for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+          if (content !== undefined) node.textContent = content;
+          svg.append(node);
+          return node;
+        }
+        const ink = "var(--ink)",
+          grid = "var(--line)",
+          colors = ["var(--plot)", "var(--second)"];
+        const text = (x, y, val, anchor = "middle") =>
+          add("text", { x, y, fill: ink, "text-anchor": anchor }, val);
+        const line = (x1, y1, x2, y2, stroke = grid) => add("line", { x1, y1, x2, y2, stroke });
+        if (kind === "strip") {
+          const [lo, hi, tick] = axis,
+            X = (v) => 18 + ((W - 36) * (v - lo)) / (hi - lo);
+          for (let v = lo; v <= hi; v += tick) {
+            line(X(v), 8, X(v), H - 30);
+            text(X(v), H - 8, v);
+          }
+          series.forEach((values, i) => {
+            const y = 54 + 96 * i;
+            line(18, y, W - 18, y);
+            const used = [];
+            for (const value of [...values].sort((a, b) => a - b)) {
+              const x = X(value);
+              let row = 0;
+              while (used[row] !== undefined && x - used[row] < 6) row++;
+              used[row] = x;
+              const offset =
+                (row % 2 ? 1 : -1) *
+                Math.ceil(row / 2) *
+                Math.min(
+                  6,
+                  70 /
+                    Math.max(
+                      1,
+                      values.filter((t) => Math.abs(t - value) < (6 * (hi - lo)) / (W - 36)).length,
+                    ),
+                );
+              add("circle", { cx: x, cy: y + offset, r: 3.4, fill: colors[i], opacity: 0.74 });
+            }
+          });
+        } else if (kind === "bar") {
+          const max = Math.max(...series.flat()),
+            step = W / axis.length,
+            bw = Math.min(72, step * (series.length === 2 ? 0.39 : 0.64));
+          line(0, H - 32, W, H - 32);
+          series.forEach((values, j) =>
+            values.forEach((v, i) => {
+              const h = ((H - 64) * v) / max,
+                x = step * (i + 0.5) + bw * (j - series.length / 2);
+              add("rect", {
+                x,
+                y: H - 32 - h,
+                width: bw - 2,
+                height: h,
+                fill: colors[j],
+                rx: "var(--corner)",
+              });
+              text(x + bw / 2, H - 42 - h, v < 1 ? v.toFixed(2) : v);
+            }),
+          );
+          axis.forEach((v, i) => text(step * (i + 0.5), H - 9, v));
+        } else {
+          const [lo, hi, tick] = axis,
+            log = kind === "log",
+            n = series[0].length;
+          const X = (i) => 42 + (i * (W - 62)) / (n - 1),
+            Y = (v) =>
+              H - 32 - (H - 48) * (log ? Math.log(v / lo) / Math.log(hi / lo) : (v - lo) / (hi - lo));
+          const ticks = log
+            ? [10, 30, 100, 300, 1000]
+            : Array.from({ length: 1 + (hi - lo) / tick }, (_, i) => lo + tick * i);
+          for (const v of ticks) {
+            line(40, Y(v), W - 20, Y(v));
+            text(32, Y(v) + 4, v, "end");
+          }
+          for (const v of [1, n / 4, n / 2, n * 0.75, n]) text(X(v - 1), H - 8, v);
+          series.forEach((values, i) => {
+            const d = values.map((v, j) => `${j ? "L" : "M"}${X(j)} ${Y(v)}`).join(" ");
+            if (kind === "curve")
+              add("path", { d: d + ` L${X(n - 1)} ${H - 32} H42Z`, fill: colors[i], opacity: 0.13 });
+            add("path", {
+              d,
+              fill: "none",
+              stroke: colors[i],
+              "stroke-width": kind === "curve" ? 2.6 : 1.35,
+              "stroke-linejoin": "round",
+            });
+            if (kind === "curve" || log)
+              values.forEach((v, j) => {
+                if ((kind === "curve" && (j + 1) % 8 === 0) || v > 1000)
+                  add("circle", { cx: X(j), cy: Y(v), r: 4, fill: colors[i] });
+              });
+          });
+        }
+        el.replaceChildren(svg);
+      }
+      const resize = new ResizeObserver((entries) => entries.forEach((e) => draw(e.target)));
+      document.querySelectorAll(".plot").forEach((el) => resize.observe(el));
+      document.querySelectorAll(".samplegrid").forEach((el) => {
+        const { series } = charts[el.dataset.series];
+        const labels = el.dataset.labels.split("|");
+        el.parentElement.addEventListener("toggle", () => {
+          if (!el.parentElement.open || el.firstChild) return;
+          el.innerHTML = `<div class="scroll" tabindex="0"><table><caption>Samples in run order · ms</caption><thead><tr><th scope="col">Sample</th>${labels.map((label) => `<th scope="col">${label}</th>`).join("")}</tr></thead><tbody>${series[0].map((_, i) => `<tr><th scope="row">${i + 1}</th>${series.map((s) => `<td>${s[i]}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        });
+      });
+
+      const statusBox = document.querySelector("#status");
+      let timer;
+      document.querySelectorAll(".cmd button").forEach(
+        (button) =>
+          (button.onclick = async () => {
+            const code = button.previousElementSibling;
+            try {
+              await navigator.clipboard.writeText(code.textContent);
+              button.classList.add("done");
+              setTimeout(() => button.classList.remove("done"), 1800);
+              statusBox.textContent = "Copied";
+            } catch {
+              const r = document.createRange();
+              r.selectNodeContents(code);
+              getSelection().removeAllRanges();
+              getSelection().addRange(r);
+              statusBox.textContent = "Selected. Press ⌘C to copy.";
+            }
+            clearTimeout(timer);
+            timer = setTimeout(() => (statusBox.textContent = ""), 2000);
+          }),
+      );
+
+      // Export only the plotted measurements, without private host metadata.
+      const measurements = charts.map((chart, index) => ({
+        title: document.querySelectorAll('figcaption')[index].textContent.trim(),
+        legend: Array.from(document.querySelectorAll('figure')[index].querySelectorAll('.key span'), span=>span.textContent),
+        ...chart
+      }));
+      const fileUrl = URL.createObjectURL(new Blob([JSON.stringify(measurements, null, 2)], {type:'application/json'}));
+      document.querySelectorAll('.data-file').forEach(link => link.href = fileUrl);
+    </script></body
+  ></html
+>

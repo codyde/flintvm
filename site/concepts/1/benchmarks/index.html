@@ -1,0 +1,3603 @@
+<!doctype html>
+<html lang="en"
+  ><head
+    ><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title
+      >flint — Benchmarks</title
+    ><style>
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        --mono: Menlo, Consolas, "Liberation Mono", monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+        --serif: Georgia, "Times New Roman", serif;
+        --width: 1160px;
+        --gap: clamp(52px, 6vw, 88px);
+        --heading: var(--sans);
+        --radius: 8px;
+        --code: var(--ink);
+        --btn: var(--ink);
+        --bt: var(--bg);
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font: 16px/1.5 var(--sans);
+        overflow-wrap: anywhere;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      pre {
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font: 600 clamp(36px, 4vw, 58px)/1.04 var(--heading);
+        letter-spacing: -0.055em;
+        text-wrap: balance;
+      }
+      h1 {
+        font-size: clamp(50px, 6vw, 90px);
+      }
+      h3,
+      summary {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+        line-height: 1.25;
+      }
+      p {
+        color: var(--muted);
+        max-width: 62ch;
+        text-wrap: pretty;
+      }
+      p:not(:first-child) {
+        margin-top: 12px;
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 4px;
+      }
+      header a,
+      footer a {
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      button,
+      summary {
+        cursor: pointer;
+      }
+      button {
+        color: inherit;
+        background: none;
+        border: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        font: 600 14px var(--sans);
+        min-height: 44px;
+        min-width: 44px;
+        flex-shrink: 0;
+        white-space: nowrap;
+        border-radius: var(--radius);
+      }
+      button:hover {
+        box-shadow: inset 0 0 0 2px currentColor;
+      }
+      button.done {
+        font-size: 20px;
+      }
+      button.done > * {
+        display: none;
+      }
+      button.done:after {
+        content: "✓";
+      }
+      :focus-visible {
+        outline: 3px solid currentColor;
+        outline-offset: 3px;
+        box-shadow: 0 0 0 4px var(--bg);
+      }
+      .wrap {
+        width: min(90%, var(--width));
+        margin: auto;
+      }
+      header,
+      nav,
+      .logo,
+      footer,
+      .cmd,
+      summary {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer,
+      summary {
+        justify-content: space-between;
+      }
+      header {
+        height: 92px;
+      }
+      nav,
+      footer {
+        gap: 32px;
+        font-size: 15px;
+        font-weight: 500;
+      }
+      .logo {
+        font: 750 34px/1 var(--sans);
+        letter-spacing: -0.065em;
+        gap: 4px;
+      }
+      .gh {
+        border: 1px solid;
+        padding: 9px 18px;
+        border-radius: 32px;
+      }
+      .lead {
+        font-size: clamp(18px, 1.55vw, 23px);
+        line-height: 1.4;
+        letter-spacing: -0.018em;
+        max-width: 48ch;
+      }
+      .hero .lead {
+        margin: 24px 0 32px;
+      }
+      code,
+      pre {
+        font: 0.9em/1.55 var(--mono);
+      }
+      .cmd {
+        background: var(--panel);
+        color: var(--code);
+        border-radius: var(--radius);
+        padding: 6px 8px 6px 20px;
+        gap: 12px;
+        text-align: left;
+        justify-content: space-between;
+      }
+      .cmd code {
+        font-size: 14px;
+        white-space: pre-wrap;
+        min-width: 0;
+        word-break: normal;
+      }
+      .install {
+        max-width: 842px;
+        padding: 10px 10px 10px 22px;
+      }
+      .install code {
+        word-break: break-all;
+        text-wrap: balance;
+      }
+      .install button {
+        background: var(--btn);
+        color: var(--bt);
+        padding: 0 18px;
+      }
+      .req {
+        font-size: 14px;
+        margin-top: 12px;
+      }
+      pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 12px 0 0 20px;
+      }
+      section {
+        padding: var(--gap) 0;
+        border-top: 1px solid var(--line);
+      }
+      .intro,
+      #how,
+      #faq,
+      #speed,
+      article {
+        display: grid;
+        grid-template-columns: 2fr 3fr;
+        gap: 6%;
+        align-items: start;
+      }
+      .intro {
+        grid-template-columns: 3fr 2fr;
+        align-items: center;
+        margin-bottom: 44px;
+      }
+      .intro p {
+        max-width: 38ch;
+      }
+      article + article {
+        border-top: 1px solid var(--line);
+        padding-top: 28px;
+        margin-top: 28px;
+      }
+      article b {
+        display: inline-grid;
+        place-items: center;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 1px solid;
+        font: 14px var(--mono);
+        margin-right: 12px;
+        vertical-align: 2px;
+      }
+      article p {
+        max-width: 42ch;
+      }
+      .branch {
+        width: min(100%, 300px);
+        color: var(--accent);
+        justify-self: end;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 32px;
+      }
+      .chart {
+        display: grid;
+        gap: 28px;
+        align-self: center;
+        font-variant-numeric: tabular-nums;
+      }
+      .chart strong {
+        float: right;
+      }
+      .chart i {
+        display: block;
+        margin-top: 10px;
+        background: var(--panel);
+        border-radius: var(--radius);
+      }
+      .chart i:before {
+        content: "";
+        display: block;
+        height: 16px;
+        width: var(--w);
+        background: var(--accent);
+        border-radius: inherit;
+        transform-origin: left;
+      }
+      summary {
+        list-style: none;
+        gap: 12px;
+        font-weight: 500;
+        padding: 20px 0;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary:after {
+        content: "+";
+      }
+      details[open] summary:after {
+        content: "−";
+      }
+      details {
+        border-bottom: 1px solid var(--line);
+      }
+      details p:not(:first-child) {
+        margin: 0 0 24px;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 44px 0;
+        flex-wrap: wrap;
+        font-size: 14px;
+      }
+      footer span {
+        margin-right: auto;
+      }
+      #status {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--ink);
+        color: var(--bg);
+        padding: 10px 20px;
+        border-radius: 8px;
+        z-index: 5;
+      }
+      #status:empty {
+        display: none;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .active i:before {
+          animation: bar 0.75s ease-out;
+        }
+        @keyframes bar {
+          from {
+            transform: scaleX(0);
+          }
+        }
+      }
+      @media (max-width: 900px) {
+        .notes {
+          grid-template-columns: 1fr;
+        }
+        nav {
+          gap: 16px;
+        }
+        .cmd code {
+          font-size: 13px;
+        }
+        footer span {
+          order: 4;
+          width: 100%;
+        }
+      }
+      @media (max-width: 740px) {
+        header {
+          height: 72px;
+        }
+        nav a:nth-child(2),
+        nav a:nth-child(3) {
+          display: none;
+        }
+        .gh {
+          padding: 7px 12px;
+        }
+        nav {
+          font-size: 14px;
+        }
+        .logo {
+          font-size: 29px;
+        }
+        .logo svg {
+          width: 29px;
+        }
+        .intro,
+        #how,
+        #faq,
+        #speed,
+        article {
+          grid-template-columns: 100%;
+          gap: 20px;
+        }
+        .intro {
+          margin-bottom: 32px;
+        }
+        .branch {
+          justify-self: start;
+          width: 190px;
+        }
+        .cmd {
+          padding: 8px 6px 8px 12px;
+          gap: 4px;
+        }
+        .install button {
+          padding: 0 10px;
+        }
+        .install button span {
+          display: none;
+        }
+        .req {
+          font-size: 13px;
+        }
+        pre {
+          padding-left: 8px;
+          font-size: 12px;
+        }
+        article pre {
+          white-space: pre-line;
+        }
+        footer {
+          gap: 16px;
+          justify-content: start;
+        }
+        footer .logo {
+          margin-right: auto;
+        }
+        h3,
+        summary {
+          font-size: 19px;
+        }
+        .hero .lead {
+          margin: 18px 0 24px;
+        }
+      }
+      nav a:nth-child(2) {
+        display: inline;
+      }
+      header nav a:first-child {
+        display: inline;
+      }
+      @media (max-width: 560px) {
+        header nav a:first-child {
+          display: none;
+        }
+      }
+      @media (max-width: 360px) {
+        nav {
+          gap: 8px;
+        }
+        .gh {
+          padding: 6px;
+        }
+      }
+      .install code {
+        word-break: normal;
+      }
+      #tools article p {
+        min-height: 0;
+      }
+      #tools .rows {
+        display: block;
+      }
+      #tools article {
+        display: grid;
+        align-items: center;
+      }
+      #tools article + article {
+        padding-top: 24px;
+        margin-top: 24px;
+      }
+      #tools article {
+        border-top-width: 1px;
+      }
+      @media (max-width: 740px) {
+        #tools article {
+          gap: 6px;
+        }
+      }
+      html {
+        --bg: #f9fcff;
+        --ink: #0a304f;
+        --muted: #385770;
+        --panel: #e4eff6;
+        --line: #c5d7e4;
+        --accent: #246a9e;
+        --heading: var(--serif);
+        --width: 1140px;
+      }
+      header {
+        position: relative;
+        z-index: 1;
+      }
+      h1,
+      h2 {
+        font-weight: 400;
+        letter-spacing: -0.045em;
+      }
+      .hero {
+        margin-top: -92px;
+        position: relative;
+        isolation: isolate;
+        background: linear-gradient(#bdddf2, #edf8fd 52%, #fff4d2);
+        padding: 165px 0 176px;
+      }
+      .hero .wrap {
+        position: relative;
+      }
+      .alpine {
+        width: 100%;
+        height: 100%;
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+      }
+      .hero h1 {
+        font-size: clamp(64px, 6.85vw, 104px);
+        line-height: 0.94;
+      }
+      .lead {
+        max-width: 42ch;
+        color: var(--ink);
+      }
+      .install {
+        width: min(62%, 682px);
+        background: #fff;
+        box-shadow: 0 6px 20px #12396116;
+      }
+      .install code {
+        font-size: 13px;
+      }
+      .req {
+        font-weight: 500;
+        display: inline-block;
+        background: #f8fcff;
+        padding: 6px 12px;
+        border-radius: 6px;
+      }
+      #start {
+        border: 0;
+      }
+      #speed {
+        background: var(--ink);
+        color: white;
+        padding: 48px;
+        border-radius: 16px;
+        margin-bottom: var(--gap);
+        --panel: #2a4b68;
+        --accent: #ffb551;
+        --muted: #d7eafa;
+      }
+      #flow {
+        border: none;
+        padding-top: 0;
+      }
+      .logo {
+        font-family: var(--serif);
+        font-size: 39px;
+      }
+      .logo svg {
+        display: none;
+      }
+      .logo:before {
+        content: "◭";
+        font-size: 32px;
+        margin-right: 5px;
+      }
+      @media (max-width: 1050px) {
+        .alpine {
+          height: 75%;
+          top: auto;
+        }
+        .install {
+          width: 65%;
+        }
+        .lead {
+          max-width: 55%;
+        }
+      }
+      @media (max-width: 740px) {
+        .hero {
+          padding: 122px 0 230px;
+          margin-top: -72px;
+        }
+        .hero h1 {
+          font-size: clamp(44px, 12vw, 70px);
+        }
+        .lead,
+        .install {
+          max-width: 100%;
+          width: 100%;
+        }
+        .alpine {
+          width: 175%;
+          left: -75%;
+          height: 37%;
+        }
+        .hero {
+          overflow: hidden;
+        }
+        #speed {
+          padding: 28px;
+        }
+        .logo {
+          font-size: 32px;
+        }
+      }
+      html {
+        --corner: 3px;
+        --plot: #175a8e;
+        --second: #bd6512;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      .mast {
+        position: relative;
+        isolation: isolate;
+        overflow: hidden;
+      }
+      .mast .wrap {
+        padding: 68px 0 84px;
+      }
+      .mast h1 {
+        font-size: clamp(64px, 7vw, 104px);
+      }
+      .mast .lead {
+        max-width: 40ch;
+        margin: 16px 0 28px;
+        color: inherit;
+      }
+      .mast a {
+        font-weight: bold;
+        margin-right: 24px;
+      }
+      .mast .chip {
+        position: absolute;
+        right: 8%;
+        height: 90%;
+        width: 32%;
+        top: 4%;
+        z-index: -1;
+      }
+      .testbed {
+        display: grid;
+        grid-template-columns: 1fr 1.25fr;
+        gap: 48px;
+        padding: 40px 0;
+      }
+      .testbed strong {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+      }
+      .testbed p {
+        margin-top: 8px;
+      }
+      .contents {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 24px;
+        padding: 18px 0;
+        border-top: 1px solid var(--line);
+        font-size: 15px;
+      }
+      .chapter {
+        display: grid;
+        grid-template-columns: 33% 59%;
+        gap: 8%;
+        align-items: start;
+      }
+      .chapter h2 {
+        font-size: clamp(38px, 3.5vw, 54px);
+      }
+      .story {
+        position: sticky;
+        top: 32px;
+      }
+      .story p {
+        font-size: 18px;
+        margin-top: 20px;
+      }
+      .story .source,
+      .key {
+        font-size: 14px;
+        line-height: 1.65;
+        color: var(--muted);
+      }
+      .story strong {
+        color: var(--ink);
+      }
+      .plates {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 28px;
+      }
+      .plates > p {
+        margin: 0;
+      }
+      .plates figure {
+        margin: 0;
+        background: var(--paper, #edf5fc);
+        padding: 24px 28px 12px;
+        border-radius: 12px;
+      }
+      figcaption {
+        font-weight: 600;
+        font-size: 19px;
+        letter-spacing: -0.025em;
+      }
+      .plot {
+        width: 100%;
+        margin: 8px auto;
+        min-height: 100px;
+      }
+      .plot svg {
+        display: block;
+        font: 13px var(--sans);
+        font-variant-numeric: tabular-nums;
+      }
+      .key {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 16px;
+        margin: 8px 0;
+      }
+      .key span:before {
+        content: "";
+        display: inline-block;
+        width: 11px;
+        height: 11px;
+        background: var(--plot);
+        border-radius: var(--corner);
+        margin-right: 6px;
+      }
+      .key span + span:before {
+        background: var(--second);
+      }
+      details {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin-top: 16px;
+      }
+      summary {
+        font-size: 15px;
+        padding: 14px 0;
+        font-weight: 600;
+        letter-spacing: 0;
+      }
+      .scroll {
+        overflow: auto;
+        max-height: 360px;
+        margin-bottom: 12px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: right;
+        font-size: 15px;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.35;
+      }
+      td,
+      th {
+        padding: 12px 4px;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      th:first-child,
+      caption {
+        text-align: left;
+      }
+      caption {
+        font-weight: 600;
+        margin-bottom: 12px;
+      }
+      thead th {
+        color: var(--muted);
+        font-weight: 500;
+      }
+      tbody th {
+        font-weight: 500;
+      }
+      .stats td,
+      .stats th {
+        border: 0;
+        padding: 4px;
+      }
+      .stats {
+        margin-top: 16px;
+      }
+      .back {
+        display: block;
+        margin-bottom: 48px;
+        font-size: 20px;
+      }
+      .chapter a {
+        overflow-wrap: anywhere;
+      }
+      header {
+        position: relative;
+        z-index: 2;
+      }
+      @media (max-width: 900px) {
+        .chapter {
+          grid-template-columns: 35% 62%;
+          gap: 3%;
+        }
+        .plates figure {
+          padding: 20px 16px 8px;
+        }
+        .mast .lead {
+          max-width: 58%;
+        }
+        .mast .chip {
+          right: 3%;
+        }
+      }
+      @media (max-width: 740px) {
+        .mast .wrap {
+          padding: 36px 0;
+        }
+        .mast h1 {
+          font-size: clamp(42px, 12vw, 66px);
+        }
+        .mast .lead {
+          max-width: none;
+          font-size: 18px;
+          margin: 12px 0 18px;
+        }
+        .mast .chip {
+          height: 160px;
+          position: static;
+          display: block;
+          margin: auto auto 16px;
+          width: 100%;
+        }
+        .testbed,
+        .chapter {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 24px;
+        }
+        .testbed {
+          padding: 28px 0;
+        }
+        .contents {
+          gap: 10px 18px;
+        }
+        .story {
+          position: static;
+        }
+        .story p {
+          font-size: 16px;
+          margin-top: 12px;
+        }
+        .story .source {
+          font-size: 13px;
+        }
+        .plates figure {
+          margin-inline: -8px;
+          padding: 18px 12px 6px;
+        }
+        .plot svg {
+          font-size: 12px;
+        }
+        figcaption {
+          font-size: 17px;
+        }
+        th,
+        td,
+        .stats th,
+        .stats td {
+          font-size: clamp(11px, 3.45vw, 14px);
+          padding: 8px 2px;
+        }
+        caption {
+          font-size: 14px;
+        }
+        .mast a {
+          font-size: 14px;
+          margin-right: 16px;
+        }
+        .key {
+          gap: 12px;
+        }
+        .chapter {
+          padding: 40px 0;
+        }
+      }
+      .mast {
+        margin-top: -92px;
+        background: linear-gradient(#bdddf2, #effaff 62%, #fff2d3);
+      }
+      .mast .wrap {
+        padding: 148px 0 160px;
+      }
+      .mast .alpine {
+        top: auto;
+        height: 96%;
+      }
+      .mast a {
+        background: #f9fcff;
+        padding: 8px 12px;
+        border-radius: 6px;
+        display: inline-block;
+        margin: 0 12px 0 0;
+      }
+      @media (max-width: 740px) {
+        .mast {
+          margin-top: -72px;
+        }
+        .mast .wrap {
+          padding: 112px 0 186px;
+        }
+        .mast .alpine {
+          height: 40%;
+        }
+      }
+      footer .license { margin-right: 0; order: 0; width: auto; }
+      #install {scroll-margin-top: 20vh}
+      .install code {overflow-wrap:anywhere; text-wrap:pretty}
+      @media(max-width:740px){ .install code {word-break:normal; text-wrap:balance} }
+      .begin{border-top:1px solid var(--line);padding:48px 0 24px}
+      .begin p{margin:12px 0 24px}
+    </style></head
+  ><body id="top"
+    ><header class="wrap"
+      ><a class="logo" href="../"
+        ><svg viewBox="0 0 40 40" width="36" height="36" fill="currentColor">
+          <path d="M22 1 4 20l11 2-4 17 24-24-14-1 6-13Z" />
+          <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
+        >flint</a
+      ><nav
+        ><a href="../#start">Quickstart</a><a href="../">Home</a><a href="../#faq">FAQ</a
+        ><a class="gh" href="#install">Install</a></nav
+      ></header
+    ><main
+      ><div class="mast"
+        ><svg class="alpine" aria-hidden="true" viewBox="0 0 1440 680" preserveAspectRatio="none">
+          <defs>
+            <pattern
+              id="etch"
+              width="5"
+              height="5"
+              patternUnits="userSpaceOnUse"
+              patternTransform="rotate(32)"
+            >
+              <path d="M0 0V5" stroke="#effbff" stroke-width="2" />
+            </pattern>
+          </defs>
+          <circle cx="1150" cy="210" r="151" fill="#ffb551" />
+          <path
+            fill="#a8ccdf"
+            d="M0,550 4,543 6,543 9,540 13,538 15,536 18,534 22,537 24,535 27,538 29,536 32,538 34,541 37,541 41,538 43,542 46,544 48,540 51,539 53,541 56,539 60,536 62,541 65,542 67,543 70,550 72,557 75,559 79,553 81,552 84,555 88,556 90,553 93,555 97,556 99,558 102,565 104,566 107,570 109,569 112,570 116,566 118,562 121,565 123,567 126,565 128,565 131,561 135,557 137,556 140,557 142,556 145,554 147,549 150,549 154,548 156,545 159,548 163,546 165,542 168,539 172,534 174,533 177,534 179,533 182,530 184,527 187,529 191,527 193,521 196,522 198,520 201,521 203,523 206,525 210,519 212,515 215,515 217,514 220,514 222,519 225,519 229,522 231,519 234,519 238,521 240,526 243,529 247,524 249,525 252,529 254,526 257,526 259,520 262,519 266,513 268,512 271,506 273,508 276,511 278,506 281,508 285,512 287,513 290,511 292,512 295,517 297,519 300,521 304,521 306,523 309,528 313,530 315,526 318,526 322,525 324,526 327,525 329,520 332,520 334,514 337,512 341,514 343,511 346,513 348,513 351,515 353,510 356,510 360,516 362,515 365,514 367,518 370,518 372,522 375,521 379,524 381,524 384,521 388,521 390,519 393,520 397,521 399,520 402,519 404,518 407,516 409,521 412,523 416,529 418,528 421,528 423,526 426,527 428,522 431,522 435,515 437,516 440,512 442,511 445,511 447,510 450,508 454,504 456,503 459,505 463,503 465,505 468,506 472,496 474,494 477,495 479,497 482,497 484,497 487,496 491,491 493,492 496,495 498,493 501,495 503,497 506,498 510,490 512,487 515,487 517,484 520,488 522,484 525,482 529,477 531,479 534,477 538,476 540,476 543,475 547,474 549,474 552,474 554,476 557,481 559,481 562,483 566,486 568,490 571,495 573,496 576,499 578,500 581,499 585,504 587,502 590,501 592,500 595,502 597,502 600,500 602,493 605,487 607,482 610,481 612,478 615,473 617,472 620,474 622,472 625,473 627,474 630,472 632,468 635,468 637,460 640,458 642,459 645,458 647,456 650,456 652,452 655,451 657,447 660,445 662,440 665,438 667,437 670,434 672,428 675,427 678,425 681,427 683,427 686,424 688,421 691,415 693,416 696,415 698,415 701,418 703,418 706,416 708,410 711,408 713,407 716,412 718,409 721,409 723,402 726,393 728,387 731,384 733,377 736,374 738,370 741,370 743,367 746,369 748,369 751,368 753,364 756,362 759,359 762,356 764,356 767,355 769,354 772,355 774,353 777,351 779,351 782,350 784,349 787,350 789,348 792,343 794,346 797,345 799,345 802,344 804,342 807,339 809,337 812,333 814,326 817,325 819,322 822,325 824,316 827,313 829,310 832,311 834,310 837,307 840,309 843,311 845,311 848,317 850,314 853,316 855,317 858,319 860,315 863,315 865,313 868,311 870,308 873,309 875,302 878,300 881,299 884,297 886,300 889,299 891,297 894,297 896,294 899,288 901,286 904,283 906,274 909,270 911,268 914,268 916,265 919,260 922,255 925,248 927,251 930,256 932,254 935,256 937,256 940,256 943,254 946,254 948,254 951,253 953,252 956,256 958,261 961,261 964,265 967,267 969,266 972,264 974,267 977,270 979,270 982,270 985,274 988,277 990,277 993,281 996,284 999,289 1001,293 1004,299 1007,299 1010,300 1013,292 1017,287 1020,281 1024,279 1027,278 1031,280 1034,274 1038,271 1041,268 1045,265 1048,265 1052,263 1055,257 1059,250 1063,246 1067,249 1070,252 1074,253 1077,247 1081,246 1084,240 1088,238 1092,237 1096,232 1099,229 1103,225 1106,226 1110,226 1113,227 1117,229 1121,233 1125,231 1128,228 1132,228 1135,228 1139,226 1142,225 1146,229 1149,228 1153,227 1156,225 1160,221 1163,219 1167,216 1170,211 1174,209 1178,201 1182,198 1185,196 1189,197 1192,196 1196,190 1199,184 1203,184 1207,179 1211,169 1214,165 1218,165 1221,165 1225,167 1228,161 1232,162 1236,162 1240,170 1243,169 1246,169 1249,170 1252,171 1255,168 1258,171 1261,164 1265,162 1268,169 1271,172 1274,173 1277,174 1280,171 1283,173 1286,177 1290,175 1293,177 1296,184 1299,186 1302,188 1305,190 1308,198 1311,199 1315,200 1318,203 1321,203 1324,202 1327,200 1330,198 1333,204 1336,207 1340,211 1343,212 1346,214 1349,211 1352,209 1355,216 1358,219 1361,220 1365,222 1368,225 1371,230 1374,233 1377,231 1380,231 1383,229 1386,234 1390,239 1393,241 1396,245 1399,253 1402,258 1405,260 1408,262 1411,264 1415,262 1418,267 1421,271 1424,271 1427,274 1430,271 1433,274 1436,274 1440,280V680H0Z"
+          />
+          <path fill="url(#etch)" d="M0 550L4 543l-19 38Z" />
+          <path fill="url(#etch)" d="M6 543L9 540l-28 56Z" />
+          <path fill="url(#etch)" d="M9 540L13 538l-32 64Z" />
+          <path fill="url(#etch)" d="M13 538L15 536l-22 44Z" />
+          <path fill="url(#etch)" d="M15 536L18 534l-91 182Z" />
+          <path fill="url(#etch)" d="M22 537L24 535l-33 66Z" />
+          <path fill="url(#etch)" d="M27 538L29 536l-31 62Z" />
+          <path fill="url(#etch)" d="M37 541L41 538l-78 156Z" />
+          <path fill="url(#etch)" d="M46 544L48 540l-82 164Z" />
+          <path fill="url(#etch)" d="M48 540L51 539l-35 70Z" />
+          <path fill="url(#etch)" d="M53 541L56 539l-36 72Z" />
+          <path fill="url(#etch)" d="M56 539L60 536l-84 168Z" />
+          <path fill="url(#etch)" d="M75 559L79 553l-59 118Z" />
+          <path fill="url(#etch)" d="M79 553L81 552l-42 84Z" />
+          <path fill="url(#etch)" d="M88 556L90 553l-65 130Z" />
+          <path fill="url(#etch)" d="M107 570L109 569l-16 32Z" />
+          <path fill="url(#etch)" d="M112 570L116 566l-98 196Z" />
+          <path fill="url(#etch)" d="M116 566L118 562l-32 64Z" />
+          <path fill="url(#etch)" d="M123 567L126 565l-50 100Z" />
+          <path fill="url(#etch)" d="M128 565L131 561l-72 144Z" />
+          <path fill="url(#etch)" d="M131 561L135 557l-86 172Z" />
+          <path fill="url(#etch)" d="M135 557L137 556l-72 144Z" />
+          <path fill="url(#etch)" d="M140 557L142 556l-103 206Z" />
+          <path fill="url(#etch)" d="M142 556L145 554l-55 110Z" />
+          <path fill="url(#etch)" d="M145 554L147 549l-35 70Z" />
+          <path fill="url(#etch)" d="M150 549L154 548l-46 92Z" />
+          <path fill="url(#etch)" d="M154 548L156 545l-15 30Z" />
+          <path fill="url(#etch)" d="M159 548L163 546l-50 100Z" />
+          <path fill="url(#etch)" d="M163 546L165 542l-69 138Z" />
+          <path fill="url(#etch)" d="M165 542L168 539l-69 138Z" />
+          <path fill="url(#etch)" d="M168 539L172 534l-40 80Z" />
+          <path fill="url(#etch)" d="M172 534L174 533l-35 70Z" />
+          <path fill="url(#etch)" d="M177 534L179 533l-16 32Z" />
+          <path fill="url(#etch)" d="M179 533L182 530l-93 186Z" />
+          <path fill="url(#etch)" d="M182 530L184 527l-59 118Z" />
+          <path fill="url(#etch)" d="M187 529L191 527l-59 118Z" />
+          <path fill="url(#etch)" d="M191 527L193 521l-51 102Z" />
+          <path fill="url(#etch)" d="M196 522L198 520l-26 52Z" />
+          <path fill="url(#etch)" d="M206 525L210 519l-92 184Z" />
+          <path fill="url(#etch)" d="M210 519L212 515l-76 152Z" />
+          <path fill="url(#etch)" d="M215 515L217 514l-61 122Z" />
+          <path fill="url(#etch)" d="M229 522L231 519l-67 134Z" />
+          <path fill="url(#etch)" d="M243 529L247 524l-59 118Z" />
+          <path fill="url(#etch)" d="M252 529L254 526l-55 110Z" />
+          <path fill="url(#etch)" d="M257 526L259 520l-19 38Z" />
+          <path fill="url(#etch)" d="M259 520L262 519l-86 172Z" />
+          <path fill="url(#etch)" d="M262 519L266 513l-52 104Z" />
+          <path fill="url(#etch)" d="M266 513L268 512l-82 164Z" />
+          <path fill="url(#etch)" d="M268 512L271 506l-81 162Z" />
+          <path fill="url(#etch)" d="M276 511L278 506l-93 186Z" />
+          <path fill="url(#etch)" d="M287 513L290 511l-85 170Z" />
+          <path fill="url(#etch)" d="M313 530L315 526l-15 30Z" />
+          <path fill="url(#etch)" d="M318 526L322 525l-52 104Z" />
+          <path fill="url(#etch)" d="M324 526L327 525l-93 186Z" />
+          <path fill="url(#etch)" d="M327 525L329 520l-85 170Z" />
+          <path fill="url(#etch)" d="M332 520L334 514l-54 108Z" />
+          <path fill="url(#etch)" d="M334 514L337 512l-31 62Z" />
+          <path fill="url(#etch)" d="M341 514L343 511l-21 42Z" />
+          <path fill="url(#etch)" d="M351 515L353 510l-54 108Z" />
+          <path fill="url(#etch)" d="M360 516L362 515l-44 88Z" />
+          <path fill="url(#etch)" d="M362 515L365 514l-83 166Z" />
+          <path fill="url(#etch)" d="M372 522L375 521l-98 196Z" />
+          <path fill="url(#etch)" d="M381 524L384 521l-104 208Z" />
+          <path fill="url(#etch)" d="M388 521L390 519l-40 80Z" />
+          <path fill="url(#etch)" d="M397 521L399 520l-29 58Z" />
+          <path fill="url(#etch)" d="M399 520L402 519l-25 50Z" />
+          <path fill="url(#etch)" d="M402 519L404 518l-22 44Z" />
+          <path fill="url(#etch)" d="M404 518L407 516l-92 184Z" />
+          <path fill="url(#etch)" d="M416 529L418 528l-36 72Z" />
+          <path fill="url(#etch)" d="M421 528L423 526l-69 138Z" />
+          <path fill="url(#etch)" d="M426 527L428 522l-100 200Z" />
+          <path fill="url(#etch)" d="M431 522L435 515l-57 114Z" />
+          <path fill="url(#etch)" d="M437 516L440 512l-48 96Z" />
+          <path fill="url(#etch)" d="M440 512L442 511l-19 38Z" />
+          <path fill="url(#etch)" d="M445 511L447 510l-69 138Z" />
+          <path fill="url(#etch)" d="M447 510L450 508l-42 84Z" />
+          <path fill="url(#etch)" d="M450 508L454 504l-61 122Z" />
+          <path fill="url(#etch)" d="M454 504L456 503l-54 108Z" />
+          <path fill="url(#etch)" d="M459 505L463 503l-57 114Z" />
+          <path fill="url(#etch)" d="M468 506L472 496l-20 40Z" />
+          <path fill="url(#etch)" d="M472 496L474 494l-94 188Z" />
+          <path fill="url(#etch)" d="M484 497L487 496l-54 108Z" />
+          <path fill="url(#etch)" d="M487 496L491 491l-98 196Z" />
+          <path fill="url(#etch)" d="M496 495L498 493l-102 204Z" />
+          <path fill="url(#etch)" d="M506 498L510 490l-75 150Z" />
+          <path fill="url(#etch)" d="M510 490L512 487l-40 80Z" />
+          <path fill="url(#etch)" d="M515 487L517 484l-42 84Z" />
+          <path fill="url(#etch)" d="M520 488L522 484l-93 186Z" />
+          <path fill="url(#etch)" d="M522 484L525 482l-22 44Z" />
+          <path fill="url(#etch)" d="M525 482L529 477l-26 52Z" />
+          <path fill="url(#etch)" d="M531 479L534 477l-99 198Z" />
+          <path fill="url(#etch)" d="M534 477L538 476l-75 150Z" />
+          <path fill="url(#etch)" d="M540 476L543 475l-77 154Z" />
+          <path fill="url(#etch)" d="M543 475L547 474l-34 68Z" />
+          <path fill="url(#etch)" d="M578 500L581 499l-79 158Z" />
+          <path fill="url(#etch)" d="M585 504L587 502l-39 78Z" />
+          <path fill="url(#etch)" d="M587 502L590 501l-100 200Z" />
+          <path fill="url(#etch)" d="M590 501L592 500l-73 146Z" />
+          <path fill="url(#etch)" d="M597 502L600 500l-82 164Z" />
+          <path fill="url(#etch)" d="M600 500L602 493l-63 126Z" />
+          <path fill="url(#etch)" d="M602 493L605 487l-104 208Z" />
+          <path fill="url(#etch)" d="M605 487L607 482l-57 114Z" />
+          <path fill="url(#etch)" d="M607 482L610 481l-38 76Z" />
+          <path fill="url(#etch)" d="M610 481L612 478l-100 200Z" />
+          <path fill="url(#etch)" d="M612 478L615 473l-31 62Z" />
+          <path fill="url(#etch)" d="M615 473L617 472l-89 178Z" />
+          <path fill="url(#etch)" d="M620 474L622 472l-101 202Z" />
+          <path fill="url(#etch)" d="M627 474L630 472l-35 70Z" />
+          <path fill="url(#etch)" d="M630 472L632 468l-81 162Z" />
+          <path fill="url(#etch)" d="M635 468L637 460l-74 148Z" />
+          <path fill="url(#etch)" d="M637 460L640 458l-105 210Z" />
+          <path fill="url(#etch)" d="M642 459L645 458l-71 142Z" />
+          <path fill="url(#etch)" d="M645 458L647 456l-33 66Z" />
+          <path fill="url(#etch)" d="M650 456L652 452l-28 56Z" />
+          <path fill="url(#etch)" d="M652 452L655 451l-39 78Z" />
+          <path fill="url(#etch)" d="M655 451L657 447l-97 194Z" />
+          <path fill="url(#etch)" d="M657 447L660 445l-66 132Z" />
+          <path fill="url(#etch)" d="M660 445L662 440l-41 82Z" />
+          <path fill="url(#etch)" d="M662 440L665 438l-36 72Z" />
+          <path fill="url(#etch)" d="M665 438L667 437l-46 92Z" />
+          <path fill="url(#etch)" d="M667 437L670 434l-93 186Z" />
+          <path fill="url(#etch)" d="M670 434L672 428l-23 46Z" />
+          <path fill="url(#etch)" d="M672 428L675 427l-55 110Z" />
+          <path fill="url(#etch)" d="M675 427L678 425l-74 148Z" />
+          <path fill="url(#etch)" d="M683 427L686 424l-101 202Z" />
+          <path fill="url(#etch)" d="M686 424L688 421l-71 142Z" />
+          <path fill="url(#etch)" d="M688 421L691 415l-80 160Z" />
+          <path fill="url(#etch)" d="M693 416L696 415l-25 50Z" />
+          <path fill="url(#etch)" d="M703 418L706 416l-69 138Z" />
+          <path fill="url(#etch)" d="M706 416L708 410l-97 194Z" />
+          <path fill="url(#etch)" d="M708 410L711 408l-64 128Z" />
+          <path fill="url(#etch)" d="M711 408L713 407l-39 78Z" />
+          <path fill="url(#etch)" d="M716 412L718 409l-35 70Z" />
+          <path fill="url(#etch)" d="M721 409L723 402l-87 174Z" />
+          <path fill="url(#etch)" d="M723 402L726 393l-97 194Z" />
+          <path fill="url(#etch)" d="M726 393L728 387l-36 72Z" />
+          <path fill="url(#etch)" d="M728 387L731 384l-97 194Z" />
+          <path fill="url(#etch)" d="M731 384L733 377l-87 174Z" />
+          <path fill="url(#etch)" d="M733 377L736 374l-32 64Z" />
+          <path fill="url(#etch)" d="M736 374L738 370l-24 48Z" />
+          <path fill="url(#etch)" d="M741 370L743 367l-83 166Z" />
+          <path fill="url(#etch)" d="M748 369L751 368l-103 206Z" />
+          <path fill="url(#etch)" d="M751 368L753 364l-35 70Z" />
+          <path fill="url(#etch)" d="M753 364L756 362l-55 110Z" />
+          <path fill="url(#etch)" d="M756 362L759 359l-94 188Z" />
+          <path fill="url(#etch)" d="M759 359L762 356l-89 178Z" />
+          <path fill="url(#etch)" d="M764 356L767 355l-98 196Z" />
+          <path fill="url(#etch)" d="M767 355L769 354l-35 70Z" />
+          <path fill="url(#etch)" d="M772 355L774 353l-19 38Z" />
+          <path fill="url(#etch)" d="M774 353L777 351l-43 86Z" />
+          <path fill="url(#etch)" d="M779 351L782 350l-74 148Z" />
+          <path fill="url(#etch)" d="M782 350L784 349l-76 152Z" />
+          <path fill="url(#etch)" d="M787 350L789 348l-31 62Z" />
+          <path fill="url(#etch)" d="M789 348L792 343l-34 68Z" />
+          <path fill="url(#etch)" d="M794 346L797 345l-25 50Z" />
+          <path fill="url(#etch)" d="M799 345L802 344l-72 144Z" />
+          <path fill="url(#etch)" d="M802 344L804 342l-91 182Z" />
+          <path fill="url(#etch)" d="M804 342L807 339l-102 204Z" />
+          <path fill="url(#etch)" d="M807 339L809 337l-85 170Z" />
+          <path fill="url(#etch)" d="M809 337L812 333l-85 170Z" />
+          <path fill="url(#etch)" d="M812 333L814 326l-43 86Z" />
+          <path fill="url(#etch)" d="M814 326L817 325l-33 66Z" />
+          <path fill="url(#etch)" d="M817 325L819 322l-77 154Z" />
+          <path fill="url(#etch)" d="M822 325L824 316l-32 64Z" />
+          <path fill="url(#etch)" d="M824 316L827 313l-49 98Z" />
+          <path fill="url(#etch)" d="M827 313L829 310l-80 160Z" />
+          <path fill="url(#etch)" d="M832 311L834 310l-84 168Z" />
+          <path fill="url(#etch)" d="M834 310L837 307l-90 180Z" />
+          <path fill="url(#etch)" d="M848 317L850 314l-45 90Z" />
+          <path fill="url(#etch)" d="M858 319L860 315l-81 162Z" />
+          <path fill="url(#etch)" d="M863 315L865 313l-94 188Z" />
+          <path fill="url(#etch)" d="M865 313L868 311l-47 94Z" />
+          <path fill="url(#etch)" d="M868 311L870 308l-46 92Z" />
+          <path fill="url(#etch)" d="M873 309L875 302l-24 48Z" />
+          <path fill="url(#etch)" d="M875 302L878 300l-64 128Z" />
+          <path fill="url(#etch)" d="M878 300L881 299l-34 68Z" />
+          <path fill="url(#etch)" d="M881 299L884 297l-84 168Z" />
+          <path fill="url(#etch)" d="M886 300L889 299l-48 96Z" />
+          <path fill="url(#etch)" d="M889 299L891 297l-83 166Z" />
+          <path fill="url(#etch)" d="M894 297L896 294l-87 174Z" />
+          <path fill="url(#etch)" d="M896 294L899 288l-99 198Z" />
+          <path fill="url(#etch)" d="M899 288L901 286l-17 34Z" />
+          <path fill="url(#etch)" d="M901 286L904 283l-68 136Z" />
+          <path fill="url(#etch)" d="M904 283L906 274l-90 180Z" />
+          <path fill="url(#etch)" d="M906 274L909 270l-19 38Z" />
+          <path fill="url(#etch)" d="M909 270L911 268l-71 142Z" />
+          <path fill="url(#etch)" d="M914 268L916 265l-80 160Z" />
+          <path fill="url(#etch)" d="M916 265L919 260l-30 60Z" />
+          <path fill="url(#etch)" d="M919 260L922 255l-39 78Z" />
+          <path fill="url(#etch)" d="M922 255L925 248l-94 188Z" />
+          <path fill="url(#etch)" d="M930 256L932 254l-69 138Z" />
+          <path fill="url(#etch)" d="M940 256L943 254l-85 170Z" />
+          <path fill="url(#etch)" d="M948 254L951 253l-37 74Z" />
+          <path fill="url(#etch)" d="M951 253L953 252l-100 200Z" />
+          <path fill="url(#etch)" d="M967 267L969 266l-21 42Z" />
+          <path fill="url(#etch)" d="M969 266L972 264l-100 200Z" />
+          <path fill="url(#etch)" d="M1010 300L1013 292l-16 32Z" />
+          <path fill="url(#etch)" d="M1013 292L1017 287l-15 30Z" />
+          <path fill="url(#etch)" d="M1017 287L1020 281l-29 58Z" />
+          <path fill="url(#etch)" d="M1020 281L1024 279l-82 164Z" />
+          <path fill="url(#etch)" d="M1024 279L1027 278l-32 64Z" />
+          <path fill="url(#etch)" d="M1031 280L1034 274l-65 130Z" />
+          <path fill="url(#etch)" d="M1034 274L1038 271l-52 104Z" />
+          <path fill="url(#etch)" d="M1038 271L1041 268l-85 170Z" />
+          <path fill="url(#etch)" d="M1041 268L1045 265l-40 80Z" />
+          <path fill="url(#etch)" d="M1048 265L1052 263l-25 50Z" />
+          <path fill="url(#etch)" d="M1052 263L1055 257l-70 140Z" />
+          <path fill="url(#etch)" d="M1055 257L1059 250l-97 194Z" />
+          <path fill="url(#etch)" d="M1059 250L1063 246l-104 208Z" />
+          <path fill="url(#etch)" d="M1074 253L1077 247l-82 164Z" />
+          <path fill="url(#etch)" d="M1077 247L1081 246l-25 50Z" />
+          <path fill="url(#etch)" d="M1081 246L1084 240l-79 158Z" />
+          <path fill="url(#etch)" d="M1084 240L1088 238l-36 72Z" />
+          <path fill="url(#etch)" d="M1088 238L1092 237l-51 102Z" />
+          <path fill="url(#etch)" d="M1092 237L1096 232l-22 44Z" />
+          <path fill="url(#etch)" d="M1096 232L1099 229l-34 68Z" />
+          <path fill="url(#etch)" d="M1099 229L1103 225l-65 130Z" />
+          <path fill="url(#etch)" d="M1121 233L1125 231l-17 34Z" />
+          <path fill="url(#etch)" d="M1125 231L1128 228l-56 112Z" />
+          <path fill="url(#etch)" d="M1135 228L1139 226l-15 30Z" />
+          <path fill="url(#etch)" d="M1139 226L1142 225l-33 66Z" />
+          <path fill="url(#etch)" d="M1146 229L1149 228l-27 54Z" />
+          <path fill="url(#etch)" d="M1149 228L1153 227l-24 48Z" />
+          <path fill="url(#etch)" d="M1153 227L1156 225l-15 30Z" />
+          <path fill="url(#etch)" d="M1156 225L1160 221l-48 96Z" />
+          <path fill="url(#etch)" d="M1160 221L1163 219l-61 122Z" />
+          <path fill="url(#etch)" d="M1163 219L1167 216l-47 94Z" />
+          <path fill="url(#etch)" d="M1167 216L1170 211l-52 104Z" />
+          <path fill="url(#etch)" d="M1170 211L1174 209l-59 118Z" />
+          <path fill="url(#etch)" d="M1174 209L1178 201l-29 58Z" />
+          <path fill="url(#etch)" d="M1178 201L1182 198l-98 196Z" />
+          <path fill="url(#etch)" d="M1182 198L1185 196l-88 176Z" />
+          <path fill="url(#etch)" d="M1189 197L1192 196l-35 70Z" />
+          <path fill="url(#etch)" d="M1192 196L1196 190l-70 140Z" />
+          <path fill="url(#etch)" d="M1196 190L1199 184l-90 180Z" />
+          <path fill="url(#etch)" d="M1203 184L1207 179l-26 52Z" />
+          <path fill="url(#etch)" d="M1207 179L1211 169l-103 206Z" />
+          <path fill="url(#etch)" d="M1211 169L1214 165l-69 138Z" />
+          <path fill="url(#etch)" d="M1225 167L1228 161l-66 132Z" />
+          <path fill="url(#etch)" d="M1240 170L1243 169l-61 122Z" />
+          <path fill="url(#etch)" d="M1252 171L1255 168l-49 98Z" />
+          <path fill="url(#etch)" d="M1258 171L1261 164l-60 120Z" />
+          <path fill="url(#etch)" d="M1261 164L1265 162l-27 54Z" />
+          <path fill="url(#etch)" d="M1277 174L1280 171l-27 54Z" />
+          <path fill="url(#etch)" d="M1286 177L1290 175l-55 110Z" />
+          <path fill="url(#etch)" d="M1321 203L1324 202l-49 98Z" />
+          <path fill="url(#etch)" d="M1324 202L1327 200l-43 86Z" />
+          <path fill="url(#etch)" d="M1327 200L1330 198l-103 206Z" />
+          <path fill="url(#etch)" d="M1346 214L1349 211l-55 110Z" />
+          <path fill="url(#etch)" d="M1349 211L1352 209l-46 92Z" />
+          <path fill="url(#etch)" d="M1374 233L1377 231l-75 150Z" />
+          <path fill="url(#etch)" d="M1380 231L1383 229l-75 150Z" />
+          <path fill="url(#etch)" d="M1411 264L1415 262l-57 114Z" />
+          <path fill="url(#etch)" d="M1427 274L1430 271l-14 28Z" />
+          <path
+            fill="#588bb2"
+            d="M0,560 2,561 5,559 7,558 10,553 12,551 15,551 18,545 21,545 23,547 26,548 28,544 31,544 33,545 36,542 39,536 42,532 44,528 47,530 49,529 52,533 54,529 57,526 60,525 63,521 65,524 68,525 71,522 74,522 76,515 79,511 82,509 85,509 87,501 90,500 92,497 95,496 97,493 100,494 103,495 106,498 108,500 111,498 113,496 116,493 118,493 121,490 124,492 127,498 129,499 132,498 134,494 137,497 139,496 142,491 145,488 148,488 150,485 153,487 156,490 159,489 161,494 164,499 167,502 170,502 172,499 175,495 177,494 180,497 182,500 185,500 188,496 191,499 193,493 196,492 198,487 201,486 203,482 206,481 209,484 212,487 214,483 217,485 219,486 222,488 224,484 227,486 230,484 233,478 235,476 238,475 241,474 244,470 246,467 249,464 252,463 255,463 257,458 260,457 262,454 265,458 267,459 270,456 273,453 276,455 278,457 281,462 283,463 286,464 288,462 291,464 294,464 297,460 299,460 302,458 304,458 307,457 309,464 312,467 315,469 318,470 320,470 323,466 326,470 329,469 331,469 334,470 337,465 340,464 342,464 345,467 347,466 350,464 352,465 355,468 358,464 361,464 363,462 366,461 368,453 371,451 373,447 376,448 379,447 382,444 384,439 387,441 389,441 392,439 394,443 397,443 400,441 403,447 405,447 408,449 411,453 414,453 416,454 419,452 422,453 425,450 427,444 430,442 432,442 435,437 437,435 440,436 443,433 446,435 448,430 451,430 453,427 456,430 458,431 461,431 464,432 467,429 469,425 472,427 474,427 477,433 479,435 482,443 485,447 488,448 490,447 493,447 496,449 499,450 501,449 504,447 507,445 510,444 512,447 515,447 517,445 520,447 522,448 525,447 528,449 531,453 533,447 536,448 538,448 541,451 543,450 546,444 549,443 552,447 554,448 557,446 559,445 562,443 564,447 567,451 570,449 573,455 575,454 578,460 581,460 584,464 586,470 589,473 592,478 595,478 597,479 600,480 602,474 605,474 607,476 610,476 613,472 616,471 618,473 621,479 623,482 626,481 628,483 631,482 634,483 637,483 639,483 642,479 644,479 647,477 649,480 652,482 655,484 658,481 660,482 663,482 666,484 669,493 671,488 674,488 677,491 680,490 683,488 687,492 691,488 695,487 698,481 702,482 706,477 710,477 713,475 717,467 721,465 725,466 728,457 732,454 736,446 740,438 743,436 747,430 751,428 755,428 758,426 762,428 766,431 770,429 773,427 777,426 781,422 785,424 788,418 792,416 796,407 800,406 803,407 807,410 811,413 815,409 818,404 822,400 826,400 830,400 833,399 837,404 841,400 845,397 848,392 852,388 856,389 860,388 863,382 867,378 871,376 875,372 878,370 882,366 886,360 890,358 893,356 897,349 901,351 905,353 908,343 912,341 916,338 920,335 922,333 925,336 928,335 931,332 934,330 937,326 940,321 943,316 946,309 949,306 952,305 955,304 958,298 961,299 964,300 967,295 970,298 973,299 976,297 979,297 982,293 985,294 988,291 991,287 994,284 997,284 1000,280 1003,274 1006,271 1009,268 1012,267 1015,262 1017,254 1020,247 1023,240 1026,240 1029,234 1032,230 1035,227 1038,221 1041,220 1044,215 1047,216 1050,213 1053,211 1056,210 1059,208 1062,203 1065,204 1068,202 1071,198 1074,199 1077,198 1080,197 1083,195 1086,193 1089,193 1092,191 1095,186 1098,184 1101,181 1104,173 1107,167 1110,160 1114,160 1118,165 1122,163 1126,161 1130,162 1134,172 1138,173 1142,176 1146,178 1150,181 1154,185 1158,194 1162,198 1166,202 1170,203 1172,207 1175,208 1179,208 1183,216 1187,226 1191,233 1195,239 1199,253 1203,260 1207,264 1211,271 1215,281 1219,285 1223,291 1227,297 1231,296 1235,297 1237,300 1240,300 1243,296 1246,294 1249,293 1252,289 1255,286 1258,285 1261,284 1265,282 1268,283 1271,284 1274,282 1277,280 1280,283 1283,287 1286,286 1290,291 1293,288 1296,289 1299,290 1302,295 1305,293 1308,295 1311,296 1315,305 1318,301 1321,303 1324,300 1327,301 1330,300 1333,306 1336,309 1340,314 1343,319 1346,320 1349,317 1352,318 1355,322 1358,327 1361,330 1365,332 1368,331 1371,330 1374,333 1377,339 1380,343 1383,343 1386,343 1390,346 1393,350 1396,349 1399,349 1402,348 1405,344 1408,339 1411,340 1415,342 1418,340 1421,341 1424,342 1427,349 1430,353 1433,360 1436,360 1440,364V680H0Z"
+          />
+          <path fill="url(#etch)" d="M2 561L5 559l-105 210Z" />
+          <path fill="url(#etch)" d="M5 559L7 558l-20 40Z" />
+          <path fill="url(#etch)" d="M7 558L10 553l-51 102Z" />
+          <path fill="url(#etch)" d="M10 553L12 551l-98 196Z" />
+          <path fill="url(#etch)" d="M15 551L18 545l-43 86Z" />
+          <path fill="url(#etch)" d="M26 548L28 544l-85 170Z" />
+          <path fill="url(#etch)" d="M33 545L36 542l-104 208Z" />
+          <path fill="url(#etch)" d="M36 542L39 536l-57 114Z" />
+          <path fill="url(#etch)" d="M39 536L42 532l-84 168Z" />
+          <path fill="url(#etch)" d="M42 532L44 528l-52 104Z" />
+          <path fill="url(#etch)" d="M47 530L49 529l-67 134Z" />
+          <path fill="url(#etch)" d="M52 533L54 529l-25 50Z" />
+          <path fill="url(#etch)" d="M54 529L57 526l-65 130Z" />
+          <path fill="url(#etch)" d="M57 526L60 525l-96 192Z" />
+          <path fill="url(#etch)" d="M60 525L63 521l-49 98Z" />
+          <path fill="url(#etch)" d="M68 525L71 522l-97 194Z" />
+          <path fill="url(#etch)" d="M74 522L76 515l-58 116Z" />
+          <path fill="url(#etch)" d="M76 515L79 511l-26 52Z" />
+          <path fill="url(#etch)" d="M79 511L82 509l-46 92Z" />
+          <path fill="url(#etch)" d="M85 509L87 501l-24 48Z" />
+          <path fill="url(#etch)" d="M87 501L90 500l-85 170Z" />
+          <path fill="url(#etch)" d="M90 500L92 497l-81 162Z" />
+          <path fill="url(#etch)" d="M92 497L95 496l-77 154Z" />
+          <path fill="url(#etch)" d="M95 496L97 493l-27 54Z" />
+          <path fill="url(#etch)" d="M108 500L111 498l-104 208Z" />
+          <path fill="url(#etch)" d="M111 498L113 496l-24 48Z" />
+          <path fill="url(#etch)" d="M113 496L116 493l-14 28Z" />
+          <path fill="url(#etch)" d="M118 493L121 490l-57 114Z" />
+          <path fill="url(#etch)" d="M129 499L132 498l-73 146Z" />
+          <path fill="url(#etch)" d="M132 498L134 494l-99 198Z" />
+          <path fill="url(#etch)" d="M137 497L139 496l-18 36Z" />
+          <path fill="url(#etch)" d="M139 496L142 491l-22 44Z" />
+          <path fill="url(#etch)" d="M142 491L145 488l-78 156Z" />
+          <path fill="url(#etch)" d="M148 488L150 485l-71 142Z" />
+          <path fill="url(#etch)" d="M156 490L159 489l-14 28Z" />
+          <path fill="url(#etch)" d="M170 502L172 499l-84 168Z" />
+          <path fill="url(#etch)" d="M172 499L175 495l-54 108Z" />
+          <path fill="url(#etch)" d="M175 495L177 494l-96 192Z" />
+          <path fill="url(#etch)" d="M185 500L188 496l-38 76Z" />
+          <path fill="url(#etch)" d="M191 499L193 493l-56 112Z" />
+          <path fill="url(#etch)" d="M193 493L196 492l-87 174Z" />
+          <path fill="url(#etch)" d="M196 492L198 487l-22 44Z" />
+          <path fill="url(#etch)" d="M198 487L201 486l-30 60Z" />
+          <path fill="url(#etch)" d="M201 486L203 482l-74 148Z" />
+          <path fill="url(#etch)" d="M203 482L206 481l-34 68Z" />
+          <path fill="url(#etch)" d="M212 487L214 483l-71 142Z" />
+          <path fill="url(#etch)" d="M222 488L224 484l-57 114Z" />
+          <path fill="url(#etch)" d="M227 486L230 484l-74 148Z" />
+          <path fill="url(#etch)" d="M230 484L233 478l-62 124Z" />
+          <path fill="url(#etch)" d="M233 478L235 476l-56 112Z" />
+          <path fill="url(#etch)" d="M235 476L238 475l-36 72Z" />
+          <path fill="url(#etch)" d="M238 475L241 474l-69 138Z" />
+          <path fill="url(#etch)" d="M241 474L244 470l-17 34Z" />
+          <path fill="url(#etch)" d="M244 470L246 467l-86 172Z" />
+          <path fill="url(#etch)" d="M246 467L249 464l-35 70Z" />
+          <path fill="url(#etch)" d="M249 464L252 463l-91 182Z" />
+          <path fill="url(#etch)" d="M255 463L257 458l-105 210Z" />
+          <path fill="url(#etch)" d="M257 458L260 457l-28 56Z" />
+          <path fill="url(#etch)" d="M260 457L262 454l-43 86Z" />
+          <path fill="url(#etch)" d="M267 459L270 456l-23 46Z" />
+          <path fill="url(#etch)" d="M270 456L273 453l-60 120Z" />
+          <path fill="url(#etch)" d="M286 464L288 462l-62 124Z" />
+          <path fill="url(#etch)" d="M294 464L297 460l-102 204Z" />
+          <path fill="url(#etch)" d="M299 460L302 458l-20 40Z" />
+          <path fill="url(#etch)" d="M304 458L307 457l-25 50Z" />
+          <path fill="url(#etch)" d="M320 470L323 466l-53 106Z" />
+          <path fill="url(#etch)" d="M326 470L329 469l-72 144Z" />
+          <path fill="url(#etch)" d="M334 470L337 465l-94 188Z" />
+          <path fill="url(#etch)" d="M337 465L340 464l-70 140Z" />
+          <path fill="url(#etch)" d="M345 467L347 466l-43 86Z" />
+          <path fill="url(#etch)" d="M347 466L350 464l-28 56Z" />
+          <path fill="url(#etch)" d="M355 468L358 464l-47 94Z" />
+          <path fill="url(#etch)" d="M361 464L363 462l-72 144Z" />
+          <path fill="url(#etch)" d="M363 462L366 461l-60 120Z" />
+          <path fill="url(#etch)" d="M366 461L368 453l-47 94Z" />
+          <path fill="url(#etch)" d="M368 453L371 451l-65 130Z" />
+          <path fill="url(#etch)" d="M371 451L373 447l-20 40Z" />
+          <path fill="url(#etch)" d="M376 448L379 447l-37 74Z" />
+          <path fill="url(#etch)" d="M379 447L382 444l-51 102Z" />
+          <path fill="url(#etch)" d="M382 444L384 439l-26 52Z" />
+          <path fill="url(#etch)" d="M389 441L392 439l-105 210Z" />
+          <path fill="url(#etch)" d="M397 443L400 441l-39 78Z" />
+          <path fill="url(#etch)" d="M416 454L419 452l-85 170Z" />
+          <path fill="url(#etch)" d="M422 453L425 450l-88 176Z" />
+          <path fill="url(#etch)" d="M425 450L427 444l-46 92Z" />
+          <path fill="url(#etch)" d="M427 444L430 442l-79 158Z" />
+          <path fill="url(#etch)" d="M432 442L435 437l-99 198Z" />
+          <path fill="url(#etch)" d="M435 437L437 435l-53 106Z" />
+          <path fill="url(#etch)" d="M440 436L443 433l-101 202Z" />
+          <path fill="url(#etch)" d="M446 435L448 430l-32 64Z" />
+          <path fill="url(#etch)" d="M451 430L453 427l-91 182Z" />
+          <path fill="url(#etch)" d="M464 432L467 429l-38 76Z" />
+          <path fill="url(#etch)" d="M467 429L469 425l-99 198Z" />
+          <path fill="url(#etch)" d="M488 448L490 447l-59 118Z" />
+          <path fill="url(#etch)" d="M499 450L501 449l-42 84Z" />
+          <path fill="url(#etch)" d="M501 449L504 447l-86 172Z" />
+          <path fill="url(#etch)" d="M504 447L507 445l-45 90Z" />
+          <path fill="url(#etch)" d="M507 445L510 444l-60 120Z" />
+          <path fill="url(#etch)" d="M515 447L517 445l-20 40Z" />
+          <path fill="url(#etch)" d="M522 448L525 447l-67 134Z" />
+          <path fill="url(#etch)" d="M531 453L533 447l-105 210Z" />
+          <path fill="url(#etch)" d="M541 451L543 450l-81 162Z" />
+          <path fill="url(#etch)" d="M543 450L546 444l-27 54Z" />
+          <path fill="url(#etch)" d="M546 444L549 443l-18 36Z" />
+          <path fill="url(#etch)" d="M554 448L557 446l-99 198Z" />
+          <path fill="url(#etch)" d="M557 446L559 445l-28 56Z" />
+          <path fill="url(#etch)" d="M559 445L562 443l-33 66Z" />
+          <path fill="url(#etch)" d="M567 451L570 449l-77 154Z" />
+          <path fill="url(#etch)" d="M573 455L575 454l-79 158Z" />
+          <path fill="url(#etch)" d="M600 480L602 474l-75 150Z" />
+          <path fill="url(#etch)" d="M610 476L613 472l-46 92Z" />
+          <path fill="url(#etch)" d="M613 472L616 471l-86 172Z" />
+          <path fill="url(#etch)" d="M623 482L626 481l-55 110Z" />
+          <path fill="url(#etch)" d="M628 483L631 482l-76 152Z" />
+          <path fill="url(#etch)" d="M639 483L642 479l-78 156Z" />
+          <path fill="url(#etch)" d="M644 479L647 477l-46 92Z" />
+          <path fill="url(#etch)" d="M655 484L658 481l-43 86Z" />
+          <path fill="url(#etch)" d="M669 493L671 488l-80 160Z" />
+          <path fill="url(#etch)" d="M677 491L680 490l-47 94Z" />
+          <path fill="url(#etch)" d="M680 490L683 488l-44 88Z" />
+          <path fill="url(#etch)" d="M687 492L691 488l-27 54Z" />
+          <path fill="url(#etch)" d="M691 488L695 487l-23 46Z" />
+          <path fill="url(#etch)" d="M695 487L698 481l-98 196Z" />
+          <path fill="url(#etch)" d="M702 482L706 477l-41 82Z" />
+          <path fill="url(#etch)" d="M710 477L713 475l-81 162Z" />
+          <path fill="url(#etch)" d="M713 475L717 467l-37 74Z" />
+          <path fill="url(#etch)" d="M717 467L721 465l-83 166Z" />
+          <path fill="url(#etch)" d="M725 466L728 457l-55 110Z" />
+          <path fill="url(#etch)" d="M728 457L732 454l-58 116Z" />
+          <path fill="url(#etch)" d="M732 454L736 446l-57 114Z" />
+          <path fill="url(#etch)" d="M736 446L740 438l-68 136Z" />
+          <path fill="url(#etch)" d="M740 438L743 436l-14 28Z" />
+          <path fill="url(#etch)" d="M743 436L747 430l-63 126Z" />
+          <path fill="url(#etch)" d="M747 430L751 428l-30 60Z" />
+          <path fill="url(#etch)" d="M755 428L758 426l-89 178Z" />
+          <path fill="url(#etch)" d="M766 431L770 429l-91 182Z" />
+          <path fill="url(#etch)" d="M770 429L773 427l-18 36Z" />
+          <path fill="url(#etch)" d="M773 427L777 426l-77 154Z" />
+          <path fill="url(#etch)" d="M777 426L781 422l-60 120Z" />
+          <path fill="url(#etch)" d="M785 424L788 418l-39 78Z" />
+          <path fill="url(#etch)" d="M788 418L792 416l-71 142Z" />
+          <path fill="url(#etch)" d="M792 416L796 407l-48 96Z" />
+          <path fill="url(#etch)" d="M796 407L800 406l-64 128Z" />
+          <path fill="url(#etch)" d="M811 413L815 409l-31 62Z" />
+          <path fill="url(#etch)" d="M815 409L818 404l-31 62Z" />
+          <path fill="url(#etch)" d="M818 404L822 400l-87 174Z" />
+          <path fill="url(#etch)" d="M830 400L833 399l-75 150Z" />
+          <path fill="url(#etch)" d="M837 404L841 400l-102 204Z" />
+          <path fill="url(#etch)" d="M841 400L845 397l-72 144Z" />
+          <path fill="url(#etch)" d="M845 397L848 392l-37 74Z" />
+          <path fill="url(#etch)" d="M848 392L852 388l-94 188Z" />
+          <path fill="url(#etch)" d="M856 389L860 388l-88 176Z" />
+          <path fill="url(#etch)" d="M860 388L863 382l-102 204Z" />
+          <path fill="url(#etch)" d="M863 382L867 378l-36 72Z" />
+          <path fill="url(#etch)" d="M867 378L871 376l-103 206Z" />
+          <path fill="url(#etch)" d="M871 376L875 372l-54 108Z" />
+          <path fill="url(#etch)" d="M875 372L878 370l-53 106Z" />
+          <path fill="url(#etch)" d="M878 370L882 366l-96 192Z" />
+          <path fill="url(#etch)" d="M882 366L886 360l-27 54Z" />
+          <path fill="url(#etch)" d="M886 360L890 358l-28 56Z" />
+          <path fill="url(#etch)" d="M890 358L893 356l-27 54Z" />
+          <path fill="url(#etch)" d="M893 356L897 349l-83 166Z" />
+          <path fill="url(#etch)" d="M905 353L908 343l-104 208Z" />
+          <path fill="url(#etch)" d="M908 343L912 341l-51 102Z" />
+          <path fill="url(#etch)" d="M912 341L916 338l-93 186Z" />
+          <path fill="url(#etch)" d="M916 338L920 335l-75 150Z" />
+          <path fill="url(#etch)" d="M920 335L922 333l-85 170Z" />
+          <path fill="url(#etch)" d="M925 336L928 335l-28 56Z" />
+          <path fill="url(#etch)" d="M928 335L931 332l-58 116Z" />
+          <path fill="url(#etch)" d="M931 332L934 330l-101 202Z" />
+          <path fill="url(#etch)" d="M934 330L937 326l-27 54Z" />
+          <path fill="url(#etch)" d="M937 326L940 321l-79 158Z" />
+          <path fill="url(#etch)" d="M940 321L943 316l-16 32Z" />
+          <path fill="url(#etch)" d="M943 316L946 309l-37 74Z" />
+          <path fill="url(#etch)" d="M946 309L949 306l-56 112Z" />
+          <path fill="url(#etch)" d="M949 306L952 305l-105 210Z" />
+          <path fill="url(#etch)" d="M952 305L955 304l-58 116Z" />
+          <path fill="url(#etch)" d="M955 304L958 298l-51 102Z" />
+          <path fill="url(#etch)" d="M964 300L967 295l-92 184Z" />
+          <path fill="url(#etch)" d="M973 299L976 297l-50 100Z" />
+          <path fill="url(#etch)" d="M979 297L982 293l-87 174Z" />
+          <path fill="url(#etch)" d="M985 294L988 291l-95 190Z" />
+          <path fill="url(#etch)" d="M988 291L991 287l-93 186Z" />
+          <path fill="url(#etch)" d="M991 287L994 284l-40 80Z" />
+          <path fill="url(#etch)" d="M997 284L1000 280l-39 78Z" />
+          <path fill="url(#etch)" d="M1000 280L1003 274l-34 68Z" />
+          <path fill="url(#etch)" d="M1003 274L1006 271l-69 138Z" />
+          <path fill="url(#etch)" d="M1006 271L1009 268l-53 106Z" />
+          <path fill="url(#etch)" d="M1009 268L1012 267l-28 56Z" />
+          <path fill="url(#etch)" d="M1012 267L1015 262l-32 64Z" />
+          <path fill="url(#etch)" d="M1015 262L1017 254l-88 176Z" />
+          <path fill="url(#etch)" d="M1017 254L1020 247l-67 134Z" />
+          <path fill="url(#etch)" d="M1020 247L1023 240l-37 74Z" />
+          <path fill="url(#etch)" d="M1026 240L1029 234l-79 158Z" />
+          <path fill="url(#etch)" d="M1029 234L1032 230l-88 176Z" />
+          <path fill="url(#etch)" d="M1032 230L1035 227l-36 72Z" />
+          <path fill="url(#etch)" d="M1035 227L1038 221l-79 158Z" />
+          <path fill="url(#etch)" d="M1038 221L1041 220l-63 126Z" />
+          <path fill="url(#etch)" d="M1041 220L1044 215l-72 144Z" />
+          <path fill="url(#etch)" d="M1047 216L1050 213l-64 128Z" />
+          <path fill="url(#etch)" d="M1050 213L1053 211l-30 60Z" />
+          <path fill="url(#etch)" d="M1053 211L1056 210l-75 150Z" />
+          <path fill="url(#etch)" d="M1056 210L1059 208l-32 64Z" />
+          <path fill="url(#etch)" d="M1059 208L1062 203l-15 30Z" />
+          <path fill="url(#etch)" d="M1065 204L1068 202l-54 108Z" />
+          <path fill="url(#etch)" d="M1068 202L1071 198l-17 34Z" />
+          <path fill="url(#etch)" d="M1074 199L1077 198l-84 168Z" />
+          <path fill="url(#etch)" d="M1077 198L1080 197l-31 62Z" />
+          <path fill="url(#etch)" d="M1080 197L1083 195l-20 40Z" />
+          <path fill="url(#etch)" d="M1083 195L1086 193l-95 190Z" />
+          <path fill="url(#etch)" d="M1089 193L1092 191l-61 122Z" />
+          <path fill="url(#etch)" d="M1092 191L1095 186l-40 80Z" />
+          <path fill="url(#etch)" d="M1095 186L1098 184l-52 104Z" />
+          <path fill="url(#etch)" d="M1098 184L1101 181l-65 130Z" />
+          <path fill="url(#etch)" d="M1101 181L1104 173l-70 140Z" />
+          <path fill="url(#etch)" d="M1104 173L1107 167l-35 70Z" />
+          <path fill="url(#etch)" d="M1107 167L1110 160l-47 94Z" />
+          <path fill="url(#etch)" d="M1118 165L1122 163l-52 104Z" />
+          <path fill="url(#etch)" d="M1122 163L1126 161l-79 158Z" />
+          <path fill="url(#etch)" d="M1227 297L1231 296l-23 46Z" />
+          <path fill="url(#etch)" d="M1240 300L1243 296l-96 192Z" />
+          <path fill="url(#etch)" d="M1243 296L1246 294l-86 172Z" />
+          <path fill="url(#etch)" d="M1246 294L1249 293l-51 102Z" />
+          <path fill="url(#etch)" d="M1249 293L1252 289l-98 196Z" />
+          <path fill="url(#etch)" d="M1252 289L1255 286l-27 54Z" />
+          <path fill="url(#etch)" d="M1255 286L1258 285l-14 28Z" />
+          <path fill="url(#etch)" d="M1258 285L1261 284l-52 104Z" />
+          <path fill="url(#etch)" d="M1261 284L1265 282l-34 68Z" />
+          <path fill="url(#etch)" d="M1271 284L1274 282l-26 52Z" />
+          <path fill="url(#etch)" d="M1274 282L1277 280l-52 104Z" />
+          <path fill="url(#etch)" d="M1283 287L1286 286l-83 166Z" />
+          <path fill="url(#etch)" d="M1290 291L1293 288l-87 174Z" />
+          <path fill="url(#etch)" d="M1302 295L1305 293l-79 158Z" />
+          <path fill="url(#etch)" d="M1315 305L1318 301l-28 56Z" />
+          <path fill="url(#etch)" d="M1321 303L1324 300l-77 154Z" />
+          <path fill="url(#etch)" d="M1327 301L1330 300l-63 126Z" />
+          <path fill="url(#etch)" d="M1346 320L1349 317l-53 106Z" />
+          <path fill="url(#etch)" d="M1365 332L1368 331l-32 64Z" />
+          <path fill="url(#etch)" d="M1368 331L1371 330l-48 96Z" />
+          <path fill="url(#etch)" d="M1393 350L1396 349l-23 46Z" />
+          <path fill="url(#etch)" d="M1399 349L1402 348l-78 156Z" />
+          <path fill="url(#etch)" d="M1402 348L1405 344l-53 106Z" />
+          <path fill="url(#etch)" d="M1405 344L1408 339l-49 98Z" />
+          <path fill="url(#etch)" d="M1415 342L1418 340l-79 158Z" />
+          <path fill="#effbff" d="M1110 158l-145 149 83-50-9 32 60-87-19 75 35-52 48 29-34-61z" />
+          <path
+            fill="#265889"
+            d="M0,510 4,510 8,506 12,510 16,510 20,503 24,502 28,505 30,502 33,505 37,507 41,505 45,501 47,499 50,497 54,496 58,488 62,493 64,493 67,490 71,483 75,482 79,478 81,477 84,475 88,470 92,470 96,474 98,475 101,478 105,475 109,478 113,475 115,473 118,475 122,482 126,484 130,484 132,489 135,490 139,492 143,501 147,505 151,507 155,500 159,499 163,504 165,502 168,505 172,504 176,503 180,508 182,510 185,512 189,513 193,511 197,507 199,506 202,501 206,504 210,508 214,507 216,507 219,507 223,510 227,506 231,497 233,495 236,497 240,494 244,497 248,504 250,507 253,508 257,511 261,519 265,521 267,520 270,526 274,521 278,523 282,519 286,514 290,506 294,503 298,506 300,504 303,506 307,509 311,512 315,513 317,513 320,508 324,512 328,516 332,513 334,514 337,516 341,524 345,527 349,522 351,526 354,526 358,531 362,533 366,532 368,530 371,531 375,536 379,536 383,535 385,536 388,533 392,538 396,537 400,537 402,540 405,544 409,545 413,543 417,544 421,547 425,547 429,553 433,558 435,557 438,562 442,567 446,572 450,570 452,573 455,577 459,579 463,578 467,579 469,579 472,575 476,576 480,584 484,592 486,597 489,605 493,603 497,604 501,612 503,611 506,615 510,611 514,613 518,611 520,613 523,618 527,619 531,623 535,626 537,628 540,630 542,622 545,621 547,620 550,616 552,609 555,606 557,602 560,600 562,594 565,592 567,589 570,589 572,585 575,586 578,587 581,588 583,582 586,581 588,581 591,580 593,582 596,580 599,579 602,580 604,579 607,576 609,570 612,568 614,569 617,566 620,564 623,562 625,556 628,554 630,553 633,547 635,543 638,540 641,537 644,536 646,532 649,533 651,530 654,527 656,525 659,524 662,518 665,518 667,515 670,512 672,513 675,512 677,508 680,504 683,503 686,507 688,506 691,509 693,511 696,513 698,512 701,509 704,509 707,511 709,509 712,508 714,506 717,505 719,501 722,497 725,492 728,493 730,494 733,491 735,489 738,490 740,488 743,488 746,485 749,480 751,484 754,484 756,486 759,487 761,486 764,491 767,487 770,488 772,482 775,479 777,479 780,478 782,480 785,478 788,480 791,478 793,480 796,480 798,478 801,481 803,477 806,475 809,476 812,478 814,475 817,468 819,469 822,467 824,467 827,466 830,470 833,471 835,469 838,464 840,467 843,467 845,469 848,474 851,475 854,473 856,474 859,474 861,478 864,484 866,487 869,490 872,488 875,490 878,488 881,486 884,490 887,493 890,492 893,492 896,492 900,494 903,493 906,493 909,493 913,491 916,490 919,484 922,479 926,478 929,472 932,473 935,474 938,475 941,470 944,473 947,469 951,471 954,471 957,470 960,470 964,469 967,471 970,470 973,463 977,462 980,466 983,467 986,463 989,466 992,462 995,461 998,463 1002,466 1005,462 1008,456 1011,453 1015,458 1018,457 1021,457 1024,449 1028,447 1031,443 1034,436 1037,438 1041,434 1044,423 1047,420 1050,416 1054,418 1057,409 1060,406 1063,399 1067,399 1070,400 1073,396 1076,395 1080,395 1084,389 1088,390 1092,393 1094,396 1097,395 1101,389 1103,388 1106,388 1110,391 1112,391 1115,393 1119,384 1123,382 1127,384 1129,384 1132,385 1136,383 1138,386 1141,385 1145,385 1147,387 1150,389 1154,388 1158,388 1162,395 1164,397 1167,398 1171,399 1173,395 1176,395 1180,398 1182,395 1185,398 1189,403 1193,406 1197,407 1199,403 1202,403 1206,410 1208,414 1211,416 1215,414 1217,415 1220,420 1223,421 1226,416 1229,415 1233,417 1236,415 1240,411 1243,411 1247,416 1250,409 1254,408 1257,407 1261,411 1264,412 1268,414 1271,411 1275,410 1278,408 1281,411 1284,407 1288,407 1291,400 1295,401 1298,394 1302,389 1305,384 1309,385 1312,379 1316,379 1319,379 1323,378 1326,377 1330,373 1333,366 1336,364 1339,357 1343,355 1346,353 1350,344 1353,346 1357,346 1360,341 1364,339 1367,341 1371,342 1374,339 1378,336 1381,337 1385,338 1388,332 1391,322 1394,320 1398,313 1401,306 1405,308 1408,304 1412,305 1415,301 1419,298 1422,296 1426,289 1429,283 1433,274 1436,266 1440,257V680H0Z"
+          />
+          <path fill="url(#etch)" d="M4 510L8 506l-59 118Z" />
+          <path fill="url(#etch)" d="M16 510L20 503l-16 32Z" />
+          <path fill="url(#etch)" d="M20 503L24 502l-87 174Z" />
+          <path fill="url(#etch)" d="M28 505L30 502l-105 210Z" />
+          <path fill="url(#etch)" d="M37 507L41 505l-15 30Z" />
+          <path fill="url(#etch)" d="M41 505L45 501l-78 156Z" />
+          <path fill="url(#etch)" d="M45 501L47 499l-85 170Z" />
+          <path fill="url(#etch)" d="M47 499L50 497l-16 32Z" />
+          <path fill="url(#etch)" d="M50 497L54 496l-30 60Z" />
+          <path fill="url(#etch)" d="M54 496L58 488l-98 196Z" />
+          <path fill="url(#etch)" d="M64 493L67 490l-18 36Z" />
+          <path fill="url(#etch)" d="M67 490L71 483l-50 100Z" />
+          <path fill="url(#etch)" d="M71 483L75 482l-87 174Z" />
+          <path fill="url(#etch)" d="M75 482L79 478l-35 70Z" />
+          <path fill="url(#etch)" d="M79 478L81 477l-65 130Z" />
+          <path fill="url(#etch)" d="M81 477L84 475l-87 174Z" />
+          <path fill="url(#etch)" d="M84 475L88 470l-42 84Z" />
+          <path fill="url(#etch)" d="M101 478L105 475l-27 54Z" />
+          <path fill="url(#etch)" d="M109 478L113 475l-20 40Z" />
+          <path fill="url(#etch)" d="M113 475L115 473l-102 204Z" />
+          <path fill="url(#etch)" d="M151 507L155 500l-21 42Z" />
+          <path fill="url(#etch)" d="M155 500L159 499l-98 196Z" />
+          <path fill="url(#etch)" d="M163 504L165 502l-76 152Z" />
+          <path fill="url(#etch)" d="M168 505L172 504l-74 148Z" />
+          <path fill="url(#etch)" d="M172 504L176 503l-46 92Z" />
+          <path fill="url(#etch)" d="M189 513L193 511l-98 196Z" />
+          <path fill="url(#etch)" d="M193 511L197 507l-27 54Z" />
+          <path fill="url(#etch)" d="M197 507L199 506l-94 188Z" />
+          <path fill="url(#etch)" d="M199 506L202 501l-74 148Z" />
+          <path fill="url(#etch)" d="M210 508L214 507l-27 54Z" />
+          <path fill="url(#etch)" d="M223 510L227 506l-98 196Z" />
+          <path fill="url(#etch)" d="M227 506L231 497l-28 56Z" />
+          <path fill="url(#etch)" d="M231 497L233 495l-98 196Z" />
+          <path fill="url(#etch)" d="M236 497L240 494l-31 62Z" />
+          <path fill="url(#etch)" d="M265 521L267 520l-40 80Z" />
+          <path fill="url(#etch)" d="M270 526L274 521l-75 150Z" />
+          <path fill="url(#etch)" d="M278 523L282 519l-46 92Z" />
+          <path fill="url(#etch)" d="M282 519L286 514l-83 166Z" />
+          <path fill="url(#etch)" d="M286 514L290 506l-81 162Z" />
+          <path fill="url(#etch)" d="M290 506L294 503l-60 120Z" />
+          <path fill="url(#etch)" d="M298 506L300 504l-60 120Z" />
+          <path fill="url(#etch)" d="M317 513L320 508l-63 126Z" />
+          <path fill="url(#etch)" d="M328 516L332 513l-58 116Z" />
+          <path fill="url(#etch)" d="M345 527L349 522l-43 86Z" />
+          <path fill="url(#etch)" d="M362 533L366 532l-99 198Z" />
+          <path fill="url(#etch)" d="M366 532L368 530l-76 152Z" />
+          <path fill="url(#etch)" d="M379 536L383 535l-77 154Z" />
+          <path fill="url(#etch)" d="M385 536L388 533l-32 64Z" />
+          <path fill="url(#etch)" d="M392 538L396 537l-66 132Z" />
+          <path fill="url(#etch)" d="M409 545L413 543l-49 98Z" />
+          <path fill="url(#etch)" d="M433 558L435 557l-31 62Z" />
+          <path fill="url(#etch)" d="M446 572L450 570l-62 124Z" />
+          <path fill="url(#etch)" d="M459 579L463 578l-49 98Z" />
+          <path fill="url(#etch)" d="M469 579L472 575l-22 44Z" />
+          <path fill="url(#etch)" d="M489 605L493 603l-34 68Z" />
+          <path fill="url(#etch)" d="M501 612L503 611l-19 38Z" />
+          <path fill="url(#etch)" d="M506 615L510 611l-84 168Z" />
+          <path fill="url(#etch)" d="M514 613L518 611l-25 50Z" />
+          <path fill="url(#etch)" d="M540 630L542 622l-105 210Z" />
+          <path fill="url(#etch)" d="M542 622L545 621l-14 28Z" />
+          <path fill="url(#etch)" d="M545 621L547 620l-77 154Z" />
+          <path fill="url(#etch)" d="M547 620L550 616l-102 204Z" />
+          <path fill="url(#etch)" d="M550 616L552 609l-24 48Z" />
+          <path fill="url(#etch)" d="M552 609L555 606l-39 78Z" />
+          <path fill="url(#etch)" d="M555 606L557 602l-36 72Z" />
+          <path fill="url(#etch)" d="M557 602L560 600l-77 154Z" />
+          <path fill="url(#etch)" d="M560 600L562 594l-75 150Z" />
+          <path fill="url(#etch)" d="M562 594L565 592l-15 30Z" />
+          <path fill="url(#etch)" d="M565 592L567 589l-51 102Z" />
+          <path fill="url(#etch)" d="M570 589L572 585l-39 78Z" />
+          <path fill="url(#etch)" d="M581 588L583 582l-56 112Z" />
+          <path fill="url(#etch)" d="M583 582L586 581l-25 50Z" />
+          <path fill="url(#etch)" d="M588 581L591 580l-17 34Z" />
+          <path fill="url(#etch)" d="M593 582L596 580l-53 106Z" />
+          <path fill="url(#etch)" d="M596 580L599 579l-14 28Z" />
+          <path fill="url(#etch)" d="M602 580L604 579l-33 66Z" />
+          <path fill="url(#etch)" d="M604 579L607 576l-49 98Z" />
+          <path fill="url(#etch)" d="M607 576L609 570l-102 204Z" />
+          <path fill="url(#etch)" d="M609 570L612 568l-24 48Z" />
+          <path fill="url(#etch)" d="M614 569L617 566l-84 168Z" />
+          <path fill="url(#etch)" d="M617 566L620 564l-41 82Z" />
+          <path fill="url(#etch)" d="M620 564L623 562l-15 30Z" />
+          <path fill="url(#etch)" d="M623 562L625 556l-91 182Z" />
+          <path fill="url(#etch)" d="M625 556L628 554l-26 52Z" />
+          <path fill="url(#etch)" d="M628 554L630 553l-95 190Z" />
+          <path fill="url(#etch)" d="M630 553L633 547l-49 98Z" />
+          <path fill="url(#etch)" d="M633 547L635 543l-25 50Z" />
+          <path fill="url(#etch)" d="M635 543L638 540l-22 44Z" />
+          <path fill="url(#etch)" d="M638 540L641 537l-52 104Z" />
+          <path fill="url(#etch)" d="M641 537L644 536l-102 204Z" />
+          <path fill="url(#etch)" d="M644 536L646 532l-95 190Z" />
+          <path fill="url(#etch)" d="M649 533L651 530l-57 114Z" />
+          <path fill="url(#etch)" d="M651 530L654 527l-27 54Z" />
+          <path fill="url(#etch)" d="M654 527L656 525l-17 34Z" />
+          <path fill="url(#etch)" d="M656 525L659 524l-56 112Z" />
+          <path fill="url(#etch)" d="M659 524L662 518l-38 76Z" />
+          <path fill="url(#etch)" d="M665 518L667 515l-35 70Z" />
+          <path fill="url(#etch)" d="M667 515L670 512l-20 40Z" />
+          <path fill="url(#etch)" d="M672 513L675 512l-30 60Z" />
+          <path fill="url(#etch)" d="M675 512L677 508l-22 44Z" />
+          <path fill="url(#etch)" d="M677 508L680 504l-39 78Z" />
+          <path fill="url(#etch)" d="M680 504L683 503l-44 88Z" />
+          <path fill="url(#etch)" d="M686 507L688 506l-98 196Z" />
+          <path fill="url(#etch)" d="M696 513L698 512l-17 34Z" />
+          <path fill="url(#etch)" d="M698 512L701 509l-96 192Z" />
+          <path fill="url(#etch)" d="M707 511L709 509l-103 206Z" />
+          <path fill="url(#etch)" d="M709 509L712 508l-35 70Z" />
+          <path fill="url(#etch)" d="M712 508L714 506l-55 110Z" />
+          <path fill="url(#etch)" d="M714 506L717 505l-60 120Z" />
+          <path fill="url(#etch)" d="M717 505L719 501l-18 36Z" />
+          <path fill="url(#etch)" d="M719 501L722 497l-40 80Z" />
+          <path fill="url(#etch)" d="M722 497L725 492l-48 96Z" />
+          <path fill="url(#etch)" d="M730 494L733 491l-51 102Z" />
+          <path fill="url(#etch)" d="M733 491L735 489l-43 86Z" />
+          <path fill="url(#etch)" d="M738 490L740 488l-38 76Z" />
+          <path fill="url(#etch)" d="M743 488L746 485l-68 136Z" />
+          <path fill="url(#etch)" d="M746 485L749 480l-20 40Z" />
+          <path fill="url(#etch)" d="M759 487L761 486l-47 94Z" />
+          <path fill="url(#etch)" d="M764 491L767 487l-91 182Z" />
+          <path fill="url(#etch)" d="M770 488L772 482l-74 148Z" />
+          <path fill="url(#etch)" d="M772 482L775 479l-89 178Z" />
+          <path fill="url(#etch)" d="M777 479L780 478l-64 128Z" />
+          <path fill="url(#etch)" d="M782 480L785 478l-30 60Z" />
+          <path fill="url(#etch)" d="M788 480L791 478l-38 76Z" />
+          <path fill="url(#etch)" d="M796 480L798 478l-78 156Z" />
+          <path fill="url(#etch)" d="M801 481L803 477l-79 158Z" />
+          <path fill="url(#etch)" d="M803 477L806 475l-71 142Z" />
+          <path fill="url(#etch)" d="M812 478L814 475l-88 176Z" />
+          <path fill="url(#etch)" d="M814 475L817 468l-61 122Z" />
+          <path fill="url(#etch)" d="M819 469L822 467l-86 172Z" />
+          <path fill="url(#etch)" d="M824 467L827 466l-76 152Z" />
+          <path fill="url(#etch)" d="M833 471L835 469l-23 46Z" />
+          <path fill="url(#etch)" d="M835 469L838 464l-25 50Z" />
+          <path fill="url(#etch)" d="M851 475L854 473l-39 78Z" />
+          <path fill="url(#etch)" d="M869 490L872 488l-29 58Z" />
+          <path fill="url(#etch)" d="M875 490L878 488l-29 58Z" />
+          <path fill="url(#etch)" d="M878 488L881 486l-25 50Z" />
+          <path fill="url(#etch)" d="M887 493L890 492l-36 72Z" />
+          <path fill="url(#etch)" d="M900 494L903 493l-91 182Z" />
+          <path fill="url(#etch)" d="M909 493L913 491l-48 96Z" />
+          <path fill="url(#etch)" d="M913 491L916 490l-86 172Z" />
+          <path fill="url(#etch)" d="M916 490L919 484l-35 70Z" />
+          <path fill="url(#etch)" d="M919 484L922 479l-95 190Z" />
+          <path fill="url(#etch)" d="M922 479L926 478l-19 38Z" />
+          <path fill="url(#etch)" d="M926 478L929 472l-48 96Z" />
+          <path fill="url(#etch)" d="M938 475L941 470l-46 92Z" />
+          <path fill="url(#etch)" d="M944 473L947 469l-90 180Z" />
+          <path fill="url(#etch)" d="M954 471L957 470l-22 44Z" />
+          <path fill="url(#etch)" d="M960 470L964 469l-68 136Z" />
+          <path fill="url(#etch)" d="M967 471L970 470l-89 178Z" />
+          <path fill="url(#etch)" d="M970 470L973 463l-47 94Z" />
+          <path fill="url(#etch)" d="M973 463L977 462l-36 72Z" />
+          <path fill="url(#etch)" d="M983 467L986 463l-84 168Z" />
+          <path fill="url(#etch)" d="M989 466L992 462l-84 168Z" />
+          <path fill="url(#etch)" d="M992 462L995 461l-63 126Z" />
+          <path fill="url(#etch)" d="M1002 466L1005 462l-82 164Z" />
+          <path fill="url(#etch)" d="M1005 462L1008 456l-40 80Z" />
+          <path fill="url(#etch)" d="M1008 456L1011 453l-90 180Z" />
+          <path fill="url(#etch)" d="M1015 458L1018 457l-89 178Z" />
+          <path fill="url(#etch)" d="M1021 457L1024 449l-105 210Z" />
+          <path fill="url(#etch)" d="M1024 449L1028 447l-33 66Z" />
+          <path fill="url(#etch)" d="M1028 447L1031 443l-103 206Z" />
+          <path fill="url(#etch)" d="M1031 443L1034 436l-47 94Z" />
+          <path fill="url(#etch)" d="M1037 438L1041 434l-23 46Z" />
+          <path fill="url(#etch)" d="M1041 434L1044 423l-52 104Z" />
+          <path fill="url(#etch)" d="M1044 423L1047 420l-46 92Z" />
+          <path fill="url(#etch)" d="M1047 420L1050 416l-40 80Z" />
+          <path fill="url(#etch)" d="M1054 418L1057 409l-97 194Z" />
+          <path fill="url(#etch)" d="M1057 409L1060 406l-35 70Z" />
+          <path fill="url(#etch)" d="M1060 406L1063 399l-22 44Z" />
+          <path fill="url(#etch)" d="M1070 400L1073 396l-87 174Z" />
+          <path fill="url(#etch)" d="M1073 396L1076 395l-82 164Z" />
+          <path fill="url(#etch)" d="M1080 395L1084 389l-54 108Z" />
+          <path fill="url(#etch)" d="M1094 396L1097 395l-71 142Z" />
+          <path fill="url(#etch)" d="M1097 395L1101 389l-44 88Z" />
+          <path fill="url(#etch)" d="M1101 389L1103 388l-21 42Z" />
+          <path fill="url(#etch)" d="M1115 393L1119 384l-28 56Z" />
+          <path fill="url(#etch)" d="M1119 384L1123 382l-66 132Z" />
+          <path fill="url(#etch)" d="M1132 385L1136 383l-65 130Z" />
+          <path fill="url(#etch)" d="M1138 386L1141 385l-30 60Z" />
+          <path fill="url(#etch)" d="M1150 389L1154 388l-76 152Z" />
+          <path fill="url(#etch)" d="M1171 399L1173 395l-64 128Z" />
+          <path fill="url(#etch)" d="M1180 398L1182 395l-99 198Z" />
+          <path fill="url(#etch)" d="M1197 407L1199 403l-25 50Z" />
+          <path fill="url(#etch)" d="M1211 416L1215 414l-17 34Z" />
+          <path fill="url(#etch)" d="M1223 421L1226 416l-81 162Z" />
+          <path fill="url(#etch)" d="M1226 416L1229 415l-55 110Z" />
+          <path fill="url(#etch)" d="M1233 417L1236 415l-56 112Z" />
+          <path fill="url(#etch)" d="M1236 415L1240 411l-104 208Z" />
+          <path fill="url(#etch)" d="M1247 416L1250 409l-67 134Z" />
+          <path fill="url(#etch)" d="M1250 409L1254 408l-18 36Z" />
+          <path fill="url(#etch)" d="M1254 408L1257 407l-56 112Z" />
+          <path fill="url(#etch)" d="M1268 414L1271 411l-46 92Z" />
+          <path fill="url(#etch)" d="M1271 411L1275 410l-67 134Z" />
+          <path fill="url(#etch)" d="M1275 410L1278 408l-27 54Z" />
+          <path fill="url(#etch)" d="M1281 411L1284 407l-62 124Z" />
+          <path fill="url(#etch)" d="M1288 407L1291 400l-79 158Z" />
+          <path fill="url(#etch)" d="M1295 401L1298 394l-48 96Z" />
+          <path fill="url(#etch)" d="M1298 394L1302 389l-45 90Z" />
+          <path fill="url(#etch)" d="M1302 389L1305 384l-99 198Z" />
+          <path fill="url(#etch)" d="M1309 385L1312 379l-28 56Z" />
+          <path fill="url(#etch)" d="M1319 379L1323 378l-47 94Z" />
+          <path fill="url(#etch)" d="M1323 378L1326 377l-14 28Z" />
+          <path fill="url(#etch)" d="M1326 377L1330 373l-45 90Z" />
+          <path fill="url(#etch)" d="M1330 373L1333 366l-53 106Z" />
+          <path fill="url(#etch)" d="M1333 366L1336 364l-64 128Z" />
+          <path fill="url(#etch)" d="M1336 364L1339 357l-89 178Z" />
+          <path fill="url(#etch)" d="M1339 357L1343 355l-31 62Z" />
+          <path fill="url(#etch)" d="M1343 355L1346 353l-42 84Z" />
+          <path fill="url(#etch)" d="M1346 353L1350 344l-62 124Z" />
+          <path fill="url(#etch)" d="M1357 346L1360 341l-63 126Z" />
+          <path fill="url(#etch)" d="M1360 341L1364 339l-36 72Z" />
+          <path fill="url(#etch)" d="M1371 342L1374 339l-56 112Z" />
+          <path fill="url(#etch)" d="M1374 339L1378 336l-45 90Z" />
+          <path fill="url(#etch)" d="M1385 338L1388 332l-104 208Z" />
+          <path fill="url(#etch)" d="M1388 332L1391 322l-78 156Z" />
+          <path fill="url(#etch)" d="M1391 322L1394 320l-51 102Z" />
+          <path fill="url(#etch)" d="M1394 320L1398 313l-78 156Z" />
+          <path fill="url(#etch)" d="M1398 313L1401 306l-82 164Z" />
+          <path fill="url(#etch)" d="M1405 308L1408 304l-67 134Z" />
+          <path fill="url(#etch)" d="M1412 305L1415 301l-57 114Z" />
+          <path fill="url(#etch)" d="M1415 301L1419 298l-22 44Z" />
+          <path fill="url(#etch)" d="M1419 298L1422 296l-56 112Z" />
+          <path fill="url(#etch)" d="M1422 296L1426 289l-64 128Z" />
+          <path fill="url(#etch)" d="M1426 289L1429 283l-51 102Z" />
+          <path fill="url(#etch)" d="M1429 283L1433 274l-95 190Z" />
+          <path fill="url(#etch)" d="M1433 274L1436 266l-51 102Z" />
+          <path fill="url(#etch)" d="M1436 266L1440 257l-33 66Z" />
+          <path
+            fill="#123961"
+            d="M0,560 4,556 8,556 12,557 16,564 20,565 24,573 28,574 30,576 33,581 37,581 41,584 45,584 47,583 50,581 54,587 58,594 62,595 64,599 67,603 71,608 75,608 79,609 81,609 84,605 88,611 92,612 96,616 98,619 101,618 105,613 109,616 113,619 115,624 118,624 122,627 126,634 130,640 132,640 135,644 139,645 143,649 147,648 151,653 155,647 159,648 163,649 165,653 168,654 172,654 176,652 180,654 182,655 185,659 189,659 193,659 197,654 199,653 202,649 206,641 210,638 214,640 216,636 219,639 223,636 227,639 231,639 233,636 236,639 240,642 244,641 248,640 250,639 253,644 257,643 261,645 265,648 267,646 270,644 274,642 278,646 282,648 286,649 290,655 294,656 298,661 300,664 303,665 307,668 311,668 315,661 317,661 320,660 324,663 328,669 332,669 334,668 337,673 341,667 345,666 349,669 351,666 354,667 358,663 362,666 366,666 368,664 371,669 375,673 379,676 383,676 385,675 388,674 392,676 396,684 400,684 402,688 405,692 409,692 413,689 417,685 421,685 425,679 429,670 433,664 435,663 438,665 442,671 446,673 450,677 452,674 455,677 459,670 463,668 467,673 469,674 472,671 476,666 480,663 484,667 486,666 489,667 493,661 497,661 501,663 503,662 506,662 510,656 514,657 518,658 520,656 523,660 527,661 531,668 535,678 537,680 540,680 543,679 546,679 549,678 553,674 556,672 559,668 562,665 566,666 569,664 572,657 575,651 579,644 582,638 586,637 589,634 593,637 596,634 599,631 602,630 606,631 609,625 613,627 616,629 620,631 623,626 626,628 629,625 633,624 636,626 640,624 643,624 647,630 650,628 653,622 656,619 660,616 663,616 667,610 670,609 674,613 677,617 680,617 683,619 687,616 690,615 694,613 697,612 701,608 704,606 707,605 710,600 714,595 717,593 721,590 724,589 728,590 731,582 734,578 737,571 741,565 744,565 748,562 751,553 755,551 758,547 761,547 764,538 768,536 771,536 774,535 777,535 781,539 784,536 787,533 790,534 794,532 797,540 801,542 804,542 808,543 811,545 814,547 817,545 821,543 824,545 828,549 831,548 835,550 838,553 841,552 844,558 848,562 851,564 855,565 858,567 862,573 865,569 868,561 871,557 875,553 878,553 882,551 885,543 889,540 892,539 895,542 898,536 902,536 905,535 909,532 912,537 916,536 919,539 922,538 925,540 929,546 932,542 936,542 939,545 943,543 946,540 949,541 952,538 956,533 959,534 963,536 966,534 970,530 973,523 977,517 980,513 984,515 987,516 991,515 995,515 999,518 1002,519 1006,517 1009,521 1013,523 1016,519 1020,517 1024,514 1028,520 1031,516 1035,520 1038,516 1042,511 1045,510 1049,511 1053,515 1057,514 1060,515 1064,511 1068,510 1072,505 1075,508 1079,505 1083,505 1087,499 1090,494 1094,488 1097,487 1101,486 1104,483 1108,487 1112,487 1116,489 1119,486 1123,484 1127,485 1131,491 1134,492 1138,494 1142,497 1146,502 1149,505 1153,508 1156,509 1160,504 1163,501 1167,505 1171,502 1175,497 1178,501 1182,502 1186,508 1190,513 1193,515 1197,517 1201,517 1205,511 1208,503 1212,498 1215,494 1219,496 1222,498 1226,496 1230,491 1234,487 1237,486 1241,483 1244,483 1248,482 1251,480 1255,477 1259,467 1263,462 1266,462 1270,467 1273,469 1277,466 1280,466 1284,463 1288,465 1292,460 1295,458 1299,458 1303,458 1307,465 1310,458 1314,458 1318,455 1322,458 1325,462 1329,461 1332,460 1336,459 1339,454 1343,450 1347,442 1351,443 1354,440 1358,433 1362,431 1366,433 1369,428 1373,423 1377,418 1381,415 1384,416 1388,422 1391,423 1395,422 1398,418 1402,419 1406,411 1410,411 1413,409 1417,410 1421,412 1425,412 1428,409 1432,406 1436,411 1440,412V680H0Z"
+          />
+          <g fill="#123961">
+            <path
+              transform="translate(1002 529) scale(0.08)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1006 527) scale(0.53)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1009 531) scale(0.19)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1013 533) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1016 529) scale(0.26)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1020 527) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1024 524) scale(0.35)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1028 530) scale(0.19)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1031 526) scale(0.37)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1035 530) scale(0.43)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1038 526) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1042 521) scale(0.22)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1045 520) scale(0.52)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1049 521) scale(0.22)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1053 525) scale(0.13)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1057 524) scale(0.23)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1060 525) scale(0.37)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1064 521) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1068 520) scale(0.53)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1072 515) scale(0.52)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1075 518) scale(0.33)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1079 515) scale(0.17)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1083 515) scale(0.12)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1087 509) scale(0.49)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1090 504) scale(0.51)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1094 498) scale(0.30)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1097 497) scale(0.51)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1101 496) scale(0.44)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1104 493) scale(0.19)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1108 497) scale(0.29)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1112 497) scale(0.41)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1116 499) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1119 496) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1123 494) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1127 495) scale(0.52)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1131 501) scale(0.45)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1134 502) scale(0.26)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1138 504) scale(0.29)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1142 507) scale(0.36)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1146 512) scale(0.51)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1149 515) scale(0.53)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1153 518) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1156 519) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1160 514) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1163 511) scale(0.27)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1167 515) scale(0.12)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1171 512) scale(0.21)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1175 507) scale(0.12)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1178 511) scale(0.41)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1182 512) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1186 518) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1190 523) scale(0.10)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1193 525) scale(0.08)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1197 527) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1201 527) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1205 521) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1208 513) scale(0.39)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1212 508) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1215 504) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1219 506) scale(0.09)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1222 508) scale(0.29)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1226 506) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1230 501) scale(0.24)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1234 497) scale(0.47)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1237 496) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1241 493) scale(0.51)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1244 493) scale(0.14)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1248 492) scale(0.16)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1251 490) scale(0.15)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1255 487) scale(0.49)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1259 477) scale(0.29)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1263 472) scale(0.37)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1266 472) scale(0.23)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1270 477) scale(0.19)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1273 479) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1277 476) scale(0.39)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1280 476) scale(0.47)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1284 473) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1288 475) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1292 470) scale(0.13)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1295 468) scale(0.45)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1299 468) scale(0.45)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1303 468) scale(0.17)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1307 475) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1310 468) scale(0.24)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1314 468) scale(0.49)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1318 465) scale(0.33)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1322 468) scale(0.24)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1325 472) scale(0.49)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1329 471) scale(0.08)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1332 470) scale(0.15)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1336 469) scale(0.47)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1339 464) scale(0.27)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1343 460) scale(0.51)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1347 452) scale(0.09)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1351 453) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1354 450) scale(0.43)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1358 443) scale(0.43)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1362 441) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1366 443) scale(0.10)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1369 438) scale(0.39)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1373 433) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1377 428) scale(0.41)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1381 425) scale(0.14)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1384 426) scale(0.38)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1388 432) scale(0.35)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1391 433) scale(0.27)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1395 432) scale(0.39)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1398 428) scale(0.21)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1402 429) scale(0.25)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1406 421) scale(0.24)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1410 421) scale(0.47)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1413 419) scale(0.38)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1417 420) scale(0.14)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1421 422) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1425 422) scale(0.49)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1428 419) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1432 416) scale(0.12)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1436 421) scale(0.33)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1440 422) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+          </g>
+          <path
+            fill="#092c4c"
+            d="M0,578 4,573 6,571 9,574 13,575 15,573 18,571 22,575 24,573 27,575 29,576 32,577 34,571 37,572 41,570 43,574 46,577 48,573 51,574 53,574 56,575 60,578 62,580 65,577 67,573 70,575 72,575 75,574 79,575 81,576 84,577 88,580 90,582 93,580 97,579 99,580 102,581 104,582 107,585 109,580 112,581 116,586 118,584 121,584 123,579 126,577 128,577 131,578 135,584 137,588 140,590 142,592 145,597 147,595 150,596 154,600 156,600 159,598 163,603 165,605 168,605 172,604 174,602 177,603 179,599 182,598 184,597 187,596 191,591 193,587 196,589 198,587 201,580 203,577 206,573 210,565 212,562 215,565 217,564 220,560 222,562 225,563 229,558 231,560 234,559 238,557 240,555 243,558 247,561 249,564 252,573 254,576 257,575 259,573 262,575 266,571 268,570 271,569 273,566 276,570 278,570 281,573 285,573 287,576 290,578 292,580 295,583 297,584 300,580 304,575 306,573 309,575 313,577 315,573 318,575 322,568 324,571 327,569 329,566 332,564 334,558 337,558 341,557 343,556 346,553 348,551 351,552 353,553 356,552 360,559 362,562 365,562 367,563 370,569 372,570 375,569 379,571 381,570 384,574 388,579 390,581 393,581 397,583 399,588 402,589 404,589 407,587 409,589 412,588 416,588 418,590 421,588 423,582 426,581 428,585 431,585 435,591 437,591 440,590 442,592 445,592 447,587 450,586 454,598 456,602 459,603 463,606 465,610 468,618 472,628 474,628 477,630 479,629 482,625 484,627 487,630 491,633 493,638 496,643 498,641 501,645 503,648 506,648 510,645 512,644 515,645 517,648 520,647 522,644 525,645 529,644 531,646 534,652 538,659 540,661 543,660 547,665 549,664 552,667 554,671 557,673 559,675 562,674 566,673 568,673 571,670 573,673 576,675 578,677 581,676 585,674 587,673 590,679 592,680 595,678 597,677 600,680 603,676 606,676 609,677 613,672 616,673 619,676 622,671 626,671 629,673 632,672 635,670 639,675 642,676 646,676 649,676 653,671 656,669 659,665 662,656 666,652 669,653 673,651 676,649 680,649 683,644 686,646 689,653 693,654 696,650 700,654 703,651 707,654 710,649 713,647 716,648 720,643 723,641 727,643 730,645 734,648 737,650 740,651 743,644 747,644 750,639 754,641 757,636 761,632 764,632 767,634 770,632 774,639 777,640 781,634 784,631 788,636 791,636 794,636 797,632 801,634 804,636 808,637 811,641 815,650 818,651 821,654 824,652 828,652 831,647 834,647 837,648 841,644 844,642 847,638 850,629 854,627 857,628 861,627 864,621 868,620 871,622 874,620 877,620 881,615 884,612 888,612 891,613 895,612 898,614 901,611 904,615 908,614 911,610 915,611 918,611 922,618 925,614 928,615 931,613 935,614 938,608 942,607 945,598 949,597 952,594 955,595 958,593 962,594 965,598 969,598 972,598 976,604 979,605 982,604 985,600 989,600 992,597 996,602 999,601 1003,598 1006,593 1009,594 1012,599 1016,598 1019,603 1023,602 1026,609 1030,610 1033,612 1036,612 1039,613 1042,611 1045,607 1048,599 1051,595 1055,598 1058,598 1061,596 1064,594 1068,590 1071,590 1074,593 1077,586 1081,586 1084,589 1087,592 1090,588 1093,589 1096,590 1099,594 1102,597 1106,596 1109,592 1112,593 1115,593 1119,589 1122,586 1125,588 1128,586 1132,592 1135,588 1138,588 1141,590 1144,593 1147,589 1150,590 1153,590 1157,598 1160,592 1163,590 1166,593 1170,591 1173,587 1176,587 1179,586 1183,583 1186,583 1189,586 1192,583 1196,580 1199,578 1202,572 1205,566 1209,567 1212,564 1215,566 1218,561 1222,558 1225,552 1228,546 1231,539 1235,534 1238,535 1241,540 1244,538 1247,541 1250,536 1253,534 1256,532 1260,535 1263,532 1266,530 1269,533 1273,533 1276,533 1279,534 1282,534 1286,529 1289,530 1292,527 1295,523 1298,520 1301,519 1304,515 1307,507 1311,503 1314,502 1317,503 1320,500 1324,499 1327,495 1330,492 1333,489 1337,487 1340,493 1343,494 1346,495 1349,501 1352,502 1355,499 1358,504 1362,506 1365,506 1368,505 1371,502 1375,500 1378,500 1381,504 1384,511 1388,512 1391,506 1394,503 1397,500 1401,506 1404,504 1407,500 1410,494 1414,490 1417,490 1420,486 1423,487 1427,494 1430,493 1433,495 1436,495 1440,495V680H0Z"
+          />
+          <g fill="#092c4c">
+            <path
+              transform="translate(1003 608) scale(0.24)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1006 603) scale(0.80)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1009 604) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1012 609) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1016 608) scale(1.02)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1019 613) scale(0.46)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1023 612) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1026 619) scale(0.26)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1030 620) scale(0.72)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1033 622) scale(0.78)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1036 622) scale(1.02)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1039 623) scale(0.20)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1042 621) scale(1.02)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1045 617) scale(0.20)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1048 609) scale(0.38)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1051 605) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1055 608) scale(0.36)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1058 608) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1061 606) scale(0.70)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1064 604) scale(0.60)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1068 600) scale(0.38)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1071 600) scale(0.58)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1074 603) scale(0.82)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1077 596) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1081 596) scale(0.30)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1084 599) scale(0.90)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1087 602) scale(0.56)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1090 598) scale(1.02)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1093 599) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1096 600) scale(1.08)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1099 604) scale(0.90)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1102 607) scale(1.00)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1106 606) scale(1.06)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1109 602) scale(0.94)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1112 603) scale(0.78)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1115 603) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1119 599) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1122 596) scale(0.62)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1125 598) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1128 596) scale(0.26)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1132 602) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1135 598) scale(0.46)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1138 598) scale(0.72)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1141 600) scale(0.98)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1144 603) scale(0.38)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1147 599) scale(1.08)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1150 600) scale(0.86)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1153 600) scale(0.36)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1157 608) scale(0.94)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1160 602) scale(0.56)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1163 600) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1166 603) scale(0.66)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1170 601) scale(1.06)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1173 597) scale(0.74)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1176 597) scale(0.56)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1179 596) scale(1.06)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1183 593) scale(0.36)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1186 593) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1189 596) scale(0.68)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1192 593) scale(0.88)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1196 590) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1199 588) scale(0.42)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1202 582) scale(0.42)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1205 576) scale(0.96)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1209 577) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1212 574) scale(1.00)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1215 576) scale(0.54)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1218 571) scale(0.46)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1222 568) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1225 562) scale(0.98)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1228 556) scale(0.58)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1231 549) scale(0.52)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1235 544) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1238 545) scale(0.52)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1241 550) scale(0.90)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1244 548) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1247 551) scale(0.80)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1250 546) scale(0.76)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1253 544) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1256 542) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1260 545) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1263 542) scale(0.42)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1266 540) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1269 543) scale(1.04)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1273 543) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1276 543) scale(0.78)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1279 544) scale(0.96)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1282 544) scale(0.92)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1286 539) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1289 540) scale(0.78)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1292 537) scale(0.62)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1295 533) scale(0.64)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1298 530) scale(0.76)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1301 529) scale(0.94)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1304 525) scale(0.20)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1307 517) scale(0.44)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1311 513) scale(0.80)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1314 512) scale(0.40)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1317 513) scale(0.32)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1320 510) scale(0.58)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1324 509) scale(1.00)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1327 505) scale(0.86)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1330 502) scale(0.44)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1333 499) scale(0.36)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1337 497) scale(0.70)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1340 503) scale(0.36)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1343 504) scale(0.44)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1346 505) scale(0.96)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1349 511) scale(0.84)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1352 512) scale(0.46)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1355 509) scale(0.64)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1358 514) scale(0.70)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1362 516) scale(0.58)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1365 516) scale(1.06)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1368 515) scale(0.94)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1371 512) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1375 510) scale(0.98)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1378 510) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1381 514) scale(0.96)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1384 521) scale(0.24)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1388 522) scale(1.08)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1391 516) scale(0.88)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1394 513) scale(0.38)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1397 510) scale(0.18)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1401 516) scale(1.02)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1404 514) scale(0.28)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1407 510) scale(0.16)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1410 504) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1414 500) scale(0.58)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1417 500) scale(0.64)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1420 496) scale(0.34)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1423 497) scale(0.48)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1427 504) scale(0.50)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1430 503) scale(0.26)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1433 505) scale(0.82)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1436 505) scale(0.86)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+            <path
+              transform="translate(1440 505) scale(0.70)"
+              d="M0-100L-10-54H-6L-16-27H-11L-21 3H21L11-27H16L6-54H10Z"
+            />
+          </g></svg
+        ><div class="wrap"
+          ><h1>Benchmarks</h1
+          ><p class="lead"
+            >From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026.</p
+          ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart data ↓</a><a href="#method">Methodology ↓</a></div
+        ></div
+      ><div class="wrap"
+        ><div id="method" class="testbed"
+          ><div
+            ><strong>Apple M1 Pro · 8 cores · 16 GiB</strong
+            ><p
+              >macOS 27.2.1 with Hypervisor.framework. Linux 6.18.67-flint, Alpine ext4, 512 MiB and 2 vCPUs
+              per guest unless noted.</p
+            ></div
+          ><p
+            >The harness starts each run below a one-minute load average of 8 with no other flint VMMs
+            running. Times exclude CLI overhead. The median is p50; p90 and p99 describe the slower tail.
+            Separate tests are marked below.</p
+          ></div
+        ><div class="contents"
+          ><a href="#boot">Boot</a><a href="#restore">Restore</a><a href="#fork">Fork</a
+          ><a href="#density">Density</a><a href="#soak">Soak</a><a href="#four">4 vCPUs</a
+          ><a href="#network">Networking</a><a href="#files">File I/O</a
+          ><a href="#extra">Other timings</a></div
+        ><section class="chapter" id="boot"
+          ><div class="story"
+            ><h2>Cold boot</h2
+            ><p
+              >Each dot represents one boot, from starting the VMM to the first guest agent reply over vsock.
+              The 1-vCPU guest has the lower median, but also the slowest individual boot at 319.65 ms.</p
+            ><p class="source"
+              >n = 50 per configuration<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · cold-1cpu, cold-2cpu<br />Start load: 2.25 / 1.74</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Time to first reply · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="0"></div
+              ><div class="key"><span>1 vCPU</span><span>2 vCPU</span></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">1 vCPU</th><td>122.13</td><td>131.7</td><td>231.28</td
+                      ><td>319.65</td></tr
+                    ><tr
+                      ><th scope="row">2 vCPU</th><td>151.03</td><td>165.01</td><td>178.0</td
+                      ><td>179.39</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Time to first reply · ms</span></summary
+                ><div
+                  class="samplegrid"
+                  data-series="0"
+                  data-labels="1 vCPU|2 vCPU"
+                ></div></details></figure></div></section
+        ><section class="chapter" id="restore"
+          ><div class="story"
+            ><h2>Snapshot restore</h2
+            ><p
+              >One warmed guest, one snapshot, 50 sequential restores. Half replied within
+              <strong>18.9 ms</strong> after rounding. If macOS evicts the snapshot from cache, the first
+              restore can take 0.2–1.2 seconds.</p
+            ><p class="source"
+              >n = 50 ·
+              <a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a> ·
+              restore<br />Start load: 2.90<br />Cache effects and IRQ fix</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Warm restore to reply · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="1"></div><div class="key"></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">2 vCPU</th><td>18.85</td><td>19.93</td><td>22.14</td><td>23.69</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Warm restore to reply · ms</span></summary
+                ><div class="samplegrid" data-series="1" data-labels="2 vCPU"></div></details></figure
+            ><div class="fix"
+              ><h3>Where did 200 ms go?</h3
+              ><p
+                >Restoring the interrupt controller erased a pending notification. The guest waited for an
+                unrelated interrupt to notice the request. The VMM now reasserts pending interrupts before
+                restarting the CPUs.</p
+              ></div
+            ><figure
+              ><figcaption>Median reply time · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="2"></div
+              ><div class="key">Earlier suite vs. fixed run · earlier n and load not reported</div
+              ><details
+                ><summary>Data table<span class="sr">: Median reply time · ms</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Median reply time · ms</caption
+                    ><thead
+                      ><tr><th scope="col">IRQ handling</th><th scope="col">p50 (ms)</th></tr></thead
+                    ><tbody
+                      ><tr><th scope="row">Before</th><td>225</td></tr
+                      ><tr><th scope="row">After</th><td>18.9</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="fork"
+          ><div class="story"
+            ><h2>Fork fan-out</h2
+            ><p
+              >How long until every clone answers? Starting 32 restores together took
+              <strong>115.4 ms</strong> at the median. This measures the raw VMM, from first spawn to last
+              reply, without the CLI.</p
+            ><p class="source"
+              >3 runs per group · 0 failures<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · fork<br />Start load: 2.44</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Median wall time · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="3"></div
+              ><div class="key">Concurrent restores</div
+              ><details
+                ><summary>Data table<span class="sr">: Median wall time · ms</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Median wall time · ms</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Clones</th><th scope="col">Run 1</th><th scope="col">Run 2</th
+                        ><th scope="col">Run 3</th><th scope="col">Median</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>23.0</td><td>18.4</td><td>18.5</td><td>18.5</td></tr
+                      ><tr><th scope="row">2</th><td>19.2</td><td>20.3</td><td>20.3</td><td>20.3</td></tr
+                      ><tr><th scope="row">4</th><td>24.2</td><td>24.5</td><td>23.8</td><td>24.2</td></tr
+                      ><tr><th scope="row">8</th><td>37.1</td><td>35.9</td><td>37.1</td><td>37.1</td></tr
+                      ><tr><th scope="row">16</th><td>62.9</td><td>83.1</td><td>71.5</td><td>71.5</td></tr
+                      ><tr
+                        ><th scope="row">32</th><td>115.4</td><td>110.2</td><td>115.5</td><td>115.4</td></tr
+                      ></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ><figure
+              ><figcaption>Physical memory per clone · MiB</figcaption
+              ><div class="plot" aria-hidden="true" data-id="4"></div
+              ><div class="key">Median footprint by group size</div
+              ><details
+                ><summary>Data table<span class="sr">: Physical memory per clone · MiB</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Physical memory per clone · MiB</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Clones</th><th scope="col">p50 MiB</th
+                        ><th scope="col">Max MiB</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>6.1</td><td>6.1</td></tr
+                      ><tr><th scope="row">2</th><td>6.1</td><td>6.2</td></tr
+                      ><tr><th scope="row">4</th><td>6.1</td><td>6.5</td></tr
+                      ><tr><th scope="row">8</th><td>6.35</td><td>6.6</td></tr
+                      ><tr><th scope="row">16</th><td>6.5</td><td>6.6</td></tr
+                      ><tr><th scope="row">32</th><td>6.5</td><td>6.7</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="density"
+          ><div class="story"
+            ><h2>64 idle guests</h2
+            ><p
+              >Each clone has 512 MiB of guest RAM. Copy-on-write keeps untouched pages shared. The sum of
+              physical footprints reached <strong>395.5 MiB</strong> at the test cap. Memory pressure stayed
+              normal.</p
+            ><p class="source"
+              >One sequence · n = 64<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · density<br />Start load: 3.66</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Cumulative physical memory · MiB</figcaption
+              ><div class="plot" aria-hidden="true" data-id="5"></div
+              ><div class="key">Idle clones, added one at a time</div
+              ><details
+                ><summary>Data table<span class="sr">: Cumulative physical memory · MiB</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Cumulative physical memory · MiB</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Clones</th><th scope="col">Added MiB</th
+                        ><th scope="col">Total MiB</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>6.1</td><td>6.1</td></tr
+                      ><tr><th scope="row">2</th><td>6.1</td><td>12.2</td></tr
+                      ><tr><th scope="row">3</th><td>6.0</td><td>18.2</td></tr
+                      ><tr><th scope="row">4</th><td>6.1</td><td>24.3</td></tr
+                      ><tr><th scope="row">5</th><td>6.1</td><td>30.4</td></tr
+                      ><tr><th scope="row">6</th><td>6.1</td><td>36.5</td></tr
+                      ><tr><th scope="row">7</th><td>6.1</td><td>42.6</td></tr
+                      ><tr><th scope="row">8</th><td>6.1</td><td>48.7</td></tr
+                      ><tr><th scope="row">9</th><td>6.1</td><td>54.8</td></tr
+                      ><tr><th scope="row">10</th><td>6.1</td><td>60.9</td></tr
+                      ><tr><th scope="row">11</th><td>6.1</td><td>67.0</td></tr
+                      ><tr><th scope="row">12</th><td>6.1</td><td>73.1</td></tr
+                      ><tr><th scope="row">13</th><td>6.1</td><td>79.2</td></tr
+                      ><tr><th scope="row">14</th><td>6.1</td><td>85.3</td></tr
+                      ><tr><th scope="row">15</th><td>6.0</td><td>91.3</td></tr
+                      ><tr><th scope="row">16</th><td>6.0</td><td>97.3</td></tr
+                      ><tr><th scope="row">17</th><td>6.1</td><td>103.4</td></tr
+                      ><tr><th scope="row">18</th><td>6.1</td><td>109.5</td></tr
+                      ><tr><th scope="row">19</th><td>6.5</td><td>116.0</td></tr
+                      ><tr><th scope="row">20</th><td>6.1</td><td>122.1</td></tr
+                      ><tr><th scope="row">21</th><td>6.1</td><td>128.2</td></tr
+                      ><tr><th scope="row">22</th><td>6.0</td><td>134.2</td></tr
+                      ><tr><th scope="row">23</th><td>6.5</td><td>140.7</td></tr
+                      ><tr><th scope="row">24</th><td>6.1</td><td>146.8</td></tr
+                      ><tr><th scope="row">25</th><td>6.1</td><td>152.9</td></tr
+                      ><tr><th scope="row">26</th><td>6.1</td><td>159.0</td></tr
+                      ><tr><th scope="row">27</th><td>6.1</td><td>165.1</td></tr
+                      ><tr><th scope="row">28</th><td>6.1</td><td>171.2</td></tr
+                      ><tr><th scope="row">29</th><td>6.1</td><td>177.3</td></tr
+                      ><tr><th scope="row">30</th><td>6.1</td><td>183.4</td></tr
+                      ><tr><th scope="row">31</th><td>6.1</td><td>189.5</td></tr
+                      ><tr><th scope="row">32</th><td>6.5</td><td>196.0</td></tr
+                      ><tr><th scope="row">33</th><td>6.1</td><td>202.1</td></tr
+                      ><tr><th scope="row">34</th><td>6.1</td><td>208.2</td></tr
+                      ><tr><th scope="row">35</th><td>6.1</td><td>214.3</td></tr
+                      ><tr><th scope="row">36</th><td>6.1</td><td>220.4</td></tr
+                      ><tr><th scope="row">37</th><td>6.2</td><td>226.6</td></tr
+                      ><tr><th scope="row">38</th><td>6.1</td><td>232.7</td></tr
+                      ><tr><th scope="row">39</th><td>6.5</td><td>239.2</td></tr
+                      ><tr><th scope="row">40</th><td>6.5</td><td>245.7</td></tr
+                      ><tr><th scope="row">41</th><td>6.2</td><td>251.9</td></tr
+                      ><tr><th scope="row">42</th><td>6.2</td><td>258.1</td></tr
+                      ><tr><th scope="row">43</th><td>6.5</td><td>264.6</td></tr
+                      ><tr><th scope="row">44</th><td>6.2</td><td>270.8</td></tr
+                      ><tr><th scope="row">45</th><td>6.1</td><td>276.9</td></tr
+                      ><tr><th scope="row">46</th><td>6.2</td><td>283.1</td></tr
+                      ><tr><th scope="row">47</th><td>6.5</td><td>289.6</td></tr
+                      ><tr><th scope="row">48</th><td>6.2</td><td>295.8</td></tr
+                      ><tr><th scope="row">49</th><td>6.1</td><td>301.9</td></tr
+                      ><tr><th scope="row">50</th><td>6.1</td><td>308.0</td></tr
+                      ><tr><th scope="row">51</th><td>6.5</td><td>314.5</td></tr
+                      ><tr><th scope="row">52</th><td>6.5</td><td>321.0</td></tr
+                      ><tr><th scope="row">53</th><td>6.1</td><td>327.1</td></tr
+                      ><tr><th scope="row">54</th><td>6.1</td><td>333.2</td></tr
+                      ><tr><th scope="row">55</th><td>6.5</td><td>339.7</td></tr
+                      ><tr><th scope="row">56</th><td>6.2</td><td>345.9</td></tr
+                      ><tr><th scope="row">57</th><td>6.1</td><td>352.0</td></tr
+                      ><tr><th scope="row">58</th><td>6.5</td><td>358.5</td></tr
+                      ><tr><th scope="row">59</th><td>6.1</td><td>364.6</td></tr
+                      ><tr><th scope="row">60</th><td>6.6</td><td>371.2</td></tr
+                      ><tr><th scope="row">61</th><td>6.0</td><td>377.2</td></tr
+                      ><tr><th scope="row">62</th><td>6.1</td><td>383.3</td></tr
+                      ><tr><th scope="row">63</th><td>6.1</td><td>389.4</td></tr
+                      ><tr><th scope="row">64</th><td>6.1</td><td>395.5</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ><div class="scroll" tabindex="0"
+              ><table
+                ><caption>CPU usage · lifetime includes boot</caption
+                ><thead
+                  ><tr
+                    ><th scope="col">Idle CPU per clone</th><th scope="col">n</th><th scope="col">Median</th
+                    ><th scope="col">Mean</th><th scope="col">Max</th></tr
+                  ></thead
+                ><tbody
+                  ><tr
+                    ><th scope="row">2 s CPU delta</th><td>16</td><td>0.25%</td><td>0.4%</td><td>1.4%</td></tr
+                  ><tr
+                    ><th scope="row">ps lifetime</th><td>64</td><td>—</td><td>0.4%</td><td>10.8%</td></tr
+                  ></tbody
+                ></table
+              ></div
+            ></div
+          ></section
+        ><section class="chapter" id="soak"
+          ><div class="story"
+            ><h2>1,000 cycles</h2
+            ><p
+              >500 cold boots and 500 restores on two vCPUs, with <strong>zero failures</strong>. Each cycle
+              ends after a ping and shutdown. One restore took 1,015.56 ms. Its cause is still open. The log
+              scale keeps that outlier visible.</p
+            ><p class="source"
+              >Warmup excluded: 289.8 ms<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · soak<br />Start load: 3.58</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Reply time by cycle · ms, log scale</figcaption
+              ><div class="plot" aria-hidden="true" data-id="6"></div
+              ><div class="key"><span>Boot</span><span>Restore</span></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">Boot</th><td>150.11</td><td>162.89</td><td>179.28</td
+                      ><td>196.8</td></tr
+                    ><tr
+                      ><th scope="row">Restore</th><td>18.29</td><td>19.3</td><td>21.01</td
+                      ><td>1015.56</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Reply time by cycle · ms, log scale</span></summary
+                ><div
+                  class="samplegrid"
+                  data-series="6"
+                  data-labels="Boot|Restore"
+                ></div></details></figure></div></section
+        ><section class="chapter" id="four"
+          ><div class="story"
+            ><h2>Four vCPUs</h2
+            ><p
+              >The harness also restored a 4-vCPU snapshot 200 times in sequence, then ran four groups of 16.
+              All 264 guests replied. Concurrent idle CPU peaked at 3.4% per clone.</p
+            ><p class="source"
+              >200 sequential + 64 parallel<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · soak4<br />Start load: 5.47</p
+            ></div
+          ><div class="plates"
+            ><figure
+              ><figcaption>Sequential reply time by cycle · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="7"></div><div class="key"></div
+              ><div class="scroll stats" tabindex="0"
+                ><table
+                  ><caption class="sr">Percentiles in milliseconds</caption
+                  ><thead
+                    ><tr
+                      ><th scope="col">Series</th><th scope="col">p50</th><th scope="col">p90</th
+                      ><th scope="col">p99</th><th scope="col">Max</th></tr
+                    ></thead
+                  ><tbody
+                    ><tr
+                      ><th scope="row">Restore</th><td>18.43</td><td>19.42</td><td>22.65</td
+                      ><td>27.64</td></tr
+                    ></tbody
+                  ></table
+                ></div
+              ><details
+                ><summary>Data table<span class="sr">: Sequential reply time by cycle · ms</span></summary
+                ><div class="samplegrid" data-series="7" data-labels="Restore"></div></details></figure
+            ><figure
+              ><figcaption>Time to last reply · ms</figcaption
+              ><div class="plot" aria-hidden="true" data-id="8"></div
+              ><div class="key">Round number · 16 concurrent restores each</div
+              ><details
+                ><summary>Data table<span class="sr">: Time to last reply · ms</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Time to last reply · ms</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Round</th><th scope="col">Clones</th><th scope="col">Wall ms</th
+                        ><th scope="col">Failures</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>16</td><td>21.2</td><td>0</td></tr
+                      ><tr><th scope="row">2</th><td>16</td><td>18.7</td><td>0</td></tr
+                      ><tr><th scope="row">3</th><td>16</td><td>21.8</td><td>0</td></tr
+                      ><tr><th scope="row">4</th><td>16</td><td>26.2</td><td>0</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="network"
+          ><div class="story"
+            ><h2>Guest networking</h2
+            ><p
+              >The gated run downloaded 50 MiB at <strong>555.6 MiB/s</strong>. A hundred small HTTP GETs took
+              70 ms, or 0.7 ms each. The separate policy tests compare an allowlist against full egress.
+              Neither mode led consistently.</p
+            ><p class="source"
+              ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
+              · net<br />Start load: 2.51<br />Policy tests:
+              docs/NETWORKING.md<br />M1 Pro · same OS and kernel · release build, sandbox on · 2 vCPU, 512 MiB · load not
+              reported.</p
+            ></div
+          ><div class="plates"
+            ><div class="scroll" tabindex="0"
+              ><table
+                ><caption>tools/net-smoke.sh</caption
+                ><thead
+                  ><tr><th scope="col">Gated test</th><th scope="col">Result</th></tr></thead
+                ><tbody
+                  ><tr><th scope="row">50 MiB download</th><td>555.6 MiB/s</td></tr
+                  ><tr><th scope="row">100 tiny GETs</th><td>0.7 ms/request</td></tr></tbody
+                ></table
+              ></div
+            ><figure
+              ><figcaption>50 MiB download · MiB/s</figcaption
+              ><div class="plot" aria-hidden="true" data-id="9"></div
+              ><div class="key"><span>Allow</span><span>Full</span> · medians by run</div
+              ><details
+                ><summary>Data table<span class="sr">: 50 MiB download · MiB/s</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>50 MiB download · MiB/s</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Run</th><th scope="col">Allow</th><th scope="col">Full</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>628</td><td>622</td></tr
+                      ><tr><th scope="row">2</th><td>607</td><td>598</td></tr
+                      ><tr><th scope="row">3</th><td>636</td><td>665</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ><figure
+              ><figcaption>Tiny GET · ms per request</figcaption
+              ><div class="plot" aria-hidden="true" data-id="10"></div
+              ><div class="key"><span>Allow</span><span>Full</span> · medians by run</div
+              ><details
+                ><summary>Data table<span class="sr">: Tiny GET · ms per request</span></summary
+                ><div class="scroll" tabindex="0"
+                  ><table
+                    ><caption>Tiny GET · ms per request</caption
+                    ><thead
+                      ><tr
+                        ><th scope="col">Run</th><th scope="col">Allow</th><th scope="col">Full</th></tr
+                      ></thead
+                    ><tbody
+                      ><tr><th scope="row">1</th><td>0.7</td><td>0.71</td></tr
+                      ><tr><th scope="row">2</th><td>0.69</td><td>0.67</td></tr
+                      ><tr><th scope="row">3</th><td>0.66</td><td>0.67</td></tr></tbody
+                    ></table
+                  ></div
+                ></details
+              ></figure
+            ></div
+          ></section
+        ><section class="chapter" id="files"
+          ><div class="story"
+            ><h2>Shared or local?</h2
+            ><p
+              >Live mounts write straight to APFS through virtio-fs. Creating thousands of files costs a round
+              trip for each metadata operation. Guest ext4 wins on small files; the shared mount moved more
+              data in sequential tests.</p
+            ><p class="source"
+              >Separate M1 Pro tests<br />2,000-file test
+              · Guest tests</p
+            ></div
+          ><div class="plates"
+            ><div class="scroll" tabindex="0"
+              ><table
+                ><caption>Sequential speeds in MB/s, converted from GiB/s</caption
+                ><thead
+                  ><tr
+                    ><th scope="col">Workload</th><th scope="col">Shared</th
+                    ><th scope="col">Guest ext4</th></tr
+                  ></thead
+                ><tbody
+                  ><tr><th scope="row">2k creates¹</th><td>532 ms</td><td>27 ms</td></tr
+                  ><tr><th scope="row">10k creates</th><td>2.0–3.4 s</td><td>80–100 ms</td></tr
+                  ><tr><th scope="row">Git status</th><td>7–8.5 ms</td><td>0.5–1 ms</td></tr
+                  ><tr><th scope="row">Write + fsync</th><td>1,074–2,147</td><td>344–451</td></tr
+                  ><tr><th scope="row">Direct read</th><td>5,691–6,228</td><td>580–741</td></tr></tbody
+                ></table
+              ></div
+            ><p
+              >¹ Host wall time, median of seven runs minus ~5 ms CLI overhead. Load ~4 with another build VM
+              running. Ranges: 484–535 ms shared, 21–27 ms local.</p
+            ><p
+              >Other rows: Alpine, 2 vCPU, 512 MiB, Linux 6.18.67-flint, load 3.5–5.4. Guest timings: 10,000
+              two-byte files; Git status averaged over 20 runs on 200 files; 64 MiB writes × 3 and direct
+              reads × 5.</p
+            ></div
+          ></section
+        ><section class="chapter" id="extra"
+          ><div class="story"
+            ><h2>Separate timings</h2
+            ><p
+              >These tests measure different operations. A workspace resume restores running processes, while
+              exec sends a command into an already running guest.</p
+            ><p class="source">Outside the gated suite. Sample sizes were not published.</p></div
+          ><div class="plates"
+            ><div
+              ><h3>Exec round trip · 0.33–0.66 ms p50</h3
+              ><p
+                >The project results report
+                0.66 ms over vsock. The lower figure is a separately reported project measurement without
+                published samples or load data.</p
+              ></div
+            ><div
+              ><h3>Warm resume · ~20–50 ms</h3
+              ><p
+                >The
+                workspace guide
+                records a 26 ms start after a warm stop on the M1 Pro. This includes resuming the workspace.
+                Starting load was not reported.</p
+              ></div
+            ><div
+              ><h3>1 GiB write · 601.5 MB/s</h3
+              ><p
+                >The v0.1.1 release test used
+                dd with conv=fsync on Alpine, 2 vCPU and 1 GiB RAM. The shared M1 Pro was busy (load ~53).
+                Treat this as a lower bound.</p
+              ></div
+            ></div
+          ></section
+        ><div class="begin"><h2>Install flint</h2><p>Apple silicon · macOS 15+ · No sudo</p><div id="install" class="cmd install"
+            ><code>curl -fsSL https://flint-build.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+              ><svg
+                width="19"
+                height="19"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <rect x="8" y="8" width="13" height="13" rx="2" />
+                <path d="M15 5V3H3V15H5" /></svg
+              ><span>Copy</span></button
+            ></div
+          ></div><a class="back" href="../#start">← Start your first workspace</a></div
+      ></main
+    ><div class="wrap"
+      ><footer
+        ><a href="#top" class="logo"
+          ><svg viewBox="0 0 40 40" width="36" height="36" fill="currentColor">
+            <path d="M22 1 4 20l11 2-4 17 24-24-14-1 6-13Z" />
+            <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
+          >flint</a
+        ><span>With thanks to Firecracker, libkrun and ignition.</span
+        ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
+      ></div
+    ><div id="status" role="status"></div
+    ><script>
+      const charts = [
+        {
+          kind: "strip",
+          series: [
+            [
+              319.65, 121.46, 121.74, 131.42, 111.86, 110.09, 124.67, 110.79, 121.39, 122.11, 139.3, 123.41,
+              110.77, 124.44, 124.97, 123.93, 111.55, 122.96, 122.22, 121.66, 122.2, 111.36, 111.17, 122.15,
+              123.98, 112.04, 122.37, 112.55, 121.44, 121.11, 123.23, 112.48, 111.31, 113.46, 122.58, 123.46,
+              130.39, 111.91, 123.62, 130.86, 120.41, 121.15, 121.83, 120.99, 134.22, 136.81, 128.0, 135.36,
+              128.42, 122.02,
+            ],
+            [
+              173.27, 176.56, 155.19, 145.01, 144.94, 165.28, 134.8, 149.09, 160.94, 148.62, 158.77, 144.84,
+              145.77, 144.94, 146.25, 153.95, 157.08, 154.41, 147.61, 143.88, 135.19, 143.82, 164.98, 136.16,
+              148.83, 144.18, 153.99, 144.51, 154.39, 155.12, 154.18, 154.22, 146.72, 156.44, 154.3, 147.04,
+              152.57, 154.45, 147.26, 151.39, 163.14, 153.76, 179.39, 150.68, 169.49, 147.88, 145.19, 147.12,
+              134.66, 155.26,
+            ],
+          ],
+          axis: [100, 340, 60],
+        },
+        {
+          kind: "strip",
+          series: [
+            [
+              20.53, 19.25, 18.79, 18.3, 18.14, 18.43, 18.27, 18.22, 18.26, 18.0, 18.13, 18.01, 23.69, 17.93,
+              18.92, 19.44, 19.03, 19.13, 18.91, 19.34, 20.0, 20.03, 19.32, 19.89, 19.7, 19.79, 19.5, 18.75,
+              18.35, 18.4, 18.7, 19.51, 18.96, 18.45, 19.28, 19.2, 19.53, 19.93, 20.13, 18.6, 18.71, 19.03,
+              18.4, 18.66, 18.32, 19.23, 18.19, 18.1, 17.91, 17.96,
+            ],
+          ],
+          axis: [17, 25, 2],
+        },
+        { kind: "bar", series: [[225, 18.9]], axis: ["Before", "After"] },
+        { kind: "bar", series: [[18.5, 20.3, 24.2, 37.1, 71.5, 115.4]], axis: [1, 2, 4, 8, 16, 32] },
+        { kind: "bar", series: [[6.1, 6.1, 6.1, 6.35, 6.5, 6.5]], axis: [1, 2, 4, 8, 16, 32] },
+        {
+          kind: "curve",
+          series: [
+            [
+              6.1, 12.2, 18.2, 24.3, 30.4, 36.5, 42.6, 48.7, 54.8, 60.9, 67.0, 73.1, 79.2, 85.3, 91.3, 97.3,
+              103.4, 109.5, 116.0, 122.1, 128.2, 134.2, 140.7, 146.8, 152.9, 159.0, 165.1, 171.2, 177.3,
+              183.4, 189.5, 196.0, 202.1, 208.2, 214.3, 220.4, 226.6, 232.7, 239.2, 245.7, 251.9, 258.1,
+              264.6, 270.8, 276.9, 283.1, 289.6, 295.8, 301.9, 308.0, 314.5, 321.0, 327.1, 333.2, 339.7,
+              345.9, 352.0, 358.5, 364.6, 371.2, 377.2, 383.3, 389.4, 395.5,
+            ],
+          ],
+          axis: [0, 400, 100],
+        },
+        {
+          kind: "log",
+          series: [
+            [
+              148.94, 144.1, 154.06, 149.96, 140.36, 155.65, 158.29, 145.97, 135.63, 134.75, 139.83, 161.86,
+              154.93, 144.75, 154.33, 144.53, 154.67, 145.56, 147.15, 148.09, 158.22, 155.38, 144.61, 145.45,
+              134.83, 147.58, 144.32, 146.71, 145.52, 154.82, 143.84, 155.55, 154.85, 144.73, 145.88, 156.13,
+              166.22, 149.04, 158.94, 151.87, 165.46, 156.88, 147.75, 135.54, 146.23, 155.0, 134.72, 143.81,
+              146.08, 154.06, 154.69, 164.54, 155.11, 155.1, 144.93, 146.25, 154.72, 154.3, 146.18, 159.7,
+              148.51, 144.18, 165.62, 145.72, 156.22, 153.48, 154.94, 146.13, 155.12, 144.15, 155.75, 174.59,
+              148.43, 146.19, 155.23, 144.5, 134.56, 144.73, 164.55, 154.99, 144.92, 146.39, 147.36, 145.03,
+              144.1, 153.11, 149.55, 144.43, 144.28, 157.76, 169.86, 149.6, 160.59, 168.3, 144.8, 167.02,
+              151.96, 156.77, 161.7, 158.18, 146.87, 147.96, 146.28, 146.36, 146.57, 150.54, 150.07, 167.21,
+              160.08, 156.59, 155.7, 146.24, 155.75, 155.38, 166.97, 146.28, 157.11, 145.91, 155.76, 146.11,
+              135.38, 145.48, 144.89, 155.7, 154.91, 154.92, 151.28, 156.06, 146.46, 155.92, 155.36, 145.35,
+              146.11, 156.53, 148.43, 145.18, 146.15, 148.64, 154.65, 145.57, 146.53, 147.1, 136.39, 155.08,
+              146.55, 155.64, 146.08, 155.85, 155.34, 155.65, 158.63, 168.53, 155.76, 145.28, 164.88, 147.64,
+              155.84, 146.56, 145.23, 139.88, 146.09, 155.05, 154.51, 157.84, 158.83, 155.41, 145.91, 148.01,
+              145.28, 145.0, 155.75, 137.38, 155.07, 147.66, 159.52, 164.06, 150.43, 146.9, 145.53, 167.73,
+              136.71, 145.88, 154.71, 149.42, 167.38, 162.93, 170.82, 148.21, 149.09, 151.36, 146.25, 136.95,
+              150.57, 161.62, 164.1, 150.53, 147.92, 155.62, 155.47, 149.64, 146.14, 144.91, 158.8, 145.83,
+              169.51, 156.2, 147.35, 145.77, 144.83, 157.19, 146.24, 146.24, 146.91, 144.77, 155.84, 157.7,
+              152.71, 158.27, 145.54, 155.84, 147.09, 179.26, 167.45, 145.91, 155.54, 155.3, 157.06, 156.49,
+              148.27, 155.81, 144.8, 144.59, 155.06, 145.82, 145.11, 146.69, 144.89, 134.16, 156.92, 144.95,
+              168.05, 151.94, 162.61, 158.87, 144.36, 146.27, 156.48, 144.52, 144.64, 147.75, 144.8, 155.04,
+              154.19, 156.77, 145.8, 146.12, 154.64, 144.55, 149.08, 143.76, 150.3, 161.19, 156.5, 149.92,
+              154.38, 144.82, 154.57, 146.06, 133.81, 145.02, 160.65, 148.62, 169.87, 147.41, 157.62, 169.74,
+              147.9, 196.8, 158.96, 146.0, 149.29, 176.84, 159.96, 147.44, 146.8, 157.68, 155.3, 147.76,
+              166.58, 159.66, 147.29, 157.62, 168.97, 160.6, 150.04, 150.77, 145.72, 149.01, 145.58, 165.46,
+              141.23, 147.31, 152.47, 137.75, 145.82, 148.89, 149.0, 155.31, 150.68, 152.52, 188.11, 175.17,
+              156.26, 144.48, 149.4, 149.08, 150.08, 159.85, 156.14, 147.69, 156.83, 151.32, 156.99, 145.97,
+              169.61, 165.2, 177.27, 156.88, 153.18, 160.47, 151.97, 158.27, 158.31, 159.08, 167.81, 150.13,
+              156.33, 182.38, 154.79, 169.2, 149.55, 158.45, 150.01, 178.75, 139.67, 181.6, 162.88, 152.26,
+              153.21, 148.23, 154.57, 153.19, 157.23, 161.61, 163.97, 153.82, 147.25, 149.4, 152.13, 153.57,
+              164.14, 170.22, 157.44, 149.46, 137.0, 149.13, 168.53, 159.99, 160.22, 147.36, 151.5, 151.88,
+              161.3, 149.65, 161.89, 185.04, 153.62, 151.08, 155.5, 145.72, 156.12, 162.36, 152.68, 144.91,
+              154.84, 147.46, 145.93, 165.63, 145.83, 147.8, 150.0, 149.98, 146.17, 146.77, 154.77, 145.68,
+              135.63, 147.88, 142.93, 160.38, 145.07, 150.49, 149.72, 146.75, 153.21, 155.31, 145.89, 147.7,
+              156.56, 163.09, 151.14, 146.81, 146.85, 148.06, 144.59, 145.78, 156.08, 139.32, 155.42, 144.7,
+              146.78, 155.97, 136.51, 134.63, 149.31, 146.8, 155.8, 166.47, 137.03, 149.02, 156.22, 155.18,
+              155.53, 146.54, 145.78, 144.94, 147.65, 146.81, 147.43, 144.87, 146.09, 148.75, 144.83, 149.2,
+              149.11, 136.29, 148.15, 146.88, 150.48, 146.53, 146.7, 156.23, 155.14, 146.87, 149.51, 144.88,
+              145.94, 155.08, 159.93, 160.77, 146.21, 147.17, 155.36, 145.31, 155.62, 145.42, 157.68, 146.93,
+              149.62, 161.78, 155.42, 146.58, 144.71, 155.53, 177.16, 154.53, 160.46, 145.95, 146.7, 154.75,
+              155.75, 146.06, 134.19, 135.45, 138.32, 155.46, 145.71, 165.3, 156.85, 139.93, 155.26, 145.26,
+              155.65, 156.87, 150.65, 158.42, 157.72, 146.17, 146.85, 149.64,
+            ],
+            [
+              1015.56, 51.17, 28.28, 20.69, 18.76, 18.08, 18.41, 18.43, 18.26, 18.31, 18.39, 18.27, 18.18,
+              18.04, 17.88, 17.78, 18.61, 18.93, 19.07, 19.21, 18.8, 19.59, 19.28, 19.28, 19.95, 19.55, 19.42,
+              19.49, 19.14, 18.75, 18.14, 17.8, 18.51, 18.46, 18.13, 18.37, 18.26, 19.29, 17.91, 18.05, 17.89,
+              17.79, 17.66, 17.58, 17.68, 17.55, 17.98, 18.41, 17.6, 17.63, 18.88, 17.8, 17.9, 17.53, 18.07,
+              17.72, 17.52, 17.51, 18.15, 17.96, 17.89, 17.61, 17.54, 18.44, 18.14, 17.98, 18.97, 18.42,
+              18.19, 18.26, 18.48, 18.53, 18.18, 17.84, 18.26, 18.49, 18.8, 18.77, 19.01, 18.9, 18.96, 19.4,
+              18.64, 20.13, 19.03, 18.46, 18.41, 18.25, 18.29, 18.21, 17.91, 18.56, 18.36, 18.51, 18.27,
+              18.42, 18.8, 18.29, 18.26, 18.49, 21.0, 18.25, 18.14, 17.94, 18.63, 18.36, 18.43, 18.36, 18.04,
+              18.32, 18.29, 18.34, 19.44, 18.31, 18.71, 18.3, 18.1, 18.53, 18.43, 18.76, 19.49, 18.97, 18.78,
+              18.56, 19.46, 18.27, 18.51, 18.53, 18.65, 17.8, 18.55, 18.62, 18.54, 18.2, 17.98, 18.27, 18.36,
+              18.46, 18.45, 18.33, 18.42, 18.44, 18.69, 18.42, 18.61, 19.43, 20.25, 19.23, 19.73, 19.25,
+              19.14, 18.26, 17.98, 18.76, 18.15, 18.02, 18.05, 17.9, 17.66, 18.77, 19.31, 18.28, 18.26, 18.28,
+              18.47, 18.09, 17.77, 17.53, 17.66, 17.85, 18.01, 18.38, 18.5, 17.49, 17.6, 18.09, 18.43, 18.25,
+              18.0, 18.41, 18.59, 18.3, 17.88, 17.83, 18.42, 17.91, 18.0, 18.46, 18.58, 19.29, 18.45, 17.7,
+              17.88, 17.91, 18.27, 18.38, 18.25, 18.1, 17.97, 17.56, 17.89, 17.77, 17.62, 17.74, 18.37, 18.41,
+              18.66, 18.0, 20.07, 20.18, 18.12, 18.05, 17.86, 19.14, 17.85, 18.06, 17.82, 17.78, 18.54, 18.33,
+              17.89, 17.74, 18.05, 19.56, 19.33, 17.82, 17.79, 17.53, 18.0, 18.2, 17.95, 18.4, 19.16, 17.98,
+              18.05, 18.2, 17.92, 18.56, 18.25, 18.05, 18.18, 18.19, 18.04, 18.01, 18.06, 17.94, 18.15, 17.98,
+              18.01, 20.23, 18.28, 18.66, 18.5, 17.95, 18.5, 18.91, 18.06, 19.55, 18.48, 20.0, 18.07, 18.12,
+              18.22, 18.37, 17.78, 18.06, 18.27, 18.43, 18.07, 18.21, 18.31, 17.88, 17.73, 17.78, 17.81,
+              18.03, 18.04, 18.3, 18.18, 18.31, 18.55, 18.2, 17.72, 17.65, 17.9, 18.79, 18.38, 18.02, 18.29,
+              18.1, 17.77, 18.15, 17.79, 17.61, 18.16, 18.77, 18.67, 18.31, 18.01, 17.7, 17.88, 17.82, 17.77,
+              18.16, 18.59, 19.15, 18.42, 18.85, 17.94, 19.09, 18.79, 20.11, 18.99, 18.36, 18.34, 17.89,
+              17.55, 17.33, 18.78, 17.77, 17.92, 17.55, 18.0, 19.59, 18.42, 20.09, 18.47, 17.84, 17.52, 18.76,
+              18.66, 18.37, 19.48, 20.26, 19.61, 19.3, 19.72, 21.96, 18.6, 19.59, 18.65, 18.25, 17.82, 17.57,
+              17.83, 18.22, 18.04, 17.62, 17.82, 18.11, 17.86, 18.2, 17.75, 17.66, 17.71, 17.95, 18.27, 18.4,
+              19.23, 19.12, 18.98, 19.63, 19.62, 19.16, 19.03, 18.51, 18.41, 18.25, 18.04, 17.98, 18.16,
+              18.38, 18.43, 20.36, 19.29, 19.57, 33.86, 19.64, 19.29, 18.94, 18.41, 17.85, 18.81, 19.24,
+              18.52, 18.26, 18.07, 19.74, 19.9, 19.15, 19.35, 19.0, 18.18, 19.4, 18.89, 18.28, 18.34, 17.79,
+              17.76, 18.01, 19.42, 19.07, 18.75, 19.04, 18.59, 18.47, 18.45, 17.84, 18.14, 18.15, 18.2, 17.86,
+              18.06, 18.57, 18.5, 17.76, 18.06, 18.1, 18.05, 18.88, 18.36, 19.18, 19.39, 19.73, 19.3, 18.83,
+              19.02, 18.64, 18.27, 18.15, 18.2, 18.41, 18.18, 18.19, 18.77, 19.14, 18.52, 18.42, 18.52, 17.92,
+              18.36, 18.03, 18.81, 18.22, 19.06, 18.54, 18.48, 18.46, 18.25, 18.3, 18.1, 18.4, 18.64, 17.91,
+              18.43, 18.26, 17.88, 17.64, 17.87, 18.12, 18.7, 18.18, 19.01, 18.68, 18.25, 18.44, 18.44, 18.69,
+              18.4, 17.97, 18.28, 18.25, 18.22, 18.32, 18.0, 18.31, 17.9, 18.45, 18.05, 18.29, 18.03, 17.88,
+              19.85, 18.2, 18.19, 18.4, 18.5, 18.11, 18.29, 17.95, 18.43, 18.05, 18.44, 18.22, 18.2, 18.56,
+              18.56, 18.14, 18.03, 18.24,
+            ],
+          ],
+          axis: [10, 1200, 0],
+        },
+        {
+          kind: "line",
+          series: [
+            [
+              27.64, 22.1, 21.89, 19.68, 18.46, 18.46, 18.5, 18.83, 19.2, 19.58, 19.09, 18.9, 18.89, 19.06,
+              18.62, 19.11, 19.52, 19.59, 19.86, 18.74, 19.01, 18.23, 18.29, 18.02, 18.38, 18.57, 18.31,
+              18.44, 18.42, 18.46, 18.88, 22.65, 18.9, 18.75, 17.75, 23.42, 18.46, 17.83, 18.15, 17.79, 18.06,
+              18.72, 18.52, 18.08, 18.22, 18.13, 17.78, 18.22, 18.45, 18.58, 18.53, 18.5, 18.56, 18.8, 18.22,
+              18.05, 18.18, 18.03, 17.95, 17.92, 18.17, 18.28, 18.88, 18.22, 18.14, 17.97, 18.25, 18.78,
+              17.82, 17.91, 18.54, 18.52, 18.16, 18.44, 18.62, 18.78, 19.44, 18.62, 18.47, 18.91, 18.45,
+              19.59, 19.5, 19.5, 19.41, 19.91, 19.86, 19.62, 18.65, 18.17, 18.29, 18.57, 19.1, 19.31, 19.67,
+              19.12, 18.86, 18.47, 18.19, 18.19, 18.62, 18.93, 18.63, 18.62, 18.52, 19.51, 18.94, 18.27,
+              18.38, 17.84, 18.92, 18.15, 18.04, 18.33, 18.18, 18.59, 18.45, 18.69, 18.28, 18.17, 18.45,
+              18.35, 18.31, 17.91, 17.96, 18.39, 18.48, 18.44, 17.95, 18.23, 18.3, 18.29, 18.03, 18.13, 18.05,
+              18.12, 18.28, 17.99, 19.42, 18.69, 18.0, 18.45, 18.42, 18.21, 18.4, 18.36, 18.12, 18.68, 21.04,
+              18.48, 18.38, 18.09, 18.44, 18.22, 18.12, 17.81, 18.09, 18.08, 18.18, 18.42, 17.97, 18.47,
+              18.06, 18.01, 18.12, 18.08, 17.77, 18.34, 18.23, 17.77, 18.45, 19.02, 18.1, 18.78, 17.59, 17.75,
+              18.21, 18.44, 17.97, 18.23, 19.07, 18.4, 18.26, 18.19, 18.46, 18.66, 17.93, 18.0, 17.89, 17.99,
+              17.77, 17.78, 17.87, 18.17, 18.46, 18.62, 18.86, 18.91, 18.81, 19.08,
+            ],
+          ],
+          axis: [16, 28, 3],
+        },
+        { kind: "bar", series: [[21.2, 18.7, 21.8, 26.2]], axis: [1, 2, 3, 4] },
+        {
+          kind: "bar",
+          series: [
+            [628, 607, 636],
+            [622, 598, 665],
+          ],
+          axis: ["1", "2", "3"],
+        },
+        {
+          kind: "bar",
+          series: [
+            [0.7, 0.69, 0.66],
+            [0.71, 0.67, 0.67],
+          ],
+          axis: ["1", "2", "3"],
+        },
+      ];
+      const svgNS = "http://www.w3.org/2000/svg";
+      function draw(el) {
+        const { kind, series, axis } = charts[el.dataset.id];
+        const W = el.clientWidth,
+          H = kind === "strip" ? series.length * 96 + 38 : 228;
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        function add(tag, attrs, content) {
+          const node = document.createElementNS(svgNS, tag);
+          for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+          if (content !== undefined) node.textContent = content;
+          svg.append(node);
+          return node;
+        }
+        const ink = "var(--ink)",
+          grid = "var(--line)",
+          colors = ["var(--plot)", "var(--second)"];
+        const text = (x, y, val, anchor = "middle") =>
+          add("text", { x, y, fill: ink, "text-anchor": anchor }, val);
+        const line = (x1, y1, x2, y2, stroke = grid) => add("line", { x1, y1, x2, y2, stroke });
+        if (kind === "strip") {
+          const [lo, hi, tick] = axis,
+            X = (v) => 18 + ((W - 36) * (v - lo)) / (hi - lo);
+          for (let v = lo; v <= hi; v += tick) {
+            line(X(v), 8, X(v), H - 30);
+            text(X(v), H - 8, v);
+          }
+          series.forEach((values, i) => {
+            const y = 54 + 96 * i;
+            line(18, y, W - 18, y);
+            const used = [];
+            for (const value of [...values].sort((a, b) => a - b)) {
+              const x = X(value);
+              let row = 0;
+              while (used[row] !== undefined && x - used[row] < 6) row++;
+              used[row] = x;
+              const offset =
+                (row % 2 ? 1 : -1) *
+                Math.ceil(row / 2) *
+                Math.min(
+                  6,
+                  70 /
+                    Math.max(
+                      1,
+                      values.filter((t) => Math.abs(t - value) < (6 * (hi - lo)) / (W - 36)).length,
+                    ),
+                );
+              add("circle", { cx: x, cy: y + offset, r: 3.4, fill: colors[i], opacity: 0.74 });
+            }
+          });
+        } else if (kind === "bar") {
+          const max = Math.max(...series.flat()),
+            step = W / axis.length,
+            bw = Math.min(72, step * (series.length === 2 ? 0.39 : 0.64));
+          line(0, H - 32, W, H - 32);
+          series.forEach((values, j) =>
+            values.forEach((v, i) => {
+              const h = ((H - 64) * v) / max,
+                x = step * (i + 0.5) + bw * (j - series.length / 2);
+              add("rect", {
+                x,
+                y: H - 32 - h,
+                width: bw - 2,
+                height: h,
+                fill: colors[j],
+                rx: "var(--corner)",
+              });
+              text(x + bw / 2, H - 42 - h, v < 1 ? v.toFixed(2) : v);
+            }),
+          );
+          axis.forEach((v, i) => text(step * (i + 0.5), H - 9, v));
+        } else {
+          const [lo, hi, tick] = axis,
+            log = kind === "log",
+            n = series[0].length;
+          const X = (i) => 42 + (i * (W - 62)) / (n - 1),
+            Y = (v) =>
+              H - 32 - (H - 48) * (log ? Math.log(v / lo) / Math.log(hi / lo) : (v - lo) / (hi - lo));
+          const ticks = log
+            ? [10, 30, 100, 300, 1000]
+            : Array.from({ length: 1 + (hi - lo) / tick }, (_, i) => lo + tick * i);
+          for (const v of ticks) {
+            line(40, Y(v), W - 20, Y(v));
+            text(32, Y(v) + 4, v, "end");
+          }
+          for (const v of [1, n / 4, n / 2, n * 0.75, n]) text(X(v - 1), H - 8, v);
+          series.forEach((values, i) => {
+            const d = values.map((v, j) => `${j ? "L" : "M"}${X(j)} ${Y(v)}`).join(" ");
+            if (kind === "curve")
+              add("path", { d: d + ` L${X(n - 1)} ${H - 32} H42Z`, fill: colors[i], opacity: 0.13 });
+            add("path", {
+              d,
+              fill: "none",
+              stroke: colors[i],
+              "stroke-width": kind === "curve" ? 2.6 : 1.35,
+              "stroke-linejoin": "round",
+            });
+            if (kind === "curve" || log)
+              values.forEach((v, j) => {
+                if ((kind === "curve" && (j + 1) % 8 === 0) || v > 1000)
+                  add("circle", { cx: X(j), cy: Y(v), r: 4, fill: colors[i] });
+              });
+          });
+        }
+        el.replaceChildren(svg);
+      }
+      const resize = new ResizeObserver((entries) => entries.forEach((e) => draw(e.target)));
+      document.querySelectorAll(".plot").forEach((el) => resize.observe(el));
+      document.querySelectorAll(".samplegrid").forEach((el) => {
+        const { series } = charts[el.dataset.series];
+        const labels = el.dataset.labels.split("|");
+        el.parentElement.addEventListener("toggle", () => {
+          if (!el.parentElement.open || el.firstChild) return;
+          el.innerHTML = `<div class="scroll" tabindex="0"><table><caption>Samples in run order · ms</caption><thead><tr><th scope="col">Sample</th>${labels.map((label) => `<th scope="col">${label}</th>`).join("")}</tr></thead><tbody>${series[0].map((_, i) => `<tr><th scope="row">${i + 1}</th>${series.map((s) => `<td>${s[i]}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        });
+      });
+
+      const statusBox = document.querySelector("#status");
+      let timer;
+      document.querySelectorAll(".cmd button").forEach(
+        (button) =>
+          (button.onclick = async () => {
+            const code = button.previousElementSibling;
+            try {
+              await navigator.clipboard.writeText(code.textContent);
+              button.classList.add("done");
+              setTimeout(() => button.classList.remove("done"), 1800);
+              statusBox.textContent = "Copied";
+            } catch {
+              const r = document.createRange();
+              r.selectNodeContents(code);
+              getSelection().removeAllRanges();
+              getSelection().addRange(r);
+              statusBox.textContent = "Selected. Press ⌘C to copy.";
+            }
+            clearTimeout(timer);
+            timer = setTimeout(() => (statusBox.textContent = ""), 2000);
+          }),
+      );
+
+      // Export only the plotted measurements, without private host metadata.
+      const measurements = charts.map((chart, index) => ({
+        title: document.querySelectorAll('figcaption')[index].textContent.trim(),
+        legend: Array.from(document.querySelectorAll('figure')[index].querySelectorAll('.key span'), span=>span.textContent),
+        ...chart
+      }));
+      const fileUrl = URL.createObjectURL(new Blob([JSON.stringify(measurements, null, 2)], {type:'application/json'}));
+      document.querySelectorAll('.data-file').forEach(link => link.href = fileUrl);
+    </script></body
+  ></html
+>
