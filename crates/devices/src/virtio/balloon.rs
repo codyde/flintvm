@@ -29,7 +29,13 @@ impl Balloon {
     /// Returns the device and a clone of the shared target the host trigger drives.
     pub fn new() -> (Self, Arc<AtomicU32>) {
         let num_pages = Arc::new(AtomicU32::new(0));
-        (Balloon { num_pages: num_pages.clone(), actual: 0 }, num_pages)
+        (
+            Balloon {
+                num_pages: num_pages.clone(),
+                actual: 0,
+            },
+            num_pages,
+        )
     }
 
     /// 8-byte virtio_balloon_config: num_pages (0x00), actual (0x04).
@@ -108,9 +114,13 @@ impl VirtioDevice for Balloon {
         })
     }
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
-        let num_pages = v.get("num_pages").and_then(|x| x.as_u64())
+        let num_pages = v
+            .get("num_pages")
+            .and_then(|x| x.as_u64())
             .ok_or("balloon: missing num_pages")? as u32;
-        let actual = v.get("actual").and_then(|x| x.as_u64())
+        let actual = v
+            .get("actual")
+            .and_then(|x| x.as_u64())
             .ok_or("balloon: missing actual")? as u32;
         // Release pairs with the device's Acquire load in config_bytes().
         self.num_pages.store(num_pages, Ordering::Release);
@@ -206,7 +216,11 @@ mod tests {
 
         let (mut b2, t2) = Balloon::new();
         b2.restore(&saved).expect("restore ok");
-        assert_eq!(t2.load(Ordering::Relaxed), 64 * 256, "shared target restored");
+        assert_eq!(
+            t2.load(Ordering::Relaxed),
+            64 * 256,
+            "shared target restored"
+        );
         let mut d = [0u8; 8];
         b2.config_read(0x00, &mut d);
         assert_eq!(u32::from_le_bytes(d[0..4].try_into().unwrap()), 64 * 256);

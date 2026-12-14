@@ -39,7 +39,12 @@ struct Pl031Snapshot {
 
 impl Pl031 {
     pub fn new() -> Self {
-        Pl031 { offset: 0, load: 0, match_reg: 0, imsc: 0 }
+        Pl031 {
+            offset: 0,
+            load: 0,
+            match_reg: 0,
+            imsc: 0,
+        }
     }
 
     fn rtcdr(&self) -> u32 {
@@ -107,11 +112,17 @@ impl MmioDevice for Pl031 {
         "rtc"
     }
     fn save(&self) -> serde_json::Value {
-        serde_json::to_value(Pl031Snapshot { offset: self.offset }).expect("Pl031Snapshot serializes")
+        serde_json::to_value(Pl031Snapshot {
+            offset: self.offset,
+        })
+        .expect("Pl031Snapshot serializes")
     }
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), DeviceMgrError> {
-        let s: Pl031Snapshot = serde_json::from_value(v.clone())
-            .map_err(|e| DeviceMgrError::StateInvalid { id: "rtc".into(), reason: e.to_string() })?;
+        let s: Pl031Snapshot =
+            serde_json::from_value(v.clone()).map_err(|e| DeviceMgrError::StateInvalid {
+                id: "rtc".into(),
+                reason: e.to_string(),
+            })?;
         self.offset = s.offset;
         Ok(())
     }
@@ -135,7 +146,10 @@ mod tests {
         let mut rtc = Pl031::new();
         let dr = rd(&mut rtc, 0x00) as i64;
         let now = now_unix();
-        assert!((dr - now).abs() <= 5, "RTCDR {dr} not within 5s of now {now}");
+        assert!(
+            (dr - now).abs() <= 5,
+            "RTCDR {dr} not within 5s of now {now}"
+        );
     }
 
     #[test]
@@ -144,7 +158,10 @@ mod tests {
         let t = 2_000_000_000u32; // year 2033, fits in u32 seconds
         wr(&mut rtc, 0x08, t);
         let dr = rd(&mut rtc, 0x00) as i64;
-        assert!((dr - t as i64).abs() <= 5, "after Load, RTCDR {dr} not within 5s of {t}");
+        assert!(
+            (dr - t as i64).abs() <= 5,
+            "after Load, RTCDR {dr} not within 5s of {t}"
+        );
         assert_eq!(rd(&mut rtc, 0x08), t, "RTCLR reads back the loaded value");
     }
 
@@ -176,7 +193,10 @@ mod tests {
         let mut fresh = Pl031::new();
         fresh.restore(&saved).unwrap();
         let dr = rd(&mut fresh, 0x00) as i64;
-        assert!((dr - t as i64).abs() <= 5, "restored RTCDR {dr} not within 5s of {t}");
+        assert!(
+            (dr - t as i64).abs() <= 5,
+            "restored RTCDR {dr} not within 5s of {t}"
+        );
     }
 
     #[test]

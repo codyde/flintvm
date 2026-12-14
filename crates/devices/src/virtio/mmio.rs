@@ -54,6 +54,12 @@ pub trait VirtioDevice: Send {
         false
     }
 
+    /// Complete one posted transport-event buffer per pending event (vsock EVQ).
+    /// Default: no-op.
+    fn fill_events(&mut self, _ev_vq: &mut Virtqueue, _mem: &GuestRam) -> bool {
+        false
+    }
+
     /// Reactor entry for async-RX devices (vsock): read host-side data and fill the
     /// RX virtqueue. Default: no-op.
     fn fill_rx(&mut self, _rx_vq: &mut Virtqueue, _mem: &GuestRam) -> bool {
@@ -69,12 +75,14 @@ pub trait VirtioDevice: Send {
     /// device has guest->host bytes the socket has not accepted yet). Default:
     /// read-only interest over [`vsock_poll_set`].
     fn vsock_poll_interest(&self) -> Vec<(std::os::unix::io::RawFd, bool)> {
-        self.vsock_poll_set().into_iter().map(|fd| (fd, false)).collect()
+        self.vsock_poll_set()
+            .into_iter()
+            .map(|fd| (fd, false))
+            .collect()
     }
 
     /// Accept a host control client for vsock E2 (no-op for non-vsock devices).
     fn vsock_accept_control(&mut self, _stream: std::os::unix::net::UnixStream) {}
-
 
     /// Push a new display mode (width/height) to a display device. Returns true if
     /// this device is a display and handled it. Default: not a display.
@@ -164,8 +172,15 @@ pub struct VirtioMmio {
 }
 
 impl VirtioMmio {
-    pub fn new(id: &'static str, dev: Box<dyn VirtioDevice>, mem: GuestRam, irq: Arc<dyn IrqLine>) -> Self {
-        let queues = (0..dev.queue_count()).map(|_| QueueState::default()).collect();
+    pub fn new(
+        id: &'static str,
+        dev: Box<dyn VirtioDevice>,
+        mem: GuestRam,
+        irq: Arc<dyn IrqLine>,
+    ) -> Self {
+        let queues = (0..dev.queue_count())
+            .map(|_| QueueState::default())
+            .collect();
         Self {
             id,
             dev,
@@ -343,21 +358,27 @@ impl VirtioMmio {
     /// Reactor hook: drive the device's async RX (queue 0) and raise the used IRQ if
     /// anything was delivered. Builds/saves the RX queue exactly as inject_rx does.
     pub fn poll_vsock_rx(&mut self) -> bool {
-        let Some(q) = self.queues.get_mut(0) else {
-            return false;
-        };
-        if q.ready == 0 {
-            return false;
+        let mut rx = false;
+        if let Some(q) = self.queues.get_mut(0)
+            && q.ready != 0
+            && let Some(vq) = q.vq.as_mut()
+        {
+            rx = self.dev.fill_rx(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
         }
-        let Some(vq) = q.vq.as_mut() else {
-            return false;
-        };
-        let delivered = self.dev.fill_rx(vq, &self.mem);
-        if delivered && !vq.interrupts_suppressed(&self.mem) {
+        // Transport events (EVQ, queue 2): a restored device queues a reset and
+        // the guest may already have buffers posted from before the snapshot.
+        let mut ev = false;
+        if let Some(q) = self.queues.get_mut(2)
+            && q.ready != 0
+            && let Some(vq) = q.vq.as_mut()
+        {
+            ev = self.dev.fill_events(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
+        }
+        if rx || ev {
             self.interrupt_status |= INT_STATUS_USED;
             self.irq.set_spi(true);
         }
-        delivered
+        rx || ev
     }
 
     /// vsock reactor support: the host fds the device wants polled (empty for others).
@@ -369,7 +390,6 @@ impl VirtioMmio {
     pub fn vsock_poll_interest(&self) -> Vec<(std::os::unix::io::RawFd, bool)> {
         self.dev.vsock_poll_interest()
     }
-
 
     /// vsock reactor support: hand an accepted host control client to the device.
     pub fn vsock_accept_control(&mut self, stream: std::os::unix::net::UnixStream) {
@@ -460,7 +480,11 @@ impl VirtioMmio {
         self.queue_sel = s.queue_sel;
         self.device_features_sel = s.device_features_sel;
         self.interrupt_status = s.interrupt_status;
-        debug_assert_eq!(self.queues.len(), s.queues.len(), "restore queue-count mismatch");
+        debug_assert_eq!(
+            self.queues.len(),
+            s.queues.len(),
+            "restore queue-count mismatch"
+        );
         for (q, snap) in self.queues.iter_mut().zip(&s.queues) {
             q.num = snap.num;
             q.ready = snap.ready;
@@ -492,7 +516,10 @@ impl BusDevice for VirtioMmio {
         } else if data.len() == 4 {
             data.copy_from_slice(&self.read_reg(offset).to_le_bytes());
         } else {
-            log::warn!("virtio-mmio: non-32-bit register read at {offset:#x} len {}", data.len());
+            log::warn!(
+                "virtio-mmio: non-32-bit register read at {offset:#x} len {}",
+                data.len()
+            );
         }
     }
 
@@ -502,20 +529,30 @@ impl BusDevice for VirtioMmio {
         } else if data.len() == 4 {
             self.write_reg(offset, u32::from_le_bytes(data.try_into().unwrap()));
         } else {
-            log::warn!("virtio-mmio: non-32-bit write at {offset:#x} len {}", data.len());
+            log::warn!(
+                "virtio-mmio: non-32-bit write at {offset:#x} len {}",
+                data.len()
+            );
         }
     }
 }
 
 impl MmioDevice for VirtioMmio {
-    fn fdt_kind(&self) -> FdtKind { FdtKind::VirtioMmio }
-    fn snapshot_id(&self) -> &str { self.id }
+    fn fdt_kind(&self) -> FdtKind {
+        FdtKind::VirtioMmio
+    }
+    fn snapshot_id(&self) -> &str {
+        self.id
+    }
     fn save(&self) -> serde_json::Value {
         serde_json::to_value(self.save_state()).expect("VirtioMmioState serializes")
     }
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), DeviceMgrError> {
-        let s: VirtioMmioState = serde_json::from_value(v.clone())
-            .map_err(|e| DeviceMgrError::StateInvalid { id: self.id.into(), reason: e.to_string() })?;
+        let s: VirtioMmioState =
+            serde_json::from_value(v.clone()).map_err(|e| DeviceMgrError::StateInvalid {
+                id: self.id.into(),
+                reason: e.to_string(),
+            })?;
         if s.queues.len() != self.queues.len() {
             return Err(DeviceMgrError::StateInvalid {
                 id: self.id.into(),
@@ -523,10 +560,12 @@ impl MmioDevice for VirtioMmio {
             });
         }
         self.restore_state(&s);
-        self.dev.restore(&s.dev).map_err(|reason| DeviceMgrError::StateInvalid {
-            id: self.id.into(),
-            reason,
-        })?;
+        self.dev
+            .restore(&s.dev)
+            .map_err(|reason| DeviceMgrError::StateInvalid {
+                id: self.id.into(),
+                reason,
+            })?;
         Ok(())
     }
 }
@@ -558,7 +597,12 @@ mod tests {
 
     fn dev(backing: &mut Vec<u8>, irq: Arc<dyn IrqLine>) -> VirtioMmio {
         let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
-        VirtioMmio::new("virtio-blk", Box::new(VirtioBlk::new(disk()).unwrap()), mem, irq)
+        VirtioMmio::new(
+            "virtio-blk",
+            Box::new(VirtioBlk::new(disk()).unwrap()),
+            mem,
+            irq,
+        )
     }
 
     fn rd(d: &mut VirtioMmio, off: u64) -> u32 {
@@ -661,7 +705,12 @@ mod tests {
         // Leak the backing so its lifetime exceeds the VirtioMmio (test-only).
         let backing = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
         let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
-        VirtioMmio::new(id, Box::new(VirtioBlk::new(disk()).unwrap()), mem, Arc::new(FakeIrq::default()))
+        VirtioMmio::new(
+            id,
+            Box::new(VirtioBlk::new(disk()).unwrap()),
+            mem,
+            Arc::new(FakeIrq::default()),
+        )
     }
 
     #[test]
@@ -677,19 +726,29 @@ mod tests {
 
     #[test]
     fn config_write_routes_to_device() {
-        use std::sync::{Arc, Mutex};
         use crate::virtio::NoopIrq;
+        use std::sync::{Arc, Mutex};
 
         type WriteLog = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
 
         #[derive(Clone, Default)]
-        struct RecDev { writes: WriteLog }
+        struct RecDev {
+            writes: WriteLog,
+        }
         impl VirtioDevice for RecDev {
-            fn device_id(&self) -> u32 { 99 }
-            fn device_features(&self, _: u32) -> u32 { 0 }
+            fn device_id(&self) -> u32 {
+                99
+            }
+            fn device_features(&self, _: u32) -> u32 {
+                0
+            }
             fn config_read(&self, _: u64, _: &mut [u8]) {}
-            fn queue_count(&self) -> usize { 1 }
-            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, _: &GuestRam) -> bool { false }
+            fn queue_count(&self) -> usize {
+                1
+            }
+            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, _: &GuestRam) -> bool {
+                false
+            }
             fn config_write(&mut self, offset: u64, data: &[u8]) {
                 self.writes.lock().unwrap().push((offset, data.to_vec()));
             }
@@ -702,7 +761,10 @@ mod tests {
         let mut t = VirtioMmio::new("rec", Box::new(dev), mem, Arc::new(NoopIrq));
 
         t.write(0, 0x104, &[0xde, 0xad, 0xbe, 0xef]);
-        assert_eq!(writes.lock().unwrap().as_slice(), &[(0x04, vec![0xde, 0xad, 0xbe, 0xef])]);
+        assert_eq!(
+            writes.lock().unwrap().as_slice(),
+            &[(0x04, vec![0xde, 0xad, 0xbe, 0xef])]
+        );
     }
 
     #[test]
@@ -710,19 +772,31 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         #[derive(Default)]
-        struct RecIrq { level: Mutex<Option<bool>> }
+        struct RecIrq {
+            level: Mutex<Option<bool>>,
+        }
         impl crate::virtio::IrqLine for RecIrq {
-            fn set_spi(&self, level: bool) { *self.level.lock().unwrap() = Some(level); }
+            fn set_spi(&self, level: bool) {
+                *self.level.lock().unwrap() = Some(level);
+            }
         }
 
         #[derive(Default)]
         struct Z;
         impl VirtioDevice for Z {
-            fn device_id(&self) -> u32 { 0 }
-            fn device_features(&self, _: u32) -> u32 { 0 }
+            fn device_id(&self) -> u32 {
+                0
+            }
+            fn device_features(&self, _: u32) -> u32 {
+                0
+            }
             fn config_read(&self, _: u64, _: &mut [u8]) {}
-            fn queue_count(&self) -> usize { 0 }
-            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, _: &GuestRam) -> bool { false }
+            fn queue_count(&self) -> usize {
+                0
+            }
+            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, _: &GuestRam) -> bool {
+                false
+            }
         }
 
         let backing = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
@@ -741,18 +815,32 @@ mod tests {
     fn poll_vsock_rx_drives_fill_rx_and_irq() {
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
-        struct RecIrq { level: Mutex<Option<bool>> }
+        struct RecIrq {
+            level: Mutex<Option<bool>>,
+        }
         impl crate::virtio::IrqLine for RecIrq {
-            fn set_spi(&self, level: bool) { *self.level.lock().unwrap() = Some(level); }
+            fn set_spi(&self, level: bool) {
+                *self.level.lock().unwrap() = Some(level);
+            }
         }
         struct FillDev;
         impl VirtioDevice for FillDev {
-            fn device_id(&self) -> u32 { 19 }
-            fn device_features(&self, _: u32) -> u32 { 0 }
+            fn device_id(&self) -> u32 {
+                19
+            }
+            fn device_features(&self, _: u32) -> u32 {
+                0
+            }
             fn config_read(&self, _: u64, _: &mut [u8]) {}
-            fn queue_count(&self) -> usize { 3 }
-            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, _: &GuestRam) -> bool { false }
-            fn fill_rx(&mut self, _rx: &mut Virtqueue, _mem: &GuestRam) -> bool { true }
+            fn queue_count(&self) -> usize {
+                3
+            }
+            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, _: &GuestRam) -> bool {
+                false
+            }
+            fn fill_rx(&mut self, _rx: &mut Virtqueue, _mem: &GuestRam) -> bool {
+                true
+            }
         }
         let backing = Box::leak(vec![0u8; 0x6000].into_boxed_slice());
         let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), 0x4000_0000);
@@ -798,14 +886,29 @@ mod tests {
         counter: u32,
     }
     impl VirtioDevice for StatefulMock {
-        fn device_id(&self) -> u32 { 0xABCD }
-        fn device_features(&self, _sel: u32) -> u32 { 0 }
-        fn config_read(&self, _offset: u64, data: &mut [u8]) { data.fill(0); }
-        fn queue_count(&self) -> usize { 1 }
-        fn handle_notify(&mut self, _q: usize, _vq: &mut Virtqueue, _mem: &GuestRam) -> bool { false }
-        fn save(&self) -> serde_json::Value { serde_json::json!({ "counter": self.counter }) }
+        fn device_id(&self) -> u32 {
+            0xABCD
+        }
+        fn device_features(&self, _sel: u32) -> u32 {
+            0
+        }
+        fn config_read(&self, _offset: u64, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn queue_count(&self) -> usize {
+            1
+        }
+        fn handle_notify(&mut self, _q: usize, _vq: &mut Virtqueue, _mem: &GuestRam) -> bool {
+            false
+        }
+        fn save(&self) -> serde_json::Value {
+            serde_json::json!({ "counter": self.counter })
+        }
         fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
-            self.counter = v.get("counter").and_then(|c| c.as_u64()).ok_or("missing counter")? as u32;
+            self.counter = v
+                .get("counter")
+                .and_then(|c| c.as_u64())
+                .ok_or("missing counter")? as u32;
             Ok(())
         }
     }
@@ -814,32 +917,59 @@ mod tests {
     fn virtio_mmio_roundtrips_inner_device_state() {
         let mem = GuestRam::new(std::ptr::null_mut(), 0, 0);
         let irq: Arc<dyn IrqLine> = Arc::new(crate::virtio::NoopIrq);
-        let a = VirtioMmio::new("mock", Box::new(StatefulMock { counter: 7 }), mem, irq.clone());
+        let a = VirtioMmio::new(
+            "mock",
+            Box::new(StatefulMock { counter: 7 }),
+            mem,
+            irq.clone(),
+        );
         let saved = a.save();
 
         let mem2 = GuestRam::new(std::ptr::null_mut(), 0, 0);
         let mut b = VirtioMmio::new("mock", Box::new(StatefulMock { counter: 0 }), mem2, irq);
         b.restore(&saved).expect("restore ok");
-        assert_eq!(b.save(), saved, "inner device counter must survive save/restore");
+        assert_eq!(
+            b.save(),
+            saved,
+            "inner device counter must survive save/restore"
+        );
     }
 
     #[test]
     fn net_set_link_raises_config_change() {
-        struct LinkMock { up: bool }
+        struct LinkMock {
+            up: bool,
+        }
         impl VirtioDevice for LinkMock {
-            fn device_id(&self) -> u32 { 1 }
-            fn device_features(&self, _s: u32) -> u32 { 0 }
-            fn config_read(&self, _o: u64, d: &mut [u8]) { d.fill(0); }
-            fn queue_count(&self) -> usize { 2 }
-            fn handle_notify(&mut self, _q: usize, _vq: &mut Virtqueue, _m: &GuestRam) -> bool { false }
-            fn set_link(&mut self, up: bool) { self.up = up; }
+            fn device_id(&self) -> u32 {
+                1
+            }
+            fn device_features(&self, _s: u32) -> u32 {
+                0
+            }
+            fn config_read(&self, _o: u64, d: &mut [u8]) {
+                d.fill(0);
+            }
+            fn queue_count(&self) -> usize {
+                2
+            }
+            fn handle_notify(&mut self, _q: usize, _vq: &mut Virtqueue, _m: &GuestRam) -> bool {
+                false
+            }
+            fn set_link(&mut self, up: bool) {
+                self.up = up;
+            }
         }
         let mem = GuestRam::new(std::ptr::null_mut(), 0, 0);
         let irq: Arc<dyn IrqLine> = Arc::new(crate::virtio::NoopIrq);
         let mut t = VirtioMmio::new("virtio-net", Box::new(LinkMock { up: true }), mem, irq);
         t.net_set_link(false);
         let saved = t.save_state();
-        assert_ne!(saved.interrupt_status & 2, 0, "config-change interrupt must be raised");
+        assert_ne!(
+            saved.interrupt_status & 2,
+            0,
+            "config-change interrupt must be raised"
+        );
     }
 
     #[test]
@@ -848,9 +978,13 @@ mod tests {
         use crate::virtio::gpu::VirtioGpu;
 
         #[derive(Default)]
-        struct RecIrq { level: Mutex<Option<bool>> }
+        struct RecIrq {
+            level: Mutex<Option<bool>>,
+        }
         impl crate::virtio::IrqLine for RecIrq {
-            fn set_spi(&self, level: bool) { *self.level.lock().unwrap() = Some(level); }
+            fn set_spi(&self, level: bool) {
+                *self.level.lock().unwrap() = Some(level);
+            }
         }
 
         let backing = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
@@ -878,7 +1012,8 @@ mod tests {
             "status": 0, "queue_sel": 0, "device_features_sel": 0,
             "interrupt_status": 0, "queues": []
         });
-        let s: VirtioMmioState = serde_json::from_value(json).expect("deserializes with default dev");
+        let s: VirtioMmioState =
+            serde_json::from_value(json).expect("deserializes with default dev");
         assert_eq!(s.dev, serde_json::Value::Null);
     }
 }

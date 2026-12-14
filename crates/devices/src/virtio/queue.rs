@@ -53,7 +53,14 @@ pub struct Virtqueue {
 }
 impl Virtqueue {
     pub fn new(size: u16, desc_addr: u64, driver_addr: u64, device_addr: u64) -> Self {
-        Self { size, desc_addr, driver_addr, device_addr, last_avail_idx: 0, used_idx: 0 }
+        Self {
+            size,
+            desc_addr,
+            driver_addr,
+            device_addr,
+            last_avail_idx: 0,
+            used_idx: 0,
+        }
     }
 
     /// The next not-yet-seen available chain, or `None` if drained.
@@ -97,7 +104,11 @@ impl Virtqueue {
                 break;
             };
             let next = mem.read_u16(d + 14).unwrap_or(0);
-            descriptors.push(Desc { addr, len, writable: flags & VIRTQ_DESC_F_WRITE != 0 });
+            descriptors.push(Desc {
+                addr,
+                len,
+                writable: flags & VIRTQ_DESC_F_WRITE != 0,
+            });
             // Note: VIRTQ_DESC_F_INDIRECT (bit 2) is not supported — an indirect
             // descriptor is treated as a direct buffer. The block driver does not
             // use indirect descriptors, so this does not arise in practice.
@@ -177,11 +188,26 @@ mod tests {
         let mut backing = vec![0; 16];
         let m = mem(&mut backing);
         m.write_slice(BASE, b"abcd");
-        let chain = DescChain { head: 0, descriptors: vec![
-            Desc { addr: BASE, len: 2, writable: false },
-            Desc { addr: 0, len: u32::MAX, writable: true },
-            Desc { addr: BASE + 2, len: 2, writable: false },
-        ] };
+        let chain = DescChain {
+            head: 0,
+            descriptors: vec![
+                Desc {
+                    addr: BASE,
+                    len: 2,
+                    writable: false,
+                },
+                Desc {
+                    addr: 0,
+                    len: u32::MAX,
+                    writable: true,
+                },
+                Desc {
+                    addr: BASE + 2,
+                    len: 2,
+                    writable: false,
+                },
+            ],
+        };
         assert_eq!(chain.read(&m, 4), Some(b"abcd".to_vec()));
         assert_eq!(chain.read(&m, 3), None);
     }
@@ -190,11 +216,27 @@ mod tests {
     fn rejects_invalid_or_oversized_payloads() {
         let mut backing = vec![0; 16];
         let m = mem(&mut backing);
-        for (addr, len) in [(BASE, u32::MAX), (BASE - 1, 1), (BASE + 15, 2), (u64::MAX, 2)] {
-            let chain = DescChain { head: 0, descriptors: vec![
-                Desc { addr: BASE, len: 1, writable: false },
-                Desc { addr, len, writable: false },
-            ] };
+        for (addr, len) in [
+            (BASE, u32::MAX),
+            (BASE - 1, 1),
+            (BASE + 15, 2),
+            (u64::MAX, 2),
+        ] {
+            let chain = DescChain {
+                head: 0,
+                descriptors: vec![
+                    Desc {
+                        addr: BASE,
+                        len: 1,
+                        writable: false,
+                    },
+                    Desc {
+                        addr,
+                        len,
+                        writable: false,
+                    },
+                ],
+            };
             assert_eq!(chain.read(&m, 1024), None);
         }
     }
@@ -210,7 +252,14 @@ mod tests {
         let mut vq = Virtqueue::new(8, DESC, AVAIL, USED);
         let chain = vq.pop_avail(&m).unwrap();
         assert_eq!(chain.head, 0);
-        assert_eq!(chain.descriptors, vec![Desc { addr: 0x4000_0500, len: 16, writable: false }]);
+        assert_eq!(
+            chain.descriptors,
+            vec![Desc {
+                addr: 0x4000_0500,
+                len: 16,
+                writable: false
+            }]
+        );
         assert!(vq.pop_avail(&m).is_none()); // drained
     }
 

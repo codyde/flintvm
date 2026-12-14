@@ -13,7 +13,10 @@ pub struct FuzzDevice {
 
 impl FuzzDevice {
     pub fn new() -> FuzzDevice {
-        FuzzDevice { input_len: 0, crash_code: 0 }
+        FuzzDevice {
+            input_len: 0,
+            crash_code: 0,
+        }
     }
     /// Host: set the input length the guest will read this iteration.
     pub fn set_input_len(&mut self, len: u32) {

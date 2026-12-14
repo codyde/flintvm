@@ -32,7 +32,10 @@ pub struct VirtioBlk {
 impl VirtioBlk {
     pub fn new(file: File) -> std::io::Result<Self> {
         let len = file.metadata()?.len();
-        Ok(Self { file, capacity_sectors: len / SECTOR_SIZE })
+        Ok(Self {
+            file,
+            capacity_sectors: len / SECTOR_SIZE,
+        })
     }
 
     pub fn capacity_sectors(&self) -> u64 {
@@ -64,7 +67,11 @@ impl VirtioBlk {
             VIRTIO_BLK_T_OUT => (self.write_from_guest(mem, data, sector), 0),
             VIRTIO_BLK_T_FLUSH => {
                 // sync_all() actually persists; Write::flush is a no-op on File.
-                let s = if self.file.sync_all().is_ok() { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
+                let s = if self.file.sync_all().is_ok() {
+                    VIRTIO_BLK_S_OK
+                } else {
+                    VIRTIO_BLK_S_IOERR
+                };
                 (s, 0)
             }
             VIRTIO_BLK_T_GET_ID => self.get_id(mem, data),
@@ -84,7 +91,9 @@ impl VirtioBlk {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
             let mut buf = vec![0u8; d.len as usize];
-            if self.file.seek(SeekFrom::Start(off)).is_err() || self.file.read_exact(&mut buf).is_err() {
+            if self.file.seek(SeekFrom::Start(off)).is_err()
+                || self.file.read_exact(&mut buf).is_err()
+            {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
             if !mem.write_slice(d.addr, &buf) {
@@ -202,9 +211,21 @@ mod tests {
         DescChain {
             head: 0,
             descriptors: vec![
-                Desc { addr: HDR, len: 16, writable: false },
-                Desc { addr: DATA, len: data_len, writable: data_writable },
-                Desc { addr: STATUS, len: 1, writable: true },
+                Desc {
+                    addr: HDR,
+                    len: 16,
+                    writable: false,
+                },
+                Desc {
+                    addr: DATA,
+                    len: data_len,
+                    writable: data_writable,
+                },
+                Desc {
+                    addr: STATUS,
+                    len: 1,
+                    writable: true,
+                },
             ],
         }
     }
