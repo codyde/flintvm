@@ -34,8 +34,9 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 
 cp "$here/SOURCE.md" "$here/README.md" "$here/kernel.env" \
-   "$here/config-flint-aarch64" "$here/build.sh" "$here/bench.py" "$STAGE/"
-chmod +x "$STAGE/build.sh" "$STAGE/bench.py"
+   "$here/config-flint-aarch64" "$here/build.sh" "$here/filter-drift.awk" \
+   "$here/test-drift-filter.sh" "$here/bench.py" "$STAGE/"
+chmod +x "$STAGE/build.sh" "$STAGE/test-drift-filter.sh" "$STAGE/bench.py"
 
 if [ "$MODE" = full ]; then
     if [ ! -f "$TARBALL" ]; then
