@@ -10,6 +10,7 @@ mod fsops;
 mod init;
 mod net;
 mod ready;
+mod secrets;
 mod tcp;
 
 use std::io::BufReader;
@@ -276,19 +277,23 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             rows,
             cols,
             user,
-        } => exec::run(
-            out.clone(),
-            rd,
-            argv,
-            ExecOptions {
-                env,
-                cwd,
-                tty,
-                rows,
-                cols,
-                user,
-            },
-        ),
+        } => {
+            let mut merged = crate::secrets::env();
+            merged.extend(env);
+            exec::run(
+                out.clone(),
+                rd,
+                argv,
+                ExecOptions {
+                    env: merged,
+                    cwd,
+                    tty,
+                    rows,
+                    cols,
+                    user,
+                },
+            )
+        }
         // The image's default command (OCI entrypoint + args or cmd), then the
         // same exec streaming path.
         Request::ImageExec {
@@ -301,12 +306,14 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             user,
         } => {
             let argv = exec::image_default_argv(&args)?;
+            let mut merged = crate::secrets::env();
+            merged.extend(env);
             exec::run(
                 out.clone(),
                 rd,
                 argv,
                 ExecOptions {
-                    env,
+                    env: merged,
                     cwd,
                     tty,
                     rows,
@@ -323,14 +330,23 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             unix_time_ns,
             entropy,
             hostname,
+            secrets,
         } => {
-            // A combined restore op: set the hostname, clock and entropy in one
-            // connection (saves a vsock round trip on fork).
+            // A combined restore op: hostname, clock, entropy and the secret
+            // set in one connection (one vsock round trip on fork/resume).
             if let Some(h) = hostname.as_deref() {
                 do_configure(Some(h), None)?;
             }
+            if let Some(map) = secrets {
+                crate::secrets::apply(map);
+            }
             do_sync(unix_time_ns, &entropy)?;
             out.send(&Event::Synced);
+            Ok(())
+        }
+        Request::Secrets { secrets } => {
+            crate::secrets::apply(secrets);
+            out.send(&Event::SecretsApplied);
             Ok(())
         }
         Request::Configure { hostname, net } => {
