@@ -53,8 +53,8 @@ forked 3 VMs from clean in 131 ms
 Real output, M1 Pro / macOS 27.2.1, while other work was running on the same
 machine. Times vary with load. The CLI's boot banner includes the daemon
 round-trip and the APFS disk clone; the VMM itself reaches init in ~115 ms. The
-fork rows were captured before the current integration build's post-restore
-agent-sync regression; see [Status](#status-and-limitations).
+fork rows predate the current alpha's post-restore agent-sync caveat; see
+[Status](#status-and-limitations).
 
 ## Install
 
@@ -165,9 +165,9 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
   VM, its memory and devices. `flintd` supervises them and exposes a unix-socket
   HTTP API; the CLI auto-starts the daemon on first use.
 - **Snapshots are plain files.** `vmstate`, `memory`, `gic`, `disk` and a
-  manifest with a host fingerprint. Restore maps memory `MAP_PRIVATE`, so clones
-  share clean pages until they write. A fingerprint mismatch falls back to a
-  cold boot instead of crashing.
+  manifest. Restore maps memory `MAP_PRIVATE`, so clones share clean pages until
+  they write. A host fingerprint check is planned; today snapshots are tied to
+  the VMM build that wrote them.
 - **Guest contract.** `flint-agent` is PID 1: it mounts the essentials,
   configures networking, execs commands over vsock, and reseeds the clock and
   RNG after restore. The wire protocol is in
@@ -175,8 +175,7 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
 - **Networking without sudo.** The VMM runs a userspace NAT gateway next to
   virtio-net (slirp-style, like gvproxy): outbound TCP/UDP/DNS/ICMP and
   `-p host:guest` port forwards, no root and no helper. vmnet.framework is
-  supported only for people who install its privileged daemon. The CLI/daemon
-  wiring for `-p` is still landing in v0.1; see the status note below.
+  supported only for people who install its privileged daemon.
 
 More: [docs/architecture.md](docs/architecture.md) ·
 [docs/getting-started.md](docs/getting-started.md) ·
@@ -210,9 +209,10 @@ flint is **alpha**. It is useful today, but expect sharp edges.
   userspace NAT gives guests outbound TCP/UDP/DNS and `-p host:guest` forwards
   with no sudo and no helper daemon. (`flint run` does not auto-pull yet; see
   [Status](#status-and-limitations).)
-- **Snapshots are host-specific.** A snapshot records a host fingerprint (macOS
-  build, chip). Restoring elsewhere cold-boots instead. Snapshots are not a
-  portable image format yet.
+- **Snapshots are host-specific.** Snapshots encode CPU and device state for a
+  specific VMM build and Mac. There is no host fingerprint check yet, so
+  restoring on another macOS build or chip is unsupported and untested. Snapshots
+  are not a portable image format.
 - **Fork semantics are honest but not magic.** Clones share clean memory
   copy-on-write and get fresh disk copies. Hostnames and some device state come
   from the snapshot; entropy is reseeded by the agent, and the VMM logs a warning

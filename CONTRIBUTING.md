@@ -25,8 +25,8 @@ agree to the DCO for that contribution. There is no CLA.
 
 ## Before you start
 
-- Read [PLAN.md](PLAN.md), [PROTOCOL.md](PROTOCOL.md) and
-  [architecture.md](architecture.md). The protocol is a contract: additive
+- Read [PLAN.md](docs/PLAN.md), [PROTOCOL.md](docs/PROTOCOL.md) and
+  [architecture.md](docs/architecture.md). The protocol is a contract: additive
   changes are fine, renames and removals need discussion first.
 - For a larger change, open an issue describing the problem and the shape of the
   fix before writing a lot of code.
@@ -131,13 +131,13 @@ checksum, and attaches both to the GitHub release. The Homebrew formula lives in
 
 ## Reporting security issues
 
-Do not open a public issue. See [SECURITY.md](../SECURITY.md).
+Do not open a public issue. See [SECURITY.md](SECURITY.md).
 
 ## Code of conduct
 
-Participation is covered by [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md).
+Participation is covered by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## License
 
 By contributing, you agree that your contribution is licensed under the Apache
-License 2.0, without additional terms. See [LICENSE](../LICENSE).
+License 2.0, without additional terms. See [LICENSE](LICENSE).
