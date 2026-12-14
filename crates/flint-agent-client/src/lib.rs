@@ -233,7 +233,21 @@ impl AgentClient {
         argv: Vec<String>,
         opts: ExecOptions,
     ) -> io::Result<ExecSession<'_>> {
-        self.send(&Request::exec(argv, opts))?;
+        self.start_request(Request::exec(argv, opts))
+    }
+
+    /// Start the image's default command (OCI entrypoint + `args`, or its cmd
+    /// when `args` is empty). Same event stream as `exec`.
+    pub fn start_image(
+        &mut self,
+        args: Vec<String>,
+        opts: ExecOptions,
+    ) -> io::Result<ExecSession<'_>> {
+        self.start_request(Request::image_exec(args, opts))
+    }
+
+    fn start_request(&mut self, request: Request) -> io::Result<ExecSession<'_>> {
+        self.send(&request)?;
         match self.recv()? {
             Event::Started { pid } => Ok(ExecSession {
                 client: self,
@@ -251,6 +265,11 @@ impl AgentClient {
     /// Run a command to completion, collecting output.
     pub fn run(&mut self, argv: Vec<String>, opts: ExecOptions) -> io::Result<ExecResult> {
         self.start_exec(argv, opts)?.collect()
+    }
+
+    /// Run the image's default command to completion.
+    pub fn run_image(&mut self, args: Vec<String>, opts: ExecOptions) -> io::Result<ExecResult> {
+        self.start_image(args, opts)?.collect()
     }
 
     /// Run a command with a fixed stdin payload, then collect.

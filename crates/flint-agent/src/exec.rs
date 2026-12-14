@@ -436,15 +436,95 @@ fn resolve_uid(uid: u32) -> io::Result<UserInfo> {
     })
 }
 
-/// Resolve `user` (name in /etc/passwd, or a numeric uid).
+/// Resolve `user` (a passwd name, a numeric uid, or `user:group` / `uid:gid`,
+/// the OCI user form).
 fn resolve_user(user: &str) -> io::Result<UserInfo> {
-    if let Ok(uid) = user.parse::<u32>() {
-        return resolve_uid(uid);
+    let (user_part, group_part) = match user.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (user, None),
+    };
+    let mut info = if user_part.is_empty() {
+        resolve_uid(0)?
+    } else if let Ok(uid) = user_part.parse::<u32>() {
+        resolve_uid(uid)?
+    } else {
+        passwd_entries()
+            .into_iter()
+            .find(|e| e.name == user_part)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?
+    };
+    if let Some(group) = group_part {
+        info.gid = resolve_gid(group)?;
     }
-    passwd_entries()
-        .into_iter()
-        .find(|e| e.name == user)
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+    Ok(info)
+}
+
+/// A numeric gid or a group name from /etc/group.
+fn resolve_gid(group: &str) -> io::Result<u32> {
+    if let Ok(gid) = group.parse::<u32>() {
+        return Ok(gid);
+    }
+    let text = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    for line in text.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next().unwrap_or_default();
+        let _password = fields.next();
+        let gid = fields.next().and_then(|s| s.parse::<u32>().ok());
+        if name == group {
+            if let Some(gid) = gid {
+                return Ok(gid);
+            }
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ENOENT))
+}
+
+// ---------------------------------------------------------------------------
+// The image's default command (/etc/flint/cmd.json)
+// ---------------------------------------------------------------------------
+
+/// The OCI entrypoint/cmd the image builder writes to `/etc/flint/cmd.json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ImageCommand {
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+}
+
+fn parse_image_command(text: &str) -> io::Result<ImageCommand> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cmd.json: {e}")))?;
+    let list = |key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(ImageCommand { entrypoint: list("entrypoint"), cmd: list("cmd") })
+}
+
+/// The argv for `image_exec`: entrypoint + `args` when the request passes
+/// arguments, else entrypoint + the image's cmd (Docker semantics).
+pub fn image_default_argv(args: &[String]) -> io::Result<Vec<String>> {
+    image_default_argv_at(std::path::Path::new("/etc/flint"), args)
+}
+
+fn image_default_argv_at(dir: &std::path::Path, args: &[String]) -> io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(dir.join("cmd.json"))?;
+    let command = parse_image_command(&text)?;
+    let tail = if args.is_empty() { command.cmd } else { args.to_vec() };
+    let argv: Vec<String> = command.entrypoint.into_iter().chain(tail).collect();
+    if argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the image has no entrypoint or cmd; pass a command",
+        ));
+    }
+    Ok(argv)
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,6 +1088,65 @@ mod tests {
         assert_eq!(d.user.as_deref(), Some("1000"));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read_image_defaults_at(&dir), ImageDefaults::default());
+    }
+
+    #[test]
+    fn image_default_command_follows_docker_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-agent-cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cmd.json"),
+            "{\"entrypoint\":[\"/bin/sh\",\"-c\"],\"cmd\":[\"echo hi\"],\"other\":1}\n",
+        )
+        .unwrap();
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            image_default_argv_at(&dir, &none).unwrap(),
+            ["/bin/sh", "-c", "echo hi"]
+        );
+        assert_eq!(
+            image_default_argv_at(&dir, &["echo bye".to_string()]).unwrap(),
+            ["/bin/sh", "-c", "echo bye"],
+            "request args replace the image cmd"
+        );
+        // Only an entrypoint: no args means entrypoint alone.
+        std::fs::write(
+            dir.join("cmd.json"),
+            "{\"entrypoint\":[\"/bin/sh\"],\"cmd\":[]}",
+        )
+        .unwrap();
+        assert_eq!(image_default_argv_at(&dir, &none).unwrap(), ["/bin/sh"]);
+        // Nothing at all is an error unless the request passes argv.
+        std::fs::write(dir.join("cmd.json"), "{\"entrypoint\":[],\"cmd\":[]}").unwrap();
+        assert!(image_default_argv_at(&dir, &none).is_err());
+        assert_eq!(
+            image_default_argv_at(&dir, &["/bin/true".to_string()]).unwrap(),
+            ["/bin/true"]
+        );
+        // Missing and malformed files are clean errors.
+        let _ = std::fs::remove_file(dir.join("cmd.json"));
+        assert_eq!(
+            image_default_argv_at(&dir, &none).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        std::fs::write(dir.join("cmd.json"), "not json").unwrap();
+        assert!(image_default_argv_at(&dir, &none).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_user_with_group() {
+        let root = resolve_user("root:root").unwrap();
+        assert_eq!(root.name, "root");
+        assert_eq!(root.gid, 0);
+        let explicit = resolve_user("1000:65534").unwrap();
+        assert_eq!((explicit.uid, explicit.gid), (1000, 65534));
+        let numeric = resolve_user("0:0").unwrap();
+        assert_eq!((numeric.uid, numeric.gid, numeric.name.as_str()), (0, 0, "root"));
     }
 
     #[test]

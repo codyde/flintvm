@@ -31,8 +31,10 @@ the wire types are shared with host tooling through
 signal frames; exit code or signal; true stdout/stderr separation in pipe
 mode), `read_file`, `write_file` (chunked, exact modes, optional mkdirs),
 `sync` (clock_settime + `RNDADDENTROPY` with full entropy credit), `configure`,
-`shutdown`, and `tcp_connect` (turn the vsock connection into a raw pipe to
-`127.0.0.1:<port>` in the guest).
+`shutdown`, `tcp_connect` (turn the vsock connection into a raw pipe to
+`127.0.0.1:<port>` in the guest), and `image_exec` (run the image's OCI
+entrypoint + cmd, or the request's args in place of cmd; same event stream as
+`exec`).
 
 Exec liveness: stdin is written by a dedicated poll-based thread, so a child
 that never reads its input cannot stall the frame loop; after the main child
@@ -47,7 +49,12 @@ them when the request omits the corresponding field:
 |---|---|
 | `/etc/flint/env` | one `KEY=VALUE` per line (no quoting or expansion; blank lines and `#` comments ignored; later duplicates win). Merged **under** the request's `env`: the request wins. |
 | `/etc/flint/workdir` | default `cwd` (one path, trimmed) |
-| `/etc/flint/user` | default `user` (name or numeric uid, trimmed) |
+| `/etc/flint/user` | default `user` (OCI form: name, uid, or `user:group` / `uid:gid`, trimmed) |
+| `/etc/flint/cmd.json` | the OCI entrypoint/cmd: `{"entrypoint":[...],"cmd":[...]}`, unset fields `[]`; used by `image_exec` |
+
+`image_exec` builds its argv as entrypoint + request `args` when args are
+given, else entrypoint + the image's `cmd` (Docker semantics). Both empty and
+no args is an error; both empty with args runs just the args.
 
 Fallbacks when the files are absent: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
 `HOME` from `/etc/passwd` for the resolved user (root's home if no user),
