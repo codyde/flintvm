@@ -50,7 +50,7 @@ warm`, `+ create`, `⑂ fork`, `‖ paused`, `✕ rm`.
 | idle-pause | up to 5 of the 8 workspaces as each pauses. Forks are never flagged paused |
 | rm | removal flags ride the reverse ripple through four rings, inward; then each workspace as it is removed; then `app` |
 
-There are at most 6 flags at once (fixed node pool). A flag waits if its label would
+Each label opens up-right, up-left, down-right or down-left, whichever first keeps the whole label inside the lid’s inner outline. All 47 scheduled flags fit; 14 flip, including the top-edge fork and the edge rm flags. There are at most 6 flags at once (fixed node pool). A flag waits if its label would
 overlap one already showing. Opacity is driven by the loop clock, so flags freeze with the
 loop (hover, focus, off-screen, hidden tab). Reduced motion hides the flags; the still
 frame keeps the `warm` origin dot. Checked in Chromium over CDP, in real time on desktop
@@ -68,7 +68,7 @@ Status cards (hover, focus or tap a lit tile; the loop holds while one is open):
 - Accessibility: roving tabindex over lit tiles (Tab enters, arrows move, Home returns to the first, Enter reopens, Escape closes and resumes); each tile has `aria-label="VM NAME"` and `aria-describedby` pointing at the card. The terminal label is `aria-hidden` so it isn’t announced every phase; the graphic’s description summarises the loop.
 - Reviewed in Chromium with real-time CDP captures: desktop 1440 and mobile 390 at each step, hover/keyboard/tap cards, Escape, pause/resume, reduced motion (static 64, no rAF) and a full loop without console errors.
 
-Social card `og.png` (1200×630; source `concepts/og-card.html`): logo, *A fleet of VMs in your Mac.*, *Linux microVMs for coding agents on Apple silicon.*, the same machine with 64 lit tiles and the `warm` flag, plus `vm_count: 64 op: fork -n 32`. This replaces the old *Mac mini* headline. The og:image alt text was updated to match.
+Social card `og.png` (1200×630; source `concepts/og-card.html`): logo, *A fleet of VMs in your Mac.*, *Linux microVMs for coding agents on Apple silicon.*, the same machine with 64 lit tiles, plus `vm_count: 64 op: ⑂ fork`. Revised to the page’s glyphs: the label-free `warm` origin dot replaces the old `◇ warm` flag. This replaces the old *Mac mini* headline. The og:image alt text was updated to match.
 | H34 | changed | Retained the v0.1.3 confirmation requirement and explicit override from `main` (`fcf7c2b`). The earlier best-effort cleanup note below describes the previous release. |
 
 ## Research corrections · 14 December 2026
