@@ -198,10 +198,30 @@ fn failure_hint(spec: &StartSpec, detail: &str) -> String {
 }
 
 fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
-    let mode = spec.net.as_deref().unwrap_or("none");
+    let mode = spec.net.as_deref().unwrap_or("none").trim();
     match mode {
-        "user" => Ok(vec!["--net".into(), "user".into()]),
+        "user" | "full" => Ok(vec!["--net".into(), "user".into()]),
         "none" => Ok(vec!["--net".into(), "none".into()]),
+        // Egress policies run in the userspace gateway.
+        "dev" | "llm" => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            mode.into(),
+        ]),
+        m if m.starts_with("allow:") && m.len() > "allow:".len() => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            m.into(),
+        ]),
+        // A JSON policy object (or @file) passes straight through to the VMM.
+        m if m.starts_with('{') || (m.starts_with('@') && m.len() > 1) => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            m.into(),
+        ]),
         "socket_vmnet" => {
             let Some(sock) = std::env::var("FLINT_NET_SOCKET")
                 .ok()
@@ -742,6 +762,49 @@ fn tail(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_policy_specs_map_to_vmm_flags() {
+        let args = |net: &str| -> Vec<String> {
+            let spec = StartSpec {
+                net: Some(net.into()),
+                ..Default::default()
+            };
+            net_args(&spec).unwrap()
+        };
+        assert_eq!(args("full"), vec!["--net", "user"]);
+        assert_eq!(args("user"), vec!["--net", "user"]);
+        assert_eq!(args("none"), vec!["--net", "none"]);
+        assert_eq!(args("dev"), vec!["--net", "user", "--net-policy", "dev"]);
+        assert_eq!(args("llm"), vec!["--net", "user", "--net-policy", "llm"]);
+        assert_eq!(
+            args("allow:github.com,pypi.org"),
+            vec!["--net", "user", "--net-policy", "allow:github.com,pypi.org"]
+        );
+        assert_eq!(
+            args(r#"{"mode":"full","allow_lan":true}"#),
+            vec![
+                "--net",
+                "user",
+                "--net-policy",
+                r#"{"mode":"full","allow_lan":true}"#
+            ]
+        );
+        assert_eq!(
+            args("@/tmp/policy.json"),
+            vec!["--net", "user", "--net-policy", "@/tmp/policy.json"]
+        );
+        let bad = StartSpec {
+            net: Some("allow:".into()),
+            ..Default::default()
+        };
+        assert!(net_args(&bad).is_err());
+        let bogus = StartSpec {
+            net: Some("bogus".into()),
+            ..Default::default()
+        };
+        assert!(net_args(&bogus).is_err());
+    }
 
     #[test]
     fn default_create_passes_net_user() {

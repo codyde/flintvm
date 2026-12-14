@@ -301,13 +301,23 @@ impl Daemon {
         let mode = requested
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.cfg.net.clone());
-        match mode.as_str() {
-            "user" | "socket_vmnet" | "none" => Ok(Some(mode)),
-            other => Err(
-                DaemonError::bad_request(format!("unknown network mode {other:?}"))
-                    .with_hint("use --net user (default), --net none, or --net socket_vmnet"),
-            ),
+        let m = mode.trim();
+        // `{...}` is a policy object (e.g. to set allow_lan); `@path` reads one.
+        let json = m.starts_with('{') && serde_json::from_str::<serde_json::Value>(m).is_ok();
+        let ok = matches!(m, "user" | "full" | "socket_vmnet" | "none" | "dev" | "llm")
+            || (m.starts_with("allow:") && m.len() > "allow:".len())
+            || json
+            || (m.starts_with('@') && m.len() > 1);
+        if ok {
+            return Ok(Some(m.to_string()));
         }
+        Err(
+            DaemonError::bad_request(format!("unknown network mode {m:?}")).with_hint(
+                "use --net full (default), --net none, --net dev, --net llm, \
+                 --net allow:<domains|cidrs|port:N> (or a JSON policy), \
+                 or --net socket_vmnet",
+            ),
+        )
     }
 
     // -- create / start / stop --------------------------------------------
@@ -788,6 +798,7 @@ impl Daemon {
                     Some(VmState::Running),
                     Some(format!("ready in {} ms", ready.boot_ms)),
                 );
+                self.spawn_net_denied_watcher(&row.info);
                 self.spawn_monitor(spec, pid);
                 let timings = StartTimings {
                     spawn_ms,
@@ -1505,6 +1516,143 @@ impl Daemon {
 
     // -- runtime plumbing --------------------------------------------------
 
+    /// Tail a running VM's VMM log for `net.denied` events emitted by the
+    /// userspace gateway and forward them on the daemon event stream.
+    fn spawn_net_denied_watcher(self: &Arc<Self>, info: &VmInfo) {
+        let me = Arc::clone(self);
+        let info = info.clone();
+        let path = std::path::PathBuf::from(&info.vmm_log);
+        tokio::spawn(async move {
+            let mut offset = 0u64;
+            let mut partial = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let running = me
+                    .store
+                    .get_vm(&info.id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.info.state == VmState::Running)
+                    .unwrap_or(false);
+                if !running {
+                    return;
+                }
+                let Ok(mut f) = std::fs::File::open(&path) else {
+                    continue;
+                };
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len < offset {
+                    offset = 0;
+                    partial.clear();
+                }
+                if len == offset {
+                    continue;
+                }
+                use std::io::{Read, Seek, SeekFrom};
+                if f.seek(SeekFrom::Start(offset)).is_err() {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_err() {
+                    continue;
+                }
+                offset += buf.len() as u64;
+                partial.push_str(&String::from_utf8_lossy(&buf));
+                while let Some(pos) = partial.find('\n') {
+                    let line: String = partial.drain(..=pos).collect();
+                    let line = line.trim();
+                    if !line.contains("\"event\":\"net.denied\"") {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let proto = v.get("proto").and_then(|x| x.as_str()).unwrap_or("?");
+                    let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("?");
+                    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("denied");
+                    let msg = match v.get("domain").and_then(|x| x.as_str()) {
+                        Some(d) => format!("{proto} {ip}:{port} ({d}) denied: {reason}"),
+                        None => format!("{proto} {ip}:{port} denied: {reason}"),
+                    };
+                    me.emit("net.denied", Some(&info), None, Some(msg));
+                }
+            }
+        });
+    }
+
+    /// The spec of a running VM, for control-socket operations that only make
+    /// sense while it runs.
+    fn running_spec(&self, key: &str) -> DResult<StartSpec> {
+        let row = self.resolve_vm(key)?;
+        if row.info.state != VmState::Running {
+            return Err(
+                DaemonError::conflict(format!("VM {} is not running", row.info.name))
+                    .with_hint(format!("start it first: `flint start {}`", row.info.name)),
+            );
+        }
+        self.spec_for(&row)
+    }
+
+    fn control_ok(reply: serde_json::Value) -> DResult<serde_json::Value> {
+        if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(reply)
+        } else {
+            let msg = reply
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("the VMM refused the request");
+            Err(DaemonError::conflict(msg.to_string()))
+        }
+    }
+
+    /// Current egress policy of a running VM (from the VMM control socket).
+    pub async fn net_policy(self: &Arc<Self>, key: &str) -> DResult<serde_json::Value> {
+        let spec = self.running_spec(key)?;
+        let reply = self
+            .backend
+            .control(&spec, &serde_json::json!({"op": "net_policy"}))
+            .await?;
+        Self::control_ok(reply)
+    }
+
+    /// Change a running VM's egress policy live. `body` is `{"spec": "..."}`
+    /// or `{"policy": {...}}` (the VMM control op's own shape is accepted too).
+    pub async fn set_net_policy(
+        self: &Arc<Self>,
+        key: &str,
+        body: serde_json::Value,
+    ) -> DResult<serde_json::Value> {
+        let spec = self.running_spec(key)?;
+        if !body.is_object() {
+            return Err(DaemonError::bad_request(
+                "expected {\"spec\": \"...\"} or {\"policy\": {...}}",
+            ));
+        }
+        let mut req = body;
+        req["op"] = serde_json::json!("net_policy");
+        let reply = self.backend.control(&spec, &req).await?;
+        Self::control_ok(reply)
+    }
+
+    /// The VM's bounded egress audit log (allowed/denied connections).
+    pub async fn net_log(
+        self: &Arc<Self>,
+        key: &str,
+        since: Option<u64>,
+        limit: usize,
+    ) -> DResult<serde_json::Value> {
+        let spec = self.running_spec(key)?;
+        let reply = self
+            .backend
+            .control(
+                &spec,
+                &serde_json::json!({"op": "net_log", "since": since, "limit": limit.clamp(1, 512)}),
+            )
+            .await?;
+        Self::control_ok(reply)
+    }
+
     pub fn spec_for(&self, row: &VmRow) -> DResult<StartSpec> {
         let info = &row.info;
         let dir = PathBuf::from(&info.vm_dir);
@@ -1668,6 +1816,7 @@ impl Daemon {
                         if let Err(e) = self.start_forwarders(&row, spec) {
                             tracing::warn!(vm = %row.info.name, "could not restore port forwards: {}", e.body.error);
                         }
+                        self.spawn_net_denied_watcher(&row.info);
                         self.spawn_monitor(spec.clone(), pid);
                     }
                 } else {
@@ -2052,19 +2201,12 @@ impl Daemon {
             }
         }
         let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
-        let vm_net = match net_policy.as_str() {
-            "full" | "dev" | "llm" => "user".to_string(),
-            "none" => "none".to_string(),
-            other if other.starts_with("allow:") && other.len() > "allow:".len() => {
-                "user".to_string()
-            }
-            other => {
-                return Err(DaemonError::bad_request(format!(
-                    "unknown workspace net policy {other:?}"
-                ))
-                .with_hint("use --net full, none, dev, llm, or allow:domain1,domain2"));
-            }
-        };
+        // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
+        // JSON/@file. The VM's `net` carries the policy straight through to
+        // the VMM's `--net-policy`.
+        let vm_net = self
+            .normalize_net(Some(net_policy.clone()))?
+            .unwrap_or_else(|| net_policy.clone());
 
         // Resolve the repo before creating the VM so labels carry its identity.
         let mut repo_mode = "none".to_string();
@@ -3016,6 +3158,35 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_net_accepts_policy_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        for ok in [
+            "full",
+            "user",
+            "none",
+            "dev",
+            "llm",
+            "allow:github.com",
+            "allow:10.0.2.2/32,port:443",
+            r#"{"mode":"full","allow_lan":true}"#,
+            "@/tmp/p.json",
+        ] {
+            assert_eq!(
+                d.normalize_net(Some(ok.into())).unwrap().as_deref(),
+                Some(ok),
+                "{ok}"
+            );
+        }
+        for bad in ["bogus", "allow:", "allow", "user2", "{nope}"] {
+            assert!(
+                d.normalize_net(Some(bad.into())).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
 
     fn config(dir: &Path) -> Config {
         let assets = dir.join("assets");

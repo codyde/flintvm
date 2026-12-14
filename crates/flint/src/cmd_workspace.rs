@@ -118,7 +118,7 @@ pub struct WorkspaceCreateArgs {
     /// Publish a port, host:guest (repeatable). Tied to the workspace lifecycle.
     #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
     pub ports: Vec<String>,
-    /// Egress policy: full, none, dev, llm, or allow:domain1,domain2.
+    /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
     /// Env var for the workspace, KEY=VAL or KEY (repeatable).

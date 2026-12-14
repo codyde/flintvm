@@ -9,6 +9,18 @@ All notable changes to flint are documented here. The format follows
 **Data-loss fix: virtio-blk rejected descriptors > 1 MiB; large writes were
 lost. Everyone on 1.0.0 should upgrade.**
 
+### Added
+
+- **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
+  (also a JSON object or `@file`) filters guest egress in the userspace gateway:
+  DNS queries are checked by QNAME (denied names get an in-band `REFUSED`, allowed
+  answers' A records become allowed IPs for their TTL), denied TCP gets RST and
+  denied UDP gets ICMP administratively-prohibited, and host LAN / link-local /
+  cloud-metadata ranges are blocked even in `full` (use `--allow-lan` or an
+  explicit CIDR). Includes `dev`/`llm` presets, live updates and a bounded audit
+  log: `flint net policy NAME [SPEC]`, `flint net log NAME`, `net.denied` events,
+  `GET/POST /v1/vms/{key}/net`, `GET /v1/vms/{key}/net/log`.
+
 ### Fixed
 
 - **virtio-blk data loss.** The device rejected any request descriptor larger
