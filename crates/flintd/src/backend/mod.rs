@@ -102,12 +102,16 @@ pub struct StartSpec {
     pub expect_agent: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Ready {
     pub boot_ms: u64,
     /// True if the real guest agent answered on its vsock port.
     pub agent: bool,
     pub pid: u32,
+    /// Spawn → VMM `{"event":"running"}` (or ready, whichever we wait on).
+    pub vmm_running_ms: Option<u64>,
+    /// Running event → agent sync/readiness confirmed.
+    pub agent_ready_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,15 +199,55 @@ pub(crate) fn tail_of(path: &std::path::Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
-/// Does the log contain a machine-readable VMM event of this kind?
-pub(crate) fn has_event(path: &std::path::Path, kind: &str) -> bool {
-    tail_of(path, 64 * 1024)
-        .lines()
-        .filter(|l| l.starts_with('{'))
-        .any(|l| {
-            serde_json::from_str::<serde_json::Value>(l)
-                .ok()
-                .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|e| e == kind))
-                .unwrap_or(false)
-        })
+/// Incremental reader for machine-readable VMM events in `vmm.log`.
+///
+/// Polling used to re-read the last 64 KiB of the log on every iteration; this
+/// only reads bytes appended since the previous call.
+pub(crate) struct EventWatch {
+    path: PathBuf,
+    offset: u64,
+    text: String,
+}
+
+impl EventWatch {
+    pub(crate) fn new(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            offset: 0,
+            text: String::new(),
+        }
+    }
+
+    fn poll(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len <= self.offset {
+            return;
+        }
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        self.offset += buf.len() as u64;
+        self.text.push_str(&String::from_utf8_lossy(&buf));
+        if self.text.len() > 64 * 1024 {
+            let mut cut = self.text.len() - 32 * 1024;
+            while !self.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.text.drain(..cut);
+        }
+    }
+
+    /// The VMM emits compact JSON (`{"event":"running",...}`).
+    pub(crate) fn has_event(&mut self, kind: &str) -> bool {
+        self.poll();
+        self.text.contains(&format!("\"event\":\"{kind}\""))
+    }
 }

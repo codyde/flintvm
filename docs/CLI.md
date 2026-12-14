@@ -16,6 +16,11 @@ flint logs web                     # guest console
 flint stop web && flint rm web
 ```
 
+`flint run --timings` prints where a create spent its time (image resolve, disk
+clone, DB insert, VMM spawn, VM running event, agent ready, finalize) and the exec
+time. A non-`--keep` run removes the VM in the daemon after the exec stream ends,
+so the exit code comes back before VMM shutdown.
+
 `flint run IMAGE` with no command runs the image's default command (Entrypoint +
 Cmd) — `alpine` drops you into `/bin/sh`, `python:3.12-slim` into a Python REPL —
 or a shell when the image defines no command. `flint run -d IMAGE` only boots; use
@@ -35,9 +40,9 @@ inspected.
 | `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
-| `snapshot NAME [--name S] [--label k=v]` | snapshot a running 1-2 vCPU VM (v0.1 restore limit; `--cpus 4` VMs are refused with a hint); inherits VM labels |
+| `snapshot NAME [--name S] [--label k=v]` | snapshot a running VM with at most 2 vCPUs (v0.1 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
-| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--no-start]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot |
+| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops; `--vmm` shows VMM events/diagnostics |
 | `pull IMAGE` / `images` | OCI → ext4 with progress bars; images are shared read-only bases, cloned per VM |
@@ -113,6 +118,7 @@ GET  /v1/vms/{key}/logs            ?follow=1&tail=N
 GET/PUT /v1/vms/{key}/files?path=  guest agent file access
 POST /v1/vms/{key}/snapshots       {"name": "...", "labels": {...}}
 POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "start": true}
+                                   → {"vms": [...], "timings": [{name, total_ms, chain_copy_ms, db_insert_ms, spawn_ms, vmm_running_ms, agent_sync_ms, finalize_ms}]}
 GET  /v1/snapshots?vm=NAME&label=k=v   list
 POST /v1/snapshots/prune           {"dry_run": false} → {"pruned": ["vm/name", ...]}
 DELETE /v1/snapshots/{key}?force=1 remove (refuses if live forks use it)

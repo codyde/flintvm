@@ -114,7 +114,9 @@ was restored from (as long as that parent is immutable).
   VMM build and this Mac. Restoring on a different macOS build or chip is not
   supported; a host fingerprint check is planned. Treat snapshots as a fast
   local checkpoint, not a portable image format.
-- **1–2 vCPU VMs in v0.1.** Snapshots of 4-vCPU VMs are refused with a hint;
+- **1–2 vCPU VMs in v0.1.** VMs with more than 2 actual vCPUs are refused with a
+  hint (requested vCPUs are clamped to the host's core count at create, so a
+  2-core CI runner cannot end up with a 3-vCPU VM);
   multi-vCPU restore is on the roadmap.
 - **Size is RAM + disk, logical.** A 512 MiB VM with a 2 GiB root disk reports
   ~2.5 GiB logical because the disk is cloned alongside guest RAM. APFS clones

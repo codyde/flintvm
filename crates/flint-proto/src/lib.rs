@@ -256,6 +256,9 @@ pub enum Request {
         unix_time_ns: i64,
         /// At least 32 bytes of fresh entropy, base64.
         entropy: String,
+        /// Optional: set the hostname in the same operation (restore/fork).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
     },
     Configure {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +345,16 @@ impl Request {
         Request::Sync {
             unix_time_ns,
             entropy: b64_encode(entropy),
+            hostname: None,
+        }
+    }
+
+    /// `sync` that also sets the guest hostname (used after a fork restore).
+    pub fn sync_with_hostname(unix_time_ns: i64, entropy: &[u8], hostname: Option<String>) -> Self {
+        Request::Sync {
+            unix_time_ns,
+            entropy: b64_encode(entropy),
+            hostname,
         }
     }
 

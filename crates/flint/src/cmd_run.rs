@@ -84,6 +84,9 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     banner(ctx, &vm, boot_ms);
 
     if args.detach {
+        if args.timings {
+            print_create_timings(ctx, &vm);
+        }
         if !ctx.quiet && !ctx.json {
             println!("{}", vm.name);
         }
@@ -110,8 +113,9 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     let tty = args.tty
         || (!explicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
 
+    let exec_start = Instant::now();
     let result: Result<i32, CliError> = if tty {
-        attach(ctx, &vm, &argv, image_mode)
+        attach(ctx, &vm, &argv, image_mode, args.keep)
     } else {
         let piped = if !std::io::stdin().is_terminal() {
             let mut buf = Vec::new();
@@ -120,9 +124,10 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         } else {
             None
         };
-        exec_stream(ctx, &vm, &argv, piped, image_mode)
+        exec_stream(ctx, &vm, &argv, piped, image_mode, args.keep)
     };
 
+    let exec_ms = exec_start.elapsed().as_millis() as u64;
     let exit = match result {
         Ok(code) => code,
         Err(e) => {
@@ -135,18 +140,28 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
             return Err(e);
         }
     };
+    if args.timings {
+        print_create_timings(ctx, &vm);
+        if !ctx.quiet {
+            eprintln!(
+                "{}exec{:<18} {} ms",
+                ctx.ui.dim("  "),
+                ctx.ui.dim(""),
+                exec_ms
+            );
+        }
+    }
 
+    let total = t0.elapsed().as_millis() as u64;
     if !args.keep {
-        match ctx.client.remove_vm(&vm.name, true) {
-            Ok(()) => ctx.ui.status(&ctx.ui.dim(&format!(
-                "{} removed · total {}",
+        // The daemon removes the VM after the exec stream ends (see the
+        // `cleanup` flag), so the CLI returns the exit code immediately.
+        if !ctx.quiet {
+            ctx.ui.status(&ctx.ui.dim(&format!(
+                "{} removed in the background · total {}",
                 vm.name,
-                format_ms(t0.elapsed().as_millis() as u64)
-            ))),
-            Err(e) => ctx.ui.warn(&format!(
-                "could not remove {}: {} (flint rm -f {})",
-                vm.name, e, vm.name
-            )),
+                format_ms(total)
+            )));
         }
     } else if !ctx.quiet {
         ctx.ui.status(&ctx.ui.dim(&format!(
@@ -183,7 +198,13 @@ fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
     eprintln!("{check} {name}  {meta}  {boot}");
 }
 
-fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String], image_mode: bool) -> Result<i32, CliError> {
+fn attach(
+    ctx: &Ctx,
+    vm: &VmInfo,
+    argv: &[String],
+    image_mode: bool,
+    keep: bool,
+) -> Result<i32, CliError> {
     if !vm.agent {
         return Err(no_agent(vm));
     }
@@ -194,6 +215,7 @@ fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String], image_mode: bool) -> Result<i
         rows: Some(rows),
         cols: Some(cols),
         image_exec: image_mode,
+        cleanup: !keep,
         ..Default::default()
     };
     let session = ctx
@@ -210,43 +232,63 @@ fn exec_stream(
     argv: &[String],
     stdin: Option<Vec<u8>>,
     image_mode: bool,
+    keep: bool,
 ) -> Result<i32, CliError> {
     if !vm.agent {
         return Err(no_agent(vm));
     }
     let req = ExecRequest {
         argv: argv.to_vec(),
-        stdin: stdin.map(|b| flint_api::b64_encode(&b)),
         image_exec: image_mode,
+        cleanup: !keep,
         ..Default::default()
     };
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let mut broken_pipe = false;
     let mut agent_error: Option<String> = None;
-    let status = ctx
-        .client
-        .exec(&vm.name, &req, |ev| match ev {
-            flint_api::ExecEvent::Stdout(data) => {
-                if !broken_pipe && out.write_all(&data).is_err() {
-                    broken_pipe = true;
-                }
+    let mut on = |ev| match ev {
+        flint_api::ExecEvent::Stdout(data) => {
+            if !broken_pipe && out.write_all(&data).is_err() {
+                broken_pipe = true;
             }
-            flint_api::ExecEvent::Stderr(data) => {
-                if !broken_pipe && err.write_all(&data).is_err() {
-                    broken_pipe = true;
-                }
+        }
+        flint_api::ExecEvent::Stderr(data) => {
+            if !broken_pipe && err.write_all(&data).is_err() {
+                broken_pipe = true;
             }
-            flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
-            flint_api::ExecEvent::Exit { .. } => {}
-        })
-        .map_err(CliError::from_client)?;
+        }
+        flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
+        flint_api::ExecEvent::Exit { .. } => {}
+    };
+    let status = match stdin.as_deref() {
+        Some(bytes) => ctx.client.exec_with_stdin(&vm.name, &req, bytes, &mut on),
+        None => ctx.client.exec(&vm.name, &req, &mut on),
+    }
+    .map_err(CliError::from_client)?;
     let _ = out.flush();
     let _ = err.flush();
     if let Some(msg) = agent_error {
         return Err(CliError::new(msg).hint(format!("`flint logs {}` shows the console", vm.name)));
     }
     Ok(if broken_pipe { 0 } else { status.code() })
+}
+
+fn print_create_timings(ctx: &Ctx, vm: &VmInfo) {
+    if ctx.quiet {
+        return;
+    }
+    let Some(t) = &vm.timings else { return };
+    let row = |label: &str, ms: u64| eprintln!("  {label:<18} {ms} ms");
+    eprintln!("{}", ctx.ui.dim("create timings"));
+    row("image", t.image_ms);
+    row("disk clone", t.disk_clone_ms);
+    row("db insert", t.db_insert_ms);
+    row("vmm spawn", t.spawn_ms);
+    row("vmm running", t.vmm_running_ms);
+    row("agent ready", t.agent_ready_ms);
+    row("finalize", t.finalize_ms);
+    row("boot total", t.boot_ms);
 }
 
 /// `docker.io/library/alpine:latest` -> `alpine:latest`, for the one-line banner.

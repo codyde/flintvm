@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use flint_agent_client::{AgentClient, ReadyListener};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, has_event, tail_of};
+use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, tail_of};
 use crate::config::Config;
 use crate::control;
 use crate::error::{DResult, DaemonError};
@@ -331,6 +331,7 @@ impl VmmBackend for ProcessBackend {
         let started = Instant::now();
         let timeout = Duration::from_millis(spec.boot_timeout_ms.max(1_000));
         let deadline = started + timeout;
+        let mut watch = super::EventWatch::new(&spec.vmm_log);
 
         let dead_error = |backend: &Self, detail: String| {
             let code = backend.note_exit(pid);
@@ -342,52 +343,63 @@ impl VmmBackend for ProcessBackend {
         };
 
         if let Some(restore) = &spec.restore {
-            // A restore resumes without re-running init: wait until the VMM is
-            // running (event or control socket), then ping, reseed and report.
-            let mut running_event = false;
-            while Instant::now() < deadline {
+            // A restore resumes without re-running init. Wait briefly for the
+            // VMM to report `running` (it takes ~20 ms); connecting before the
+            // vsock device is live leaves the CONNECT waiting for the guest and
+            // costs ~100 ms per attempt. Then a single agent op (`sync` with
+            // hostname) proves readiness and reseeds clock/RNG.
+            let mut running_ms = None;
+            let event_cap = started + Duration::from_millis(40);
+            while Instant::now() < event_cap {
+                if watch.has_event("running") {
+                    running_ms = Some(started.elapsed().as_millis() as u64);
+                    break;
+                }
                 if !self.is_alive(spec, pid).await {
                     return Err(dead_error(self, format!("while restoring {restore}")));
                 }
-                if has_event(&spec.vmm_log, "running") {
-                    running_event = true;
-                    break;
-                }
-                if control::request(
-                    &spec.control_sock,
-                    &json!({"op": "info"}),
-                    Duration::from_millis(120),
-                )
-                .await
-                .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            if !running_event && !self.is_alive(spec, pid).await {
-                return Err(dead_error(self, format!("while restoring {restore}")));
-            }
-            // One operation per connection (PROTOCOL §1). Configure and sync
-            // prove the agent is alive, so this needs no separate ping.
             let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
             let sync_deadline = Instant::now() + timeout;
-            let sync = tokio::task::spawn_blocking(move || {
+            let mut sync = tokio::task::spawn_blocking(move || {
                 #[allow(unused_assignments)]
                 let mut last: Option<std::io::Error> = None;
+                let mut attempt_no = 0u32;
                 loop {
+                    attempt_no += 1;
                     let attempt = (|| -> std::io::Result<()> {
-                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
-                        c.set_timeout(Some(Duration::from_secs(2)))?;
-                        c.configure(Some(name.clone()), None)?;
-                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
-                        c.set_timeout(Some(Duration::from_secs(2)))?;
-                        c.sync()
+                        // A restored guest can briefly not service its vsock
+                        // listener. Bound each attempt tightly and retry: a
+                        // long connect timeout turns a missed fast path into a
+                        // multi-second fork.
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(250))?;
+                        c.set_timeout(Some(Duration::from_millis(500)))?;
+                        c.sync_with_hostname(Some(name.clone()))
                     })();
                     match attempt {
-                        Ok(()) => return Ok::<(), std::io::Error>(()),
-                        Err(e) => last = Some(e),
+                        Ok(()) => {
+                            if attempt_no > 1 {
+                                tracing::debug!(
+                                    vm = %name,
+                                    attempts = attempt_no,
+                                    "restore sync needed retries"
+                                );
+                            }
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        Err(e) => {
+                            if attempt_no <= 5 {
+                                tracing::debug!(
+                                    vm = %name,
+                                    attempt = attempt_no,
+                                    error = %e,
+                                    "restore sync not ready; retrying"
+                                );
+                            }
+                            last = Some(e);
+                        }
                     }
                     if Instant::now() >= sync_deadline {
                         return Err(last.unwrap_or_else(|| {
@@ -397,35 +409,63 @@ impl VmmBackend for ProcessBackend {
                             )
                         }));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             });
-            tokio::time::timeout(timeout + Duration::from_secs(1), sync)
+            let wait = async {
+                loop {
+                    tokio::select! {
+                        r = &mut sync => {
+                            break r.map_err(|e| {
+                                DaemonError::internal(format!("agent sync task: {e}"))
+                            })
+                        }
+                        // Liveness is a backstop; the sync task itself reports
+                        // a dead VMM. Polling `waitpid` every millisecond for
+                        // every clone in a big fork adds avoidable contention.
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                            if !self.is_alive(spec, pid).await {
+                                return Err(dead_error(self, format!("while restoring {restore}")));
+                            }
+                        }
+                    }
+                }
+            };
+            let joined = tokio::time::timeout(timeout + Duration::from_secs(1), wait)
                 .await
-                .map_err(|_| DaemonError::internal("agent sync timed out after restore"))?
-                .map_err(|e| DaemonError::internal(format!("agent sync task: {e}")))?
-                .map_err(|e| {
-                    DaemonError::internal(format!("agent sync failed after restore: {e}"))
-                        .with_hint(format!("inspect `flint logs {}`", spec.name))
-                })?;
+                .map_err(|_| DaemonError::internal("agent sync timed out after restore"))??;
+            joined.map_err(|e| {
+                DaemonError::internal(format!("agent sync failed after restore: {e}"))
+                    .with_hint(format!("inspect `flint logs {}`", spec.name))
+            })?;
+            let boot_ms = started.elapsed().as_millis() as u64;
+            let running_ms = running_ms.unwrap_or(boot_ms).min(boot_ms);
             return Ok(Ready {
-                boot_ms: started.elapsed().as_millis() as u64,
+                boot_ms,
                 agent: true,
                 pid,
+                vmm_running_ms: Some(running_ms),
+                agent_ready_ms: Some(boot_ms.saturating_sub(running_ms)),
             });
         }
 
-        // Cold boot: wait until the vCPUs are actually executing, then race the
-        // guest's readiness push against a ping. Either proves the agent is up;
-        // the push usually wins and avoids a vsock round trip.
+        // Cold boot: wait until the vCPUs are executing, then race the guest's
+        // readiness push against a ping. Either proves the agent is up; the push
+        // usually wins and avoids a vsock round trip on the critical path.
         let listener = self.take_ready(&spec.vm_id);
         let run_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-        while !has_event(&spec.vmm_log, "running") && Instant::now() < run_deadline {
+        let mut running_ms = None;
+        while Instant::now() < run_deadline {
+            if watch.has_event("running") {
+                running_ms = Some(started.elapsed().as_millis() as u64);
+                break;
+            }
             if !self.is_alive(spec, pid).await {
                 return Err(dead_error(self, String::new()));
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        let agent_start = Instant::now();
 
         let push_uds = spec.vsock_uds.clone();
         let push = async move {
@@ -451,6 +491,7 @@ impl VmmBackend for ProcessBackend {
         };
         match ready {
             Ok(_) => {
+                let agent_ready_ms = agent_start.elapsed().as_millis() as u64;
                 let uds = push_uds;
                 let name = spec.name.clone();
                 tokio::spawn(async move {
@@ -468,6 +509,8 @@ impl VmmBackend for ProcessBackend {
                     boot_ms: started.elapsed().as_millis() as u64,
                     agent: true,
                     pid,
+                    vmm_running_ms: running_ms,
+                    agent_ready_ms: Some(agent_ready_ms),
                 })
             }
             Err(e) => {

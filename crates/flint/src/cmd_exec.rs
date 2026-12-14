@@ -270,6 +270,9 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
 
 fn create_tar(dir: &Path) -> Result<Vec<u8>, CliError> {
     let out = Command::new("tar")
+        // macOS tar otherwise embeds extended attributes as `._name` files,
+        // which then appear in the guest as junk.
+        .env("COPYFILE_DISABLE", "1")
         .args(["-cf", "-", "-C"])
         .arg(dir)
         .arg(".")
@@ -326,20 +329,22 @@ fn exec_capture(
 ) -> Result<Captured, CliError> {
     let req = ExecRequest {
         argv: argv.to_vec(),
-        stdin: stdin.map(|b| flint_api::b64_encode(&b)),
         ..Default::default()
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let status = ctx
-        .client
-        .exec(&vm.name, &req, |ev| match ev {
-            flint_api::ExecEvent::Stdout(d) => stdout.extend_from_slice(&d),
-            flint_api::ExecEvent::Stderr(d) => stderr.extend_from_slice(&d),
-            flint_api::ExecEvent::Error(m) => stderr.extend_from_slice(m.as_bytes()),
-            flint_api::ExecEvent::Exit { .. } => {}
-        })
-        .map_err(CliError::from_client)?;
+    let mut on = |ev| match ev {
+        flint_api::ExecEvent::Stdout(d) => stdout.extend_from_slice(&d),
+        flint_api::ExecEvent::Stderr(d) => stderr.extend_from_slice(&d),
+        flint_api::ExecEvent::Error(m) => stderr.extend_from_slice(m.as_bytes()),
+        flint_api::ExecEvent::Exit { .. } => {}
+    };
+    let status = match stdin.as_deref() {
+        // Large payloads (directory tarballs) bypass the JSON body limit.
+        Some(bytes) => ctx.client.exec_with_stdin(&vm.name, &req, bytes, &mut on),
+        None => ctx.client.exec(&vm.name, &req, &mut on),
+    }
+    .map_err(CliError::from_client)?;
     Ok(Captured {
         stdout,
         stderr,
