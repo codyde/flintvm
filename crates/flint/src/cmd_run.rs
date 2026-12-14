@@ -1,0 +1,266 @@
+//! `flint run`: create + boot, then the image command, a command you passed, or
+//! a shell.
+
+use std::io::{IsTerminal, Read, Write};
+use std::time::Instant;
+
+use flint_api::{
+    CreateVmRequest, ExecRequest, PortMapping, VmInfo, format_mib, format_ms, parse_size_mib,
+};
+
+use crate::Ctx;
+use crate::error::CliError;
+use crate::term;
+use crate::ui::Spinner;
+
+pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
+    let mem_mib = match &args.mem {
+        Some(m) => {
+            Some(parse_size_mib(m).map_err(|e| CliError::new(e).hint("examples: 512m, 1g, 2048"))?)
+        }
+        None => None,
+    };
+    let mut ports = Vec::new();
+    for p in &args.ports {
+        ports.push(
+            p.parse::<PortMapping>()
+                .map_err(|e| CliError::new(e).hint("use -p HOST:GUEST, e.g. -p 8080:80"))?,
+        );
+    }
+    let env = crate::parse_kv(&args.env)?;
+    let labels = crate::parse_kv(&args.labels)?;
+
+    if args.detach && !args.cmd.is_empty() {
+        return Err(CliError::new("--detach cannot run a command")
+            .hint("use `flint run -d` to boot, then `flint exec NAME -- CMD`"));
+    }
+    let req = CreateVmRequest {
+        image: args.image.clone(),
+        name: args.name.clone(),
+        cpus: args.cpus,
+        mem_mib,
+        env,
+        ports,
+        labels,
+        cmd: args.cmd.clone(),
+        start: Some(true),
+        parent: None,
+        net: args.net.clone(),
+        kernel: None,
+        rootfs: None,
+    };
+
+    let t0 = Instant::now();
+    let mut spinner = Some(Spinner::start("booting VM", &ctx.ui));
+    let vm = match ctx.client.create_vm(&req) {
+        Ok(vm) => vm,
+        Err(e) => {
+            // Docker-like auto-pull: a missing image is not an error worth
+            // teaching the user about; fetch it and retry once.
+            if e.status() == Some(404) {
+                if let Some(s) = spinner.take() {
+                    s.stop();
+                }
+                if !ctx.quiet {
+                    ctx.ui.status(&ctx.ui.dim(&format!(
+                        "image {} is not local; pulling it",
+                        req.image.clone().unwrap_or_else(|| "alpine".into())
+                    )));
+                }
+                let image = req.image.clone().unwrap_or_else(|| "alpine".into());
+                crate::cmd_system::pull_into(ctx, &image)?;
+                ctx.client.create_vm(&req).map_err(CliError::from_client)?
+            } else {
+                return Err(CliError::from_client(e));
+            }
+        }
+    };
+    let boot_ms = vm
+        .boot_ms
+        .unwrap_or_else(|| t0.elapsed().as_millis() as u64);
+    if let Some(s) = spinner.take() {
+        s.stop();
+    }
+    banner(ctx, &vm, boot_ms);
+
+    if args.detach {
+        if !ctx.quiet && !ctx.json {
+            println!("{}", vm.name);
+        }
+        if ctx.json {
+            return ctx.by_json(&vm);
+        }
+        return Ok(0);
+    }
+
+    let explicit = !args.cmd.is_empty();
+    // No CMD runs the image's entrypoint+cmd through the agent's image_exec
+    // (Docker semantics). An image with no command gets a shell.
+    let image_mode = !explicit && !vm.cmd.is_empty();
+    let mut argv = if image_mode {
+        Vec::new()
+    } else if explicit {
+        args.cmd.clone()
+    } else {
+        vm.cmd.clone()
+    };
+    if argv.is_empty() && !image_mode {
+        argv = vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())];
+    }
+    let tty = args.tty
+        || (!explicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
+
+    let result: Result<i32, CliError> = if tty {
+        attach(ctx, &vm, &argv, image_mode)
+    } else {
+        let piped = if !std::io::stdin().is_terminal() {
+            let mut buf = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut buf);
+            Some(buf)
+        } else {
+            None
+        };
+        exec_stream(ctx, &vm, &argv, piped, image_mode)
+    };
+
+    let exit = match result {
+        Ok(code) => code,
+        Err(e) => {
+            // Return before cleanup: an infrastructure/agent error keeps the VM
+            // so its console can be inspected.
+            ctx.ui.warn(&format!(
+                "VM {} kept for inspection — `flint logs {}` · `flint rm {}`",
+                vm.name, vm.name, vm.name
+            ));
+            return Err(e);
+        }
+    };
+
+    if !args.keep {
+        match ctx.client.remove_vm(&vm.name, true) {
+            Ok(()) => ctx.ui.status(&ctx.ui.dim(&format!(
+                "{} removed · total {}",
+                vm.name,
+                format_ms(t0.elapsed().as_millis() as u64)
+            ))),
+            Err(e) => ctx.ui.warn(&format!(
+                "could not remove {}: {} (flint rm -f {})",
+                vm.name, e, vm.name
+            )),
+        }
+    } else if !ctx.quiet {
+        ctx.ui.status(&ctx.ui.dim(&format!(
+            "{} kept · flint stop {} / flint rm {}",
+            vm.name, vm.name, vm.name
+        )));
+    }
+    Ok(exit)
+}
+
+fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
+    if ctx.quiet || ctx.json {
+        return;
+    }
+    let check = ctx.ui.green("✓");
+    let name = ctx.ui.bold(&vm.name);
+    let short_image = short_image_ref(&vm.image);
+    let mut meta = format!(
+        "{short_image} · {} vCPU · {}",
+        vm.cpus,
+        format_mib(vm.mem_mib)
+    );
+    if let Some(net) = &vm.net
+        && net != "none"
+    {
+        meta.push_str(&format!(" · net {net}"));
+    }
+    if !vm.ports.is_empty() {
+        let ports: Vec<String> = vm.ports.iter().map(|p| p.to_string()).collect();
+        meta.push_str(&format!(" · -p {}", ports.join(" ")));
+    }
+    let meta = ctx.ui.dim(&meta);
+    let boot = ctx.ui.cyan(&format!("booted in {}", format_ms(boot_ms)));
+    eprintln!("{check} {name}  {meta}  {boot}");
+}
+
+fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String], image_mode: bool) -> Result<i32, CliError> {
+    if !vm.agent {
+        return Err(no_agent(vm));
+    }
+    let (rows, cols) = term::size();
+    let req = ExecRequest {
+        argv: argv.to_vec(),
+        tty: true,
+        rows: Some(rows),
+        cols: Some(cols),
+        image_exec: image_mode,
+        ..Default::default()
+    };
+    let session = ctx
+        .client
+        .shell(&vm.name, &req)
+        .map_err(CliError::from_client)?;
+    term::attach(session, &ctx.ui)?;
+    Ok(0)
+}
+
+fn exec_stream(
+    ctx: &Ctx,
+    vm: &VmInfo,
+    argv: &[String],
+    stdin: Option<Vec<u8>>,
+    image_mode: bool,
+) -> Result<i32, CliError> {
+    if !vm.agent {
+        return Err(no_agent(vm));
+    }
+    let req = ExecRequest {
+        argv: argv.to_vec(),
+        stdin: stdin.map(|b| flint_api::b64_encode(&b)),
+        image_exec: image_mode,
+        ..Default::default()
+    };
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    let mut broken_pipe = false;
+    let mut agent_error: Option<String> = None;
+    let status = ctx
+        .client
+        .exec(&vm.name, &req, |ev| match ev {
+            flint_api::ExecEvent::Stdout(data) => {
+                if !broken_pipe && out.write_all(&data).is_err() {
+                    broken_pipe = true;
+                }
+            }
+            flint_api::ExecEvent::Stderr(data) => {
+                if !broken_pipe && err.write_all(&data).is_err() {
+                    broken_pipe = true;
+                }
+            }
+            flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
+            flint_api::ExecEvent::Exit { .. } => {}
+        })
+        .map_err(CliError::from_client)?;
+    let _ = out.flush();
+    let _ = err.flush();
+    if let Some(msg) = agent_error {
+        return Err(CliError::new(msg).hint(format!("`flint logs {}` shows the console", vm.name)));
+    }
+    Ok(if broken_pipe { 0 } else { status.code() })
+}
+
+/// `docker.io/library/alpine:latest` -> `alpine:latest`, for the one-line banner.
+fn short_image_ref(image: &str) -> String {
+    let mut s = image.strip_prefix("docker.io/").unwrap_or(image);
+    if let Some(rest) = s.strip_prefix("library/") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+fn no_agent(vm: &VmInfo) -> CliError {
+    CliError::new(format!("VM {} has no reachable guest agent", vm.name)).hint(format!(
+        "the VM is running — `flint logs {}` shows the console; the image may need pulling again",
+        vm.name
+    ))
+}

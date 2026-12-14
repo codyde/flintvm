@@ -1,0 +1,11 @@
+[package]
+name = "flint-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared serde types for the flint daemon HTTP API"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"

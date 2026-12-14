@@ -10,8 +10,8 @@ so the `Image` can be handed straight to `flint-vmm`.
 | Source | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.67.tar.xz> |
 | Tarball sha256 | `5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c` |
 | Toolchain | clang/lld 18.1.3 (`make LLVM=1 ARCH=arm64`) |
-| Image size | 18,061,824 bytes (17.2 MiB) |
-| Image sha256 | `ae4c4ba6e7eebb901b7e4ffb3f79cc9a4cebc565afe7fa57a4c5cecd534715d1` |
+| Image size | 18,266,624 bytes (17.4 MiB) |
+| Image sha256 | `128a279a921cf965b9542b6ce9c84125687a837acc45b33163f9fd193dd9c073` |
 | `uname` | `6.18.67-flint` |
 
 `kernel.env` holds the pins. `config-flint-aarch64` is the complete resolved
@@ -63,6 +63,10 @@ flint's additions on top of the Firecracker base:
 |---|---|
 | `NET_9P`, `NET_9P_VIRTIO`, `9P_FS`, `9P_FS_POSIX_ACL`, `9P_FS_SECURITY` | optional host shares |
 | `VIRTIO_FS` | optional virtiofs shares |
+| `NF_TABLES_INET`, `NFT_MASQ`, `NFT_REDIR`, `NFT_REJECT`, `NF_TABLES_IPV6`, `NF_TABLES_ARP`, `NFT_FIB_*` | nftables NAT/fib so `dockerd`'s iptables-nft rules initialize |
+| `NETFILTER_XTABLES_LEGACY`, `IP_NF_IPTABLES_LEGACY`, `IP6_NF_IPTABLES_LEGACY` | legacy iptables compatibility |
+| `IP_NF_FILTER`, `IP_NF_MANGLE`, `IP_NF_NAT`, `IP_NF_TARGET_MASQUERADE`, `IP_NF_RAW`, ARP tables, `IP6_NF_*` equivalents, `IP_NF_TARGET_REDIRECT` | docker bridge NAT/filter port forwarding |
+| `IP_VS`, `IP_VS_NFCT`, `IP_VS_PROTO_*`, `IP_VS_RR`, `NETFILTER_XT_MATCH_IPVS` | Docker Swarm/IPVS and a clean `check-config.sh` |
 | `IKCONFIG`, `IKCONFIG_PROC` | `/proc/config.gz` for `flint doctor`/debugging |
 | `NETFILTER_XT_MATCH_PHYSDEV`, `NETFILTER_XT_MATCH_COMMENT`, `NETFILTER_XT_MATCH_MULTIPORT` | iptables rules Docker installs |
 | `CONFIG_LOCALVERSION="-flint"` | identifies our kernel in `uname` |
@@ -78,20 +82,20 @@ control socket:
 
 | | flint 6.18.67 | Firecracker CI 6.1.155 |
 |---|---|---|
-| Image size | 18,061,824 B | 17,111,552 B (+5.5 %) |
-| boot → `FLINT_READY` | 150 ms (median of 3; 149–168) | 272 ms (median; 240–302) |
-| boot → vsock `pong` | 157 ms (median; 150–168) | 282 ms (median; 244–306) |
-| snapshot (512 MiB) | 0.5–1.1 s | 0.7–1.8 s |
-| restore → ping, 10× | 16–59 ms, mean 21.4 ms | – |
+| Image size | 18,266,624 B | 17,111,552 B (+6.7 %) |
+| boot → `FLINT_READY` | 162 ms (median of 3; 154–198) | 270 ms (median; 245–274) |
+| boot → vsock `pong` | 163 ms (median; 154–218) | 278 ms (median; 255–285) |
+| snapshot (512 MiB) | 0.4–0.6 s | 0.6–0.7 s |
+| restore → ping, 10× | 25–60 ms, mean 38.3 ms | – |
 
 The kernel prints `Linux version 6.18.67-flint (flint@flint) (Ubuntu clang
 version 18.1.3 …) #1 SMP 2024-01-01 00:00:00 UTC`, mounts the ext4 root, brings
 up all four `virtio_mmio` devices, and answers Firecracker-style vsock
 `CONNECT 1024` + `ping` with `pong`. Ten consecutive restores of the snapshot
 all answered vsock and reported `"state":"running"`. Boot timings are noisy on
-the shared M1; the table above uses three back-to-back runs of each kernel in
-the same time window. Earlier runs of the same kernels were slower overall
-(flint 284→295 ms, CI 297→325 ms) but showed the same ordering.
+the shared M1; the table uses three back-to-back runs of each kernel. flint's
+kernel was faster than the CI kernel in every paired run, including earlier
+windows (284→295 ms vs 297→325 ms).
 
 ## Bench
 

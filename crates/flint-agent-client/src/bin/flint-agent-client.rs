@@ -97,7 +97,10 @@ fn run(args: &[String]) -> Result<i32, String> {
 
     match cmd.as_str() {
         "version" => {
-            println!("flint-agent-client {} (protocol 1)", env!("CARGO_PKG_VERSION"));
+            println!(
+                "flint-agent-client {} (protocol 1)",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(0)
         }
         "ping" => {
@@ -210,7 +213,9 @@ fn run(args: &[String]) -> Result<i32, String> {
             let mut j = 0;
             while j < rest.len() {
                 let take = |j: usize, what: &str| -> Result<String, String> {
-                    rest.get(j + 1).cloned().ok_or(format!("{what} needs a value"))
+                    rest.get(j + 1)
+                        .cloned()
+                        .ok_or(format!("{what} needs a value"))
                 };
                 match rest[j].as_str() {
                     "--hostname" => {
@@ -398,9 +403,10 @@ fn put_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
         match args[i].as_str() {
             "--mode" => {
                 let raw = args.get(i + 1).ok_or("--mode needs an octal mode")?;
-                mode = Some(u32::from_str_radix(raw.trim_start_matches("0o"), 8).map_err(|_| {
-                    format!("--mode {raw} is not octal")
-                })?);
+                mode = Some(
+                    u32::from_str_radix(raw.trim_start_matches("0o"), 8)
+                        .map_err(|_| format!("--mode {raw} is not octal"))?,
+                );
                 i += 2;
             }
             other => {
@@ -492,7 +498,15 @@ fn bench_cmd(uds: PathBuf, args: &[String]) -> Result<i32, String> {
     );
     println!(
         "phase p50: connect={:.3}ms ping={:.3}ms exec={:.3}ms (min {:.3}/{:.3}/{:.3}, p95 {:.3}/{:.3}/{:.3})",
-        ms(cp50), ms(np50), ms(ep50), ms(cmin), ms(nmin), ms(emin), ms(cp95), ms(np95), ms(ep95)
+        ms(cp50),
+        ms(np50),
+        ms(ep50),
+        ms(cmin),
+        ms(nmin),
+        ms(emin),
+        ms(cp95),
+        ms(np95),
+        ms(ep95)
     );
     Ok(0)
 }

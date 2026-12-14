@@ -160,8 +160,23 @@ impl AgentClient {
 
     /// Connect to an arbitrary guest port through the same UDS.
     pub fn connect_port(uds: &Path, port: u32) -> io::Result<Self> {
+        Self::connect_port_timeout(uds, port, None)
+    }
+
+    /// Connect with a timeout covering the vsock handshake. A restored guest can
+    /// take a moment to service its vsock listener; without this the handshake
+    /// read can block forever.
+    pub fn connect_port_timeout(
+        uds: &Path,
+        port: u32,
+        timeout: Option<Duration>,
+    ) -> io::Result<Self> {
         let mut wr = UnixStream::connect(uds)?;
-        write!(wr, "CONNECT {port}\n")
+        if let Some(t) = timeout {
+            wr.set_read_timeout(Some(t))?;
+            wr.set_write_timeout(Some(t))?;
+        }
+        writeln!(wr, "CONNECT {port}")
             .map_err(|e| io::Error::new(e.kind(), format!("handshake write: {e}")))?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
@@ -171,18 +186,14 @@ impl AgentClient {
             Err(e) => {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
-                    format!(
-                        "vsock CONNECT {port} failed: {e} (is the guest agent listening?)"
-                    ),
+                    format!("vsock CONNECT {port} failed: {e} (is the guest agent listening?)"),
                 ));
             }
         };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                format!(
-                    "vsock UDS closed during CONNECT {port} (is the guest agent listening?)"
-                ),
+                format!("vsock UDS closed during CONNECT {port} (is the guest agent listening?)"),
             ));
         }
         let line = line.trim_end();
@@ -192,7 +203,21 @@ impl AgentClient {
                 format!("unexpected vsock handshake reply: {line:?}"),
             ));
         }
-        Ok(Self { wr, rd, uds: uds.to_path_buf(), port })
+        if timeout.is_some() {
+            let _ = wr.set_read_timeout(None);
+            let _ = wr.set_write_timeout(None);
+        }
+        Ok(Self {
+            wr,
+            rd,
+            uds: uds.to_path_buf(),
+            port,
+        })
+    }
+
+    /// [`AgentClient::connect`] with a bounded handshake.
+    pub fn connect_timeout(uds: &Path, timeout: Duration) -> io::Result<Self> {
+        Self::connect_port_timeout(uds, AGENT_PORT, Some(timeout))
     }
 
     /// The vsock UDS this client connected through.
@@ -203,7 +228,12 @@ impl AgentClient {
     /// Attach to an already-connected stream (no vsock handshake).
     pub fn from_stream(stream: UnixStream) -> io::Result<Self> {
         let wr = stream.try_clone()?;
-        Ok(Self { wr, rd: BufReader::new(stream), uds: PathBuf::new(), port: AGENT_PORT })
+        Ok(Self {
+            wr,
+            rd: BufReader::new(stream),
+            uds: PathBuf::new(),
+            port: AGENT_PORT,
+        })
     }
 
     /// Bound blocking reads (e.g. so a hung command cannot wedge a caller).
@@ -350,7 +380,11 @@ impl AgentClient {
         mkdirs: bool,
         src: &mut impl Read,
     ) -> io::Result<u64> {
-        self.send(&Request::WriteFile { path: path.to_string(), mode, mkdirs: Some(mkdirs) })?;
+        self.send(&Request::WriteFile {
+            path: path.to_string(),
+            mode,
+            mkdirs: Some(mkdirs),
+        })?;
         match self.recv()? {
             Event::Ready { .. } => {}
             other => return Err(unexpected("ready", &other)),
@@ -433,7 +467,9 @@ impl AgentClient {
 
     /// Ask the guest to power off (or reboot).
     pub fn shutdown(&mut self, reboot: bool) -> io::Result<()> {
-        self.send(&Request::Shutdown { reboot: Some(reboot) })?;
+        self.send(&Request::Shutdown {
+            reboot: Some(reboot),
+        })?;
         match self.recv()? {
             Event::Ok => Ok(()),
             other => Err(unexpected("ok", &other)),
@@ -496,7 +532,8 @@ mod tests {
     /// answers ping and a tiny exec.
     #[test]
     fn connect_and_ping_over_fake_agent() {
-        let dir = std::env::temp_dir().join(format!("flint-agent-client-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flint-agent-client-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("v.sock");
         let _ = std::fs::remove_file(&path);
@@ -505,14 +542,23 @@ mod tests {
         let handle = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = String::new();
-            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             assert_eq!(line, "CONNECT 5252\n");
             s.write_all(b"OK 1100\n").unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
             // ping
             let req: Request = read_message(&mut rd).unwrap().unwrap();
             assert_eq!(req, Request::Ping);
-            write_message(&mut s, &Event::Pong { version: "0.1.0".into(), uptime_ms: 7 }).unwrap();
+            write_message(
+                &mut s,
+                &Event::Pong {
+                    version: "0.1.0".into(),
+                    uptime_ms: 7,
+                },
+            )
+            .unwrap();
             // exec
             let req: Request = read_message(&mut rd).unwrap().unwrap();
             assert!(matches!(req, Request::Exec { .. }));
@@ -525,7 +571,13 @@ mod tests {
         });
 
         let mut c = AgentClient::connect(&path).unwrap();
-        assert_eq!(c.ping().unwrap(), Pong { version: "0.1.0".into(), uptime_ms: 7 });
+        assert_eq!(
+            c.ping().unwrap(),
+            Pong {
+                version: "0.1.0".into(),
+                uptime_ms: 7
+            }
+        );
         let out = c.run(vec!["x".into()], ExecOptions::default()).unwrap();
         assert_eq!(out.pid, 42);
         assert_eq!(out.code, Some(3));
@@ -557,7 +609,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Port forwarding (host 127.0.0.1:<local> -> guest 127.0.0.1:<guest>)
@@ -634,7 +685,11 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
-    pub fn bind(local: SocketAddr, vsock_uds: impl AsRef<Path>, guest_port: u16) -> io::Result<Self> {
+    pub fn bind(
+        local: SocketAddr,
+        vsock_uds: impl AsRef<Path>,
+        guest_port: u16,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(local)?;
         Ok(Self {
             listener,
@@ -697,10 +752,10 @@ fn forward_one(local: TcpStream, uds: &Path, guest_port: u16) {
         return;
     }
     let pipe = client.into_pipe();
-    if !pipe.pending.is_empty() {
-        if let Ok(mut w) = local.try_clone() {
-            let _ = w.write_all(&pipe.pending);
-        }
+    if !pipe.pending.is_empty()
+        && let Ok(mut w) = local.try_clone()
+    {
+        let _ = w.write_all(&pipe.pending);
     }
     let _ = bridge(pipe.stream, local);
 }
@@ -725,10 +780,7 @@ pub fn ready_socket_path(vsock_uds: &Path) -> PathBuf {
 }
 
 /// Read one frame body from a nonblocking socket, bounded by `timeout`.
-fn read_frame_deadline(
-    stream: &mut UnixStream,
-    timeout: Duration,
-) -> io::Result<Option<Vec<u8>>> {
+fn read_frame_deadline(stream: &mut UnixStream, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
     stream.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(256);
@@ -740,8 +792,7 @@ fn read_frame_deadline(
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if need.is_none() && buf.len() >= 4 {
-                    let len =
-                        u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                     if len > flint_proto::MAX_FRAME {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -750,11 +801,11 @@ fn read_frame_deadline(
                     }
                     need = Some(4 + len);
                 }
-                if let Some(total) = need {
-                    if buf.len() >= total {
-                        // Include the length prefix: read_message expects a frame.
-                        return Ok(Some(buf[..total].to_vec()));
-                    }
+                if let Some(total) = need
+                    && buf.len() >= total
+                {
+                    // Include the length prefix: read_message expects a frame.
+                    return Ok(Some(buf[..total].to_vec()));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -779,90 +830,114 @@ fn read_frame_deadline(
     }
 }
 
-/// Listen on `<vsock_uds>_5253` until `expected` ready frames arrive or
-/// `timeout` expires. This is the host side flintd needs; returned events are
-/// in arrival order.
-pub fn listen_ready(
-    vsock_uds: &Path,
-    expected: usize,
-    timeout: Duration,
-) -> io::Result<Vec<ReadyInfo>> {
-    use std::os::unix::net::UnixListener;
+/// A bound guest→host readiness listener for `<vsock_uds>_5253`.
+///
+/// Bind this **before** spawning the VMM so the agent's first announce cannot
+/// race the listener, then [`ReadyListener::wait`] for the frame.
+pub struct ReadyListener {
+    listener: std::os::unix::net::UnixListener,
+    path: PathBuf,
+}
 
-    let path = ready_socket_path(vsock_uds);
-    // sun_path is 104 bytes on macOS, 108 on Linux; bind() reports EINVAL /
-    // ENAMETOOLONG with no hint, so check up front.
-    let max = if cfg!(target_os = "macos") { 104 } else { 108 };
-    if path.as_os_str().len() >= max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "ready socket path {} is {} bytes (max {max} for AF_UNIX); use a shorter --vsock-uds",
-                path.display(),
-                path.as_os_str().len()
-            ),
-        ));
+impl ReadyListener {
+    pub fn bind(vsock_uds: &Path) -> io::Result<Self> {
+        use std::os::unix::net::UnixListener;
+
+        let path = ready_socket_path(vsock_uds);
+        // sun_path is 104 bytes on macOS, 108 on Linux; bind() reports EINVAL /
+        // ENAMETOOLONG with no hint, so check up front.
+        let max = if cfg!(target_os = "macos") { 104 } else { 108 };
+        if path.as_os_str().len() >= max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ready socket path {} is {} bytes (max {max} for AF_UNIX); use a shorter --vsock-uds",
+                    path.display(),
+                    path.as_os_str().len()
+                ),
+            ));
+        }
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| io::Error::new(e.kind(), format!("set_nonblocking(listener): {e}")))?;
+        Ok(Self { listener, path })
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| io::Error::new(e.kind(), format!("set_nonblocking(listener): {e}")))?;
-    let deadline = Instant::now() + timeout;
-    let mut events = Vec::new();
 
-    while events.len() < expected {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
-                // macOS, so bound the read with poll instead.
-                match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
-                    Ok(Some(body)) => {
-                        match read_message::<_, Event>(&mut &body[..]) {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Wait until `expected` readiness frames arrive or `timeout` expires.
+    pub fn wait(&self, expected: usize, timeout: Duration) -> io::Result<Vec<ReadyInfo>> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+
+        while events.len() < expected {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
+                    // macOS, so bound the read with poll instead.
+                    match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
+                        Ok(Some(body)) => match read_message::<_, Event>(&mut &body[..]) {
                             Ok(Some(Event::Ready {
                                 version: Some(version),
                                 uptime_ms: Some(uptime_ms),
                                 boot_id: Some(boot_id),
-                            })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
+                            })) => events.push(ReadyInfo {
+                                version,
+                                uptime_ms,
+                                boot_id,
+                            }),
                             Ok(Some(other)) => {
                                 eprintln!("ready-listen: ignoring {}", describe(&other));
                             }
                             Ok(None) => {}
                             Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                        },
+                        Ok(None) => {}
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            eprintln!("ready-listen: peer stalled mid-frame")
                         }
+                        Err(e) => eprintln!("ready-listen: read: {e}"),
                     }
-                    Ok(None) => {}
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                        eprintln!("ready-listen: peer stalled mid-frame")
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "ready-listen: got {} of {expected} events in {}s",
+                                events.len(),
+                                timeout.as_secs()
+                            ),
+                        ));
                     }
-                    Err(e) => eprintln!("ready-listen: read: {e}"),
+                    thread::sleep(Duration::from_millis(10));
                 }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "ready-listen: got {} of {expected} events in {}s",
-                            events.len(),
-                            timeout.as_secs()
-                        ),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
+                Err(e) => return Err(e),
             }
         }
+        Ok(events)
     }
-    let _ = std::fs::remove_file(&path);
-    Ok(events)
 }
 
+impl Drop for ReadyListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Bind and wait in one call (older convenience API).
+pub fn listen_ready(
+    vsock_uds: &Path,
+    expected: usize,
+    timeout: Duration,
+) -> io::Result<Vec<ReadyInfo>> {
+    ReadyListener::bind(vsock_uds)?.wait(expected, timeout)
+}
 
 #[cfg(test)]
 mod round2_tests {
@@ -939,7 +1014,9 @@ mod round2_tests {
         thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = String::new();
-            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             assert_eq!(line, "CONNECT 5252\n");
             s.write_all(b"OK 1100\n").unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());

@@ -24,7 +24,7 @@ pub const KERNEL_ASSET: &str = "flint-kernel-6.18.67-arm64";
 /// sha256 of the reference build (Ubuntu 24.04, clang 18.1.3) produced by
 /// `images/kernel/build.sh`. A local rebuild with a different toolchain can
 /// legitimately differ; the published asset must match this.
-pub const KERNEL_SHA256: &str = "ae4c4ba6e7eebb901b7e4ffb3f79cc9a4cebc565afe7fa57a4c5cecd534715d1";
+pub const KERNEL_SHA256: &str = "128a279a921cf965b9542b6ce9c84125687a837acc45b33163f9fd193dd9c073";
 /// Placeholder until assets are published on a GitHub release.
 pub const KERNEL_URL: &str = concat!(
     "https://github.com/flint-microvm/flint/releases/download/",

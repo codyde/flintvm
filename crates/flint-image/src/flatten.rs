@@ -189,6 +189,17 @@ impl FsTree {
         )
     }
 
+    /// Read a regular file's bytes when the content is in memory or a host
+    /// file (used by tests and injected files). Layer tar slices are not read
+    /// here; use [`write_tar`](Self::write_tar) for those.
+    pub fn file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        match &self.nodes.get(path)?.kind {
+            NodeKind::Regular(DataSource::Bytes(bytes)) => Some(bytes.clone()),
+            NodeKind::Regular(DataSource::HostFile { path, .. }) => std::fs::read(path).ok(),
+            _ => None,
+        }
+    }
+
     /// Resolve symlinks in an image path against the merged tree.
     ///
     /// Used when injecting flint files: Ubuntu/Debian use merged-usr, where

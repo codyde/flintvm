@@ -1,0 +1,25 @@
+[package]
+name = "flint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "flint CLI: microVMs on Apple silicon that feel like docker run"
+
+[[bin]]
+name = "flint"
+path = "src/main.rs"
+
+[dependencies]
+flint-api = { path = "../flint-api" }
+flint-client = { path = "../flint-client" }
+flint-image = { path = "../flint-image" }
+clap = { version = "4", features = ["derive", "wrap_help"] }
+clap_complete = "4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+flintd = { path = "../flintd" }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
