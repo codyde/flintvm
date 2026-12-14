@@ -4,6 +4,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -267,7 +268,7 @@ pub fn write_snapshot(
     let _ = fs::remove_dir_all(&tmp); // clear any prior aborted attempt
     fs::create_dir_all(&tmp)?;
     let p = paths(&tmp);
-    fs::File::create(&p.memory)?.write_all(ram)?;
+    write_sparse_memory(&p.memory, ram)?;
     fs::File::create(&p.gic)?.write_all(gic_blob)?;
     clonefile_or_copy(disk_src, &p.disk)?;
     let json = serde_json::to_vec_pretty(snap).map_err(io::Error::other)?;
@@ -276,6 +277,108 @@ pub fn write_snapshot(
     fs::rename(&tmp, dir)?;
     Ok(())
 }
+
+/// Whether one RAM page has any non-zero byte. Scans 8 bytes at a time (the
+/// nested `any` auto-vectorizes on aarch64) and checks the sub-word tail.
+fn page_nonzero(page: &[u8]) -> bool {
+    if page.chunks_exact(8).any(|w| w != [0u8; 8]) {
+        return true;
+    }
+    let rem = page.len() % 8;
+    rem != 0 && page[page.len() - rem..].iter().any(|&b| b != 0)
+}
+
+/// Write guest RAM as a SPARSE file: only runs of non-zero pages are written and
+/// the file is `len` bytes long with holes for the rest. Guest RAM is
+/// zero-initialised, so an all-zero page and a hole are indistinguishable to a
+/// reader (restore, mmap, PristineRam). This matters because an idle 512 MiB
+/// guest has only tens of MiB of non-zero pages, and writing the whole file
+/// dominates snapshot latency. The scan is split across up to 4 threads.
+pub fn write_sparse_memory(path: &Path, ram: &[u8]) -> io::Result<()> {
+    let page = crate::dirty::PAGE;
+    let len = ram.len();
+    let pages = len.div_ceil(page);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+
+    if pages <= 4 {
+        if ram.iter().any(|&b| b != 0) {
+            runs.push((0, len));
+        }
+    } else {
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = hw.clamp(1, 4).min(pages);
+        let per = pages.div_ceil(threads);
+        // std::thread::scope lets the workers borrow `ram`; each returns the runs
+        // it found, in ascending order, so merging is a linear pass.
+        let parts: Vec<Vec<(usize, usize)>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 0..threads {
+                let lo = t * per;
+                let hi = ((t + 1) * per).min(pages);
+                if lo >= hi {
+                    continue;
+                }
+                handles.push(s.spawn(move || {
+                    let mut out: Vec<(usize, usize)> = Vec::new();
+                    let mut cur: Option<(usize, usize)> = None;
+                    for i in lo..hi {
+                        let start = i * page;
+                        let end = (start + page).min(len);
+                        if page_nonzero(&ram[start..end]) {
+                            match &mut cur {
+                                Some(r) => r.1 = end,
+                                None => cur = Some((start, end)),
+                            }
+                        } else if let Some(r) = cur.take() {
+                            out.push(r);
+                        }
+                    }
+                    if let Some(r) = cur {
+                        out.push(r);
+                    }
+                    out
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for part in parts {
+            for (start, end) in part {
+                match runs.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => runs.push((start, end)),
+                }
+            }
+        }
+    }
+
+    let f = fs::File::create(path)?;
+    f.set_len(len as u64)?; // holes read back as zero
+    for (start, end) in runs {
+        let mut off = start;
+        while off < end {
+            // SAFETY: pwrite on `f`'s valid fd, reading an in-bounds slice of `ram`.
+            let n = unsafe {
+                libc::pwrite(
+                    f.as_raw_fd(),
+                    ram[off..end].as_ptr() as *const libc::c_void,
+                    end - off,
+                    off as libc::off_t,
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if n == 0 {
+                return Err(io::Error::other("short pwrite writing snapshot memory"));
+            }
+            off += n as usize;
+        }
+    }
+    Ok(())
+}
+
 
 /// Write a Diff layer atomically. Same staging-then-rename discipline as
 /// [`write_snapshot`], but `memory.bin` holds only the `dirty` pages packed
@@ -548,8 +651,43 @@ mod tests {
     }
 
     #[test]
-    fn write_then_read_validates_magic() {
+    fn sparse_memory_roundtrips_and_leaves_holes() {
+        use std::os::unix::fs::MetadataExt;
+        let page = crate::dirty::PAGE;
+        // 64 MiB: on APFS, very small files may be allocated as one extent, so
+        // use a size where holes are actually preserved.
+        let mut ram = vec![0u8; 64 * 1024 * 1024];
+        ram[3000 * page + 7] = 0xAB; // one byte in one page
+        for b in &mut ram[100 * page..102 * page] {
+            *b = 0x5A; // two contiguous pages
+        }
         let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("mem.bin");
+        write_sparse_memory(&p, &ram).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), ram, "holes must read back as zero");
+        let meta = fs::metadata(&p).unwrap();
+        assert_eq!(meta.len(), ram.len() as u64);
+        assert!(
+            meta.blocks() * 512 < ram.len() as u64 / 2,
+            "expected a sparse file, got {} blocks",
+            meta.blocks()
+        );
+    }
+
+    #[test]
+    fn sparse_memory_handles_all_zero_and_tiny_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("zero.bin");
+        let ram = vec![0u8; 8 * crate::dirty::PAGE];
+        write_sparse_memory(&p, &ram).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), ram);
+        let p2 = dir.path().join("tiny.bin");
+        write_sparse_memory(&p2, b"hi").unwrap();
+        assert_eq!(fs::read(&p2).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn write_then_read_validates_magic() {        let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("src.img");
         std::fs::write(&disk, b"DISK").unwrap();
         let snap = VmSnapshot::new(

@@ -17,6 +17,12 @@ struct GicIrq {
 impl IrqLine for GicIrq {
     fn set_spi(&self, level: bool) {
         let _ = self.gic.set_spi(self.intid, level);
+        if level {
+            // A vCPU parked after WFI must re-enter the guest now, not after its
+            // host-side park timeout: this is the difference between a ~1 ms and
+            // a ~10 ms host->guest request latency.
+            crate::waker::wake_all();
+        }
     }
 }
 

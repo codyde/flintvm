@@ -70,8 +70,14 @@ impl<'a> ExecSession<'a> {
         self.client.send(&Request::stdin(data))
     }
 
+    /// Tell the agent no more stdin is coming. Best-effort: a fast command can
+    /// finish and close the connection before this frame lands (observed as
+    /// `Broken pipe` on ~10% of `exec true`), which is not a command failure.
     pub fn close_stdin(&mut self) -> io::Result<()> {
-        self.client.send(&Request::StdinClose)
+        match self.client.send(&Request::StdinClose) {
+            Err(e) if is_peer_gone(&e) => Ok(()),
+            other => other,
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> io::Result<()> {
@@ -120,6 +126,18 @@ impl<'a> ExecSession<'a> {
     }
 }
 
+/// The peer closed the stream. A fast command can finish (and the agent close)
+/// before a terminal `stdin_close` frame lands; for that fire-and-forget frame
+/// the closed peer is not an error.
+fn is_peer_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+    )
+}
+
 fn decode(data: &str) -> io::Result<Vec<u8>> {
     b64_decode(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
@@ -143,7 +161,8 @@ impl AgentClient {
     /// Connect to an arbitrary guest port through the same UDS.
     pub fn connect_port(uds: &Path, port: u32) -> io::Result<Self> {
         let mut wr = UnixStream::connect(uds)?;
-        write!(wr, "CONNECT {port}\n")?;
+        write!(wr, "CONNECT {port}\n")
+            .map_err(|e| io::Error::new(e.kind(), format!("handshake write: {e}")))?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
         let mut line = String::new();
@@ -855,6 +874,17 @@ mod round2_tests {
         let dir = PathBuf::from(format!("/tmp/flint-r2-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn peer_gone_is_recognised() {
+        // A fast command can close the connection before the stdin_close frame
+        // lands; that must not be reported as a command failure.
+        let (mut a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        let err = a.write_all(b"x").unwrap_err();
+        assert!(is_peer_gone(&err), "got {err:?}");
+        assert!(!is_peer_gone(&io::Error::from(io::ErrorKind::WouldBlock)));
     }
 
     #[test]
