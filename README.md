@@ -45,31 +45,36 @@ boot and gigabytes of disk. flint closes the gap:
 $ flint run alpine -- uname -a
 image alpine is not local; pulling it
 ...
-done: image ready in 1462 ms
-✓ eager-toucan  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 228 ms
-Linux eager-toucan 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
-eager-toucan removed · total 1.99 s
+done: image ready in 1566 ms
+✓ cosmic-jaguar  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 161 ms
+Linux cosmic-jaguar 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
+cosmic-jaguar removed in the background · total 1.76 s
 
-$ flint run -d --name base alpine
-✓ base  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 160 ms
-base
+$ flint run -d --name app alpine
+✓ app  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 148 ms
+app
 
-$ flint snapshot base --name clean
-✓ base  snapshot clean saved in 69 ms · 2.50 GiB logical
+$ flint snapshot app --name clean
+✓ app  snapshot clean saved in 62 ms · 2.50 GiB logical
 
-$ flint fork clean -n 4
-NAME            STATE    BOOT
-teal-eagle      running  2.46 s
-crimson-osprey  running  2.45 s
-vivid-stork     running  2.45 s
-calm-coral      running  452 ms
-forked 4 VMs from clean in 2.46 s
+$ flint fork clean -n 8
+NAME          STATE    BOOT
+lunar-condor  running  117 ms
+velvet-coral  running  115 ms
+witty-seal    running  584 ms
+noble-salmon  running  118 ms
+gentle-heron  running  116 ms
+zesty-coral   running  113 ms
+sandy-salmon  running  590 ms
+rugged-whale  running  596 ms
+forked 8 VMs from clean in 629 ms
 ```
 
-Real output from the 1.0.0 build on an M1 Pro / macOS 27.2.1 (this demo block
-is refreshed with the final build's numbers below). The first run includes the
-image pull; warm `flint run alpine -- echo hi` is p50 **~200 ms** and
-`flint fork -n 8` is **~110–130 ms**. [Conditions and benchmark details](docs/benchmarks.md).
+Real output from the 1.0.0 build on an M1 Pro / macOS 27.2.1 (shared testbed).
+The official benchmark run — cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU),
+`flint run alpine -- echo hi` p50 ~200 ms, fork 8 ~110–130 ms, 64 idle clones
+in 393 MiB, 714 MiB/s network — is in [docs/benchmarks.md](docs/benchmarks.md).
+Host load moves these numbers; the first run includes the image pull.
 
 ## Install
 
@@ -221,8 +226,9 @@ ranges below include it.
 | Soak / restore stability | 0 failures across ~1,800 VM lifecycles | boot/restore cycles and 4-vCPU soaks |
 
 First-run experience on 1.0.0, measured end to end: `install.sh` **0.30 s**,
-then `flint run alpine -- uname -a` **2.39 s** including the 1.46 s image pull;
-the guest itself booted in 228 ms.
+then `flint run alpine -- uname -a` **2.44 s** including the 1.57 s image pull;
+the guest itself booted in 161 ms. Warm `flint run alpine -- echo hi` was
+155–170 ms end to end in five consecutive runs.
 
 ## How flint compares
 
