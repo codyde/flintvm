@@ -244,14 +244,21 @@ than the old 2 MB JSON body limit work (a 3 MB MCP write is covered by e2e).
 ## Metadata-heavy workloads on a live mount
 
 virtio-fs is ideal for sequential I/O and warm metadata, but every metadata
-operation is a synchronous FUSE round trip to the Mac. The VMM lane measured
-~0.2–0.3 ms per file create on this M1; a serial shell loop creating 2,000 small
-files took ~0.5–0.7 s on a mounted `/work` versus ~0.1 s on the guest's ext4
-disk (host end-to-end incl. CLI overhead; see the benchmark note below). Large
-writes/reads run at 1–2 GiB/s write+fsync and 5+ GiB/s from the host page cache.
-If your workload creates thousands of tiny files (`npm install`, `cargo fetch`),
-clone mode or a cache mount for those directories is usually faster; the host
-directory is still the simplest way to edit live.
+operation is a synchronous FUSE round trip to the Mac. On this M1 Pro, a serial
+shell loop creating **2,000 files** in `/work` (host wall time, median of 7 runs,
+~5 ms CLI baseline subtracted) measured:
+
+| Workspace mode | 2,000 file creates | Per file |
+|---|---|---|
+| Live mount (`--mount .:/work`, virtio-fs → APFS) | **532 ms** (484–535 ms) | ~0.26 ms |
+| Clone mode (`--repo`, guest ext4) | **27 ms** (21–27 ms) | ~0.011 ms |
+
+That matches the VMM lane's ~0.2–0.3 ms per FUSE metadata op. Large sequential
+I/O is the opposite: the VMM lane measured 1–2 GiB/s write+fsync and 5+ GiB/s
+direct read from the host page cache. If a workload creates thousands of tiny
+files (`npm install`, `cargo fetch`, build caches), clone mode — or a cache mount
+for those directories — is ~20× faster for metadata; the host directory is still
+the simplest way to edit live.
 
 ## What is not wired yet
 
