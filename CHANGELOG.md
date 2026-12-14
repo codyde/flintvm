@@ -4,7 +4,10 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.1] - 2026-12-14
+
+**Data-loss fix: virtio-blk rejected descriptors > 1 MiB; large writes were
+lost. Everyone on 1.0.0 should upgrade.**
 
 ### Added
 
@@ -156,4 +159,5 @@ workloads. See the limitations at the end.
 - Docker works with a plain `dockerd` inside the guest, but flint is not a
   container runtime and does not manage images/containers for you.
 
+[1.0.1]: https://github.com/codyde/flint/releases/tag/v1.0.1
 [1.0.0]: https://github.com/codyde/flint/releases/tag/v1.0.0

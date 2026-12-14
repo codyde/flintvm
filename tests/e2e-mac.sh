@@ -268,8 +268,184 @@ else
   fail "data survives stop + import" "could not write test data in guest"
 fi
 
-# 11. clean up -------------------------------------------------------------
+# 11. workspaces -----------------------------------------------------------
+# Build a git-capable image once (alpine + apk add git) and import its disk, so
+# the workspace repo steps work in the isolated image store.
+begin "workspace git image"
+if "$FLINT" run -d --name e2e-git alpine >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git >/dev/null 2>&1' >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-git -- git --version >/dev/null 2>&1 &&
+   "$FLINT" stop e2e-git >/dev/null 2>&1; then
+  disk=$("$FLINT" inspect e2e-git --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["vm_dir"]+"/disk.img")')
+  if [ -f "$disk" ] && "$FLINT" images import e2e-gitimg "$disk" >/dev/null 2>&1 &&
+     "$FLINT" rm -f e2e-git >/dev/null 2>&1; then
+    pass "workspace git image (apk add git -> import)"
+  else
+    fail "workspace git image" "import failed"
+  fi
+else
+  fail "workspace git image"
+fi
+
+# A small host git repo with a runnable test.
+mkdir -p "$TMP/repo" "$TMP/host"
+(
+  cd "$TMP/repo"
+  git init -q
+  git config user.email e2e@example.com
+  git config user.name e2e
+  git config commit.gpgsign false
+  printf '#!/bin/sh\necho tests-pass\n' > test.sh
+  chmod +x test.sh
+  echo base > README.md
+  git add .
+  git commit -qm base
+)
+
+export E2E_SECRET=s3cret
+begin "workspace create (repo + secrets)"
+if out=$("$FLINT" workspace create e2ews --image e2e-gitimg --repo "$TMP/repo" \
+      --secret API_KEY=env:E2E_SECRET --env FOO=bar --mount "$TMP/host:/work/h" \
+      --net allow:example.com 2>&1) &&
+   "$FLINT" --json workspace inspect e2ews 2>/dev/null | python3 -c '
+import json,sys
+w=json.load(sys.stdin)
+assert w["state"]=="running", w
+assert w["repo_mode"]=="copy" and w["base_commit"], w
+assert w["net"]=="allow:example.com", w
+assert w["secrets"]==["API_KEY"], w
+'; then
+  pass "workspace create (repo, secret, env, mount, net policy)"
+else
+  fail "workspace create" "$(echo "$out" | tail -2 | tr '\n' ' ')"
+fi
+
+begin "workspace exec repo + secrets"
+tests=$("$FLINT" workspace exec e2ews -- sh -c 'cd /work && sh test.sh' 2>/dev/null)
+secretenv=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
+secretfile=$("$FLINT" workspace exec e2ews -- cat /run/secrets/API_KEY 2>/dev/null)
+foo=$("$FLINT" workspace exec e2ews -- printenv FOO 2>/dev/null)
+if [ "$tests" = "tests-pass" ] && [ "$secretenv" = "s3cret" ] &&
+   [ "$secretfile" = "s3cret" ] && [ "$foo" = "bar" ]; then
+  pass "workspace repo tests + exec env + /run/secrets"
+else
+  fail "workspace exec" "tests=$tests env=$secretenv file=$secretfile foo=$foo"
+fi
+
+begin "workspace warm stop/resume"
+"$FLINT" workspace exec e2ews -- sh -c 'echo kept > /work/persist.txt; (while true; do date +%s > /tmp/hb; sleep 1; done) >/dev/null 2>&1 & echo $! > /tmp/hbpid' >/dev/null 2>&1
+sleep 2
+"$FLINT" workspace stop e2ews >/dev/null 2>&1
+warm=$("$FLINT" --json workspace inspect e2ews 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"], w["warm"])')
+start_out=$("$FLINT" workspace start e2ews 2>&1)
+pid=$("$FLINT" workspace exec e2ews -- cat /tmp/hbpid 2>/dev/null | tr -d '\r')
+alive=$("$FLINT" workspace exec e2ews -- sh -c "kill -0 $pid 2>/dev/null && echo alive" 2>/dev/null)
+persist=$("$FLINT" workspace exec e2ews -- cat /work/persist.txt 2>/dev/null)
+secret_after=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
+if [ "$warm" = "stopped True" ] && [ "$alive" = "alive" ] &&
+   [ "$persist" = "kept" ] && [ "$secret_after" = "s3cret" ]; then
+  pass "workspace warm stop/resume (process intact, secrets re-injected)"
+else
+  fail "workspace warm stop/resume" "warm=$warm alive=$alive persist=$persist secret=$secret_after"
+fi
+
+begin "workspace fork 4"
+if "$FLINT" workspace exec e2ews -- sh -c 'cd /work && echo ws-change > feature.txt' >/dev/null 2>&1 &&
+   out=$("$FLINT" workspace fork e2ews -n 4 --name-prefix task- --json 2>&1) &&
+   [ "$(echo "$out" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = "4" ]; then
+  pass "workspace fork 4"
+else
+  fail "workspace fork 4" "$(echo "${out:-fork}" | tail -1)"
+fi
+first=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(next(v["name"] for v in json.load(sys.stdin) if v["name"].startswith("task-")))')
+
+begin "workspace fork secrets default clear"
+fork_secret=$("$FLINT" workspace exec "$first" -- sh -c 'printenv API_KEY; echo done' 2>/dev/null | tr -d '\r' | tr '\n' '|')
+if [ "$fork_secret" = "done|" ]; then pass "fork default clears secrets"; else fail "fork default secrets" "got $fork_secret"; fi
+
+begin "workspace fork --keep-secrets"
+if "$FLINT" workspace fork e2ews --clone-name kept --keep-secrets >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec kept -- printenv API_KEY 2>/dev/null)" = "s3cret" ]; then
+  pass "fork --keep-secrets re-injects"
+else
+  fail "fork --keep-secrets"
+fi
+
+begin "workspace diff + pull"
+"$FLINT" workspace exec "$first" -- sh -c 'cd /work && echo fork-change > fork.txt' >/dev/null 2>&1
+diff=$("$FLINT" workspace diff "$first" 2>&1)
+if echo "$diff" | grep -q "fork-change" &&
+   out=$("$FLINT" workspace pull "$first" --branch e2e-result 2>&1) &&
+   [ "$(git -C "$TMP/repo" show e2e-result:fork.txt 2>/dev/null)" = "fork-change" ] &&
+   [ -z "$(git -C "$TMP/repo" status --porcelain 2>/dev/null)" ]; then
+  pass "workspace diff + pull branch (host worktree untouched)"
+else
+  fail "workspace diff + pull" "$(echo "${out:-$diff}" | tail -1)"
+fi
+
+begin "workspace cold stop/start + big file checksum"
+"$FLINT" workspace exec e2ews -- sh -c 'echo cold-kept > /work/cold.txt && dd if=/dev/urandom of=/work/big.bin bs=1M count=32 status=none && (cd /work && sha256sum big.bin > big.sha)' >/dev/null 2>&1
+"$FLINT" workspace stop e2ews --cold >/dev/null 2>&1 &&
+  "$FLINT" workspace start e2ews >/dev/null 2>&1
+cold_file=$("$FLINT" workspace exec e2ews -- cat /work/cold.txt 2>/dev/null)
+cold_secret=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
+big_ok=$("$FLINT" workspace exec e2ews -- sh -c 'cd /work && sha256sum -c big.sha' 2>/dev/null)
+if [ "$cold_file" = "cold-kept" ] && [ "$cold_secret" = "s3cret" ] &&
+   echo "$big_ok" | grep -q "big.bin: OK"; then
+  pass "workspace --cold keeps disk (32 MiB checksum), drops memory, re-injects secrets"
+else
+  fail "workspace cold stop/start" "file=$cold_file secret=$cold_secret big=$big_ok"
+fi
+
+begin "workspace idle auto-pause"
+if "$FLINT" workspace create idlews --image e2e-gitimg --idle 1 >/dev/null 2>&1 &&
+   "$FLINT" workspace exec idlews -- true >/dev/null 2>&1; then
+  sleep 3
+  istate=$("$FLINT" --json workspace inspect idlews 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  if [ "$istate" = "paused" ] &&
+     "$FLINT" workspace exec idlews -- sh -c 'echo resumed' >/dev/null 2>&1 &&
+     [ "$("$FLINT" --json workspace inspect idlews 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')" = "running" ]; then
+    pass "workspace idle auto-pause + transparent resume"
+  else
+    fail "workspace idle" "state=$istate"
+  fi
+else
+  fail "workspace idle"
+fi
+
+begin "flint mcp workspace tools"
+mcp_out=$(python3 - "$FLINT" <<'PY'
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def call(i, method, params=None):
+    req = {"jsonrpc": "2.0", "id": i, "method": method}
+    if params is not None:
+        req["params"] = params
+    p.stdin.write(json.dumps(req) + "\n")
+    p.stdin.flush()
+    return json.loads(p.stdout.readline())
+r = call(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                           "clientInfo": {"name": "e2e", "version": "1"}})
+assert r["result"]["serverInfo"]["name"] == "flint", r
+tools = [t["name"] for t in call(2, "tools/list")["result"]["tools"]]
+for want in ("workspace_create", "workspace_exec", "workspace_pull", "workspace_fork"):
+    assert want in tools, tools
+r = call(3, "tools/call", {"name": "workspace_exec",
+                           "arguments": {"name": "e2ews", "command": "sh /work/test.sh"}})
+text = r["result"]["content"][0]["text"]
+assert r["result"]["isError"] is False and "tests-pass" in text and "[exit 0]" in text, text
+p.stdin.close()
+p.wait(timeout=5)
+print("ok")
+PY
+)
+if [ "$mcp_out" = "ok" ]; then pass "flint mcp workspace_exec"; else fail "flint mcp" "$mcp_out"; fi
+
+# 12. clean up -------------------------------------------------------------
 begin "rm all"
+"$FLINT" workspace rm e2ews --force >/dev/null 2>&1
+"$FLINT" workspace rm idlews --force >/dev/null 2>&1
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')
 if "$FLINT" rm -f $names >/dev/null 2>&1 &&
    [ "$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = "0" ]; then

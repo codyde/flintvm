@@ -6,9 +6,11 @@ mod cmd_run;
 mod cmd_snapshot;
 mod cmd_system;
 mod cmd_vm;
+mod cmd_workspace;
 mod daemon;
 mod doctor;
 mod error;
+mod mcp;
 mod term;
 mod ui;
 
@@ -91,6 +93,10 @@ pub enum Cmd {
     Snapshots(SnapshotsArgs),
     /// Boot N clones from a snapshot in milliseconds.
     Fork(ForkArgs),
+    /// Persistent agent workspaces: create, exec, warm stop, fork, pull.
+    Workspace(cmd_workspace::WorkspaceArgs),
+    /// Run a stdio MCP server exposing workspace tools to host agents.
+    Mcp,
     /// Pull an OCI image and build a bootable root disk.
     Pull(PullArgs),
     /// List, import or remove images.
@@ -533,6 +539,8 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Snapshot(args) => cmd_snapshot::snapshot(&ctx(true)?, args),
         Cmd::Snapshots(args) => cmd_snapshot::snapshots(&ctx(true)?, args),
         Cmd::Fork(args) => cmd_snapshot::fork(&ctx(true)?, args),
+        Cmd::Workspace(args) => cmd_workspace::run(&ctx(true)?, args),
+        Cmd::Mcp => mcp::run(&ctx(true)?),
         Cmd::Pull(args) => cmd_system::pull(&ctx(true)?, args),
         Cmd::Images(args) => cmd_system::images(&ctx(true)?, args),
         Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),

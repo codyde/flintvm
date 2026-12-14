@@ -632,6 +632,66 @@ impl Client {
         self.request_body("POST", &format!("/v1/vms/{}/fork", percent(id)), req)
     }
 
+    // -- workspaces --------------------------------------------------------
+
+    pub fn create_workspace(&self, req: &WorkspaceCreateRequest) -> Result<WorkspaceInfo> {
+        self.request_body("POST", "/v1/workspaces", req)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let list: WorkspaceList = self.request("GET", "/v1/workspaces")?;
+        Ok(list.workspaces)
+    }
+
+    pub fn get_workspace(&self, name: &str) -> Result<WorkspaceInfo> {
+        self.request("GET", &format!("/v1/workspaces/{}", percent(name)))
+    }
+
+    pub fn delete_workspace(&self, name: &str, force: bool) -> Result<()> {
+        let path = if force {
+            format!("/v1/workspaces/{}?force=1", percent(name))
+        } else {
+            format!("/v1/workspaces/{}", percent(name))
+        };
+        self.request_no_body("DELETE", &path)
+    }
+
+    pub fn start_workspace(&self, name: &str) -> Result<WorkspaceInfo> {
+        self.request("POST", &format!("/v1/workspaces/{}/start", percent(name)))
+    }
+
+    pub fn stop_workspace(&self, name: &str, cold: bool) -> Result<WorkspaceInfo> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/stop", percent(name)),
+            &WorkspaceStopRequest { cold },
+        )
+    }
+
+    pub fn fork_workspace(&self, name: &str, req: &WorkspaceForkRequest) -> Result<ForkResponse> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/fork", percent(name)),
+            req,
+        )
+    }
+
+    pub fn workspace_diff(&self, name: &str) -> Result<WorkspaceDiffResponse> {
+        self.request("POST", &format!("/v1/workspaces/{}/diff", percent(name)))
+    }
+
+    pub fn workspace_pull(
+        &self,
+        name: &str,
+        req: &WorkspacePullRequest,
+    ) -> Result<WorkspacePullResponse> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/pull", percent(name)),
+            req,
+        )
+    }
+
     // -- streaming ---------------------------------------------------------
 
     /// Run argv in the VM, streaming output to `on_event`. Returns the exit status.

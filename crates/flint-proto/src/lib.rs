@@ -28,7 +28,7 @@ pub const READY_PORT: u32 = 5253;
 pub const HOST_CID: u32 = 2;
 
 /// Version reported by `ping`.
-pub const AGENT_VERSION: &str = "1.0.0";
+pub const AGENT_VERSION: &str = "1.0.1";
 
 /// Largest allowed frame body, in bytes (1 MiB).
 pub const MAX_FRAME: usize = 1 << 20;
@@ -259,6 +259,14 @@ pub enum Request {
         /// Optional: set the hostname in the same operation (restore/fork).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hostname: Option<String>,
+        /// Optional: replace the agent-managed secrets in the same op (restore).
+        /// `Some(empty)` clears them (default for forks).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secrets: Option<BTreeMap<String, String>>,
+    },
+    /// Replace the agent-managed secrets (env defaults + /run/secrets files).
+    Secrets {
+        secrets: BTreeMap<String, String>,
     },
     Configure {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +354,7 @@ impl Request {
             unix_time_ns,
             entropy: b64_encode(entropy),
             hostname: None,
+            secrets: None,
         }
     }
 
@@ -355,7 +364,27 @@ impl Request {
             unix_time_ns,
             entropy: b64_encode(entropy),
             hostname,
+            secrets: None,
         }
+    }
+
+    /// `sync` with hostname and an optional replacement secret set.
+    pub fn sync_with_hostname_secrets(
+        unix_time_ns: i64,
+        entropy: &[u8],
+        hostname: Option<String>,
+        secrets: Option<BTreeMap<String, String>>,
+    ) -> Self {
+        Request::Sync {
+            unix_time_ns,
+            entropy: b64_encode(entropy),
+            hostname,
+            secrets,
+        }
+    }
+
+    pub fn secrets(secrets: BTreeMap<String, String>) -> Self {
+        Request::Secrets { secrets }
     }
 
     pub fn stdin(data: &[u8]) -> Self {
@@ -414,6 +443,8 @@ pub enum Event {
     Written { size: u64 },
     /// Reply to `sync`.
     Synced,
+    /// Reply to `secrets`.
+    SecretsApplied,
     /// Reply to `configure`.
     Configured,
     /// Reply to `tcp_connect`: the stream is now a raw byte pipe to the guest's
@@ -613,6 +644,14 @@ mod tests {
                 ..
             }
         ));
+        match roundtrip_request(r#"{"op":"secrets","secrets":{"TOKEN":"s3cret"}}"#) {
+            Request::Secrets { secrets } => assert_eq!(secrets["TOKEN"], "s3cret"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match roundtrip_request(r#"{"op":"sync","unix_time_ns":1,"entropy":"AAAA","secrets":{}}"#) {
+            Request::Sync { secrets, .. } => assert_eq!(secrets, Some(BTreeMap::new())),
+            other => panic!("unexpected: {other:?}"),
+        }
         match roundtrip_request(
             r#"{"op":"configure","hostname":"demo","net":{"ip":"10.0.0.2/24","gateway":"10.0.0.1","dns":["1.1.1.1"]}}"#,
         ) {
@@ -675,7 +714,7 @@ mod tests {
                 })
                 .unwrap()
             ),
-            json(r#"{"kind":"pong","version":"1.0.0","uptime_ms":42}"#)
+            json(r#"{"kind":"pong","version":"1.0.1","uptime_ms":42}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::exit_code(3)).unwrap()),
@@ -712,8 +751,8 @@ mod tests {
             json(r#"{"kind":"ready"}"#)
         );
         assert_eq!(
-            json(&serde_json::to_string(&Event::agent_ready("1.0.0", 175, "boot-1")).unwrap()),
-            json(r#"{"kind":"ready","version":"1.0.0","uptime_ms":175,"boot_id":"boot-1"}"#)
+            json(&serde_json::to_string(&Event::agent_ready("1.0.1", 175, "boot-1")).unwrap()),
+            json(r#"{"kind":"ready","version":"1.0.1","uptime_ms":175,"boot_id":"boot-1"}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::Connected).unwrap()),
@@ -738,7 +777,7 @@ mod tests {
 
         // And they parse back.
         for raw in [
-            r#"{"kind":"pong","version":"1.0.0","uptime_ms":1}"#,
+            r#"{"kind":"pong","version":"1.0.1","uptime_ms":1}"#,
             r#"{"kind":"started","pid":7}"#,
             r#"{"kind":"stdout","data":"aGk="}"#,
             r#"{"kind":"stderr","data":"aGk="}"#,
@@ -748,7 +787,7 @@ mod tests {
             r#"{"kind":"chunk","data":"aGk="}"#,
             r#"{"kind":"eof"}"#,
             r#"{"kind":"ready"}"#,
-            r#"{"kind":"ready","version":"1.0.0","uptime_ms":1,"boot_id":"b"}"#,
+            r#"{"kind":"ready","version":"1.0.1","uptime_ms":1,"boot_id":"b"}"#,
             r#"{"kind":"connected"}"#,
             r#"{"kind":"written","size":1}"#,
             r#"{"kind":"synced"}"#,

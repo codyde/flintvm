@@ -21,11 +21,13 @@
 //! `flint-agent-client` (same crate, binary) is the CLI used by the E2E script
 //! and can be reused by the CLI lane for `flint exec` / `flint cp`.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -443,19 +445,38 @@ impl AgentClient {
 
     /// `sync`, optionally also setting the guest hostname in the same op.
     pub fn sync_with_hostname(&mut self, hostname: Option<String>) -> io::Result<()> {
+        self.sync_with_hostname_secrets(hostname, None)
+    }
+
+    /// `sync` with hostname and an optional replacement secret map.
+    pub fn sync_with_hostname_secrets(
+        &mut self,
+        hostname: Option<String>,
+        secrets: Option<BTreeMap<String, String>>,
+    ) -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| io::Error::other(e.to_string()))?;
         let mut entropy = [0u8; 64];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
-        self.send(&Request::sync_with_hostname(
+        self.send(&Request::sync_with_hostname_secrets(
             now.as_nanos() as i64,
             &entropy,
             hostname,
+            secrets,
         ))?;
         match self.recv()? {
             Event::Synced => Ok(()),
             other => Err(unexpected("synced", &other)),
+        }
+    }
+
+    /// Replace the agent-managed secrets (env defaults and /run/secrets).
+    pub fn set_secrets(&mut self, secrets: BTreeMap<String, String>) -> io::Result<()> {
+        self.send(&Request::secrets(secrets))?;
+        match self.recv()? {
+            Event::SecretsApplied => Ok(()),
+            other => Err(unexpected("secrets_applied", &other)),
         }
     }
 
@@ -518,6 +539,7 @@ fn describe(ev: &Event) -> String {
         Event::Connected => "connected".into(),
         Event::Written { .. } => "written".into(),
         Event::Synced => "synced".into(),
+        Event::SecretsApplied => "secrets_applied".into(),
         Event::Configured => "configured".into(),
         Event::Ok => "ok".into(),
         Event::Error { .. } => "error".into(),
@@ -561,7 +583,7 @@ mod tests {
             write_message(
                 &mut s,
                 &Event::Pong {
-                    version: "1.0.0".into(),
+                    version: "1.0.1".into(),
                     uptime_ms: 7,
                 },
             )
@@ -581,7 +603,7 @@ mod tests {
         assert_eq!(
             c.ping().unwrap(),
             Pong {
-                version: "1.0.0".into(),
+                version: "1.0.1".into(),
                 uptime_ms: 7
             }
         );
@@ -685,10 +707,16 @@ fn copy_until_eof<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<u64> {
 
 /// Listens on a local TCP port and forwards each connection to the guest's
 /// 127.0.0.1:<guest_port> through a fresh vsock connection.
+/// Called when a forwarded connection starts and ends (used by flintd for
+/// workspace activity tracking and transparent resume).
+pub type ForwardHook = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Forwarder {
     listener: TcpListener,
     uds: PathBuf,
     guest_port: u16,
+    on_open: Option<ForwardHook>,
+    on_close: Option<ForwardHook>,
 }
 
 impl Forwarder {
@@ -697,11 +725,23 @@ impl Forwarder {
         vsock_uds: impl AsRef<Path>,
         guest_port: u16,
     ) -> io::Result<Self> {
+        Self::bind_with_hooks(local, vsock_uds, guest_port, None, None)
+    }
+
+    pub fn bind_with_hooks(
+        local: SocketAddr,
+        vsock_uds: impl AsRef<Path>,
+        guest_port: u16,
+        on_open: Option<ForwardHook>,
+        on_close: Option<ForwardHook>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(local)?;
         Ok(Self {
             listener,
             uds: vsock_uds.as_ref().to_path_buf(),
             guest_port,
+            on_open,
+            on_close,
         })
     }
 
@@ -743,13 +783,33 @@ impl Forwarder {
         let _ = conn.set_nonblocking(false);
         let uds = self.uds.clone();
         let guest_port = self.guest_port;
+        let on_open = self.on_open.clone();
+        let on_close = self.on_close.clone();
         let _ = thread::Builder::new()
             .name("forward".into())
-            .spawn(move || forward_one(conn, &uds, guest_port));
+            .spawn(move || forward_one(conn, &uds, guest_port, on_open, on_close));
     }
 }
 
-fn forward_one(local: TcpStream, uds: &Path, guest_port: u16) {
+fn forward_one(
+    local: TcpStream,
+    uds: &Path,
+    guest_port: u16,
+    on_open: Option<ForwardHook>,
+    on_close: Option<ForwardHook>,
+) {
+    struct CloseHook(Option<ForwardHook>);
+    impl Drop for CloseHook {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h();
+            }
+        }
+    }
+    if let Some(h) = &on_open {
+        h();
+    }
+    let _close = CloseHook(on_close);
     let _ = local.set_nodelay(true);
     let mut client = match AgentClient::connect(uds) {
         Ok(c) => c,

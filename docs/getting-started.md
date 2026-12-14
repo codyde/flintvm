@@ -43,7 +43,7 @@ curl -fsSL .../install.sh | sh -s -- --prefix /opt/homebrew
 or pin a version:
 
 ```sh
-curl -fsSL .../install.sh | sh -s -- --version 1.0.0
+curl -fsSL .../install.sh | sh -s -- --version 1.0.1
 ```
 
 A Homebrew tap (`codyde/flint/flint`) is prepared in
@@ -65,7 +65,7 @@ flint doctor
 ✓ images                  1 image · 2.00 GiB logical · ~/.flint/images
 ✓ e2fsprogs               mke2fs · /opt/homebrew/opt/e2fsprogs/sbin/mke2fs
 ✓ disk space              17 GiB free
-✓ flintd                  1.0.0 (process) on ~/.flint/flintd.sock
+✓ flintd                  1.0.1 (process) on ~/.flint/flintd.sock
 
 all 10 checks passed
 ```

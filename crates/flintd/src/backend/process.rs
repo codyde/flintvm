@@ -396,6 +396,7 @@ impl VmmBackend for ProcessBackend {
             }
             let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
+            let secrets = spec.secrets.clone();
             let sync_deadline = Instant::now() + timeout;
             let mut sync = tokio::task::spawn_blocking(move || {
                 #[allow(unused_assignments)]
@@ -410,7 +411,7 @@ impl VmmBackend for ProcessBackend {
                         // multi-second fork.
                         let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(250))?;
                         c.set_timeout(Some(Duration::from_millis(500)))?;
-                        c.sync_with_hostname(Some(name.clone()))
+                        c.sync_with_hostname_secrets(Some(name.clone()), secrets.clone())
                     })();
                     match attempt {
                         Ok(()) => {
@@ -528,17 +529,33 @@ impl VmmBackend for ProcessBackend {
                 let agent_ready_ms = agent_start.elapsed().as_millis() as u64;
                 let uds = push_uds;
                 let name = spec.name.clone();
-                tokio::spawn(async move {
-                    let check = tokio::task::spawn_blocking(move || {
-                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
+                if let Some(secrets) = spec.secrets.clone() {
+                    let s_uds = uds.clone();
+                    let delivered = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let mut c = AgentClient::connect_timeout(&s_uds, Duration::from_secs(2))?;
                         c.set_timeout(Some(Duration::from_secs(2)))?;
-                        c.ping()
+                        c.set_secrets(secrets)
                     })
-                    .await;
-                    if !matches!(check, Ok(Ok(_))) {
-                        tracing::warn!(vm = %name, "guest reported ready but a follow-up ping failed");
-                    }
-                });
+                    .await
+                    .map_err(|e| DaemonError::internal(format!("secrets task: {e}")))?;
+                    delivered.map_err(|e| {
+                        DaemonError::internal(format!(
+                            "guest reported ready but secrets could not be installed: {e}"
+                        ))
+                    })?;
+                } else {
+                    tokio::spawn(async move {
+                        let check = tokio::task::spawn_blocking(move || {
+                            let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
+                            c.set_timeout(Some(Duration::from_secs(2)))?;
+                            c.ping()
+                        })
+                        .await;
+                        if !matches!(check, Ok(Ok(_))) {
+                            tracing::warn!(vm = %name, "guest reported ready but a follow-up ping failed");
+                        }
+                    });
+                }
                 Ok(Ready {
                     boot_ms: started.elapsed().as_millis() as u64,
                     agent: true,

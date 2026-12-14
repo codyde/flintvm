@@ -2,6 +2,7 @@
 //! and images. All access is synchronous under a mutex; the daemon never awaits
 //! while holding it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -25,6 +26,28 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// A workspace's flint-side metadata. The VM itself lives in `vms` under the
+/// same name; secret values live in a 0600 file, not here.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceRow {
+    pub name: String,
+    pub vm_id: String,
+    pub image: String,
+    pub repo_mode: String,
+    pub repo_source: Option<String>,
+    pub host_repo: Option<String>,
+    pub base_commit: Option<String>,
+    pub workdir: String,
+    pub mounts: Vec<WorkspaceMount>,
+    pub net: String,
+    pub env: BTreeMap<String, String>,
+    pub secret_names: Vec<String>,
+    pub idle_secs: Option<u64>,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+    pub state_snapshot: Option<String>,
+}
 
 /// A VM record as persisted: the API view plus launch details.
 #[derive(Debug, Clone)]
@@ -90,6 +113,24 @@ CREATE TABLE IF NOT EXISTS snapshots (
     labels TEXT NOT NULL DEFAULT '{}',
     agent INTEGER NOT NULL DEFAULT 0,
     UNIQUE(vm_id, name)
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    name TEXT PRIMARY KEY,
+    vm_id TEXT NOT NULL,
+    image TEXT NOT NULL,
+    repo_mode TEXT NOT NULL DEFAULT 'none',
+    repo_source TEXT,
+    host_repo TEXT,
+    base_commit TEXT,
+    workdir TEXT NOT NULL DEFAULT '/work',
+    mounts TEXT NOT NULL DEFAULT '[]',
+    net_policy TEXT NOT NULL DEFAULT 'full',
+    env TEXT NOT NULL DEFAULT '{}',
+    secret_names TEXT NOT NULL DEFAULT '[]',
+    idle_secs INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    last_used_at_ms INTEGER NOT NULL,
+    state_snapshot TEXT
 );
 CREATE TABLE IF NOT EXISTS images (
     reference TEXT PRIMARY KEY,
@@ -181,6 +222,134 @@ impl StateStore {
                 i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
                 i.agent as i64, i.last_error, row.cmdline_extra,
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_workspace(&self, w: &WorkspaceRow) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO workspaces (name,vm_id,image,repo_mode,repo_source,host_repo,base_commit,
+                workdir,mounts,net_policy,env,secret_names,idle_secs,created_at_ms,last_used_at_ms,
+                state_snapshot) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            params![
+                w.name,
+                w.vm_id,
+                w.image,
+                w.repo_mode,
+                w.repo_source,
+                w.host_repo,
+                w.base_commit,
+                w.workdir,
+                serde_json::to_string(&w.mounts).unwrap_or_else(|_| "[]".into()),
+                w.net,
+                serde_json::to_string(&w.env).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&w.secret_names).unwrap_or_else(|_| "[]".into()),
+                w.idle_secs.map(|v| v as i64),
+                w.created_at_ms,
+                w.last_used_at_ms,
+                w.state_snapshot,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_workspace(&self, w: &WorkspaceRow) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE workspaces SET vm_id=?2,image=?3,repo_mode=?4,repo_source=?5,host_repo=?6,
+                base_commit=?7,workdir=?8,mounts=?9,net_policy=?10,env=?11,secret_names=?12,
+                idle_secs=?13,last_used_at_ms=?14,state_snapshot=?15 WHERE name=?1",
+            params![
+                w.name,
+                w.vm_id,
+                w.image,
+                w.repo_mode,
+                w.repo_source,
+                w.host_repo,
+                w.base_commit,
+                w.workdir,
+                serde_json::to_string(&w.mounts).unwrap_or_else(|_| "[]".into()),
+                w.net,
+                serde_json::to_string(&w.env).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&w.secret_names).unwrap_or_else(|_| "[]".into()),
+                w.idle_secs.map(|v| v as i64),
+                w.last_used_at_ms,
+                w.state_snapshot,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn map_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRow> {
+        let mounts: String = r.get("mounts").unwrap_or_else(|_| "[]".into());
+        let env: String = r.get("env").unwrap_or_else(|_| "{}".into());
+        let names: String = r.get("secret_names").unwrap_or_else(|_| "[]".into());
+        Ok(WorkspaceRow {
+            name: r.get("name")?,
+            vm_id: r.get("vm_id")?,
+            image: r.get("image")?,
+            repo_mode: r.get("repo_mode")?,
+            repo_source: r.get("repo_source")?,
+            host_repo: r.get("host_repo")?,
+            base_commit: r.get("base_commit")?,
+            workdir: r.get("workdir")?,
+            mounts: serde_json::from_str(&mounts).unwrap_or_default(),
+            net: r.get("net_policy")?,
+            env: serde_json::from_str(&env).unwrap_or_default(),
+            secret_names: serde_json::from_str(&names).unwrap_or_default(),
+            idle_secs: r
+                .get::<_, Option<i64>>("idle_secs")?
+                .map(|v| v.max(0) as u64),
+            created_at_ms: r.get("created_at_ms")?,
+            last_used_at_ms: r.get("last_used_at_ms")?,
+            state_snapshot: r.get("state_snapshot")?,
+        })
+    }
+
+    pub fn get_workspace(&self, name: &str) -> Result<Option<WorkspaceRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT * FROM workspaces WHERE name = ?1",
+            [name],
+            Self::map_workspace,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_workspace_by_vm(&self, vm_id: &str) -> Result<Option<WorkspaceRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT * FROM workspaces WHERE vm_id = ?1",
+            [vm_id],
+            Self::map_workspace,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM workspaces ORDER BY name")?;
+        let rows = stmt.query_map([], Self::map_workspace)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_workspace(&self, name: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM workspaces WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    pub fn touch_workspace(&self, name: &str, at_ms: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE workspaces SET last_used_at_ms = ?2 WHERE name = ?1",
+            params![name, at_ms],
         )?;
         Ok(())
     }
