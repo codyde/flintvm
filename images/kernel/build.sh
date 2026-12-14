@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Reproducible arm64 Linux Image for flint guests.
+#
+#   ./build.sh                 # download, verify, configure, build
+#   JOBS=8 ./build.sh          # more parallelism
+#   WORK=/path ./build.sh      # reuse a kernel source/tarball cache
+#   OUT=/path ./build.sh       # where the Image lands
+#
+# Needs: bash, curl, tar, xz, make, clang/lld/llvm, flex, bison, bc,
+# libssl-dev, libelf-dev, cpio. On Debian/Ubuntu:
+#   apt-get install -y build-essential clang lld llvm flex bison bc \
+#       libssl-dev libelf-dev cpio xz-utils curl
+#
+# The output is an uncompressed arm64 Image, all drivers built in (no modules),
+# ready for `flint-vmm <kernel> <disk>`.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=kernel.env
+. "$here/kernel.env"
+
+JOBS=${JOBS:-$(nproc)}
+WORK=${WORK:-$here/build}
+OUT=${OUT:-$here/out}
+TARBALL="$WORK/linux-$KERNEL_VERSION.tar.xz"
+SRC="$WORK/linux-$KERNEL_VERSION"
+ASSET="$OUT/$KERNEL_ASSET"
+
+mkdir -p "$WORK" "$OUT"
+
+if [ ! -f "$TARBALL" ]; then
+    echo "==> downloading $KERNEL_URL"
+    curl -fL --retry 3 --connect-timeout 20 -o "$TARBALL.part" "$KERNEL_URL"
+    mv "$TARBALL.part" "$TARBALL"
+fi
+echo "==> verifying sha256"
+echo "$KERNEL_SHA256  $TARBALL" | sha256sum -c -
+
+if [ ! -d "$SRC" ]; then
+    echo "==> extracting"
+    tar -C "$WORK" -xf "$TARBALL"
+fi
+
+echo "==> configuring linux-$KERNEL_VERSION (arm64, LLVM)"
+cp "$here/config-flint-aarch64" "$SRC/.config"
+make -C "$SRC" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
+
+# The checked-in config is the resolved, dependency-correct one. If a symbol
+# changes meaning after a compiler/toolchain update, fail loudly instead of
+# silently shipping a different kernel.
+drift=$("$SRC/scripts/diffconfig" "$here/config-flint-aarch64" "$SRC/.config")
+if [ -n "$drift" ]; then
+    echo "config drifted from images/kernel/config-flint-aarch64:" >&2
+    echo "$drift" >&2
+    exit 1
+fi
+if ! grep -qx '# CONFIG_MODULES is not set' "$SRC/.config"; then
+    echo "refusing to build: CONFIG_MODULES is enabled (guest must be module-free)" >&2
+    exit 1
+fi
+
+echo "==> building Image with $JOBS jobs"
+# Pin every input that otherwise varies between builds. In particular,
+# `.version` auto-increments the `#N SMP` string on every make invocation, so
+# without KBUILD_BUILD_VERSION a rebuild in the same tree changes the Image.
+export KBUILD_BUILD_TIMESTAMP="2024-01-01 00:00:00 UTC"
+export KBUILD_BUILD_USER=flint
+export KBUILD_BUILD_HOST=flint
+export KBUILD_BUILD_VERSION=1
+export SOURCE_DATE_EPOCH=1704067200
+make -C "$SRC" ARCH=arm64 LLVM=1 -j"$JOBS" Image
+
+cp "$SRC/arch/arm64/boot/Image" "$ASSET.part"
+mv "$ASSET.part" "$ASSET"
+
+echo
+echo "==> built $ASSET"
+ls -l "$ASSET"
+sha256sum "$ASSET"
+got=$(sha256sum "$ASSET" | awk '{print $1}')
+if [ -n "${KERNEL_IMAGE_SHA256:-}" ]; then
+    if [ "$got" = "$KERNEL_IMAGE_SHA256" ]; then
+        echo "==> matches the reference image sha256"
+    else
+        echo "==> note: sha256 differs from the reference build (toolchain variation)"
+        echo "    reference: $KERNEL_IMAGE_SHA256"
+        echo "    built:     $got"
+        echo "    Update images/kernel/kernel.env and flint-image's KERNEL_SHA256 when publishing."
+    fi
+fi
+echo "version: $(make -s -C "$SRC" ARCH=arm64 LLVM=1 kernelrelease)"

@@ -1,0 +1,118 @@
+# flint guest kernel
+
+flint boots its own arm64 Linux kernel, built from a pinned kernel.org tarball
+with a checked-in config. No modules: every driver the VMM exposes is built in,
+so the `Image` can be handed straight to `flint-vmm`.
+
+| | |
+|---|---|
+| Version | **6.18.67** (LTS) |
+| Source | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.67.tar.xz> |
+| Tarball sha256 | `5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c` |
+| Toolchain | clang/lld 18.1.3 (`make LLVM=1 ARCH=arm64`) |
+| Image size | 18,061,824 bytes (17.2 MiB) |
+| Image sha256 | `ae4c4ba6e7eebb901b7e4ffb3f79cc9a4cebc565afe7fa57a4c5cecd534715d1` |
+| `uname` | `6.18.67-flint` |
+
+`kernel.env` holds the pins. `config-flint-aarch64` is the complete resolved
+config (not a fragment): it is copied into the tree, `olddefconfig` runs to
+resolve any dependency changes, and `build.sh` **fails** if `scripts/diffconfig`
+shows that the checked-in config drifted.
+
+## Build
+
+On a Debian/Ubuntu x86_64 host:
+
+```bash
+apt-get install -y build-essential clang lld llvm flex bison bc \
+    libssl-dev libelf-dev cpio xz-utils curl
+./build.sh                    # ~10 min on 4 vCPUs, ~25 min on 11 vCPUs with 8 jobs
+```
+
+Environment knobs: `JOBS`, `WORK` (source/tarball cache), `OUT` (default
+`out/`). The script downloads and verifies the tarball, builds
+`arch/arm64/boot/Image`, and prints its size and sha256. It pins
+`KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER/HOST`, `SOURCE_DATE_EPOCH` and
+`KBUILD_BUILD_VERSION=1`, so rebuilding in an existing tree does not change the
+`#N SMP` string. Two builds of this config on the reference box (fresh
+extraction and same-tree rebuild) produced the identical sha256.
+
+Output: `out/flint-kernel-6.18.67-arm64`.
+
+## Config provenance
+
+The base is Firecracker's
+[`microvm-kernel-ci-aarch64-6.1.config`](https://github.com/firecracker-microvm/firecracker/blob/main/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config),
+resolved for 6.18.67 with `olddefconfig`. It already carries the microVM set we
+need, and we verified each of these in the final config:
+
+- **Virtio:** `VIRTIO_MMIO`, `VIRTIO_PCI` (+ `PCI_HOST_GENERIC`), `VIRTIO_BLK`,
+  `VIRTIO_NET`, `VIRTIO_CONSOLE`, `VIRTIO_BALLOON`, `HW_RANDOM_VIRTIO`,
+  `VSOCKETS`/`VIRTIO_VSOCKETS`.
+- **Storage/fs:** ext4, overlayfs, FUSE, devtmpfs, tmpfs, proc/sysfs, PTYs.
+- **Containers:** namespaces (PID/NET/IPC/UTS/USER), cgroups v2 (cpu, cpuset,
+  memory, pids, device, freezer, perf, BPF, net prio/classid), seccomp filter,
+  bridge/veth/br_netfilter, conntrack/NAT, iptables filter/nat/mangle,
+  nftables + `xt_compat`, `xt_addrtype`, `xt_conntrack`, `xt_MASQUERADE`,
+  `xt_REDIRECT`.
+- **VMGenID:** `CONFIG_VMGENID=y`.
+
+flint's additions on top of the Firecracker base:
+
+| Symbol | Why |
+|---|---|
+| `NET_9P`, `NET_9P_VIRTIO`, `9P_FS`, `9P_FS_POSIX_ACL`, `9P_FS_SECURITY` | optional host shares |
+| `VIRTIO_FS` | optional virtiofs shares |
+| `IKCONFIG`, `IKCONFIG_PROC` | `/proc/config.gz` for `flint doctor`/debugging |
+| `NETFILTER_XT_MATCH_PHYSDEV`, `NETFILTER_XT_MATCH_COMMENT`, `NETFILTER_XT_MATCH_MULTIPORT` | iptables rules Docker installs |
+| `CONFIG_LOCALVERSION="-flint"` | identifies our kernel in `uname` |
+
+4 KiB pages (`ARM64_4K_PAGES=y`) match what the VMM currently places in the
+FDT. `CONFIG_MODULES` is not set and `build.sh` refuses to build if that
+changes.
+
+## Verification (M1 Pro, flint-vmm from main)
+
+A 256 MiB Alpine disk with the spike init, `--mem 512 --smp 1`, vsock UDS and
+control socket:
+
+| | flint 6.18.67 | Firecracker CI 6.1.155 |
+|---|---|---|
+| Image size | 18,061,824 B | 17,111,552 B (+5.5 %) |
+| boot → `FLINT_READY` | 150 ms (median of 3; 149–168) | 272 ms (median; 240–302) |
+| boot → vsock `pong` | 157 ms (median; 150–168) | 282 ms (median; 244–306) |
+| snapshot (512 MiB) | 496–683 ms | 735–1779 ms |
+| restore → ping, 10× | 16–59 ms, mean 21.4 ms | – |
+
+The kernel prints `Linux version 6.18.67-flint (flint@flint) (Ubuntu clang
+version 18.1.3 …) #1 SMP 2024-01-01 00:00:00 UTC`, mounts the ext4 root, brings
+up all four `virtio_mmio` devices, and answers Firecracker-style vsock
+`CONNECT 1024` + `ping` with `pong`. Ten consecutive restores of the snapshot
+all answered vsock and reported `"state":"running"`. Boot timings are noisy on
+the shared M1; the table above uses three back-to-back runs of each kernel in
+the same time window. Earlier runs of the same kernels were slower overall
+(flint 284→295 ms, CI 297→325 ms) but showed the same ordering.
+
+## VMGenID
+
+The kernel has `CONFIG_VMGENID=y`, but the current VMM does not put a
+`vmgenid` node in the device tree. A serial shell in the guest shows only:
+
+```
+/sys/bus/platform/devices: 9000000.uart 9002000.virtio_mmio 9003000.virtio_mmio
+                           9004000.virtio_mmio timer psci serial8250
+```
+
+and the boot log has no `vmgen` lines. Cloned/restored guests therefore cannot
+reseed from VMGenID yet; the VMM needs to expose the device (and the guest
+kernel driver binds to it) before we can rely on it for fork entropy.
+
+## Updating the kernel
+
+1. Bump `KERNEL_VERSION`, `KERNEL_URL`, `KERNEL_SHA256` in `kernel.env`.
+2. Build once; copy the resulting `linux-X/.config` over
+   `config-flint-aarch64` (this keeps the file fully resolved).
+3. Rebuild and confirm `scripts/diffconfig` is empty.
+4. Record the new Image sha256 in `kernel.env` and
+   `crates/flint-image/src/assets.rs` (`KERNEL_*` constants).
+5. Test on the M1 (boot, snapshot, restore, ping) before publishing the asset.
