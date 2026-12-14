@@ -74,7 +74,13 @@ impl OciImageStore {
                 "set FLINT_KERNEL or `flint daemon config set kernel /path/to/vmlinux`; `flint doctor` checks it",
             ));
         }
-        // No explicit kernel: fetch (or find) the pinned flint kernel.
+        // No explicit kernel: prefer an already installed pinned kernel (even if
+        // its digest differs from the release manifest), else fetch it.
+        let asset = flint_image::assets::KernelAsset::from_env();
+        let installed = flint_image::assets::default_kernel_dir().join(&asset.file_name);
+        if installed.is_file() {
+            return Ok(installed);
+        }
         flint_image::assets::ensure_default_kernel().map_err(|e| {
             DaemonError::unavailable(
                 format!("could not prepare the flint kernel: {e}"),

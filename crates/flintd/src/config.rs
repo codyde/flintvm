@@ -154,6 +154,13 @@ impl Config {
                 .ok()
                 .flatten()
             })
+            .or_else(|| {
+                // A locally installed kernel with the pinned name is usable even
+                // if its digest differs (e.g. a testbed build before a release).
+                let asset = flint_image::assets::KernelAsset::from_env();
+                let p = flint_image::assets::default_kernel_dir().join(&asset.file_name);
+                p.is_file().then_some(p)
+            })
             .or_else(|| asset("vmlinux"))
             .or_else(|| {
                 let p = data_dir.join("assets/vmlinux");

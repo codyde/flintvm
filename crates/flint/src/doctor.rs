@@ -235,7 +235,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let asset = KernelAsset::from_env();
-    let cached = cached_kernel(&default_kernel_dir(), &asset).ok().flatten();
+    let cached = cached_kernel(&default_kernel_dir(), &asset)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            let p = default_kernel_dir().join(&asset.file_name);
+            p.is_file().then_some(p)
+        });
     let legacy = data_dir().join("assets/vmlinux");
     let kernel = explicit_kernel
         .clone()
