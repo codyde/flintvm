@@ -102,7 +102,6 @@ impl VsockDevice {
     }
 
     fn fill_guest_rx(&mut self, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
-        let trace = std::env::var_os("FLINT_VSOCK_TRACE").is_some();
         let mut delivered = false;
         while self.muxer.rx_pending() {
             let Some(chain) = vq.pop_avail(mem) else { break };
@@ -126,13 +125,6 @@ impl VsockDevice {
             vq.push_used(mem, chain.head, len);
             if let Some(tail) = tail {
                 self.muxer.push_front(tail);
-            }
-            if trace {
-                eprintln!(
-                    "[trace {}] fill op={} len={} hdrlen={}",
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(),
-                    pkt.hdr.op, pkt.data.len(), pkt.hdr.len
-                );
             }
             delivered = true;
         }

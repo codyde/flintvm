@@ -56,7 +56,13 @@ impl Muxer {
     }
 
     /// Seed connections that existed at snapshot time; service() will RST each.
+    /// Host-port allocation moves above every saved port so a fresh host-initiated
+    /// connection cannot reuse a key the guest still has open (a late packet for
+    /// the old connection would otherwise hit the new one).
     pub fn seed_rst(&mut self, conns: Vec<(u32, u32)>) {
+        if let Some(max) = conns.iter().map(|&(_, h)| h).max() {
+            self.next_host_port = self.next_host_port.max(max.saturating_add(1));
+        }
         self.pending_rst = conns;
     }
 
@@ -90,12 +96,19 @@ impl Muxer {
         self.uds_base.with_file_name(format!("{name}_{host_port}"))
     }
 
-    /// Pick the next free ephemeral host port (skips ports held by live conns).
+    /// Pick the next free ephemeral host port. Monotonic: a removed connection's
+    /// port is NOT reused until the counter wraps. Reusing it immediately races a
+    /// late OP_SHUTDOWN/OP_RST from the old connection, whose key
+    /// (guest_port, host_port) would match the new one and tear it down (observed
+    /// as an intermittent `Broken pipe` on the host, ~10% of short execs).
     fn alloc_host_port(&mut self) -> u32 {
         loop {
             let p = self.next_host_port;
-            self.next_host_port = if p == u32::MAX { 1024 } else { p + 1 };
-            if !self.conns.keys().any(|&(_, h)| h == p) {
+            self.next_host_port = p.wrapping_add(1);
+            if p >= 1024
+                && !self.conns.keys().any(|&(_, h)| h == p)
+                && !self.pending_rst.iter().any(|&(_, h)| h == p)
+            {
                 return p;
             }
         }
@@ -157,13 +170,6 @@ impl Muxer {
 
     /// Drive one guest->host TX packet. `payload` is the RW data (empty otherwise).
     pub fn handle_tx(&mut self, hdr: &VsockHeader, payload: &[u8]) {
-        if std::env::var_os("FLINT_VSOCK_TRACE").is_some() && matches!(hdr.op, OP_RW | OP_RESPONSE | OP_REQUEST | OP_SHUTDOWN) {
-            eprintln!(
-                "[trace {}] tx op={} len={} g={} h={}",
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(),
-                hdr.op, payload.len(), hdr.src_port, hdr.dst_port
-            );
-        }
         let guest_port = hdr.src_port;
         let host_port = hdr.dst_port;
         let key = (guest_port, host_port);
@@ -250,13 +256,6 @@ impl Muxer {
         for (key, conn) in self.conns.iter_mut() {
             conn.flush_tx();
             while let Some(data) = conn.read_host() {
-                if std::env::var_os("FLINT_VSOCK_TRACE").is_some() {
-                    eprintln!(
-                        "[trace {}] host->dev len={} g={}",
-                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(),
-                        data.len(), conn.guest_port
-                    );
-                }
                 let fwd = conn.fwd_cnt();
                 conn.mark_fwd_sent(fwd);
                 let mut hdr = Self::ctrl_hdr(OP_RW, conn.guest_port, conn.host_port, fwd);
@@ -540,6 +539,50 @@ mod tests {
             "a flush that finishes after the guest stalls must be advertised"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_ports_are_not_reused_immediately_after_close() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join("ign-vsock-portreuse/vsock");
+        let mut mux = Muxer::new(base);
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            let (host, mut client) = UnixStream::pair().unwrap();
+            host.set_nonblocking(true).unwrap();
+            mux.accept_control(host);
+            client.write_all(b"CONNECT 7777\n").unwrap();
+            mux.poll_controls();
+            let pkt = mux.pop_rx().unwrap();
+            let port = pkt.hdr.src_port;
+            ports.push(port);
+            // The guest closes the connection: a late OP_SHUTDOWN/RST must never
+            // be able to target a subsequently accepted connection.
+            let mut rst = req(7777, port);
+            rst.op = OP_RST;
+            mux.handle_tx(&rst, &[]);
+            while mux.pop_rx().is_some() {}
+        }
+        assert_ne!(ports[0], ports[1], "host port was reused: {ports:?}");
+    }
+
+    #[test]
+    fn seed_rst_moves_allocator_past_saved_ports() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join("ign-vsock-seedbump/vsock");
+        let mut mux = Muxer::new(base);
+        mux.seed_rst(vec![(1024, 1024), (1024, 1030)]);
+        let (host, mut client) = UnixStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        mux.accept_control(host);
+        client.write_all(b"CONNECT 1234\n").unwrap();
+        mux.poll_controls();
+        let pkt = mux.pop_rx().unwrap();
+        assert!(
+            pkt.hdr.src_port > 1030,
+            "allocator must start above saved ports, got {}",
+            pkt.hdr.src_port
+        );
     }
 
     fn resp(guest: u32, host: u32) -> VsockHeader {

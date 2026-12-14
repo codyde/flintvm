@@ -41,6 +41,18 @@ the kernel cmdline `flint.hostname=`; bring up `lo`; configure `eth0` from the
 cmdline `flint.ip=<cidr> flint.gw=<ip> flint.dns=<ip>[,<ip>]` if present; reap
 zombies; on SIGTERM / `shutdown`, sync and power off.
 
+**Readiness events (guest → host, vsock port 5253).** After init (once the agent's
+listener is bound) and again after every successful `sync`, the agent connects to
+host CID 2, port **5253**, sends exactly one frame and closes:
+`{"kind":"ready","version":"0.1.0","uptime_ms":N,"boot_id":"<uuid>"}`.
+Best effort: up to 5 retries with 100–800 ms backoff; never blocks init. With
+`flint-vmm --vsock-uds V` the host listens on `V_5253`. `sync` stays the
+authoritative restore/fork signal and `ping` the liveness check.
+
+**Port forwarding.** `tcp_connect` with `port: n`: the agent connects to
+`127.0.0.1:<port>` in the guest, replies `{"kind":"connected"}`, and the vsock
+connection becomes a raw bidirectional byte pipe (half-close supported).
+
 ## 2. VMM vsock UDS (Firecracker hybrid vsock)
 
 `flint-vmm` exposes guest vsock through a unix socket path `V`:

@@ -126,7 +126,14 @@ impl GuestRam {
             return false;
         }
         let ret = unsafe {
-            libc::madvise(self.ptr.add(off) as *mut libc::c_void, len, libc::MADV_FREE_REUSABLE)
+            // MADV_FREE_REUSABLE is the macOS flag that actually frees anonymous
+            // pages; other platforms do not have it, and DONTNEED is the nearest
+            // equivalent (used when this crate is compiled on Linux for tests).
+            #[cfg(target_os = "macos")]
+            let advice = libc::MADV_FREE_REUSABLE;
+            #[cfg(not(target_os = "macos"))]
+            let advice = libc::MADV_DONTNEED;
+            libc::madvise(self.ptr.add(off) as *mut libc::c_void, len, advice)
         };
         ret == 0
     }

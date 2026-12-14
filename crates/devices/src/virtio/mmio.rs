@@ -75,6 +75,7 @@ pub trait VirtioDevice: Send {
     /// Accept a host control client for vsock E2 (no-op for non-vsock devices).
     fn vsock_accept_control(&mut self, _stream: std::os::unix::net::UnixStream) {}
 
+
     /// Push a new display mode (width/height) to a display device. Returns true if
     /// this device is a display and handled it. Default: not a display.
     fn set_display_mode(&mut self, _w: u32, _h: u32) -> bool {
@@ -366,6 +367,7 @@ impl VirtioMmio {
     pub fn vsock_poll_interest(&self) -> Vec<(std::os::unix::io::RawFd, bool)> {
         self.dev.vsock_poll_interest()
     }
+
 
     /// vsock reactor support: hand an accepted host control client to the device.
     pub fn vsock_accept_control(&mut self, stream: std::os::unix::net::UnixStream) {

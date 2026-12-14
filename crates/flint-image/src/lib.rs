@@ -18,6 +18,7 @@
 //! [`Store`] is the high-level entry point used by `flintd`; the `flint-image`
 //! binary is a thin developer CLI over the same API.
 
+pub mod assets;
 pub mod config;
 pub mod error;
 pub mod ext4;
@@ -29,6 +30,9 @@ pub mod registry;
 pub mod store;
 pub mod tarwrite;
 
+pub use assets::{
+    KernelAsset, default_kernel_dir, ensure_default_kernel, fetch_kernel, install_from_file,
+};
 pub use config::ImageConfig;
 pub use error::{Error, Result};
 pub use ext4::{ToolPaths, clone_disk};
