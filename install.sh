@@ -279,12 +279,17 @@ for extra in "$SRC"/share/flint/*; do
   esac
   install -m 0644 "$extra" "$SHARE_DIR/$(basename "$extra")"
 done
-for doc in LICENSE NOTICE README.md; do
+for doc in LICENSE NOTICE THIRD_PARTY.md README.md; do
   if [ -f "$SRC/$doc" ]; then
     mkdir -p "$DOC_DIR"
     install -m 0644 "$SRC/$doc" "$DOC_DIR/$doc"
   fi
 done
+if [ -d "$SRC/third_party" ]; then
+  mkdir -p "$DOC_DIR"
+  rm -rf "$DOC_DIR/third_party"
+  cp -R "$SRC/third_party" "$DOC_DIR/third_party"
+fi
 
 # --- signature -------------------------------------------------------------
 

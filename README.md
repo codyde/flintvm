@@ -214,11 +214,18 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
                              guest: Linux 6.18.67-flint + flint-agent (vsock 5252)
 ```
 
-- **Our own VMM.** `crates/hvf` (derived from libkrun, imported through
-  ignition), `crates/vmm` and `crates/devices` drive Hypervisor.framework
-  directly. We do not use Virtualization.framework, because its save files are
-  encrypted with a key held by the Secure Enclave and cannot be restored while
-  the screen is locked. See [docs/snapshots-and-forks.md](docs/snapshots-and-forks.md).
+- **Our HVF runtime extends ignition.** flint's VMM is built on Vadim
+  Likholetov's [ignition](https://github.com/vadika/ignition) (commit
+  `0282ea0f317e6fc8992acc330af797d857422888`), including ignition's
+  libkrun-derived Hypervisor.framework backend: `crates/arch`, `crates/hvf`,
+  `crates/devices`, `crates/vmm`, `crates/vmnet`, `crates/sandbox` and the
+  launcher in `crates/flint-vmm` originate there and are modified and extended
+  by flint (CLI/daemon integration, user-space networking, virtio-fs mounts,
+  guest agent, snapshot/restore fixes and more). We do not use
+  Virtualization.framework, because its save files are encrypted with a key
+  held by the Secure Enclave and cannot be restored while the screen is locked.
+  See [docs/snapshots-and-forks.md](docs/snapshots-and-forks.md) and
+  [NOTICE](NOTICE).
 - **One process per VM.** HVF allows one VM per process, so `flint-vmm` owns a
   VM, its memory and devices. `flintd` supervises them and exposes a unix-socket
   HTTP API; the CLI auto-starts the daemon on first use.
@@ -367,6 +374,7 @@ flint 0.1 is usable today, with deliberate limits:
 - [Protocols](docs/PROTOCOL.md)
 - [FAQ](docs/faq.md)
 - [60-second demo script](docs/demo.md)
+- [License audit](docs/license-audit.md) · [Third-party components](THIRD_PARTY.md) · [Releasing](docs/RELEASING.md)
 - [First-run DX review](docs/dx-review.md)
 
 ## Contributing
@@ -387,18 +395,40 @@ HVF; GitHub's hosted macOS runners are VMs without nested virtualization.
 
 ## Acknowledgements
 
-flint stands on a lot of shoulders:
+flint stands on a lot of shoulders, and much of its VMM is inherited rather
+than invented:
 
-- **[ignition](https://github.com/vadika/ignition)** — the HVF-native VMM this
-  project started from; `crates/{arch,hvf,devices,vmm,...}` originate there.
-- **[libkrun](https://github.com/containers/libkrun)** — ignition's HVF backend
-  derives from libkrun, and its design informs ours.
-- **[Firecracker](https://github.com/firecracker-microvm/firecracker)** — the
-  microVM model, the hybrid-vsock protocol, and the kernel config lineage.
-- **[rust-vmm](https://github.com/rust-vmm)** — virtio and vhost building blocks.
-- The Linux kernel and Alpine teams, whose work makes the guest side boring.
+- **[ignition](https://github.com/vadika/ignition)** (commit
+  `0282ea0f317e6fc8992acc330af797d857422888`, Copyright 2026 Vadim Likholetov,
+  Apache-2.0) — the HVF-native VMM flint's VMM crates derive from. Most of the
+  code in `crates/arch`, `crates/hvf`, `crates/devices`, `crates/vmm`,
+  `crates/vmnet`, `crates/sandbox` and the `flint-vmm` launcher originates in
+  ignition; flint modifies and extends it and adds the CLI, daemon, images,
+  guest agent, workspaces, MCP server and network stack.
+- **[libkrun](https://github.com/containers/libkrun)** (commit
+  `5b6dc943c3534649b98721cbf9ce241280d817b0`, Copyright the libkrun authors,
+  Apache-2.0) — ignition's HVF backend is lifted from libkrun, and the
+  virtio-fs device and macOS passthrough FUSE server in
+  `crates/devices/src/virtio/fs` are ported from it. The FUSE code underneath
+  comes from **[crosvm](https://github.com/google/crosvm)** (Copyright 2019 The
+  Chromium OS Authors, BSD-3-Clause; full text in
+  [third_party/licenses/crosvm-LICENSE.txt](third_party/licenses/crosvm-LICENSE.txt)).
+- **[AWS Firecracker](https://github.com/firecracker-microvm/firecracker)**
+  (Copyright Amazon.com, Inc. or its affiliates, Apache-2.0) — the microVM
+  model, the hybrid-vsock UDS protocol, and the base for the guest kernel
+  config (`microvm-kernel-ci-aarch64-6.1.config`).
+- **[rust-vmm](https://github.com/rust-vmm)** — `vm-fdt`, `vm-superio` and the
+  virtio/vhost building blocks.
+- **[smoltcp](https://github.com/smoltcp-rs/smoltcp)** (0BSD) — the TCP/IP
+  stack inside flint's user-space gateway.
+- **[e2fsprogs](https://e2fsprogs.sourceforge.net/)** (GPL-2.0 with library
+  exceptions) — the bundled `mke2fs` and `debugfs`.
+- **The Linux kernel** (GPL-2.0) and the **Alpine** project, whose work makes
+  the guest side boring.
 
-Attribution details are in [NOTICE](NOTICE).
+Full component-by-component licenses, source links and corresponding-source
+locations are in [THIRD_PARTY.md](THIRD_PARTY.md), [NOTICE](NOTICE),
+[docs/license-audit.md](docs/license-audit.md) and `flint licenses`.
 
 ## License
 

@@ -1,3 +1,8 @@
+// Derived from ignition (https://github.com/vadika/ignition, commit
+// 0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov,
+// licensed under Apache-2.0. Modified by the flint authors, 2026-12-14:
+// renamed and extended for flint. See NOTICE and THIRD_PARTY.md.
+
 // Boot harness: load a real aarch64 Linux kernel + device tree into guest RAM,
 // create the in-kernel GIC, and run a vCPU so the kernel's earlycon output
 // reaches our 16550 on host stdout.

@@ -17,3 +17,11 @@ Check `/`, `/benchmarks/`, `/og.png` and `/favicon.svg` at https://flint.hatchwa
 On both pages, **Copy** should put `curl -fsSL https://flint.hatchway.run/install.sh | sh`
 on the clipboard. The release process owns `/install.sh` and `/dist/`; do not sync the
 whole directory.
+
+`/dist/v<version>/` must carry the complete release set from `scripts/release.sh`:
+the binary tarball + `.sha256`, the kernel GPL source bundle
+(`flint-kernel-<kernel>-source.tar.xz`) and metadata bundle
+(`flint-kernel-<kernel>-source-metadata.tar.xz`) with their `.sha256` files, the
+e2fsprogs source tarball + `.sha256` + `e2fsprogs-NOTICE`, `RELEASE_NOTES.md`
+(linking all corresponding-source files), and `install.sh`. See
+`docs/RELEASING.md`.

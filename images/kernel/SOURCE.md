@@ -20,7 +20,7 @@ The kernel binaries are GPL-2.0; the scripts and config here are Apache-2.0.
 | Tarball | <https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.67.tar.xz> |
 | sha256 | `5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c` |
 | Local patches | **none** |
-| Config | `config-flint-aarch64` (in this directory) |
+| Config | `config-flint-aarch64` (in this directory; derived from Firecracker's `microvm-kernel-ci-aarch64-6.1.config`, Apache-2.0, Copyright Amazon.com, Inc. or its affiliates) |
 | Build script | `build.sh` (in this directory) |
 | Toolchain | Ubuntu 24.04, clang/lld/llvm 18.1.3, GNU make 4.3 |
 
@@ -61,16 +61,25 @@ release:
 ./source-bundle.sh --metadata-only # URL + sha + build files, no tarball
 ```
 
-The full bundle contains the unmodified kernel tarball, `config-flint-aarch64`,
-`build.sh`, `filter-drift.awk`, `test-drift-filter.sh`, `kernel.env`,
-`bench.py`, the README and this file. The script
+The full bundle contains the unmodified kernel tarball, `COPYING.linux`
+(GPL-2.0 text), `config-flint-aarch64`, `build.sh`, `filter-drift.awk`,
+`test-drift-filter.sh`, `kernel.env`, `bench.py`, the README and this file. The script
 prints the bundle's sha256 so it can be recorded next to the Image asset. The
 metadata-only variant is for a written source offer; it contains the pinned URL
 and sha256 instead of the tarball.
 
+## Attribution
+
+`config-flint-aarch64` starts from Firecracker's
+[`microvm-kernel-ci-aarch64-6.1.config`](https://github.com/firecracker-microvm/firecracker/blob/main/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config)
+(Apache-2.0, Copyright Amazon.com, Inc. or its affiliates) and is resolved for
+Linux 6.18.67 with `olddefconfig`; flint's changes are listed in `README.md`.
+See `NOTICE` and `THIRD_PARTY.md` at the repository root and
+`third_party/licenses/firecracker-NOTICE.txt`.
+
 ## License
 
-Linux is GPL-2.0. If you redistribute a kernel Image built from these files,
+Linux is GPL-2.0-only (with the Linux syscall note; see `COPYING.linux`). If you redistribute a kernel Image built from these files,
 redistribute the corresponding source (the tarball above) and this build recipe
 alongside it, as required by GPL-2.0. The scripts, config and documentation in
 this directory are Apache-2.0, matching the rest of flint.

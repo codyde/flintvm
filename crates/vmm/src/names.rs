@@ -1,3 +1,7 @@
+// Derived from ignition (https://github.com/vadika/ignition, commit
+// 0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov,
+// licensed under Apache-2.0. Modified by the flint authors, 2026-12-14:
+// renamed and extended for flint. See NOTICE and THIRD_PARTY.md.
 //! Memorable snapshot-name generator: `adjective-surname` (e.g. `brave-hopper`).
 //! No external RNG — the seed mixes the wall clock with the pid via one splitmix64
 //! step, so successive calls in a process differ as the clock advances.

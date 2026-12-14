@@ -4,6 +4,41 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Compliance and attribution
+
+- **Release automation now always ships the GPL corresponding source.**
+  `scripts/release.sh` builds/verifies the Linux kernel source bundle,
+  metadata/written-offer bundle, and the e2fsprogs source tarball + notice,
+  refuses to produce a release if any corresponding-source artifact is missing
+  or fails its checksum, stages them next to the binary tarball in `dist/`, and
+  prints an upload command that includes every source asset. The tag release
+  workflow builds and uploads the kernel source bundles and attaches them (plus
+  e2fsprogs source) on every release, including when a Mac-built tarball is
+  already attached. The self-hosted `dist/v<version>/` layout carries the same
+  files; release notes are generated from
+  `packaging/RELEASE_NOTES.template.md` and must link each source asset.
+- **Kernel source bundles** now include `COPYING.linux` (GPL-2.0 text)
+  alongside the upstream tarball, config and build scripts.
+- **Stronger notices and headers.** `NOTICE` reproduces ignition's NOTICE and
+  attributes AWS Firecracker/Amazon copyright, libkrun (HVF + virtio-fs),
+  crosvm (BSD-3-Clause, full text in `third_party/licenses/`), rust-vmm,
+  smoltcp, Linux and e2fsprogs; every Rust file under the ignition-derived VMM
+  crates and the virtio-fs port carries a prominent modification notice; the
+  guest kernel config carries its Firecracker derivation notice.
+  `THIRD_PARTY.md` lists each bundled component with license and source, and
+  `scripts/check-attribution.sh` gates CI/releases.
+- **`flint licenses`** prints the bundled components, licenses and
+  corresponding-source locations (`--json` supported).
+- **Dependency license audit** (`docs/license-audit.md`,
+  `third_party/dependency-licenses.tsv`, `about.toml`): 208 third-party crates
+  across both workspaces, all under permissive/notice-preserving licenses
+  (MIT, Apache-2.0 incl. LLVM exception, BSD-2/3, ISC, 0BSD, Zlib, BSL-1.0,
+  Unlicense, CC0, Unicode-3.0, CDLA-Permissive-2.0; `fdt` MPL-2.0 is a
+  dev-dependency only, not shipped); no GPL/AGPL dependency is linked.
+  `flint-vmm-bin` now declares its license.
+
 ## [0.1.2] - 2026-12-14
 
 First-run experience release: install, doctor, first boot and the first agent
