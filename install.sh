@@ -14,7 +14,6 @@
 #   FLINT_INSTALL_FROM   local tarball path or URL instead of a GitHub release
 #   FLINT_REPO           GitHub repository (default: codyde/flint)
 #   FLINT_RELEASE_BASE   full release download base URL (overrides FLINT_REPO)
-#   FLINT_DATA_DIR       data directory for the asset link (default: ~/.flint)
 #   FLINT_ALLOW_UNVERIFIED=1  accept a tarball with no .sha256 (not recommended)
 #
 # What it does: checks macOS 15+ on arm64, downloads the tarball, verifies its
@@ -26,7 +25,6 @@ REPO="${FLINT_REPO:-codyde/flint}"
 VERSION="${FLINT_VERSION:-}"
 PREFIX="${FLINT_PREFIX:-$HOME/.flint}"
 FROM="${FLINT_INSTALL_FROM:-}"
-DATA_DIR="${FLINT_DATA_DIR:-$HOME/.flint}"
 ALLOW_UNVERIFIED="${FLINT_ALLOW_UNVERIFIED:-0}"
 RELEASE_BASE="${FLINT_RELEASE_BASE:-}"
 
@@ -282,21 +280,6 @@ codesign --verify --strict "$VMM" || die "flint-vmm's signature does not verify"
 has_entitlement "$VMM" || die "flint-vmm is missing com.apple.security.hypervisor;
        flint cannot start VMs. Report this at https://github.com/$REPO/issues"
 
-# --- assets for the current CLI -------------------------------------------
-#
-# The daemon looks for the kernel and agent under <data>/assets (FLINT_DATA_DIR,
-# default ~/.flint). Link the installed copies there so an install needs no
-# environment variables. Existing files (a user's own kernel or agent) win.
-
-ASSETS_DIR="$DATA_DIR/assets"
-if mkdir -p "$ASSETS_DIR" 2>/dev/null; then
-  for asset in vmlinux flint-agent; do
-    if [ ! -e "$ASSETS_DIR/$asset" ] && [ ! -L "$ASSETS_DIR/$asset" ]; then
-      ln -s "$SHARE_DIR/$asset" "$ASSETS_DIR/$asset" 2>/dev/null || true
-    fi
-  done
-fi
-
 # --- next steps ------------------------------------------------------------
 
 NEED_PATH=0
@@ -338,12 +321,8 @@ fi
 echo
 echo "Next:"
 echo "  flint doctor                       # check this Mac"
-echo "  flint pull alpine                  # one-time image pull (~2 s)"
-echo "  flint run alpine -- uname -a       # boot a microVM (~115 ms to init)"
+echo "  flint run alpine -- uname -a       # first run pulls alpine, then boots (~115 ms to init)"
 echo
-echo "Later boots reuse the local image; no network needed after the pull."
+echo "Later boots reuse the local image; no network needed after the first pull."
 echo "Docs: https://github.com/$REPO"
 echo "Uninstall: rm -f \"$BIN_DIR\"/{flint,flintd,flint-vmm}; rm -rf \"$SHARE_DIR\" \"$DOC_DIR\""
-if [ -n "${ASSETS_DIR:-}" ]; then
-  echo "           rm -f \"$ASSETS_DIR/vmlinux\" \"$ASSETS_DIR/flint-agent\""
-fi

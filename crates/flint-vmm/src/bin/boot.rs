@@ -1380,6 +1380,10 @@ fn install_signal_watch(
 
 fn print_usage(bin: &str) {
     println!(
+        "flint-vmm {} (flint microVM monitor, HVF)",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
         "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
     );
     println!(
@@ -1398,6 +1402,10 @@ fn main() {
     let process_start = std::time::Instant::now();
 
     let args: Vec<String> = env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("flint-vmm {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         print_usage(&args[0]);
         return;

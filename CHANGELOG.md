@@ -1,0 +1,93 @@
+# Changelog
+
+All notable changes to flint are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-14
+
+First release candidate. flint is **alpha**: Apple silicon and macOS 15+ only,
+built for trusted workloads. See the limitations at the end.
+
+### Added
+
+- **CLI (`flint`)**: `run`, `exec`, `shell`, `cp` (files and directories),
+  `ls`/`ps`, `inspect`, `logs` (guest and VMM), `connect` (raw guest vsock),
+  `stop`/`start`/`rm`, `snapshot`, `snapshots ls|inspect|rm|prune`, `fork`,
+  `pull`, `images [import|rm]`, `events`, `info`, `doctor`, `daemon
+  status|start|stop|restart|install|uninstall|config`, `completions`.
+  Human output by default; `--json` on read commands; names/ids/prefixes
+  accepted; label filters (`--filter label=k=v`).
+- **Daemon (`flintd`)**: HTTP/1.1 + JSON API v1 on `~/.flint/flintd.sock`
+  (0600), SQLite state, lifecycle, image store, snapshot/fork management, SSE
+  events, launchd install, auto-start from the CLI, orphan sweep and adoption
+  after a daemon restart.
+- **VMM (`flint-vmm`)**: Hypervisor.framework ARM64 microVMs with in-kernel
+  GICv3, virtio-mmio block/net/vsock/rng/balloon, console, VMM control socket,
+  `--help`/`--version`, and a seatbelt sandbox profile.
+- **Snapshots and forks**: full CPU/GIC/RAM/disk snapshots, `MAP_PRIVATE`
+  copy-on-write restores, parallel forks with per-clone MAC and clock/RNG
+  reseed, snapshot labels, fork labels and name prefixes, prune.
+- **Images**: OCI `linux/arm64` pull with resumable digest-verified layers,
+  whiteout-aware flattening, ext4 build without sudo, APFS clone per VM,
+  `images import` for prebuilt ext4 disks, and image config/entrypoint
+  preservation.
+- **Guest networking**: userspace IPv4 NAT (slirp-style) with DHCP, DNS, ICMP
+  and host→guest forwards; no sudo, no helper daemon. `socket_vmnet` mode for a
+  real LAN address.
+- **Guest agent**: static aarch64-musl PID 1 that mounts the filesystem,
+  configures networking, serves exec (pipe/PTY), files, `sync`, `configure`,
+  `shutdown`, readiness pushes, and reseeds clock/RNG after restore.
+- **Guest kernel**: pinned Linux 6.18.67 flint build (no modules) with virtio,
+  cgroup v2 and nftables NAT, so plain `dockerd` starts in a guest. Reproducible
+  build script, config, and a GPL corresponding-source bundle.
+- **Packaging**: `scripts/release.sh` (signed tarball + sha256, agent built by
+  `scripts/build-agent.sh`), `install.sh` (curl-to-shell, no sudo, sha256
+  enforced, native `<prefix>/share/flint` assets), Homebrew formula for a future
+  tap, Linux/macOS CI, and a tag release workflow that builds the kernel on
+  Linux and the tarball on macOS.
+- **Docs**: README, getting started, architecture, snapshots/forks, FAQ, CLI and
+  API reference, networking guide, security policy, contributing (DCO), code of
+  conduct, benchmark methodology, and a first-run DX review.
+
+### Changed
+
+- Guest assets are found natively at `<exe>/../share/flint` (or `$FLINT_ASSETS`),
+  then `~/.flint/assets`; release installs no longer need symlinks.
+- Snapshots are documented and enforced for 1–2 vCPU VMs in v0.1; 4-vCPU VMs
+  are refused with a hint.
+- `flint run IMAGE` with no command runs the image's entrypoint/command, or a
+  shell when the image has none.
+
+### Fixed
+
+- Idle guests burning a host core: the virtio-vsock event queue completed every
+  posted buffer with `len = 0`, causing a kernel-speed refill loop. Fixed; idle
+  VM CPU is ~0.007%.
+- Vsock transport is reset on restore so forks get a clean connection state.
+- Exec uses a threadless wait path; exec round trip is sub-millisecond on the
+  testbed.
+- Client no longer leaves unconsumed bodies on bodyless endpoints (macOS DELETE
+  reset race).
+- Per-VM unix sockets live on short paths (`/tmp/flint-<uid>/`) to stay under
+  the 104-byte AF_UNIX limit for long data directories.
+- Image-store disk clones are writable per VM (the base stays read-only).
+
+### Security
+
+- No security boundary between guest and host is claimed in v0.1. Run trusted
+  workloads only. See [SECURITY.md](SECURITY.md).
+
+### Known limitations
+
+- Apple silicon and macOS 15+ only; ARM64 Linux guests only (no x86 emulation).
+- Snapshot/restore is limited to 1–2 vCPU VMs in v0.1.
+- Userspace networking is IPv4-only; port forwards are host-loopback only.
+- The daemon API is a unix socket; no TCP listener or bearer token yet.
+- Diff snapshots are implemented in the snapshot layer but not exposed by the
+  CLI; snapshots are full memory + disk images.
+- `cp` to a directory in the guest needs `tar` in the guest (busybox is enough).
+- Docker works with a plain `dockerd` inside the guest, but flint is not a
+  container runtime and does not manage images/containers for you.
+
+[0.1.0]: https://github.com/codyde/flint/releases/tag/v0.1.0

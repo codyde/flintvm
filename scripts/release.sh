@@ -123,17 +123,19 @@ for bin in flint flintd flint-vmm; do
   [ -x "target/release/$bin" ] || die "target/release/$bin is missing after the build"
 done
 
-note "building flint-agent (aarch64-unknown-linux-musl)"
-if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-musl; then
+note "building flint-agent (reproducible, aarch64-unknown-linux-musl)"
+[ -d crates/flint-agent ] || die "crates/flint-agent is missing; the agent crate must be in this tree"
+command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-musl && \
   die "the aarch64-unknown-linux-musl target is not installed
        fix: rustup target add aarch64-unknown-linux-musl"
+AGENT_SCRIPT=crates/flint-agent/scripts/build-agent.sh
+[ -x "$AGENT_SCRIPT" ] || die "crates/flint-agent/scripts/build-agent.sh is missing"
+if [ -n "$JOBS" ]; then
+  OUT_DIR="$ROOT/dist" "$AGENT_SCRIPT" -j "$JOBS"
+else
+  OUT_DIR="$ROOT/dist" "$AGENT_SCRIPT"
 fi
-[ -d crates/flint-agent ] || die "crates/flint-agent is missing; the agent crate must be in this tree"
-(
-  cd crates/flint-agent
-  cargo build --release --target aarch64-unknown-linux-musl
-)
-AGENT="crates/flint-agent/target/aarch64-unknown-linux-musl/release/flint-agent"
+AGENT="$ROOT/dist/flint-agent-aarch64"
 [ -x "$AGENT" ] || die "guest agent was not built at $AGENT"
 if command -v file >/dev/null; then
   AGENT_DESC="$(file -b "$AGENT")"
