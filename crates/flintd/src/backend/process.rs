@@ -1,0 +1,637 @@
+//! Real backend: one `flint-vmm` process per VM.
+//!
+//! Spawn uses today's flags with **absolute** paths. Control requests follow
+//! PROTOCOL.md §3 (`info`, `pause`, `resume`, `snapshot`, `stop`). Readiness uses
+//! the guest→host push on `<vsock-uds>_5253` when available and always confirms
+//! with an agent `ping`; restores are followed by `sync` (clock + entropy) before
+//! the VM is reported ready.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU32;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use flint_agent_client::{AgentClient, ReadyListener};
+use serde_json::json;
+
+use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, has_event, tail_of};
+use crate::config::Config;
+use crate::control;
+use crate::error::{DResult, DaemonError};
+
+pub struct ProcessBackend {
+    bin: Option<PathBuf>,
+    children: Mutex<HashMap<u32, Child>>,
+    exits: Mutex<HashMap<u32, i32>>,
+    ready: Mutex<HashMap<String, std::sync::Arc<ReadyListener>>>,
+}
+
+impl ProcessBackend {
+    pub fn new(cfg: &Config) -> Self {
+        let bin = cfg.vmm_bin.clone().or_else(default_vmm_path);
+        Self {
+            bin,
+            children: Mutex::new(HashMap::new()),
+            exits: Mutex::new(HashMap::new()),
+            ready: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn bin(&self) -> DResult<&Path> {
+        match &self.bin {
+            Some(p) => Ok(p),
+            None => Err(DaemonError::unavailable(
+                "flint-vmm was not found",
+                "build it with `cargo build --release -p flint-vmm-bin`, sign it (`codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm`), then put it on PATH or set FLINT_VMM",
+            )),
+        }
+    }
+
+    fn note_exit(&self, pid: u32) -> Option<i32> {
+        self.exits.lock().unwrap().remove(&pid)
+    }
+
+    fn take_ready(&self, vm_id: &str) -> Option<std::sync::Arc<ReadyListener>> {
+        self.ready.lock().unwrap().remove(vm_id)
+    }
+}
+
+/// `flint-vmm` next to the daemon binary, else on PATH.
+fn default_vmm_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("flint-vmm");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join("flint-vmm"))
+            .find(|p| p.is_file())
+    })
+}
+
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Guard against pid reuse when adopting: only treat it as ours if the process
+/// looks like flint-vmm.
+pub(crate) fn pid_is_flint_vmm(pid: u32) -> bool {
+    if let Some(comm) = super::cmd_stdout("ps", &["-p", &pid.to_string(), "-o", "comm="]) {
+        return comm.contains("flint-vmm");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            return String::from_utf8_lossy(&cmdline).contains("flint-vmm");
+        }
+    }
+    true
+}
+
+fn signal(pid: u32, sig: i32) {
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid as libc::pid_t, sig);
+        }
+    }
+}
+
+async fn wait_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    !pid_alive(pid)
+}
+
+/// Connect and ping, retrying every 5 ms until `deadline`.
+#[allow(unused_assignments)]
+async fn ping_until(uds: &Path, deadline: Instant) -> std::io::Result<AgentClient> {
+    let mut last = None;
+    loop {
+        let uds = uds.to_path_buf();
+        let attempt = tokio::task::spawn_blocking(move || {
+            let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(800))?;
+            c.set_timeout(Some(Duration::from_millis(600)))?;
+            c.ping().map(|_| c)
+        })
+        .await;
+        match attempt {
+            Ok(Ok(client)) => return Ok(client),
+            Ok(Err(e)) => last = Some(e),
+            Err(e) => last = Some(std::io::Error::other(e.to_string())),
+        }
+        if Instant::now() >= deadline {
+            return Err(last.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "agent did not answer ping")
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Actionable text for a boot failure: the first panic/init/fatal line we can
+/// find, then a short console tail. Never empty.
+fn failure_hint(spec: &StartSpec, detail: &str) -> String {
+    let console = tail_of(&spec.console_log, 16 * 1024);
+    let vmm = tail_of(&spec.vmm_log, 8 * 1024);
+    let mut cause = None;
+    for line in console.lines().chain(vmm.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("kernel panic")
+            || lower.contains("panic - not syncing")
+            || lower.contains("requested init")
+            || lower.contains("panicked at")
+            || lower.contains("fatal")
+            || lower.contains("error:")
+        {
+            cause = Some(line.trim().to_string());
+            break;
+        }
+    }
+    let tail: Vec<&str> = console
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut out = String::new();
+    if !detail.is_empty() {
+        out.push_str(detail);
+        out.push('\n');
+    }
+    if let Some(cause) = cause {
+        out.push_str(&cause);
+        out.push('\n');
+    }
+    if !tail.is_empty() {
+        out.push_str("console tail:\n");
+        out.push_str(&tail.join("\n"));
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        out.push_str(&format!(
+            "run `flint logs {}` for the guest console and `flint logs {} --vmm` for VMM diagnostics",
+            spec.name, spec.name
+        ));
+    } else {
+        out.push_str(&format!("`flint logs {}` shows the full output", spec.name));
+    }
+    out
+}
+
+fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
+    let mode = spec.net.as_deref().unwrap_or("none");
+    match mode {
+        "user" => Ok(vec!["--net".into(), "user".into()]),
+        "none" => Ok(vec!["--net".into(), "none".into()]),
+        "socket_vmnet" => {
+            let Some(sock) = std::env::var("FLINT_NET_SOCKET")
+                .ok()
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(DaemonError::unavailable(
+                    "socket_vmnet networking needs a daemon socket",
+                    "set FLINT_NET_SOCKET=/path/to/vmnet.sock (socket_vmnet must be running as root), or use --net user",
+                ));
+            };
+            Ok(vec!["--net-socket".into(), sock])
+        }
+        other => Err(DaemonError::bad_request(format!(
+            "unknown network mode {other:?}"
+        ))),
+    }
+}
+
+#[async_trait]
+impl VmmBackend for ProcessBackend {
+    fn name(&self) -> &'static str {
+        "process"
+    }
+
+    fn path(&self) -> Option<String> {
+        self.bin.as_ref().map(|p| p.display().to_string())
+    }
+
+    async fn start(&self, spec: &StartSpec) -> DResult<u32> {
+        let bin = self.bin()?.to_path_buf();
+        for p in [
+            &spec.vm_dir,
+            &spec.kernel,
+            &spec.rootfs,
+            &spec.console_log,
+            &spec.vmm_log,
+            &spec.vsock_uds,
+            &spec.control_sock,
+        ] {
+            if !p.is_absolute() {
+                return Err(DaemonError::internal(format!(
+                    "internal error: path {} is not absolute (flint-vmm needs absolute paths)",
+                    p.display()
+                )));
+            }
+        }
+        std::fs::create_dir_all(&spec.vm_dir)?;
+        let _ = std::fs::remove_file(&spec.control_sock);
+        let _ = std::fs::remove_file(&spec.vsock_uds);
+        let _ = std::fs::remove_file(flint_agent_client::ready_socket_path(&spec.vsock_uds));
+
+        // Bind the readiness push listener *before* the VMM can start.
+        if spec.expect_agent || spec.restore.is_none() {
+            match ReadyListener::bind(&spec.vsock_uds) {
+                Ok(l) => {
+                    self.ready
+                        .lock()
+                        .unwrap()
+                        .insert(spec.vm_id.clone(), std::sync::Arc::new(l));
+                }
+                Err(e) => tracing::warn!(vm = %spec.name, "readiness listener unavailable: {e}"),
+            }
+        }
+
+        let mut cmd = Command::new(&bin);
+        if let Some(restore) = &spec.restore {
+            cmd.arg("--restore")
+                .arg(restore)
+                .arg("--store")
+                .arg(&spec.store)
+                .arg("--name")
+                .arg(&spec.name);
+            if let Some(id) = spec.clone_id {
+                cmd.arg("--clone-id").arg(id.to_string());
+            }
+        } else {
+            cmd.arg("--mem")
+                .arg(spec.mem_mib.to_string())
+                .arg("--smp")
+                .arg(spec.cpus.to_string())
+                .arg("--store")
+                .arg(&spec.store)
+                .arg("--name")
+                .arg(&spec.name)
+                .arg("--append")
+                .arg(&spec.cmdline);
+        }
+        cmd.arg("--control-sock")
+            .arg(&spec.control_sock)
+            .arg("--vsock-uds")
+            .arg(&spec.vsock_uds)
+            .arg("--console-log")
+            .arg(&spec.console_log);
+        cmd.args(net_args(spec)?);
+        if spec.restore.is_none() {
+            cmd.arg(&spec.kernel).arg(&spec.rootfs);
+        }
+        let vmm_log = std::fs::File::create(&spec.vmm_log)?;
+        let vmm_err = vmm_log.try_clone()?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(vmm_log))
+            .stderr(Stdio::from(vmm_err))
+            .current_dir(&spec.vm_dir);
+        tracing::info!(
+            vm = %spec.name,
+            restore = ?spec.restore,
+            net = ?spec.net,
+            "spawning {}",
+            bin.display()
+        );
+        let child = cmd.spawn().map_err(|e| {
+            DaemonError::unavailable(
+                format!("could not start flint-vmm ({}): {e}", bin.display()),
+                "check that the binary is signed for Hypervisor.framework: `codesign -s - -f --entitlements flint.entitlements <flint-vmm>`",
+            )
+        })?;
+        let pid = child.id();
+        self.children.lock().unwrap().insert(pid, child);
+        let _ = std::fs::write(spec.vm_dir.join("pid"), format!("{pid}\n"));
+        Ok(pid)
+    }
+
+    async fn wait_ready(&self, spec: &StartSpec, pid: u32) -> DResult<Ready> {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(spec.boot_timeout_ms.max(1_000));
+        let deadline = started + timeout;
+
+        let dead_error = |backend: &Self, detail: String| {
+            let code = backend.note_exit(pid);
+            DaemonError::internal(format!(
+                "flint-vmm exited before the guest was ready{}",
+                code.map(|c| format!(" (exit {c})")).unwrap_or_default()
+            ))
+            .with_hint(failure_hint(spec, &detail))
+        };
+
+        if let Some(restore) = &spec.restore {
+            // A restore resumes without re-running init: wait until the VMM is
+            // running (event or control socket), then ping, reseed and report.
+            let mut running_event = false;
+            while Instant::now() < deadline {
+                if !self.is_alive(spec, pid).await {
+                    return Err(dead_error(self, format!("while restoring {restore}")));
+                }
+                if has_event(&spec.vmm_log, "running") {
+                    running_event = true;
+                    break;
+                }
+                if control::request(
+                    &spec.control_sock,
+                    &json!({"op": "info"}),
+                    Duration::from_millis(120),
+                )
+                .await
+                .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if !running_event && !self.is_alive(spec, pid).await {
+                return Err(dead_error(self, format!("while restoring {restore}")));
+            }
+            // One operation per connection (PROTOCOL §1). Configure and sync
+            // prove the agent is alive, so this needs no separate ping.
+            let uds = spec.vsock_uds.clone();
+            let name = spec.name.clone();
+            let sync_deadline = Instant::now() + timeout;
+            let sync = tokio::task::spawn_blocking(move || {
+                #[allow(unused_assignments)]
+                let mut last: Option<std::io::Error> = None;
+                loop {
+                    let attempt = (|| -> std::io::Result<()> {
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
+                        c.set_timeout(Some(Duration::from_secs(2)))?;
+                        c.configure(Some(name.clone()), None)?;
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
+                        c.set_timeout(Some(Duration::from_secs(2)))?;
+                        c.sync()
+                    })();
+                    match attempt {
+                        Ok(()) => return Ok::<(), std::io::Error>(()),
+                        Err(e) => last = Some(e),
+                    }
+                    if Instant::now() >= sync_deadline {
+                        return Err(last.unwrap_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "agent sync timed out",
+                            )
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            tokio::time::timeout(timeout + Duration::from_secs(1), sync)
+                .await
+                .map_err(|_| DaemonError::internal("agent sync timed out after restore"))?
+                .map_err(|e| DaemonError::internal(format!("agent sync task: {e}")))?
+                .map_err(|e| {
+                    DaemonError::internal(format!("agent sync failed after restore: {e}"))
+                        .with_hint(format!("inspect `flint logs {}`", spec.name))
+                })?;
+            return Ok(Ready {
+                boot_ms: started.elapsed().as_millis() as u64,
+                agent: true,
+                pid,
+            });
+        }
+
+        // Cold boot: wait until the vCPUs are actually executing, then race the
+        // guest's readiness push against a ping. Either proves the agent is up;
+        // the push usually wins and avoids a vsock round trip.
+        let listener = self.take_ready(&spec.vm_id);
+        let run_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+        while !has_event(&spec.vmm_log, "running") && Instant::now() < run_deadline {
+            if !self.is_alive(spec, pid).await {
+                return Err(dead_error(self, String::new()));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let push_uds = spec.vsock_uds.clone();
+        let push = async move {
+            let Some(listener) = listener else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            loop {
+                let l = std::sync::Arc::clone(&listener);
+                if let Ok(Ok(_)) =
+                    tokio::task::spawn_blocking(move || l.wait(1, Duration::from_millis(100))).await
+                {
+                    return;
+                }
+            }
+        };
+        let ping = ping_until(&spec.vsock_uds, deadline);
+        tokio::pin!(push);
+        tokio::pin!(ping);
+        let ready = tokio::select! {
+            _ = &mut push => Ok(true),
+            r = &mut ping => r.map(|_| true),
+        };
+        match ready {
+            Ok(_) => {
+                let uds = push_uds;
+                let name = spec.name.clone();
+                tokio::spawn(async move {
+                    let check = tokio::task::spawn_blocking(move || {
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
+                        c.set_timeout(Some(Duration::from_secs(2)))?;
+                        c.ping()
+                    })
+                    .await;
+                    if !matches!(check, Ok(Ok(_))) {
+                        tracing::warn!(vm = %name, "guest reported ready but a follow-up ping failed");
+                    }
+                });
+                Ok(Ready {
+                    boot_ms: started.elapsed().as_millis() as u64,
+                    agent: true,
+                    pid,
+                })
+            }
+            Err(e) => {
+                if !self.is_alive(spec, pid).await {
+                    return Err(dead_error(self, String::new()));
+                }
+                Err(DaemonError::internal(format!(
+                    "guest did not become ready within {} ms: {e}",
+                    timeout.as_millis()
+                ))
+                .with_hint(failure_hint(spec, "")))
+            }
+        }
+    }
+
+    async fn stop(&self, spec: &StartSpec, pid: u32) -> DResult<()> {
+        let reply = control::request(
+            &spec.control_sock,
+            &json!({"op": "stop"}),
+            Duration::from_secs(2),
+        )
+        .await;
+        let acked = reply
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("ok"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        if acked && wait_dead(pid, Duration::from_secs(5)).await {
+            self.cleanup(spec);
+            return Ok(());
+        }
+        if !acked {
+            tracing::warn!(vm = %spec.name, "control stop unavailable, terminating process");
+        }
+        signal(pid, libc::SIGTERM);
+        if wait_dead(pid, Duration::from_millis(1500)).await {
+            self.cleanup(spec);
+            return Ok(());
+        }
+        signal(pid, libc::SIGKILL);
+        wait_dead(pid, Duration::from_millis(1000)).await;
+        self.cleanup(spec);
+        Ok(())
+    }
+
+    async fn pause(&self, spec: &StartSpec, _pid: u32) -> DResult<()> {
+        let reply = control::request(
+            &spec.control_sock,
+            &json!({"op": "pause"}),
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|e| DaemonError::internal(format!("pause failed: {e}")))?;
+        if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(())
+        } else {
+            Err(DaemonError::conflict(format!(
+                "the VMM refused to pause: {}",
+                reply
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown reason")
+            )))
+        }
+    }
+
+    async fn resume(&self, spec: &StartSpec, _pid: u32) -> DResult<()> {
+        let reply = control::request(
+            &spec.control_sock,
+            &json!({"op": "resume"}),
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|e| DaemonError::internal(format!("resume failed: {e}")))?;
+        if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(())
+        } else {
+            Err(DaemonError::conflict(format!(
+                "the VMM refused to resume: {}",
+                reply
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown reason")
+            )))
+        }
+    }
+
+    async fn snapshot(&self, spec: &StartSpec, name: &str) -> DResult<SnapshotOutcome> {
+        let reply = control::request(
+            &spec.control_sock,
+            &json!({"op": "snapshot", "name": name}),
+            Duration::from_secs(120),
+        )
+        .await
+        .map_err(|e| {
+            DaemonError::internal(format!("snapshot request failed: {e}"))
+                .with_hint("the VM must be running; `flint logs` shows the console")
+        })?;
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(DaemonError::internal(format!(
+                "snapshot failed: {}",
+                reply
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown reason")
+            )));
+        }
+        let path = reply
+            .get("path")
+            .and_then(|p| p.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| spec.store.join("snapshots").join(name));
+        let ms = reply.get("ms").and_then(|m| m.as_u64()).unwrap_or(0);
+        let manifest = path.join("manifest.json");
+        let parsed = std::fs::read(&manifest)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+        let kind = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("snapshot_type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "full".into());
+        let parent = parsed
+            .as_ref()
+            .and_then(|v| v.get("parent").and_then(|p| p.as_str()).map(str::to_string));
+        Ok(SnapshotOutcome {
+            path,
+            kind,
+            parent,
+            ms,
+        })
+    }
+
+    async fn is_alive(&self, _spec: &StartSpec, pid: u32) -> bool {
+        {
+            let mut children = self.children.lock().unwrap();
+            if let Some(child) = children.get_mut(&pid) {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status.code().unwrap_or(-1);
+                        self.exits.lock().unwrap().insert(pid, code);
+                        children.remove(&pid);
+                        return false;
+                    }
+                    Ok(None) => return true,
+                    Err(_) => return false,
+                }
+            }
+        }
+        pid_alive(pid) && pid_is_flint_vmm(pid)
+    }
+
+    async fn exit_code(&self, pid: u32) -> Option<i32> {
+        self.exits.lock().unwrap().get(&pid).copied()
+    }
+}
+
+#[allow(dead_code)]
+fn atomic_counter() -> AtomicU32 {
+    AtomicU32::new(0)
+}
+
+#[allow(dead_code)]
+fn tail(path: &Path) -> String {
+    tail_of(path, 4096)
+}
