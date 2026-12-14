@@ -12,7 +12,6 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use flint_devices::virtio::net::NetBackend;
 
@@ -27,6 +26,7 @@ pub struct UserNet {
     stats: Arc<NetStats>,
     stop: Arc<AtomicBool>,
     wake: RawFd,
+    resolvers: Vec<std::net::SocketAddrV4>,
 }
 
 impl UserNet {
@@ -40,6 +40,11 @@ impl UserNet {
 
     pub fn stats(&self) -> StatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// The host resolvers guest DNS is forwarded to.
+    pub fn resolvers(&self) -> &[std::net::SocketAddrV4] {
+        &self.resolvers
     }
 }
 
@@ -136,21 +141,9 @@ pub fn start(cfg: NetConfig) -> io::Result<(UserNet, UserNetBackend, Receiver<Ve
             stats,
             stop,
             wake,
+            resolvers,
         },
         backend,
         rx,
     ))
-}
-
-/// Blocking helper for tests: run `f` until it returns true or the timeout hits.
-#[allow(dead_code)]
-pub(crate) fn spin_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    f()
 }

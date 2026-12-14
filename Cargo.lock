@@ -616,6 +616,7 @@ dependencies = [
  "flint-arch",
  "flint-devices",
  "flint-hvf",
+ "flint-net",
  "flint-sandbox",
  "flint-vmm",
  "flint-vmnet",

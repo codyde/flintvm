@@ -330,6 +330,7 @@ pub struct NetStack {
     next_conn_id: u64,
     next_sport: u16,
     t0: Instant,
+    last_report: Option<Instant>,
 }
 
 impl NetStack {
@@ -407,6 +408,7 @@ impl NetStack {
             next_conn_id: 1,
             next_sport: 40_000,
             t0: Instant::now(),
+            last_report: None,
         })
     }
 
@@ -457,7 +459,7 @@ impl NetStack {
                 // smoltcp answers ARP for every address we own.
                 self.dev.rx.push_back(frame.to_vec());
             }
-            EthernetProtocol::Ipv4 => self.on_ipv4(frame, &eth.payload, eth.src),
+            EthernetProtocol::Ipv4 => self.on_ipv4(frame, eth.payload, eth.src),
             _ => {}
         }
     }
@@ -736,7 +738,9 @@ impl NetStack {
     }
 
     fn poll_iface(&mut self) {
-        for _ in 0..8 {
+        // smoltcp emits at most one packet per socket per poll_egress; loop so a
+        // full tx buffer drains in one pass instead of one segment per wakeup.
+        for _ in 0..64 {
             let now = self.now();
             match self.iface.poll(now, &mut self.dev, &mut self.sockets) {
                 PollResult::None => break,
@@ -1136,6 +1140,37 @@ impl NetStack {
     /// Timers: DNS retries and housekeeping.
     fn tick(&mut self) {
         let now = Instant::now();
+        // Slow debug heartbeat: connection states are the fastest way to see a
+        // failed host connect or a guest that never answers a forward.
+        if log::log_enabled!(log::Level::Debug) {
+            let last = self.last_report.get_or_insert(now);
+            if now.duration_since(*last) >= Duration::from_secs(1) {
+                *last = now;
+                for c in &self.conns {
+                    let st = self.sockets.get::<tcp::Socket>(c.handle).state();
+                    // Forwarded connections (host-initiated) and stuck connects are
+                    // the interesting ones; NAT conns are already covered by the
+                    // "tcp ..." line at accept time.
+                    let interesting = c.phase == Phase::Connecting
+                        || (c.virt.ip() == &self.cfg.gateway_ip && c.virt.port() == c.real.port());
+                    if interesting {
+                        log::debug!(
+                            "conn {} guest {} -> {} (host {}) {:?} state {:?}",
+                            c.id,
+                            c.guest,
+                            c.virt,
+                            c.real,
+                            if c.phase == Phase::Open {
+                                "open"
+                            } else {
+                                "connecting"
+                            },
+                            st
+                        );
+                    }
+                }
+            }
+        }
         let resolvers = self.resolvers.clone();
         for flow in &mut self.flows {
             let Some(dns) = flow.dns.as_mut() else {
@@ -1166,7 +1201,11 @@ impl NetStack {
             let (closed, idle) = {
                 let sock = self.sockets.get::<tcp::Socket>(handle);
                 (
-                    sock.state() == tcp::State::Closed,
+                    // The guest has seen our FIN and its own close; TIME-WAIT on the
+                    // proxy side protects nothing (the guest's stack owns the 4-tuple
+                    // lifetime), so recycle immediately instead of holding 128 KiB
+                    // for a minute.
+                    matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait),
                     now.duration_since(self.conns[i].last) > IDLE_CONN,
                 )
             };
@@ -1258,7 +1297,7 @@ impl NetStack {
         let mut timeout = Duration::from_millis(200);
         let net_now = self.now();
         if let Some(d) = self.iface.poll_delay(net_now, &self.sockets) {
-            let micros = d.total_micros().max(0) as u64;
+            let micros = d.total_micros();
             timeout = timeout.min(Duration::from_micros(micros));
         }
         for flow in &self.flows {
