@@ -5,7 +5,8 @@
 set -euo pipefail
 LANE="${1:?usage: m1-sync <lane> [dir]}"
 SRC="${2:-$PWD}"
-S=codys-m1-pro-rex.tailbc4743.ts.net
+S="${FLINT_M1_HOST:-$(cat "$(dirname "$0")/.m1host" 2>/dev/null)}"
+[ -n "$S" ] || { echo "set FLINT_M1_HOST or write the Rex host to tools/.m1host" >&2; exit 98; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 tar -C "$SRC" --exclude=.git --exclude=target --exclude='*.vzvmsave' -czf "$TMP/src.tgz" .

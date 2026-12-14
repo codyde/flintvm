@@ -104,4 +104,4 @@ under 1 GiB unless a test needs more, and clean up VMs you start.
 3. **Integration:** `flint run alpine -- echo hi` end to end; fork; snapshot; pools.
 4. **Hardening and release:** tests, soak, locked-screen gates, install script,
    Homebrew formula, v0.1.0.
-5. **Stretch:** hatchway driver (in the rungate repo).
+5. **Stretch:** hatchway driver (in hatchway's own repo).
