@@ -29,7 +29,22 @@ the wire types are shared with host tooling through
 signal frames; exit code or signal; true stdout/stderr separation in pipe
 mode), `read_file`, `write_file` (chunked, exact modes, optional mkdirs),
 `sync` (clock_settime + `RNDADDENTROPY` with full entropy credit), `configure`,
-`shutdown`.
+`shutdown`, and `tcp_connect` (turn the vsock connection into a raw pipe to
+`127.0.0.1:<port>` in the guest).
+
+Exec liveness: stdin is written by a dedicated poll-based thread, so a child
+that never reads its input cannot stall the frame loop; after the main child
+exits the agent drains output for 100 ms (or EOF), stops the pumps, then sends
+`exit`, so a grandchild holding stdout cannot hold the operation open; a client
+disconnect kills the child's process group.
+
+**Readiness events (new, additive):** on boot and after every successful
+`sync`, the agent dials the host on vsock port **5253** (CID 2) and sends one
+`{"kind":"ready","version":"0.1.0","uptime_ms":N,"boot_id":"..."}` frame, then
+closes. Retries five times with 100–800 ms backoff; never blocks init. The host
+listens on the VMM's `<vsock-uds>_5253` unix socket. `sync` remains the
+authoritative restore signal; the ready event is a push notification for
+`flintd`.
 
 Exec is implemented with `fork`/`execve` (no tokio, no shell wrapper). The
 child gets its argv/envp resolved before the fork, so nothing allocates between
@@ -44,13 +59,18 @@ It depends on `../flint-proto` by path, so that crate must stay
 OS-independent (it is).
 
 ```sh
-cd crates/flint-agent
-cargo build --release --target aarch64-unknown-linux-musl
-# -> target/aarch64-unknown-linux-musl/release/flint-agent  (static, ~1 MB)
+crates/flint-agent/scripts/build-agent.sh
+# dist/flint-agent-aarch64              static aarch64-musl binary
+# dist/flint-agent-aarch64.sha256       sha256 of the binary
 ```
 
-`.cargo/config.toml` pins `rust-lld` and `link-self-contained=yes`, same as the
-original spike init.
+The script works on macOS and on Linux (with `rustup target add
+aarch64-unknown-linux-musl`), remaps absolute build paths with
+`-C remap-path-prefix` for reproducible bytes, writes `dist/flint-agent-aarch64`
+and its `.sha256`, and accepts extra cargo args (`-j 4`). `.cargo/config.toml`
+pins `rust-lld` and `link-self-contained=yes`, same as the spike init.
+
+Inside a VM: `flint-agent --version` prints `flint-agent 0.1.0`.
 
 Tests (framing, request parsing, cmdline parsing, netlink layout, and loopback
 tests that run the real serve loop and host client over a socketpair, including
@@ -77,6 +97,8 @@ cargo build --release -p flint-agent-client
 CLI=target/release/flint-agent-client
 
 $CLI --uds /path/v.sock --timeout 10 ping
+$CLI --uds /path/v.sock forward --local 8080 --guest 80   # flint run -p 8080:80
+$CLI --uds /path/v.sock ready-listen --expect 2           # readiness on <uds>_5253
 $CLI --uds /path/v.sock exec -- uname -a
 $CLI --uds /path/v.sock exec --tty --rows 30 --cols 100 -- sh
 $CLI --uds /path/v.sock exec --stdin input.txt -- cat
@@ -88,7 +110,10 @@ $CLI --uds /path/v.sock bench --runs 50 --cmd true
 
 `exec` streams the child's stdout/stderr to the local streams and exits with
 the child's code (128+signal for a signal death), so it composes with shell
-redirects.
+redirects. `forward` listens on 127.0.0.1 and opens a fresh vsock connection
+per accepted TCP connection, so `flint run -p 8080:80` works without guest
+networking. The `AgentClient` library and `Forwarder`/`listen_ready` helpers are
+intended for `flintd`.
 
 ## End-to-end test on Apple silicon
 

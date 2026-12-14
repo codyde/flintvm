@@ -18,7 +18,7 @@ WORK=${WORK:-$HOME/flint/work/agent-e2e}
 VMM=${FLINT_VMM:-$HOME/flint/work/main/target/release/flint-vmm}
 MKE2FS=${MKE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/mke2fs}
 CLIENT=$ROOT/target/release/flint-agent-client
-AGENT=$ROOT/crates/flint-agent/target/aarch64-unknown-linux-musl/release/flint-agent
+AGENT=$ROOT/dist/flint-agent-aarch64
 IMG=$WORK/alpine-agent.ext4
 VSOCK=$WORK/v.sock
 CONTROL=$WORK/c.sock
@@ -37,22 +37,26 @@ die() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
 [ -f "$FLINT_ASSETS/alpine.tgz" ] || die "missing $FLINT_ASSETS/alpine.tgz"
 [ -x "$MKE2FS" ] || die "missing $MKE2FS"
 mkdir -p "$WORK"
-rm -f "$VSOCK" "$CONTROL"
+rm -f "$VSOCK" "$CONTROL" "${VSOCK}_5253"
 VMM_PID=
+READY_PID=
+FWD_PID=
 cleanup() {
-  if [ -n "${VMM_PID:-}" ] && kill -0 "$VMM_PID" 2>/dev/null; then
-    kill "$VMM_PID" 2>/dev/null || true
-    wait "$VMM_PID" 2>/dev/null || true
-  fi
+  for pid in "${FWD_PID:-}" "${READY_PID:-}" "${VMM_PID:-}"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   [ "${KEEP:-0}" = 1 ] || rm -rf "$WORK/rootfs" "$WORK/big.bin" "$WORK/copy.bin" \
-    "$WORK/out.txt" "$WORK/err.txt" "$WORK/stdin.txt"
+    "$WORK/out.txt" "$WORK/err.txt" "$WORK/stdin.txt" "$WORK/ready.log" "$WORK/fwd.log"
 }
 trap cleanup EXIT
 
-say "build guest agent (aarch64-musl, static)"
-(cd "$ROOT/crates/flint-agent" && cargo build -q -j 4 --release --target aarch64-unknown-linux-musl)
-[ -x "$AGENT" ] || die "agent binary missing"
-file "$AGENT" | sed "s|$ROOT/||" | sed 's/^/      /'
+say "build guest agent (reproducible dist)"
+"$ROOT/crates/flint-agent/scripts/build-agent.sh" -q -j 4 | sed 's/^/      /'
+[ -x "$AGENT" ] || die "agent binary missing at dist/flint-agent-aarch64"
+file "$AGENT" | sed 's/^/      /'
 
 say "build host client"
 (cd "$ROOT" && cargo build -q -j 4 --release -p flint-agent-client)
@@ -75,6 +79,15 @@ rm -f "$IMG"
 "$MKE2FS" -q -F -t ext4 -d "$WORK/rootfs" "$IMG" 256M
 printf '      image %s MiB\n' "$(( $(stat -f%z "$IMG") / 1048576 ))"
 ok "image built"
+
+say "listen for readiness events (guest -> host 5253)"
+"$CLIENT" --uds "$VSOCK" --timeout 180 ready-listen --expect 2 >"$WORK/ready.log" 2>&1 &
+READY_PID=$!
+for _ in $(seq 1 100); do
+  [ -S "${VSOCK}_5253" ] && break
+  sleep 0.05
+done
+[ -S "${VSOCK}_5253" ] || die "readiness listener did not bind ${VSOCK}_5253"
 
 say "boot VM (init=/sbin/flint-agent)"
 "$VMM" --mem 512 --store "$WORK/vmstore" --name "$NAME" \
@@ -111,6 +124,12 @@ HOST_NOW=$(C exec -- hostname)
 [ "$HOST_NOW" = demo2 ] || die "configure hostname gave $HOST_NOW"
 ok "configure set hostname to demo2"
 
+say "agent --version"
+VER=$(C exec -- /sbin/flint-agent --version)
+echo "      $VER"
+[ "$VER" = "flint-agent 0.1.0" ] || die "unexpected --version output: $VER"
+ok "flint-agent --version"
+
 say "exec uname -a"
 C exec -- uname -a
 
@@ -142,6 +161,31 @@ STDIN_OUT=$(C exec --stdin "$WORK/stdin.txt" -- cat)
 [ "$STDIN_OUT" = demo ] || die "--stdin cat gave $STDIN_OUT"
 ok "cwd/env, --user nobody (uid 65534) and --stdin all work"
 
+say "tcp_connect: host 18080 -> guest httpd 8081"
+C exec -- sh -c 'mkdir -p /tmp/www && printf "hello-from-guest\n" > /tmp/www/index.html && httpd -p 127.0.0.1:8081 -h /tmp/www' \
+  || die "could not start busybox httpd in the guest"
+"$CLIENT" --uds "$VSOCK" forward --local 18080 --guest 8081 >"$WORK/fwd.log" 2>&1 &
+FWD_PID=$!
+for _ in $(seq 1 100); do
+  grep -q listening "$WORK/fwd.log" 2>/dev/null && break
+  sleep 0.05
+done
+grep -q listening "$WORK/fwd.log" || die "forwarder did not start: $(cat "$WORK/fwd.log")"
+sed 's/^/      /' "$WORK/fwd.log"
+BODY=
+for _ in $(seq 1 50); do
+  BODY=$(curl -sS --max-time 5 http://127.0.0.1:18080/ 2>/dev/null) && break
+  sleep 0.1
+done
+[ "$BODY" = hello-from-guest ] || die "curl through forwarder gave: $BODY"
+BODY2=$(curl -sS --max-time 5 http://127.0.0.1:18080/)
+[ "$BODY2" = hello-from-guest ] || die "second curl through forwarder gave: $BODY2"
+echo "      curl: $BODY"
+kill "$FWD_PID" 2>/dev/null || true
+wait "$FWD_PID" 2>/dev/null || true
+FWD_PID=
+ok "httpd reachable through tcp_connect (two connections)"
+
 say "5 MiB write_file/read_file round trip"
 dd if=/dev/urandom of="$WORK/big.bin" bs=1048576 count=5 2>/dev/null
 C put "$WORK/big.bin" /tmp/big.bin
@@ -160,6 +204,25 @@ say "sync (clock + entropy)"
 C sync
 C exec -- date -u '+guest clock: %Y-%m-%dT%H:%M:%SZ'
 ok "sync accepted"
+
+say "readiness events (boot + post-sync)"
+if ! wait "$READY_PID"; then
+  cat "$WORK/ready.log" | sed 's/^/      /'
+  READY_PID=
+  die "readiness listener failed"
+fi
+READY_PID=
+sed 's/^/      /' "$WORK/ready.log"
+[ "$(grep -c '^ready version=' "$WORK/ready.log")" = 2 ] || die "expected 2 ready events"
+R1=$(grep '^ready ' "$WORK/ready.log" | sed -n 1p)
+R2=$(grep '^ready ' "$WORK/ready.log" | sed -n 2p)
+B1=$(printf '%s' "$R1" | sed 's/.*boot_id=//')
+B2=$(printf '%s' "$R2" | sed 's/.*boot_id=//')
+U1=$(printf '%s' "$R1" | sed -E 's/.*uptime_ms=([0-9]+).*/\1/')
+U2=$(printf '%s' "$R2" | sed -E 's/.*uptime_ms=([0-9]+).*/\1/')
+[ -n "$B1" ] && [ "$B1" = "$B2" ] || die "boot_id mismatch: $B1 vs $B2"
+[ "$U2" -ge "$U1" ] || die "uptime went backwards: $U1 -> $U2"
+ok "boot and post-sync ready events share boot_id $B1"
 
 say "exec round-trip latency (p50 over 50 runs of true)"
 C bench --runs 50 --cmd true | tee "$WORK/bench.txt"
