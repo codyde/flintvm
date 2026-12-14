@@ -68,6 +68,39 @@ refused (pick one mode). Forks of a workspace with a writable mount are refused
 by default because all clones would write the same host directory; pass
 `--allow-shared-writes` to fork anyway, or use a read-only mount (`:ro`).
 
+Real capture of live edit mode (Alpine image; identical with `--image agent`):
+
+```
+$ flint workspace create web --image alpine --mount /tmp/ws-live:/work
+✓ web  docker.io/library/alpine:latest · 2 vCPU · 512 MiB · net full
+$ flint workspace exec web -- sh -c "echo from-guest > /work/from-guest.txt"
+$ cat /tmp/ws-live/from-guest.txt
+from-guest
+$ echo from-host > /tmp/ws-live/from-host.txt  # edit on the Mac
+$ flint workspace exec web -- cat /work/from-host.txt
+from-host
+$ flint workspace stop web && flint workspace start web
+✓ web  warm (snapshot ws-state-1797276336928)
+✓ web  running · started in 40 ms
+$ flint workspace exec web -- cat /work/from-guest.txt  # same share after warm restore
+from-guest
+$ flint workspace pull web
+error: VM web's /work is a live host mount from /private/tmp/ws-live; there is nothing to pull — the host directory is the source of truth
+$ flint workspace fork web --clone-name live-fork
+error: snapshot web/ws-fork-… has writable host share (/private/tmp/ws-live -> /work); forked clones would write the same host directory
+  hint: pass --allow-shared-writes to fork anyway, or snapshot with a read-only share
+$ flint workspace fork web --clone-name live-fork --allow-shared-writes
+NAME       STATE    BOOT
+live-fork  running  56 ms
+$ flint workspace exec live-fork -- cat /work/from-guest.txt
+from-guest
+```
+
+Note: images built before virtio-fs support embed an older `flint-agent` and
+ignore `flint.mounts`; rebuild the image (`flint images rm IMAGE && flint pull
+IMAGE`, or rebuild an imported disk with a current agent) so the guest mounts
+its shares.
+
 ## Run an agent (or a test suite) with the secret visible
 
 ```sh
