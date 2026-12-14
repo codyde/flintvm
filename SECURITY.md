@@ -35,7 +35,7 @@ We aim to:
 Do not test against other people's machines or data. Never send us secrets,
 private keys or personal data; redact logs.
 
-## Threat model (v0.1)
+## Threat model (1.0)
 
 **What flint tries to protect**
 
@@ -48,7 +48,7 @@ private keys or personal data; redact logs.
   `install.sh` refuses to install a tarball whose checksum is missing or wrong.
   `flint-vmm` is ad-hoc signed with the single entitlement it needs.
 
-**Out of scope for v0.1**
+**Out of scope for 1.0**
 
 - Running untrusted or multi-tenant workloads. Do not do it.
 - Guest-to-host escapes through a deliberately malicious kernel or device

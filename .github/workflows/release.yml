@@ -88,4 +88,11 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "flint $VERSION" --generate-notes
           fi
-          gh release upload "$TAG" dist/flint-*.tar.gz dist/flint-*.tar.gz.sha256 --clobber
+          # Never replace a tarball that is already attached: releases cut on a
+          # Mac with the HVF end-to-end suite are authoritative, and this job's
+          # build is then only a check of the CI path.
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -q '\.tar\.gz$'; then
+            echo "release $TAG already has a tarball; leaving it in place"
+          else
+            gh release upload "$TAG" dist/flint-*.tar.gz dist/flint-*.tar.gz.sha256
+          fi

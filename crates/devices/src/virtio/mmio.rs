@@ -357,21 +357,21 @@ impl VirtioMmio {
     /// Reactor hook: drive the device's async RX (queue 0) and raise the used IRQ if
     /// anything was delivered. Builds/saves the RX queue exactly as inject_rx does.
     pub fn poll_vsock_rx(&mut self) -> bool {
-        let mut rx = false;
-        if let Some(q) = self.queues.get_mut(0)
-            && q.ready != 0
-            && let Some(vq) = q.vq.as_mut()
-        {
-            rx = self.dev.fill_rx(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
-        }
-        // Transport events (EVQ, queue 2): a restored device queues a reset and
-        // the guest may already have buffers posted from before the snapshot.
+        // Transport events (EVQ, queue 2) go FIRST: after a restore they reset
+        // stale connections before any newly queued RX packet is handed over.
         let mut ev = false;
         if let Some(q) = self.queues.get_mut(2)
             && q.ready != 0
             && let Some(vq) = q.vq.as_mut()
         {
             ev = self.dev.fill_events(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
+        }
+        let mut rx = false;
+        if let Some(q) = self.queues.get_mut(0)
+            && q.ready != 0
+            && let Some(vq) = q.vq.as_mut()
+        {
+            rx = self.dev.fill_rx(vq, &self.mem) && !vq.interrupts_suppressed(&self.mem);
         }
         if rx || ev {
             self.interrupt_status |= INT_STATUS_USED;
@@ -508,6 +508,12 @@ impl VirtioMmio {
 }
 
 impl BusDevice for VirtioMmio {
+    fn reassert_irq(&self) {
+        if self.interrupt_status != 0 {
+            self.irq.set_spi(true);
+        }
+    }
+
     fn read(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
         // Config space is byte-addressable (any width); registers are 32-bit.
         if offset >= 0x100 {
@@ -636,6 +642,29 @@ mod tests {
         wr(&mut d, 0x0ac, 0); // SHM_SEL = region 0
         assert_eq!(rd(&mut d, 0x0b0), 0xFFFF_FFFF); // SHM_LEN_LOW
         assert_eq!(rd(&mut d, 0x0b4), 0xFFFF_FFFF); // SHM_LEN_HIGH
+    }
+
+    #[test]
+    fn reassert_irq_reapplies_a_pending_used_status() {
+        struct RecIrq(std::sync::Mutex<Vec<bool>>);
+        impl crate::virtio::IrqLine for RecIrq {
+            fn set_spi(&self, level: bool) {
+                self.0.lock().unwrap().push(level);
+            }
+        }
+        let mut backing = vec![0u8; 0x2000];
+        let irq = Arc::new(RecIrq(std::sync::Mutex::new(Vec::new())));
+        let mut d = dev(&mut backing, irq.clone());
+        // Nothing pending: a restore re-assert must be a no-op.
+        d.reassert_irq();
+        assert!(
+            irq.0.lock().unwrap().is_empty(),
+            "no status -> no line change"
+        );
+        // A pending USED status is re-applied (this is what a restore needs).
+        d.interrupt_status = INT_STATUS_USED;
+        d.reassert_irq();
+        assert_eq!(*irq.0.lock().unwrap(), vec![true]);
     }
 
     #[test]
