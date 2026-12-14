@@ -39,4 +39,7 @@ pub use ext4::{ToolPaths, clone_disk};
 pub use manifest::{ImageMeta, ResolvedImage, Timings};
 pub use progress::{Phase, Progress, ProgressSink};
 pub use reference::Reference;
-pub use store::{BuildOptions, Image, Store, default_store_dir, human_bytes};
+pub use store::{
+    BuildOptions, DEFAULT_IMAGE, Image, PruneStats, Store, default_manifest_ttl_secs,
+    default_store_dir, human_bytes,
+};
