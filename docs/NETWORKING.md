@@ -288,10 +288,10 @@ sandbox applied, ordinary user. Reproduce with `tools/net-smoke.sh`.
 | 50 MiB HTTP download from host loopback | **~556–714 MiB/s** across runs |
 | `curl 127.0.0.1:18080` → guest `nc -l -p 8080` | response received |
 | `ping 10.0.2.2` / `ping 8.8.8.8` | 0.2 ms / 0.07 ms (synthetic) |
-| Egress policy `allow` vs `full`, 50 MiB download | 597.5 vs 630.5 MiB/s median, and 607.5 vs 597.5 in a second run (−4.4% to +1.7%, within run-to-run noise) |
-| Egress policy `allow` vs `full`, tiny HTTP GET | 0.69 vs 0.67 ms, 0.67 vs 0.71 ms median |
+| Egress policy `allow` vs `full`, 50 MiB download | 628 vs 622, 607 vs 598, 636 vs 665 MiB/s median across three runs (+1.0%, +1.7%, −4.4% — run-to-run noise) |
+| Egress policy `allow` vs `full`, tiny HTTP GET | 0.70 vs 0.71, 0.69 vs 0.67, 0.66 vs 0.67 ms median |
 | Denied TCP connect in the guest | RST in 2–6 ms (no timeout) |
-| Policy acceptance (`net_policy_e2e.py` / `net_policy_cli.sh`) | 40/40 and 15/15 checks |
+| Policy acceptance (`net_policy_e2e.py` / `net_policy_cli.sh`) | 40/40 and 19/19 checks |
 
 Throughput is bounded by the gateway's poll loop. `poll()` emits at most one
 packet per socket per call, so the driver drains up to 64 egress packets per
