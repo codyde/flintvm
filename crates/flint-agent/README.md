@@ -117,3 +117,21 @@ FLINT_VMM=$PWD/target/release/flint-vmm crates/flint-agent/scripts/e2e.sh
 
 The script never needs root: VMM vsock UDS + HVF with the hypervisor
 entitlement, and the guest agent runs as root *inside* the VM.
+
+## Status
+
+`ping`, `exec` (pipe + PTY, stdin/resize/signal), `read_file`, `write_file`,
+`sync`, `configure` (hostname and static eth0) and `shutdown` are implemented
+and exercised end to end by `scripts/e2e.sh` on an M1, including SIGTERM.
+
+Known issue (VMM side, not the agent): one run out of ~7 stalled in the middle
+of a 5 MiB `read_file` upload. The guest agent thread was blocked writing to
+its vsock socket (waiting for credit), the VMM's vsock reactor was idle in
+`poll`, and the guest vCPU was spinning on vsock MMIO; a new connection could
+still `ping` but a later `exec` hung. The prime suspect is
+`Virtqueue::pop_avail` dropping a descriptor chain it cannot parse without
+returning it as used (or missing acquire fences on the avail ring), which
+permanently stalls the guest's TX queue. The VMM lane should own that
+investigation; `flint-agent-client --timeout` and the e2e's `E2E_TIMEOUT` keep
+such a stall from hanging test runs.
+
