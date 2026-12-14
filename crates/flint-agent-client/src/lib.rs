@@ -638,6 +638,9 @@ impl Forwarder {
     }
 
     fn spawn(&self, conn: TcpStream) {
+        // BSD/macOS accepted sockets inherit O_NONBLOCK from a nonblocking
+        // listener (run_for sets it); the bridge needs blocking IO.
+        let _ = conn.set_nonblocking(false);
         let uds = self.uds.clone();
         let guest_port = self.guest_port;
         let _ = thread::Builder::new()
@@ -703,6 +706,9 @@ pub fn listen_ready(
     while events.len() < expected {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Accepted sockets inherit O_NONBLOCK on macOS; timeouts need a
+                // blocking socket.
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut rd = BufReader::new(stream);
                 match read_message::<_, Event>(&mut rd) {
