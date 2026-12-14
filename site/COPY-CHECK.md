@@ -7,6 +7,33 @@ footers, chart labels and accessible versions share evidence. Changed means revi
 checked against the cited evidence; removed records the old claim. Instructional step
 numbers and graph axes are presentation, not additional observations.
 
+## Research corrections · 14 December 2026
+
+These entries supersede the corresponding text in the original run inventory below.
+Reviewed against `main` at `665d6b6`, *Flint market positioning and name* and its
+originality, local Mac, agent sandbox and naming notes. The original run counts
+describe that audit, not new M1 runs. Commands and terminal output match `main`.
+
+| Area | Correction | Evidence |
+|---|---|---|
+| H01, H04, H06, B01, B03 | The public feed now selects 0.1.2. Removed the obsolete older-release/Homebrew warning; kept the current-terminal PATH instruction. | Live `/dist/latest`, `/install.sh` and I below. |
+| H31–32, H39, B02 | Replaced implied VMM authorship with Vadim Likholetov’s ignition and its libkrun-derived HVF backend. Distinguished flint’s kernel **build**, guest agent, CLI/daemon, workspaces and userspace networking. | `NOTICE`, ignition import `880913e`, `README.md`. |
+| How it works, both footers | Expanded credits to cover ignition, libkrun, Firecracker ARM64 kernel configuration lineage, rust-vmm, smoltcp and GPL-2.0 Linux/e2fsprogs tools. Kept flint’s Apache-2.0 label separate. Footer text wraps on small screens. | `images/kernel/README.md`, `Cargo.lock`, `scripts/build-e2fsprogs.sh`, `LICENSE`, `NOTICE`. |
+| G1/8/32/64, H15–17, B02 | Identified the results as the project’s own measurements on one M1 Pro, not independent testing or Mac mini results. | J below, `docs/benchmarks.md` testbed. |
+| G1, H15, B-boot, B-restore | Cold boot medians: 122.13 → 122 ms at 1 vCPU; 151.03 → 151 ms at 2. Compare 18.85 → 18.9 ms warm page-cache restore with the latter at 512 MiB, 50 trials each. Placed separate 0.2–1.2 s cold-cache observations beside warm timings. | J: `cold-1cpu`, `cold-2cpu`, `restore`; cache caveat in `docs/benchmarks.md`. |
+| G32, H16–17, B-fork | 115.4 ms is median raw VMM wall time across three batches of 32 from an existing snapshot, ending at last guest reply. Excludes capture, workspace orchestration and coding-agent startup. Separate eight-VM CLI range retained. | J: `fork.results`, `bench/bench.py`, `docs/snapshots-and-forks.md`. |
+| G64, B-density | 395.5 MiB is the sum of 64 idle clone footprints, not total host memory or active workload demand. Corrected initial and interactive text. | J: `density.sum_footprint_mib`, `density.points`. |
+| H32, B-four | Snapshot, fork and warm stop limit: 2 vCPUs in 0.1. Four-vCPU soak is a VMM experiment, not workspace support. | `crates/flintd/src/manager.rs`, `docs/workspaces.md`, J: `soak4`. |
+| FAQ after H37 | Limited locked-screen restore to the project’s test guest with HVF-backed snapshot files, distinct from Virtualization.framework saves. No logged-out or end-to-end agent inference. | Report’s locked-screen probe discussion and `docs/snapshots-and-forks.md`; not rerun here. |
+| H27, H31 | Separate VMs for trusted developers’ agents, not a hostile tenancy boundary. Writable mounts expose the host directory; guest permissions still matter. | `SECURITY.md`, `docs/virtio-fs.md`, L below. |
+| H33, B-network | Clarified default public egress, LAN/metadata blocks, domain rules using DNS-learned IPs and shared-IP limits. Outbound blocking doesn’t disable configured forwards. | `docs/NETWORKING.md`, N below. |
+| H34 | Replaced blanket fork inheritance language with best-effort managed-secret removal from agent environment and `/run/secrets`. Capture can continue after failure; processes may retain copies. RAM and disk snapshots are plaintext. | `crates/flintd/src/{workspace,manager}.rs`, `SECURITY.md`. N tests one success path, not fail-closed behavior. |
+
+Reviewed the hero, metadata, Docker FAQ and workflow against the market notes.
+No exclusivity, comparative speed, cloud cost, code residency or unattended CI
+claims were needed. Docker examples describe image compatibility, not a comparison
+with Docker Sandboxes. Local memory forks also exist in smolvm and microsandbox.
+
 ## Release and sources
 
 - **I — install.** Apple M1 Pro, macOS 27.2.1, fresh temporary HOME, `env -i`, zsh,

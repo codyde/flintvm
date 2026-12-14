@@ -892,6 +892,9 @@
           font-size: 13px;
         }
       }
+      @media (min-width: 901px) {
+        footer .credits { flex: 1; }
+      }
       footer .license {
         margin-right: 0;
         order: 0;
@@ -1456,10 +1459,9 @@
         ></div
       ><div class="log"
         ><div class="wrap" aria-live="polite" aria-atomic="true"
-          ><div><h2 id="metric">395.5 MiB</h2><small>M1 Pro · 512 MiB per guest</small></div
+          ><div><h2 id="metric">395.5 MiB</h2><small>Our tests on one M1 Pro · 512 MiB per guest</small></div
           ><p id="measure"
-            >64 idle Linux VMs, each with 512 MiB of RAM. Copy-on-write keeps the physical footprint near 6
-            MiB per VM.</p
+            >Combined physical footprint of 64 idle VM clones. This measures idle guests, not active coding agents or total Mac memory use.</p
           ><a href="benchmarks/#density" id="view">View benchmarks →</a></div
         ></div
       ><div class="wrap"
@@ -1473,7 +1475,7 @@
             ><article
               ><div
                 ><h3><b>1</b>Install flint</h3
-                ><p>The installer downloads the latest public release. If it’s older than v0.1.2, these steps may differ and you may need Homebrew. The v0.1.2 installer adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints.</p></div
+                ><p>The installer downloads the latest release and adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints.</p></div
               ><div
                 ><div class="cmd"
                   ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
@@ -1552,12 +1554,12 @@ Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
         ><section id="speed"
           ><h2>From one VM to a fleet</h2
           ><div class="numbers"
-            ><div><strong>122 ms</strong><p>Cold boot to guest reply, 1 vCPU, p50</p></div
-            ><div><strong>18.9 ms</strong><p>Warm restore to guest reply, 2 vCPUs, p50</p></div
+            ><div><strong>122 ms</strong><p>Cold boot to guest reply, 1 vCPU. With 2 vCPUs: 151 ms.</p></div
+            ><div><strong>18.9 ms</strong><p>Restore to guest reply, 2 vCPUs, warm page cache. Cold cache: 0.2–1.2 s.</p></div
             ><div><strong>~110–130 ms</strong><p>Fork 8 VMs through the CLI</p></div
-            ><div><strong>115.4 ms</strong><p>Restore 32 VMs in parallel, raw VMM, p50</p></div></div
+            ><div><strong>115.4 ms</strong><p>All 32 guests replied from an existing snapshot. Raw VMM, median of 3 batches.</p></div></div
           ><p
-            >M1 Pro, 512 MiB per VM. Boot and restore: 50 runs each. Parallel restore: 3 runs. The CLI range comes from a separate test. Across 16 idle clones sampled for two seconds, median CPU use was 0.25%. <a href="benchmarks/">Explore the measurements →</a></p
+            >We measured one M1 Pro with 512 MiB per guest. Boot and warm restore are medians of 50 runs per configuration. The 32-guest timing excludes snapshot capture, workspace orchestration and coding-agent startup. The CLI range comes from a separate test. Across 16 idle clones sampled for two seconds, median CPU use was 0.25%. <a href="benchmarks/">Explore the measurements →</a></p
           ></section
         ><section id="flow"
           ><div class="intro"
@@ -1669,7 +1671,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
               ><div
                 ><h3>Edit files live</h3
                 ><p
-                  >Share the current folder with Alpine through virtio-fs. Guest writes change your Mac’s files. On our test directory the non-root agent user could read the mount but couldn’t write to it.</p
+                  >This writable <code>--mount</code> shares the current folder with Alpine through virtio-fs. That path isn’t isolated: guest writes change files on your Mac. In our test, the non-root agent user could read the folder but lacked write permission.</p
                 ></div
               ><div
                 ><div class="cmd"
@@ -1709,24 +1711,36 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
             ><div
               ><h3>A VM per workspace</h3
               ><p
-                >Each workspace has its own Linux kernel and disk. Apple’s Hypervisor.framework runs the VM
-                through flint’s Rust virtual machine monitor (VMM).</p
+                >Each workspace runs in a separate Linux VM with its own kernel and disk. This is for trusted developers and their agents. It isn’t a security boundary between hostile tenants.</p
               ></div
             ><div
               ><h3>Copy-on-write forks</h3
               ><p
-                >flint ships its own kernel and guest agent. Forks start from a snapshot and share unchanged
-                memory pages until a guest writes to them.</p
+                >Forks share snapshot memory pages until a guest writes to them. In flint 0.1, snapshots, forks and warm stops support at most 2 vCPUs per workspace.</p
+              ></div
+            ><div
+              ><h3>Built on ignition</h3
+              ><p
+                >flint extends Vadim Likholetov’s ignition virtual machine monitor (VMM). Its Hypervisor.framework (HVF) backend derives from libkrun. flint adds its Linux kernel build, guest agent, daemon, CLI, workspaces and userspace networking.</p
+              ></div
+            ><div
+              ><h3>Upstream projects</h3
+              ><p
+                >The kernel configuration builds on Firecracker’s ARM64 configuration. The VMM uses rust-vmm components, and smoltcp powers the network gateway. Linux and the bundled e2fsprogs tools are GPL-2.0 software.</p
               ></div
             ><div
               ><h3>Network access</h3
               ><p
-                >At creation, use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound access. For a custom list, try <code>--net allow:github.com,pypi.org</code>. See demo’s decisions with <code>flint net log demo</code>.</p
+                >The default <code>full</code> allows public internet access but blocks LAN and cloud metadata addresses. Domain allowlists use IP addresses learned from DNS, so services sharing an IP can be reachable too.</p
+              ><p
+                >Use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound traffic. Configured host-to-guest forwards still work. Try <code>--net allow:github.com,pypi.org</code> for a custom list. Check demo with <code>flint net log demo</code>.</p
               ></div
             ><div
               ><h3>Secret handling</h3
               ><p
-                >Add <code>--secret KEY=@file</code> at creation to read a local file named <code>file</code> into the guest environment as <code>KEY</code>. Keep the file outside your repo. New commands in forks don’t inherit it by default. Running processes can retain secrets in memory.</p
+                >Add <code>--secret KEY=@file</code> at creation to supply <code>KEY</code> from a local file named <code>file</code>. Keep it outside your repo.</p
+              ><p
+                >Before a snapshot, flint tries to remove managed secrets from the guest agent’s environment and <code>/run/secrets</code>. Capture can proceed if cleanup fails. Running processes may retain copies even after cleanup. Snapshot RAM and disk images are stored in plaintext on your Mac.</p
               ></div
             ></div
           ></section
@@ -1749,6 +1763,11 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
                 >Run <code>flint workspace stop demo</code>, then <code>flint workspace start demo</code>. A warm resume kept our running process alive. To pause after 30 idle minutes, add <code>--idle 1800</code> when creating the workspace.</p
               ></details
             ><details
+              ><summary>Can a VM restore while the screen is locked?</summary
+              ><p
+                >In our tests, a guest restored with the screen locked. flint uses its own snapshot files with Hypervisor.framework, not Virtualization.framework saves. This test didn’t cover logged-out sessions or a full coding-agent workflow.</p
+              ></details
+            ><details
               ><summary>Can I use Docker images?</summary
               ><p
                 >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready.</p
@@ -1761,7 +1780,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
       ><footer
         ><a href="#top" class="logo"
           ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flint</a
-        ><span>With thanks to Firecracker, libkrun and ignition.</span
+        ><span class="credits">flint extends Vadim Likholetov’s ignition VMM, whose HVF backend derives from libkrun.<br />Firecracker kernel configuration · rust-vmm · smoltcp · Linux and e2fsprogs tools (GPL-2.0)</span
         ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
       ></div
     ><div id="status" role="status"></div
@@ -1789,15 +1808,15 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
           }),
       );
       const readings = {
-        1: ["122 ms", "1 vCPU, cold boot to first guest reply. A 2-vCPU warm restore took 18.9 ms to first reply. Both are medians of 50 runs."],
+        1: ["122 ms", "Cold boot to guest reply with 1 vCPU. With 2 vCPUs: 151 ms cold boot, 18.9 ms restore with a warm page cache (50-run medians). Cold-cache restore: 0.2–1.2 s."],
         8: ["~110\u2013130 ms", "8 VMs forked from a single snapshot through the CLI, including command-line overhead."],
         32: [
           "115.4 ms",
-          "32 parallel restores from one snapshot. Median of 3 runs to the last reply, raw VMM.",
+          "32 guests replied from an existing snapshot. Raw VMM, median of 3 batches to last reply. Excludes capture, workspace orchestration and coding-agent startup.",
         ],
         64: [
           "395.5 MiB",
-          "64 idle Linux VMs, each with 512 MiB of RAM. Copy-on-write keeps the physical footprint near 6 MiB per VM.",
+          "Combined physical footprint of 64 idle VM clones. This measures idle guests, not active coding agents or total Mac memory use.",
         ],
       };
       const cells = document.querySelectorAll(".cell");
