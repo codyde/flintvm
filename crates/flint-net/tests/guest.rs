@@ -222,10 +222,8 @@ fn udp_nat_roundtrips() {
         || {
             guest.step(&mut net);
             let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
-            if s.can_recv() {
-                if let Ok((b, _)) = s.recv() {
-                    got.extend_from_slice(b);
-                }
+            if let Ok((b, _)) = s.recv() {
+                got.extend_from_slice(b);
             }
             got == b"dgram"
         },
@@ -714,10 +712,8 @@ fn policy_none_resets_tcp_and_refuses_dns_in_band() {
         || {
             guest.step(&mut net);
             let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
-            if s.can_recv() {
-                if let Ok((b, _)) = s.recv() {
-                    reply.extend_from_slice(b);
-                }
+            if let Ok((b, _)) = s.recv() {
+                reply.extend_from_slice(b);
             }
             !reply.is_empty()
         },
@@ -795,10 +791,8 @@ fn policy_allow_filters_dns_and_grants_answer_ips_with_ttl() {
             || {
                 guest.step(net);
                 let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
-                while s.can_recv() {
-                    if let Ok((b, _)) = s.recv() {
-                        replies.push(b.to_vec());
-                    }
+                while let Ok((b, _)) = s.recv() {
+                    replies.push(b.to_vec());
                 }
                 replies
                     .iter()

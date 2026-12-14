@@ -107,6 +107,14 @@ schema directly; `@path` reads it from a file:
 too. `allow_lan` lifts the LAN/metadata block in `full` mode; in `allow` mode it
 does not grant anything by itself. `max_ttl_s` caps DNS-derived grants.
 
+The CLI passes a JSON object (or `@file`) through unchanged, which is the way to
+set the knobs the one-line grammar does not cover:
+
+```
+flint run --net '{"mode":"full","allow_lan":true}'      # LAN + internet
+flint run --net @policy.json
+```
+
 ### Live updates and the audit log
 
 The policy lives in the running gateway, so changing it needs no reboot:
@@ -363,6 +371,7 @@ forwarded request from the restored guest.
 cargo test -p flint-net -p flint-sandbox          # anywhere (Linux included)
 tools/net-smoke.sh                                # on the M1, real VM
 python3 bench/net_policy_e2e.py                   # on the M1, policy acceptance
+sh bench/net_policy_cli.sh                        # on the M1, via flintd + CLI
 ```
 
 `crates/flint-net/tests/guest.rs` drives a second smoltcp stack as the guest
@@ -377,6 +386,14 @@ unlisted host are refused in milliseconds, LAN and metadata ranges are refused,
 a policy change applies live (and revokes an open connection), the audit log
 carries the denials with domains and byte counts, host→guest forwards still work
 in `none` mode, and `allow` costs <2% of `full` throughput.
+
+`bench/net_overhead.py` is the focused version of the last check (one VM, 50 MiB
+downloads alternating `full`/`allow`, best and median reported); it can wait for
+a quiet host first:
+
+```
+python3 bench/net_overhead.py --wait-quiet 600
+```
 
 ## Prior art
 

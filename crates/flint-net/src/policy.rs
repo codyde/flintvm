@@ -85,15 +85,11 @@ impl Cidr {
         };
         (u32::from(ip) & mask) == self.net
     }
-
-    pub fn to_string(&self) -> String {
-        format!("{}/{}", Ipv4Addr::from(self.net), self.prefix)
-    }
 }
 
 impl std::fmt::Display for Cidr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        write!(f, "{}/{}", Ipv4Addr::from(self.net), self.prefix)
     }
 }
 

@@ -292,15 +292,20 @@ impl Daemon {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.cfg.net.clone());
         let m = mode.trim();
+        // `{...}` is a policy object (e.g. to set allow_lan); `@path` reads one.
+        let json = m.starts_with('{') && serde_json::from_str::<serde_json::Value>(m).is_ok();
         let ok = matches!(m, "user" | "full" | "socket_vmnet" | "none" | "dev" | "llm")
-            || (m.starts_with("allow:") && m.len() > "allow:".len());
+            || (m.starts_with("allow:") && m.len() > "allow:".len())
+            || json
+            || (m.starts_with('@') && m.len() > 1);
         if ok {
             return Ok(Some(m.to_string()));
         }
         Err(
             DaemonError::bad_request(format!("unknown network mode {m:?}")).with_hint(
                 "use --net full (default), --net none, --net dev, --net llm, \
-                 --net allow:<domains|cidrs|port:N>, or --net socket_vmnet",
+                 --net allow:<domains|cidrs|port:N> (or a JSON policy), \
+                 or --net socket_vmnet",
             ),
         )
     }
@@ -1665,6 +1670,7 @@ impl Daemon {
                         if let Err(e) = self.start_forwarders(&row, spec) {
                             tracing::warn!(vm = %row.info.name, "could not restore port forwards: {}", e.body.error);
                         }
+                        self.spawn_net_denied_watcher(&row.info);
                         self.spawn_monitor(spec.clone(), pid);
                     }
                 } else {
@@ -1841,6 +1847,8 @@ mod tests {
             "llm",
             "allow:github.com",
             "allow:10.0.2.2/32,port:443",
+            r#"{"mode":"full","allow_lan":true}"#,
+            "@/tmp/p.json",
         ] {
             assert_eq!(
                 d.normalize_net(Some(ok.into())).unwrap().as_deref(),
@@ -1848,7 +1856,7 @@ mod tests {
                 "{ok}"
             );
         }
-        for bad in ["bogus", "allow:", "allow", "user2"] {
+        for bad in ["bogus", "allow:", "allow", "user2", "{nope}"] {
             assert!(
                 d.normalize_net(Some(bad.into())).is_err(),
                 "{bad} should be rejected"

@@ -137,6 +137,8 @@ flint run                          # boot the default image, open a shell
 flint run alpine -- uname -a       # run a command, exit with its status
 flint run --name web -p 8080:80 nginx
 flint run -d --name web alpine     # boot in the background
+flint run --net dev -- pip install requests   # egress allowlist (registries, git)
+flint run --net none -- ip addr    # no egress at all; forwards still work
 flint ls                           # NAME STATE IMAGE CPUS MEM PORTS AGE ID
 flint exec web -- cat /etc/os-release
 flint shell web                    # interactive PTY; Ctrl-] detaches
@@ -157,7 +159,7 @@ Every read command accepts `--json`; `ls --filter label=k=v` filters by label.
 
 Environment overrides: `FLINT_DATA_DIR`, `FLINT_SOCKET`, `FLINT_KERNEL`,
 `FLINT_AGENT`, `FLINT_ASSETS`, `FLINT_VMM`, `FLINT_NET`,
-`FLINT_VM_BUDGET_MIB`. The daemon also reads `~/.flint/config.json`
+`FLINT_VM_BUDGET_MIB`, `FLINT_NET_PRESETS`. The daemon also reads `~/.flint/config.json`
 (`flint daemon config set kernel …`).
 
 ## How it works
@@ -196,6 +198,12 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
   DNS, ICMP and host→guest port forwards, owned by the VMM process. Measured
   throughput is ~556–714 MiB/s. `socket_vmnet` mode is available for a real LAN
   address but needs its privileged daemon.
+- **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
+  filters DNS by name (denied names get `REFUSED`, allowed answers become
+  allowed IPs for their TTL), blocks raw IPs, the host LAN and cloud metadata,
+  and resets denied TCP/UDP with RST / ICMP. Policies change live
+  (`flint net policy NAME …`), and every decision lands in a bounded audit log
+  (`flint net log NAME`, `net.denied` events).
 - **Docker inside a guest.** `docker:27-dind` boots, a plain `dockerd` starts in
   the guest, containers get the guest's userspace network, and images can be
   pulled from Docker Hub. Try `flint run -d --name docker docker:27-dind`, then

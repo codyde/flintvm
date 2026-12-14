@@ -105,8 +105,6 @@
     "voyageai.com",
     "*.voyageai.com",
     "replicate.com",
-    "*.replicate.com",
-    "cloudflare.com",
-    "*.cloudflare.com"
+    "*.replicate.com"
   ]
 }

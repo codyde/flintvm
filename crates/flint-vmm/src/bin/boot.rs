@@ -552,7 +552,8 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                     };
                 };
                 let result = if let Some(spec) = v.get("spec").and_then(|s| s.as_str()) {
-                    flint_net::Policy::from_spec(spec).map(|p| handle.set_policy(p))
+                    // Accepts a spec, a JSON object/string, a path or @file.
+                    flint_net::Policy::parse_arg(spec).map(|p| handle.set_policy(p))
                 } else if let Some(p) = v.get("policy") {
                     flint_net::Policy::from_json(p).map(|p| handle.set_policy(p))
                 } else if v.get("mode").is_some() {
@@ -1991,19 +1992,34 @@ fn main() {
             }
             eprintln!("net    : policy {}", c.policy.summary());
             if c.policy.mode == flint_net::Mode::Allow {
-                let shown: Vec<&str> = c.policy.domains.iter().take(8).map(String::as_str).collect();
+                let shown: Vec<&str> = c
+                    .policy
+                    .domains
+                    .iter()
+                    .take(8)
+                    .map(String::as_str)
+                    .collect();
                 if !shown.is_empty() {
                     let more = c.policy.domains.len().saturating_sub(shown.len());
                     eprintln!(
                         "net    : allow {}{}",
                         shown.join(", "),
-                        if more > 0 { format!(" (+{more} more)") } else { String::new() }
+                        if more > 0 {
+                            format!(" (+{more} more)")
+                        } else {
+                            String::new()
+                        }
                     );
                 }
                 if !c.policy.cidrs.is_empty() {
                     eprintln!(
                         "net    : cidrs {}",
-                        c.policy.cidrs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+                        c.policy
+                            .cidrs
+                            .iter()
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     );
                 }
             }

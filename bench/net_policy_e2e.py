@@ -339,8 +339,10 @@ def main():
         tiny = f"http://10.0.2.2:{http_port}/tiny.txt"
         # Warm the path through the gateway page tables before measuring.
         vm.exec(["sh", "-c", f"wget -qO /dev/null {tiny}"])
-        for _ in range(5):
-            for mode in ("full", "allow"):
+        for round_no in range(6):
+            # Alternate which mode goes first: both suffer the same interference.
+            order = ("full", "allow") if round_no % 2 == 0 else ("allow", "full")
+            for mode in order:
                 vm.control({"op": "net_policy", "spec": "full" if mode == "full" else "allow:10.0.2.2/32"})
                 bw = download(vm, blob, "blob")
                 lat = download(vm, tiny, "lat")

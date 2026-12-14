@@ -215,6 +215,13 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
             "--net-policy".into(),
             m.into(),
         ]),
+        // A JSON policy object (or @file) passes straight through to the VMM.
+        m if m.starts_with('{') || (m.starts_with('@') && m.len() > 1) => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            m.into(),
+        ]),
         "socket_vmnet" => {
             let Some(sock) = std::env::var("FLINT_NET_SOCKET")
                 .ok()
@@ -756,6 +763,19 @@ mod tests {
         assert_eq!(
             args("allow:github.com,pypi.org"),
             vec!["--net", "user", "--net-policy", "allow:github.com,pypi.org"]
+        );
+        assert_eq!(
+            args(r#"{"mode":"full","allow_lan":true}"#),
+            vec![
+                "--net",
+                "user",
+                "--net-policy",
+                r#"{"mode":"full","allow_lan":true}"#
+            ]
+        );
+        assert_eq!(
+            args("@/tmp/policy.json"),
+            vec!["--net", "user", "--net-policy", "@/tmp/policy.json"]
         );
         let bad = StartSpec {
             net: Some("allow:".into()),
