@@ -132,3 +132,12 @@ kernel driver binds to it) before we can rely on it for fork entropy.
 4. Record the new Image sha256 in `kernel.env` and
    `crates/flint-image/src/assets.rs` (`KERNEL_*` constants).
 5. Test on the M1 (boot, snapshot, restore, ping) before publishing the asset.
+
+## License
+
+The Linux kernel is GPL-2.0. The `Image` produced here is a Linux kernel
+binary and is distributed under GPL-2.0; its corresponding source is the
+unmodified kernel.org tarball pinned in `kernel.env` built with
+`config-flint-aarch64` (there are no local patches). `build.sh`, the config and
+`bench.py` are Apache-2.0 like the rest of flint. Publish the tarball URL and
+config alongside any kernel Image asset so recipients can rebuild it.
