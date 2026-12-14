@@ -279,7 +279,7 @@ impl Policy {
                 .map_err(|e| format!("net policy file {path:?}: {e}"))?;
             return Self::parse_json_str(&text);
         }
-        if t.starts_with('{') {
+        if t.starts_with('{') || t.starts_with('"') {
             return Self::parse_json_str(t);
         }
         if !t.is_empty() && !t.contains(char::is_whitespace) && std::path::Path::new(t).is_file() {
@@ -906,6 +906,37 @@ mod tests {
         assert_eq!(Policy::from_json(&json!("none")).unwrap().mode, Mode::None);
         assert!(Policy::from_json(&json!({"mode": "nope"})).is_err());
         assert!(Policy::from_json(&json!({"mode": "allow", "ports": [0]})).is_err());
+    }
+
+    #[test]
+    fn parse_arg_accepts_files_json_and_specs() {
+        let dir = std::env::temp_dir().join(format!("flint-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("policy.json");
+        std::fs::write(
+            &file,
+            r#"{"mode":"allow","allow":{"domains":["Example.com"],"ports":[443]}}"#,
+        )
+        .unwrap();
+        let p = Policy::parse_arg(&format!("@{}", file.display())).unwrap();
+        assert_eq!(p.mode, Mode::Allow);
+        assert_eq!(p.domains, vec!["example.com"]);
+        assert_eq!(p.ports, vec![443]);
+        // A bare path works too (no whitespace, existing file).
+        let p2 = Policy::parse_arg(&file.display().to_string()).unwrap();
+        assert_eq!(p2.domains, p.domains);
+        // Inline JSON, a JSON string, and plain specs.
+        assert_eq!(
+            Policy::parse_arg(r#"{"mode":"none"}"#).unwrap().mode,
+            Mode::None
+        );
+        assert_eq!(Policy::parse_arg(r#""dev""#).unwrap().mode, Mode::Allow);
+        assert_eq!(
+            Policy::parse_arg("allow:github.com").unwrap().mode,
+            Mode::Allow
+        );
+        assert!(Policy::parse_arg(&format!("@{}", dir.join("missing").display())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

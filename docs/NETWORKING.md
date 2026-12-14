@@ -17,11 +17,147 @@ process.
 
 ## Modes
 
+At the VMM level `--net` selects the *backend*; the CLI's `--net` selects a
+policy or a backend and compiles the policy down to `--net user --net-policy …`.
+
 | `--net` | What happens |
 |---|---|
-| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flint run`.** |
-| `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. |
-| `none` | No NIC (the old default when `--net` was absent). |
+| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flint run`.** Same as `full`. |
+| `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. No policy engine. |
+| `none` | No NIC when used as a backend; `--net none` on the CLI keeps the NIC and blocks all egress (see [Egress policy](#egress-policy)). |
+| `full`, `dev`, `llm`, `allow:<…>` | Userspace gateway with that egress policy (see below). |
+
+`socket_vmnet` and a policy are mutually exclusive: there is no place to enforce
+the policy in that path.
+
+## Egress policy
+
+`--net` selects *where* the guest can go as well as how it gets there. The
+policy is enforced in the userspace gateway, per VM, with no daemon:
+
+| `--net` | Egress |
+|---|---|
+| `full` (default) | All public destinations. Host LAN, link-local, loopback and cloud-metadata ranges are blocked. |
+| `none` | No egress at all. DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. Host→guest port forwards keep working. |
+| `dev` | Allowlist preset for development: package registries (PyPI, npm, crates.io, Go, Maven, Docker Hub), git hosts (GitHub, GitLab, Bitbucket, Codeberg) and the hosts they redirect to. |
+| `llm` | `dev` plus model APIs (Anthropic, OpenAI, Google Gemini, Mistral, Groq, OpenRouter, Hugging Face, Ollama). |
+| `allow:<item>,...` | Explicit allowlist, see below. |
+
+An item is one of:
+
+* `github.com` — the domain **and its subdomains**;
+* `*.github.com` — subdomains only;
+* `10.0.2.2/32`, `192.168.1.0/24`, `1.2.3.4` — an IP or CIDR (`cidr:` prefix
+  accepted for clarity);
+* `port:443` — restrict *all* allowlist entries to these destination ports
+  (empty list = any port);
+* `dev` / `llm` — expand a preset inline, e.g. `allow:dev,internal.corp`.
+
+```
+flint run --net allow:github.com,pypi.org -- pip install -r requirements.txt
+flint run --net dev
+flint run --net none -- sh -c 'ip addr'      # air-gapped guest
+flint run --net full                          # today's behaviour
+```
+
+**How `allow` decides.** On every TCP connect and UDP flow the gateway checks,
+in order: the port set, an explicit CIDR (this *overrides* the LAN and resolver
+blocks, so `allow:192.168.1.0/24` really does reach your LAN), the known public
+DNS/DoH resolver list, the LAN/metadata block, and finally a live DNS grant. A
+DNS grant is an IP learned from an allowed name's `A` answer; it lasts for that
+record's TTL, capped by `max_ttl_s` (default 300 s). Nothing else is reachable,
+including raw IPs that were never resolved — that is what stops
+`curl https://1.1.1.1` from bypassing the allowlist.
+
+**DNS filtering.** The guest's resolver (`10.0.2.3`) is terminated by the
+gateway, not blind-forwarded. A query is allowed only if its QNAME matches the
+allowlist; denied queries get a proper `REFUSED` response (the guest sees a DNS
+error, not a timeout) and are logged with the domain. In `full` mode DNS is
+forwarded as before. DNS-over-TCP to `10.0.2.3:53` is **refused outside `full`
+mode** — otherwise it would be a trivial filter bypass. The gateway's own
+resolver IPs are never rewritten.
+
+**DoH/DoT.** The guest can still try a hard-coded public resolver
+(`1.1.1.1:443`, `8.8.8.8:853`, …). Those addresses are blocked by IP in `allow`
+mode. The list is bounded and only covers well-known providers, so it is a
+speed bump, not a guarantee — a determined guest can still reach a private
+resolver. Treat it as "no accidental leakage", not as a security boundary
+against malicious code.
+
+### JSON form
+
+`--net-policy` (VMM) and `POST /v1/vms/{key}/net` (daemon) accept the JSON
+schema directly; `@path` reads it from a file:
+
+```json
+{
+  "mode": "allow",
+  "allow": {
+    "domains": ["github.com", "*.pypi.org"],
+    "cidrs": ["10.0.2.2/32"],
+    "ports": [443, 80]
+  },
+  "allow_lan": false,
+  "max_ttl_s": 300
+}
+```
+
+`mode` is `full`, `none` or `allow`. The flat form
+(`{"mode":"allow","domains":[...],"cidrs":[...],"ports":[...]}`) is accepted
+too. `allow_lan` lifts the LAN/metadata block in `full` mode; in `allow` mode it
+does not grant anything by itself. `max_ttl_s` caps DNS-derived grants.
+
+### Live updates and the audit log
+
+The policy lives in the running gateway, so changing it needs no reboot:
+
+```
+flint net policy NAME                      # current mode, allowlist, generation
+flint net policy NAME allow:github.com     # switch live; revoked sockets get RST
+flint net log NAME                         # recent allow/deny decisions
+flint net log NAME --since 128 --limit 200 # follow the log
+```
+
+Denials are also emitted on the daemon event stream as `net.denied`
+(`flint events`), and the last 512 decisions are kept in memory per VM: sequence
+number, time, action, protocol, destination, domain (when known), reason and
+byte counts. `/v1/vms/{key}/net/log` and `/v1/vms/{key}/net` expose the same
+data over HTTP. A policy change bumps a generation counter; the gateway then
+re-checks every open connection and resets the ones the new policy no longer
+allows, so tightening a policy is immediate rather than "after the download
+finishes".
+
+### Presets
+
+The `dev` and `llm` lists are compiled in from
+[`crates/flint-net/presets.json`](../crates/flint-net/presets.json). Point
+`FLINT_NET_PRESETS=/path/to/presets.json` at your own file to change what the
+names mean without rebuilding (same `{"dev": [...], "llm": [...]}` shape; `llm`
+is `dev` plus the llm list).
+
+### VMM flags
+
+| flag | meaning |
+|---|---|
+| `--net-policy SPEC\|@FILE` | policy spec, JSON object, or a JSON file |
+| `--allow-lan` | keep the LAN reachable in `full` mode |
+
+`--net-policy` implies `--net user`. The control socket accepts
+`{"op":"net_policy"}` (read), `{"op":"net_policy","spec":"..."}` or
+`{"op":"net_policy","policy":{...}}` (write), and
+`{"op":"net_log","since":N,"limit":K}`.
+
+### What the policy cannot do
+
+* It is **IP-based**. There is no TLS SNI or HTTP `Host` inspection, so two
+  names on one shared CDN address are indistinguishable: allowing
+  `example.com` also reaches anything else on the same IPs (and vice versa).
+* Wildcards match DNS names, not IPs; a site that talks only to a raw IP needs
+  a CIDR entry.
+* `allow_lan` in `allow` mode still requires a CIDR or a DNS grant; it only
+  stops the default block from firing first.
+* A guest already running when a VM restarts starts from the configured policy
+  again — live changes are not persisted to the VM record.
 
 Why not make vmnet.framework the zero-setup path? It cannot work without
 privileges. Verified on the M1 (macOS 27.2.1):
@@ -115,7 +251,9 @@ router, DNS and lease time. No lease database, no relay agents, no INFORM.
 
 | flag | meaning |
 |---|---|
-| `--net [user\|socket_vmnet\|none]` | select the backend (bare `--net` = `user`) |
+| `--net [user\|socket_vmnet\|none\|full\|dev\|llm\|allow:<…>]` | backend or egress policy (bare `--net` = `user`) |
+| `--net-policy SPEC\|@FILE` | set the egress policy explicitly (implies `--net user`) |
+| `--allow-lan` | keep the host LAN reachable under `full` |
 | `--net-socket PATH` | socket_vmnet daemon socket (implies `socket_vmnet`) |
 | `--port HOST:GUEST` | repeatable forward; also `ADDR:HOST:GUEST` |
 | `--net-dns IP` | override the discovered host resolver (port 53) |
@@ -224,6 +362,7 @@ forwarded request from the restored guest.
 ```
 cargo test -p flint-net -p flint-sandbox          # anywhere (Linux included)
 tools/net-smoke.sh                                # on the M1, real VM
+python3 bench/net_policy_e2e.py                   # on the M1, policy acceptance
 ```
 
 `crates/flint-net/tests/guest.rs` drives a second smoltcp stack as the guest
@@ -231,7 +370,13 @@ over in-memory Ethernet wires and checks ARP, TCP NAT, UDP NAT, port forwarding,
 DHCP, ICMP and a multi-MiB transfer against real host sockets on 127.0.0.1.
 `tools/net-smoke.sh` is the acceptance test: it builds a throwaway Alpine rootfs
 with a shell init (DHCP, DNS, HTTP, HTTPS, latency, throughput, forward) and
-boots it with the sandbox on.
+boots it with the sandbox on. `bench/net_policy_e2e.py` boots the agent rootfs
+with `allow`/`none`/JSON policies and checks: an allowed domain resolves and
+fetches, a disallowed name is `REFUSED`, raw IPs to a known resolver and an
+unlisted host are refused in milliseconds, LAN and metadata ranges are refused,
+a policy change applies live (and revokes an open connection), the audit log
+carries the denials with domains and byte counts, host→guest forwards still work
+in `none` mode, and `allow` costs <2% of `full` throughput.
 
 ## Prior art
 

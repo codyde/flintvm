@@ -994,3 +994,47 @@ fn live_policy_update_takes_effect_and_revokes_open_connections() {
             .any(|e| e["action"] == "allow" && e["reason"] == "cidr")
     );
 }
+
+#[test]
+fn policy_denies_udp_with_icmp_unreachable_and_logs_it() {
+    let mut net = policy_net("none", None);
+    let dst = std::net::Ipv4Addr::new(93, 184, 216, 34);
+    let frame = wire::udp_frame(
+        GUEST_MAC,
+        HOST_MAC,
+        smol(GUEST_IP),
+        40009,
+        smol(dst),
+        4000,
+        b"dgram",
+    );
+    net.on_guest_frame(&frame);
+    let out = net.drive();
+    // ARP announcements may share the batch; pick the IPv4/ICMP frame.
+    let icmp_frames: Vec<&Vec<u8>> = out
+        .iter()
+        .filter(|f| f.len() > 34 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 1)
+        .collect();
+    assert_eq!(icmp_frames.len(), 1, "exactly one ICMP error expected");
+    let f = icmp_frames[0];
+    let ihl = ((f[14] & 0x0F) as usize) * 4;
+    let icmp = 14 + ihl;
+    assert_eq!(f[14 + 9], 1, "IPv4 protocol must be ICMP");
+    assert_eq!(f[icmp], 3, "ICMP type 3 (destination unreachable)");
+    assert_eq!(
+        f[icmp + 1],
+        13,
+        "ICMP code 13 (administratively prohibited)"
+    );
+    // The error quotes the original datagram's addresses.
+    let q = &f[icmp + 8..];
+    assert_eq!(&q[16..20], &dst.octets());
+    assert_eq!(net.snapshot().udp_denied, 1);
+    let log = net.policy().log_json(None, 10);
+    let e = &log["entries"][0];
+    assert_eq!(e["action"], "deny");
+    assert_eq!(e["proto"], "udp");
+    assert_eq!(e["ip"], "93.184.216.34");
+    assert_eq!(e["port"], 4000);
+    assert_eq!(e["reason"], "egress disabled (mode=none)");
+}
