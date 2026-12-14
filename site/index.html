@@ -1083,7 +1083,26 @@
       }
       .cmd + .cmd { margin-top: 10px; }
       .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
-    </style></head
+          /* Keep the installer on one line; scroll sideways on narrow screens instead of
+         breaking mid-word (the copy button copies the whole command). */
+      .install code {
+        white-space: nowrap;
+        overflow-x: auto;
+        overflow-wrap: normal;
+        word-break: normal;
+        text-wrap: nowrap;
+        scrollbar-width: none;
+      }
+      .install code::-webkit-scrollbar {
+        display: none;
+      }
+      @media (max-width: 600px) {
+        .install code {
+          -webkit-mask-image: linear-gradient(90deg, #000 82%, transparent);
+          mask-image: linear-gradient(90deg, #000 82%, transparent);
+        }
+      }
+</style></head
   ><body id="top"
     ><header class="wrap"
       ><a class="logo" href="#top"
