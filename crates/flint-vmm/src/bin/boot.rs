@@ -25,7 +25,7 @@ use flint_devices::virtio::balloon::Balloon;
 use flint_devices::virtio::blk::VirtioBlk;
 use flint_devices::virtio::guest_ram::{DirtySink, GuestRam};
 use flint_devices::virtio::mmio::VirtioMmio;
-use flint_devices::virtio::net::VirtioNet;
+use flint_devices::virtio::net::{NetBackend, VirtioNet};
 use flint_devices::virtio::rng::VirtioRng;
 use flint_devices::virtio::vsock::VsockDevice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -37,6 +37,7 @@ use flint_vmm::snapshot::{self, SnapshotWriter, VmConfig, VmSnapshot};
 use flint_vmm::vstate::vcpu_manager::{mpidr_for, DirtyConfig, VcpuManager};
 use flint_vmm::vstate::hvf_vm::Vm;
 use flint_hvf::bindings::{HV_MEMORY_EXEC, HV_MEMORY_READ};
+use flint_net::{NetConfig, PortForward};
 use serde::Deserialize;
 
 /// Host console escape key: Ctrl-A (0x01).
@@ -700,6 +701,18 @@ enum Mode<'a> {
     Restore(&'a [DeviceRecord]),
 }
 
+/// How the guest gets a network device.
+#[derive(Clone, Debug)]
+enum NetMode {
+    /// No NIC at all.
+    None,
+    /// Built-in userspace NAT gateway (no root, no daemons).
+    User,
+    /// The socket_vmnet daemon (installed separately; holds the privileged vmnet
+    /// interface). Path override from --net-socket / $IGN_VMNET_SOCKET.
+    Vmnet(Option<PathBuf>),
+}
+
 /// Inputs the device builders read, plus the typed handles they stash for the
 /// console reader / Ctrl-A b / vsock reactor.
 struct DeviceContext {
@@ -707,8 +720,11 @@ struct DeviceContext {
     ram_size: u64,
     disk: Option<PathBuf>,      // boot: original rootfs; restore: private instance copy
     vsock_uds: Option<PathBuf>,
-    net: bool,                  // boot-only; never set on restore
-    net_socket: Option<PathBuf>,
+    net: NetMode,
+    /// Userspace-net config (MACs, guest IPs, forwards); Some iff net is User.
+    user_net_cfg: Option<NetConfig>,
+    /// Keeps the userspace net thread alive for the VM's lifetime.
+    user_net: Option<flint_net::UserNet>,
     // outputs
     /// Console destination, taken once by the serial builder.
     console: Option<ConsoleOut>,
@@ -760,6 +776,40 @@ fn rx_should_inject(stop_rx: &std::sync::Arc<AtomicBool>) -> bool {
     !stop_rx.load(Ordering::Acquire)
 }
 
+/// Place the virtio-net device for whichever backend was started and pump its RX
+/// frames into the guest. Shared by the userspace stack and socket_vmnet.
+fn wire_net_device<B: NetBackend + 'static>(
+    mgr: &mut DeviceManager,
+    mode: &Mode,
+    ctx: &mut DeviceContext,
+    backend: B,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    let mem = ctx.guest_ram();
+    let net_dev = VirtioNet::new(backend);
+    if let Some(h) = place(mgr, mode, "virtio-net", layout::MMIO_WINDOW,
+        move |irq| VirtioMmio::new("virtio-net", Box::new(net_dev), mem, irq))? {
+        let stop_rx = std::sync::Arc::new(AtomicBool::new(false));
+        let h2 = h.clone();
+        let stop2 = stop_rx.clone();
+        std::thread::spawn(move || {
+            for frame in rx {
+                // Hold the device lock across the stop-check + inject so the
+                // snapshot handler's drain-lock is a true barrier: once it sets
+                // stop=true and acquires this lock once, no inject can be
+                // in-flight or begin afterward.
+                let mut dev = h2.lock().unwrap();
+                if rx_should_inject(&stop2) {
+                    dev.inject_rx(&frame);
+                }
+            }
+        });
+        ctx.rx_stop = Some(stop_rx);
+        ctx.net_mmio = Some(h);
+    }
+    Ok(())
+}
+
 /// The single device-wiring site. Lists every snapshot-able device once; both
 /// fresh boot and restore call it. Fills `ctx`'s output handles. boot_timer is
 /// wired separately by the caller (add_fixed: no record/FDT/state).
@@ -808,37 +858,29 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
             move |irq| VirtioMmio::new("virtio-blk", Box::new(blk), mem, irq))?;
     }
 
-    // virtio-net — boot iff --net; restore iff a record exists. A fresh vmnet
-    // interface each time (new MAC), so clones get distinct MAC + DHCP lease.
+    // virtio-net — boot iff a backend was selected; restore iff a record exists.
     let want_net = match &mode {
-        Mode::Boot => ctx.net,
+        Mode::Boot => !matches!(ctx.net, NetMode::None),
         Mode::Restore(recs) => recs.iter().any(|r| r.id == "virtio-net"),
     };
     if want_net {
-        let mem = ctx.guest_ram();
-        let path = ctx.net_socket.clone().unwrap_or_else(default_socket_path);
-        // start() already returns an io::Error carrying the socket_vmnet install hint.
-        let (backend, rx) = flint_vmnet::SocketVmnetBackend::start(&path)?;
-        let net_dev = VirtioNet::new(backend);
-        if let Some(h) = place(mgr, &mode, "virtio-net", layout::MMIO_WINDOW,
-            move |irq| VirtioMmio::new("virtio-net", Box::new(net_dev), mem, irq))? {
-            let stop_rx = std::sync::Arc::new(AtomicBool::new(false));
-            let h2 = h.clone();
-            let stop2 = stop_rx.clone();
-            std::thread::spawn(move || {
-                for frame in rx {
-                    // Hold the device lock across the stop-check + inject so the
-                    // snapshot handler's drain-lock is a true barrier: once it sets
-                    // stop=true and acquires this lock once, no inject can be
-                    // in-flight or begin afterward.
-                    let mut dev = h2.lock().unwrap();
-                    if rx_should_inject(&stop2) {
-                        dev.inject_rx(&frame);
-                    }
-                }
-            });
-            ctx.rx_stop = Some(stop_rx);
-            ctx.net_mmio = Some(h);
+        match ctx.net.clone() {
+            NetMode::User => {
+                let cfg = ctx
+                    .user_net_cfg
+                    .clone()
+                    .ok_or_else(|| io::Error::other("userspace net selected without a config"))?;
+                let (handle, backend, rx) = flint_net::start(cfg)?;
+                ctx.user_net = Some(handle);
+                wire_net_device(mgr, &mode, ctx, backend, rx)?;
+            }
+            NetMode::Vmnet(socket) => {
+                let path = socket.unwrap_or_else(default_socket_path);
+                // start() already returns an io::Error carrying the install hint.
+                let (backend, rx) = flint_vmnet::SocketVmnetBackend::start(&path)?;
+                wire_net_device(mgr, &mode, ctx, backend, rx)?;
+            }
+            NetMode::None => {}
         }
     }
 
@@ -958,6 +1000,12 @@ struct FileConfig {
     restore_from: Option<String>,
     net: Option<bool>,
     net_socket: Option<PathBuf>,
+    /// Userspace-net port forwards, "HOST:GUEST" or "ADDR:HOST:GUEST".
+    net_ports: Option<Vec<String>>,
+    /// Override the host resolver guest DNS is forwarded to (port 53).
+    net_dns: Option<String>,
+    /// Set false to keep the guest static (no DHCP server).
+    net_dhcp: Option<bool>,
     store: Option<PathBuf>,
 }
 
@@ -1008,8 +1056,10 @@ fn main() {
     const MAX_VCPUS: u64 = 8;
     let mut smp: Option<u64> = None;
     let mut mem_mib: Option<u64> = None;
-    let mut net = false;
-    let mut net_socket: Option<PathBuf> = None;
+    let mut net_mode = NetMode::None;
+    let mut net_forwards: Vec<PortForward> = Vec::new();
+    let mut net_dns: Option<std::net::Ipv4Addr> = None;
+    let mut net_dhcp = true;
     let mut vsock_uds: Option<PathBuf> = None;
     let mut store: Option<PathBuf> = None;
     let mut name: Option<String> = None;
@@ -1045,8 +1095,50 @@ fn main() {
                 mem_mib = Some(n);
             }
             "--net" => {
-                net = true;
+                // Bare `--net` means the zero-setup userspace stack. An explicit
+                // mode may follow as a separate token or as --net=user.
+                let mode = match it.clone().next().map(String::as_str) {
+                    Some(m @ ("user" | "socket_vmnet" | "vmnet" | "none")) => {
+                        it.next();
+                        Some(m.to_string())
+                    }
+                    _ => None,
+                };
+                net_mode = match mode.as_deref() {
+                    Some("socket_vmnet") | Some("vmnet") => NetMode::Vmnet(None),
+                    Some("none") => NetMode::None,
+                    _ => NetMode::User,
+                };
             }
+            other if other.starts_with("--net=") => {
+                net_mode = match &other["--net=".len()..] {
+                    "user" => NetMode::User,
+                    "socket_vmnet" | "vmnet" => NetMode::Vmnet(None),
+                    "none" => NetMode::None,
+                    m => {
+                        eprintln!("--net: unknown mode {m:?} (use user|socket_vmnet|none)");
+                        process::exit(2);
+                    }
+                };
+            }
+            "--port" => {
+                let v = it.next().expect("--port needs HOST:GUEST");
+                match PortForward::parse(&v) {
+                    Ok(f) => net_forwards.push(f),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
+                }
+            }
+            "--net-dns" => {
+                let v = it.next().expect("--net-dns needs an IP");
+                net_dns = Some(v.parse().unwrap_or_else(|e| {
+                    eprintln!("--net-dns: bad IP {v:?}: {e}");
+                    process::exit(2)
+                }));
+            }
+            "--no-net-dhcp" => net_dhcp = false,
             "--store" => {
                 store = Some(PathBuf::from(it.next().expect("--store needs a path")));
             }
@@ -1066,7 +1158,9 @@ fn main() {
                 track_dirty = true;
             }
             "--net-socket" => {
-                net_socket = Some(PathBuf::from(it.next().expect("--net-socket needs a path")));
+                net_mode = NetMode::Vmnet(Some(PathBuf::from(
+                    it.next().expect("--net-socket needs a path"),
+                )));
             }
             "--vsock-uds" => {
                 let v = it.next().expect("--vsock-uds needs a path");
@@ -1102,8 +1196,69 @@ fn main() {
     let mem_mib = mem_mib.or(cfg.mem_mib).unwrap_or(512);
     assert!((1..=65536).contains(&mem_mib), "--mem/mem_mib must be 1..=65536 MiB");
     let ram_size: u64 = mem_mib << 20; // MiB -> bytes
-    let net = net || cfg.net.unwrap_or(false);
-    let net_socket = net_socket.or(cfg.net_socket);
+    // Network: CLI flags win over the config file. `net: true` in a config means
+    // the zero-setup userspace stack unless a socket_vmnet path is given.
+    let net_mode = match net_mode {
+        NetMode::None => match (cfg.net.unwrap_or(false), cfg.net_socket) {
+            (_, Some(socket)) => NetMode::Vmnet(Some(socket)),
+            (true, None) => NetMode::User,
+            (false, None) => NetMode::None,
+        },
+        cli => cli,
+    };
+    if let Some(specs) = &cfg.net_ports {
+        for spec in specs {
+            match PortForward::parse(spec) {
+                Ok(f) => net_forwards.push(f),
+                Err(e) => {
+                    eprintln!("config net_ports: {e}");
+                    process::exit(2);
+                }
+            }
+        }
+    }
+    if net_dns.is_none() {
+        if let Some(dns) = &cfg.net_dns {
+            net_dns = Some(dns.parse().unwrap_or_else(|e| {
+                eprintln!("config net_dns: bad IP {dns:?}: {e}");
+                process::exit(2)
+            }));
+        }
+    }
+    if let Some(dhcp) = cfg.net_dhcp {
+        net_dhcp = dhcp;
+    }
+    if !net_forwards.is_empty() && !matches!(net_mode, NetMode::User) {
+        eprintln!(
+            "--port/net_ports needs the userspace network stack: pass --net (built-in). \
+             socket_vmnet port forwards are configured on the daemon."
+        );
+        process::exit(2);
+    }
+    // Build the userspace config once (stable MACs) so the virtio device and the
+    // guest cmdline agree.
+    let user_net_cfg = if matches!(net_mode, NetMode::User) {
+        // Stable MACs, not random: the userspace subnet is private to this VM, so
+        // uniqueness buys nothing, and a restored or forked guest keeps its ARP
+        // cache pointing at the same gateway MAC across a snapshot.
+        let guest_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x15];
+        let host_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut net_cfg = NetConfig::new(guest_mac, host_mac);
+        net_cfg.forwards = net_forwards;
+        net_cfg.dhcp = net_dhcp;
+        if let Some(dns) = net_dns {
+            net_cfg.dns_server = Some(std::net::SocketAddrV4::new(dns, 53));
+        }
+        Some(net_cfg)
+    } else {
+        None
+    };
+    let net_cmdline = user_net_cfg.as_ref().map(|c| {
+        format!(
+            "flint.ip={}/{} flint.gw={} flint.dns={}",
+            c.guest_ip, c.prefix_len, c.gateway_ip, c.dns_ip
+        )
+    });
     let vsock_uds = vsock_uds.or(cfg.vsock_uds);
     let control_sock = control_sock.or(cfg.control);
     let console_log = console_log.or(cfg.console_log);
@@ -1125,7 +1280,8 @@ fn main() {
             vsock_uds,
             no_sandbox,
             no_reseed,
-            net_socket,
+            net: net_mode,
+            user_net_cfg,
             control_sock,
             console_log,
             process_start,
@@ -1152,7 +1308,7 @@ fn main() {
     }
 
     let Some(kernel_path) = kernel_path else {
-        eprintln!("usage: {} [--config <file.json>] [--smp N] [--mem MiB] [--net] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]", args[0]);
+        eprintln!("usage: {} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]", args[0]);
         eprintln!("   or: {} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]", args[0]);
         process::exit(2);
     };
@@ -1227,8 +1383,9 @@ fn main() {
         ram_size,
         disk: disk_path.clone(),
         vsock_uds: vsock_uds.clone(),
-        net,
-        net_socket: net_socket.clone(),
+        net: net_mode.clone(),
+        user_net_cfg: user_net_cfg.clone(),
+        user_net: None,
         console: Some(console_out),
         serial: None, balloon_target: None, balloon: None, vsock_mmio: None, net_mmio: None,
         rx_stop: None,
@@ -1249,7 +1406,27 @@ fn main() {
     if let Some(dp) = &disk_path {
         eprintln!("virtio : /dev/vda backed by {}", dp.display());
     }
-    if net { eprintln!("virtio-net: enabled (vmnet shared/NAT)"); }
+    match &ctx.net {
+        NetMode::User => {
+            let c = ctx.user_net_cfg.as_ref().expect("user net config");
+            eprintln!(
+                "virtio-net: userspace NAT, no root (guest {}/{} gw {} dns {})",
+                c.guest_ip, c.prefix_len, c.gateway_ip, c.dns_ip
+            );
+            if let Some(net) = &ctx.user_net {
+                let r: Vec<String> = net.resolvers().iter().map(|r| r.to_string()).collect();
+                eprintln!("net    : DNS via host resolver {}", r.join(", "));
+            }
+            for f in &c.forwards {
+                eprintln!(
+                    "net    : forward {}:{} -> guest:{}",
+                    f.bind, f.host_port, f.guest_port
+                );
+            }
+        }
+        NetMode::Vmnet(_) => eprintln!("virtio-net: socket_vmnet daemon (shared/NAT)"),
+        NetMode::None => {}
+    }
 
     // Boot-timer: plain BusDevice at a fixed MMIO address (no FDT node, no SPI).
     // The guest writes magic byte 123 to signal userspace-reached; we log elapsed ms.
@@ -1265,7 +1442,7 @@ fn main() {
         mem_base: layout::RAM_BASE,
         mem_size: ram_size,
         cpu_mpidrs: (0..smp).map(mpidr_for).collect(),
-        cmdline: build_cmdline(append.as_deref()),
+        cmdline: build_cmdline(append.as_deref(), net_cmdline.as_deref()),
         devices: mgr.fdt_devices(),
         gic: gic.fdt_info(),
         initrd: None,
@@ -1301,7 +1478,7 @@ fn main() {
         "gic    : dist=[{:#x}, {:#x}] redist=[{:#x}, {:#x}]",
         g.dist_base, g.dist_size, g.redist_base, g.redist_size
     );
-    eprintln!("cmdline: {}", build_cmdline(append.as_deref()));
+    eprintln!("cmdline: {}", build_cmdline(append.as_deref(), net_cmdline.as_deref()));
     eprintln!("--- guest console (stdout) ---");
     io::stderr().flush().ok();
 
@@ -1388,6 +1565,9 @@ fn main() {
                    vsock_uds.as_ref().and_then(|u| u.parent().map(PathBuf::from)),
                    console_parent]
             .into_iter().flatten().collect(),
+        // The userspace NAT gateway necessarily opens host sockets (that is the
+        // feature); every other mode keeps the VMM off the network.
+        allow_network: user_net_cfg.is_some(),
     };
     apply_or_exit(&sb_paths, no_sandbox);
 
@@ -1418,12 +1598,17 @@ fn main() {
 /// The normal-boot kernel command line, optionally with extra args appended
 /// (`--append`). Used to pass e.g. `init=/sbin/overlay-init` for the overlay-root
 /// browser rootfs. Absent `--append` reproduces `layout::default_cmdline()`.
-fn build_cmdline(append: Option<&str>) -> String {
-    let base = layout::default_cmdline();
-    match append {
-        Some(extra) if !extra.is_empty() => format!("{base} {extra}"),
-        _ => base,
+fn build_cmdline(append: Option<&str>, net: Option<&str>) -> String {
+    let mut cmd = layout::default_cmdline();
+    if let Some(net) = net.filter(|n| !n.is_empty()) {
+        cmd.push(' ');
+        cmd.push_str(net);
     }
+    if let Some(extra) = append.filter(|e| !e.is_empty()) {
+        cmd.push(' ');
+        cmd.push_str(extra);
+    }
+    cmd
 }
 
 /// Dedicated guest vsock port the vmid reseed listener (socat) binds.
@@ -1524,7 +1709,8 @@ struct RestoreArgs<'a> {
     vsock_uds: Option<PathBuf>,
     no_sandbox: bool,
     no_reseed: bool,
-    net_socket: Option<PathBuf>,
+    net: NetMode,
+    user_net_cfg: Option<NetConfig>,
     control_sock: Option<PathBuf>,
     console_log: Option<PathBuf>,
     /// Process start (for the readiness/exit event `ms` fields).
@@ -1555,7 +1741,8 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     let vsock_uds = a.vsock_uds.clone();
     let no_sandbox = a.no_sandbox;
     let no_reseed = a.no_reseed;
-    let net_socket = a.net_socket.clone();
+    let net = a.net.clone();
+    let user_net_cfg = a.user_net_cfg.clone();
     let control_sock = a.control_sock.clone();
     let console_log = a.console_log.clone();
     let process_start = a.process_start;
@@ -1735,8 +1922,9 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
         ram_size: mem_size,
         disk: disk.clone(),
         vsock_uds: vsock_uds.clone(),
-        net: false, // snapshots never contain net; setup_devices will re-wire if record exists
-        net_socket: net_socket.clone(),
+        net, // snapshots never contain net; setup_devices re-wires if a record exists
+        user_net_cfg: user_net_cfg.clone(),
+        user_net: None,
         console: Some(console_out),
         serial: None, balloon_target: None, balloon: None, vsock_mmio: None, net_mmio: None,
         rx_stop: None,
@@ -1909,6 +2097,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
                    vsock_uds.as_ref().and_then(|u| u.parent().map(PathBuf::from)),
                    console_parent]
             .into_iter().flatten().collect(),
+        allow_network: user_net_cfg.is_some(),
     };
     // 8. Run. Headless: the VMM owns the main thread. The restored scanout is
     //    repainted once up front so a legacy GUI snapshot's frame is coherent.
@@ -2044,14 +2233,21 @@ mod tests {
 
     #[test]
     fn build_cmdline_without_append_is_default() {
-        assert_eq!(build_cmdline(None), layout::default_cmdline());
+        assert_eq!(build_cmdline(None, None), layout::default_cmdline());
     }
 
     #[test]
     fn build_cmdline_appends_extra_args() {
-        let got = build_cmdline(Some("init=/sbin/overlay-init"));
+        let got = build_cmdline(Some("init=/sbin/overlay-init"), None);
         assert!(got.starts_with(&layout::default_cmdline()));
         assert!(got.ends_with(" init=/sbin/overlay-init"));
+    }
+
+    #[test]
+    fn build_cmdline_carries_net_settings_before_append() {
+        let net = "flint.ip=10.0.2.15/24 flint.gw=10.0.2.2 flint.dns=10.0.2.3";
+        let got = build_cmdline(Some("init=/x"), Some(net));
+        assert!(got.ends_with(&format!(" {net} init=/x")));
     }
 }
 
