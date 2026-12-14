@@ -265,10 +265,7 @@ impl FsTree {
             }
         }
 
-        let existing_is_dir = matches!(
-            self.nodes.get(&path).map(|n| &n.kind),
-            Some(NodeKind::Dir)
-        );
+        let existing_is_dir = matches!(self.nodes.get(&path).map(|n| &n.kind), Some(NodeKind::Dir));
         let new_is_dir = matches!(kind, MetaKind::Dir);
 
         if let Some(existing) = self.nodes.get_mut(&path) {
@@ -744,11 +741,7 @@ mod tests {
     }
 
     fn paths(t: &FsTree) -> Vec<String> {
-        t.nodes
-            .keys()
-            .filter(|k| !k.is_empty())
-            .cloned()
-            .collect()
+        t.nodes.keys().filter(|k| !k.is_empty()).cloned().collect()
     }
 
     #[test]
@@ -805,10 +798,7 @@ mod tests {
 
     #[test]
     fn whiteout_only_affects_lower_layers() {
-        let t = tree(vec![
-            vec![file("x")],
-            vec![whiteout("", "x"), file("x")],
-        ]);
+        let t = tree(vec![vec![file("x")], vec![whiteout("", "x"), file("x")]]);
         assert!(t.nodes.contains_key("x"));
         assert_eq!(t.nodes["x"].generation, 2);
     }
@@ -865,7 +855,10 @@ mod tests {
             ],
         ]);
         assert_eq!(t.resolve_hardlink("bin/sh").as_deref(), Some("bin/busybox"));
-        assert_eq!(t.resolve_hardlink("bin/ash").as_deref(), Some("bin/busybox"));
+        assert_eq!(
+            t.resolve_hardlink("bin/ash").as_deref(),
+            Some("bin/busybox")
+        );
         t.apply_layer(3, vec![whiteout("bin", "busybox")]).unwrap();
         assert!(t.resolve_hardlink("bin/sh").is_none());
     }
@@ -887,6 +880,79 @@ mod tests {
         assert!(normalize_path("a/../../b").is_err());
         assert_eq!(normalize_path("./a//b/").unwrap().as_deref(), Some("a/b"));
         assert!(normalize_path("./").unwrap().is_none());
+    }
+
+    fn write_layer(path: &Path, entries: &[(&str, bool, &[u8])]) {
+        use std::fs::File;
+        let mut writer = TarWriter::new(File::create(path).unwrap());
+        for (name, is_dir, data) in entries {
+            let mut reader: &[u8] = data;
+            writer
+                .append(TarEntry {
+                    path: name,
+                    kind: if *is_dir {
+                        Kind::Directory
+                    } else {
+                        Kind::Regular
+                    },
+                    mode: if *is_dir { 0o755 } else { 0o644 },
+                    uid: 0,
+                    gid: 0,
+                    mtime: 1_700_000_000,
+                    link: None,
+                    xattrs: &[],
+                    device: None,
+                    data: if *is_dir { None } else { Some(&mut reader) },
+                    size: data.len() as u64,
+                })
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn whiteouts_roundtrip_through_scan_and_tar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer1 = tmp.path().join("layer1.tar");
+        let layer2 = tmp.path().join("layer2.tar");
+        write_layer(
+            &layer1,
+            &[
+                ("a.txt", false, b"aaa"),
+                ("dir", true, b""),
+                ("dir/b.txt", false, b"bbb"),
+            ],
+        );
+        write_layer(
+            &layer2,
+            &[
+                (".wh.a.txt", false, b""),
+                ("dir/.wh..wh..opq", false, b""),
+                ("dir/c.txt", false, b"ccc"),
+            ],
+        );
+
+        let mut tree = FsTree::new();
+        let first = scan_layer(&layer1, tmp.path(), 0).unwrap();
+        tree.apply_layer(1, first).unwrap();
+        let second = scan_layer(&layer2, tmp.path(), 1).unwrap();
+        tree.apply_layer(2, second).unwrap();
+
+        let out = tmp.path().join("flat.tar");
+        tree.write_tar(&out).unwrap();
+        let file = std::fs::File::open(&out).unwrap();
+        let mut archive = tar::Archive::new(file);
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains(".wh.")), "{names:?}");
+        assert!(!names.iter().any(|n| n == "a.txt"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dir/b.txt"), "{names:?}");
+        assert!(names.iter().any(|n| n == "dir/c.txt"), "{names:?}");
+        assert!(names.iter().any(|n| n == "dir/" || n == "dir"), "{names:?}");
+        assert_eq!(tree.content_bytes(), 3);
     }
 
     #[test]

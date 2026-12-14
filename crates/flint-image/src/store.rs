@@ -12,9 +12,7 @@ use serde_json::Value;
 use crate::config::OciImageConfig;
 use crate::error::{Error, Result};
 use crate::ext4::{self, ToolPaths};
-use crate::flatten::{
-    DataSource, FsTree, MetaEntry, MetaKind, materialize_layer, scan_layer,
-};
+use crate::flatten::{DataSource, FsTree, MetaEntry, MetaKind, materialize_layer, scan_layer};
 use crate::manifest::{
     AgentInfo, Descriptor, ImageIndex, ImageManifest, ImageMeta, LayerInfo, ResolvedImage, Timings,
 };
@@ -121,9 +119,7 @@ impl Store {
         let reference = Reference::parse(reference)?;
         let (manifest, manifest_digest) =
             self.fetch_platform_manifest(&reference, reference.manifest_ref(), 0)?;
-        let config_bytes = self
-            .client
-            .fetch_blob_bytes(&reference, &manifest.config)?;
+        let config_bytes = self.client.fetch_blob_bytes(&reference, &manifest.config)?;
         let oci: OciImageConfig = serde_json::from_slice(&config_bytes).map_err(|e| {
             Error::Registry(format!(
                 "malformed image config {}: {e}",
@@ -280,9 +276,8 @@ impl Store {
 
         let count = resolved.layers.len();
         let total = resolved.total_layer_bytes();
-        let done: std::sync::Arc<Vec<AtomicU64>> = std::sync::Arc::new(
-            (0..count).map(|_| AtomicU64::new(0)).collect(),
-        );
+        let done: std::sync::Arc<Vec<AtomicU64>> =
+            std::sync::Arc::new((0..count).map(|_| AtomicU64::new(0)).collect());
         let mut todo = Vec::new();
         for (index, layer) in resolved.layers.iter().enumerate() {
             let path = blob_path(&blob_dir, &layer.digest)?;
@@ -293,9 +288,8 @@ impl Store {
             }
         }
 
-        let overall = |done: &[AtomicU64]| -> u64 {
-            done.iter().map(|d| d.load(Ordering::SeqCst)).sum()
-        };
+        let overall =
+            |done: &[AtomicU64]| -> u64 { done.iter().map(|d| d.load(Ordering::SeqCst)).sum() };
         sink.emit(Progress {
             phase: Phase::Downloading,
             layer_index: 0,
@@ -411,7 +405,7 @@ impl Store {
             layer_total: 0,
             overall_done: total,
             overall_total: total,
-            message: Some(format!("{} of layers verified", count)),
+            message: Some(format!("{count} layers verified")),
         });
         Ok(())
     }
@@ -501,12 +495,7 @@ impl Store {
         let xattr_dir = tmp.path().join("xattrs");
         let disk_part = image_dir.join("rootfs.ext4.part");
         let build = ext4::build_ext4(
-            &tar_part,
-            &disk_part,
-            &staging,
-            &xattr_dir,
-            disk_size,
-            &tools,
+            &tar_part, &disk_part, &staging, &xattr_dir, disk_size, &tools,
         )?;
         timings.mke2fs_ms = build.mke2fs_ms;
         timings.fixup_ms = build.fixup_ms;
@@ -593,10 +582,7 @@ impl Store {
             layer_total: 0,
             overall_done: 1,
             overall_total: 1,
-            message: Some(format!(
-                "image ready in {} ms",
-                image.meta.timings.total_ms
-            )),
+            message: Some(format!("image ready in {} ms", image.meta.timings.total_ms)),
         });
         Ok(image)
     }
@@ -619,7 +605,12 @@ impl Store {
             )));
         }
         let tar = meta.tar.as_ref().map(|t| dir.join(t));
-        Ok(Image { meta, dir, disk, tar })
+        Ok(Image {
+            meta,
+            dir,
+            disk,
+            tar,
+        })
     }
 
     pub fn list(&self) -> Result<Vec<Image>> {
@@ -648,7 +639,12 @@ impl Store {
                 continue;
             }
             let tar = meta.tar.as_ref().map(|t| dir.join(t));
-            out.push(Image { meta, dir, disk, tar });
+            out.push(Image {
+                meta,
+                dir,
+                disk,
+                tar,
+            });
         }
         out.sort_by(|a, b| a.meta.reference.cmp(&b.meta.reference));
         Ok(out)
@@ -674,10 +670,7 @@ impl Store {
     }
 }
 
-fn select_arm64<'a>(
-    manifests: &'a [Descriptor],
-    reference: &Reference,
-) -> Result<&'a Descriptor> {
+fn select_arm64<'a>(manifests: &'a [Descriptor], reference: &Reference) -> Result<&'a Descriptor> {
     let arm: Vec<&Descriptor> = manifests
         .iter()
         .filter(|d| {
@@ -800,12 +793,12 @@ fn inject_flint_bits(
             xattrs: Vec::new(),
         }],
     )?;
-    if let Some((parent, _)) = dest.rsplit_once('/') {
+    if let Some((parent, basename)) = dest.rsplit_once('/') {
         tree.apply_layer(
             generation,
             vec![MetaEntry {
                 path: format!("{parent}/flint-init"),
-                kind: MetaKind::Symlink("flint-agent".to_string()),
+                kind: MetaKind::Symlink(basename.to_string()),
                 mode: 0o777,
                 uid: 0,
                 gid: 0,

@@ -100,6 +100,7 @@ struct Fixup {
     path: String,
     uid: u32,
     gid: u32,
+    mtime: u64,
     xattrs: Vec<(String, PathBuf)>,
     device: Option<(char, u32, u32)>,
 }
@@ -238,10 +239,19 @@ fn extract_flattened(
         let etype = header.entry_type();
         let uid = header.uid().unwrap_or(0) as u32;
         let gid = header.gid().unwrap_or(0) as u32;
+        let mtime = header.mtime().unwrap_or(0);
         let device = if etype.is_character_special() {
-            Some(('c', header.device_major().ok().flatten().unwrap_or(0), header.device_minor().ok().flatten().unwrap_or(0)))
+            Some((
+                'c',
+                header.device_major().ok().flatten().unwrap_or(0),
+                header.device_minor().ok().flatten().unwrap_or(0),
+            ))
         } else if etype.is_block_special() {
-            Some(('b', header.device_major().ok().flatten().unwrap_or(0), header.device_minor().ok().flatten().unwrap_or(0)))
+            Some((
+                'b',
+                header.device_major().ok().flatten().unwrap_or(0),
+                header.device_minor().ok().flatten().unwrap_or(0),
+            ))
         } else {
             None
         };
@@ -274,6 +284,7 @@ fn extract_flattened(
             path: format!("/{rel}"),
             uid,
             gid,
+            mtime,
             xattrs: xattr_files,
             device,
         });
@@ -285,6 +296,7 @@ fn extract_flattened(
         path: "/".to_string(),
         uid: 0,
         gid: 0,
+        mtime: 0,
         xattrs: Vec::new(),
         device: None,
     });
@@ -313,18 +325,16 @@ fn read_xattrs(entry: &mut tar::Entry<'_, BufReader<File>>) -> Result<Vec<(Strin
     Ok(out)
 }
 
-fn apply_fixups(
-    debugfs: &Path,
-    disk: &Path,
-    fixups: &[Fixup],
-    xattr_dir: &Path,
-) -> Result<()> {
+fn apply_fixups(debugfs: &Path, disk: &Path, fixups: &[Fixup], xattr_dir: &Path) -> Result<()> {
     let script_path = xattr_dir.join("fixups.debugfs");
     let mut script = String::new();
     for fixup in fixups {
         let path = quote_debugfs_path(&fixup.path)?;
         script.push_str(&format!("sif {path} uid {}\n", fixup.uid));
         script.push_str(&format!("sif {path} gid {}\n", fixup.gid));
+        if fixup.mtime != 0 {
+            script.push_str(&format!("sif {path} mtime {}\n", fixup.mtime));
+        }
         for (name, file) in &fixup.xattrs {
             script.push_str(&format!(
                 "ea_set -f {} {path} {}\n",

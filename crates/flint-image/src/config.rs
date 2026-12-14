@@ -109,7 +109,10 @@ impl OciImageConfig {
                 .exposed_ports
                 .map(|m| m.into_keys().collect())
                 .unwrap_or_default(),
-            volumes: c.volumes.map(|m| m.into_keys().collect()).unwrap_or_default(),
+            volumes: c
+                .volumes
+                .map(|m| m.into_keys().collect())
+                .unwrap_or_default(),
             stop_signal: c.stop_signal,
         }
     }

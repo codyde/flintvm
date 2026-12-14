@@ -247,7 +247,10 @@ mod tests {
         assert_eq!(r.repository, "owner/app");
         assert_eq!(r.digest.as_deref(), Some(d.as_str()));
         assert_eq!(r.manifest_ref(), d);
-        assert!(r.cache_key().starts_with("ghcr.io_owner_app_sha256-aaaaaaaaaaaa"));
+        assert!(
+            r.cache_key()
+                .starts_with("ghcr.io_owner_app_sha256-aaaaaaaaaaaa")
+        );
     }
 
     #[test]

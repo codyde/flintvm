@@ -125,9 +125,11 @@ impl RegistryClient {
         }
         url.push_str(&format!("scope={}", urlencode(&scope)));
 
-        let resp = self.agent.get(&url).call().map_err(|e| {
-            Error::Registry(format!("token request {realm} failed: {e}"))
-        })?;
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .map_err(|e| Error::Registry(format!("token request {realm} failed: {e}")))?;
         let status = resp.status().as_u16();
         let mut resp = resp;
         let body = resp

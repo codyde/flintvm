@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flint_image::{
-    BuildOptions, Image, Phase, Progress, Store, default_store_dir, human_bytes,
-};
+use flint_image::{BuildOptions, Image, Phase, Progress, Store, default_store_dir, human_bytes};
 
 fn main() {
     if let Err(error) = run() {
@@ -85,9 +83,7 @@ fn run() -> Result<(), String> {
                 ));
             }
             "--agent" => {
-                cli.agent = Some(PathBuf::from(
-                    args.next().ok_or("--agent needs a path")?,
-                ));
+                cli.agent = Some(PathBuf::from(args.next().ok_or("--agent needs a path")?));
             }
             "--size" => {
                 let value = args.next().ok_or("--size needs a value")?;
@@ -238,7 +234,10 @@ fn run() -> Result<(), String> {
             }
         }
         "rm" | "remove" => {
-            let reference = cli.positional.first().ok_or("rm needs an image reference")?;
+            let reference = cli
+                .positional
+                .first()
+                .ok_or("rm needs an image reference")?;
             store.remove(reference).map_err(|e| e.to_string())?;
             if !cli.json {
                 println!("removed {reference}");
@@ -254,9 +253,7 @@ fn run() -> Result<(), String> {
                 .get(1)
                 .ok_or("clone needs a destination path")?;
             let image = store.get(reference).map_err(|e| e.to_string())?;
-            image
-                .clone_to(Path::new(dest))
-                .map_err(|e| e.to_string())?;
+            image.clone_to(Path::new(dest)).map_err(|e| e.to_string())?;
             if !cli.json {
                 println!("cloned {reference} -> {dest}");
             }
@@ -323,8 +320,8 @@ impl Printer {
         if !self.tty {
             let percent = (progress.overall_fraction() * 100.0) as i64;
             let phase_changed = self.last_phase != Some(progress.phase);
-            let noteworthy = progress.phase == Phase::Downloading
-                && percent >= self.last_percent + 10;
+            let noteworthy =
+                progress.phase == Phase::Downloading && percent >= self.last_percent + 10;
             if phase_changed || noteworthy || progress.phase == Phase::Done {
                 let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
                 self.last_percent = percent;

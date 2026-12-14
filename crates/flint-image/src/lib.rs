@@ -31,8 +31,8 @@ pub mod tarwrite;
 
 pub use config::ImageConfig;
 pub use error::{Error, Result};
-pub use ext4::{clone_disk, ToolPaths};
+pub use ext4::{ToolPaths, clone_disk};
 pub use manifest::{ImageMeta, ResolvedImage, Timings};
 pub use progress::{Phase, Progress, ProgressSink};
 pub use reference::Reference;
-pub use store::{default_store_dir, human_bytes, BuildOptions, Image, Store};
+pub use store::{BuildOptions, Image, Store, default_store_dir, human_bytes};
