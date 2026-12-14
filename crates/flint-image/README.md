@@ -101,7 +101,9 @@ alone:
   (`{"entrypoint":[...],"cmd":[...]}`), and `/etc/flint/workdir` /
   `/etc/flint/user` when the image sets them. These are exec defaults for
   `flint-agent`; they are written through merged-usr parent symlinks and
-  replaced idempotently on every build.
+  replaced idempotently on every build. `/etc/flint` is reserved: a stale
+  workdir/user inherited from an image is removed when the config does not set
+  one.
 
 The image's full OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
 labels, exposed ports, stop signal) is also stored in `meta.json` next to the
@@ -110,8 +112,8 @@ disk.
 ## Guest kernel assets
 
 `assets.rs` pins flint's own kernel (`images/kernel/`, Linux 6.18.67 LTS,
-`uname` `6.18.67-flint`, 18,061,824 bytes, sha256
-`ae4c4ba6…`). `fetch_kernel` downloads the asset by URL, streams it to a
+`uname` `6.18.67-flint`, 18,266,624 bytes, sha256
+`128a279a…`). `fetch_kernel` downloads the asset by URL, streams it to a
 `.part` file while hashing, verifies the sha256 and renames it into
 `~/.flint/kernels/` (override with `FLINT_KERNEL_DIR`). Existing correct files
 are skipped. The release URL is a placeholder for now; override it with
@@ -236,7 +238,7 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 ## Testing
 
 ```console
-$ cargo test -p flint-image                        # 47 pure-Rust tests
+$ cargo test -p flint-image                        # 48 pure-Rust tests
 $ cargo test -p flint-image -- --ignored           # xattr -> ext4 roundtrip
 $ cargo build --release -p flint-image
 $ ./target/release/flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike
