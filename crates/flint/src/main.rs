@@ -142,6 +142,9 @@ pub struct RunArgs {
     /// Allocate a TTY for the command.
     #[arg(short = 't', long)]
     pub tty: bool,
+    /// Network: user (default, no setup), none, or socket_vmnet.
+    #[arg(long, value_name = "MODE")]
+    pub net: Option<String>,
     /// Boot in the background and print the VM name.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -171,6 +174,9 @@ pub struct ExecArgs {
     /// Working directory inside the VM.
     #[arg(short = 'w', long, value_name = "DIR")]
     pub workdir: Option<String>,
+    /// User to run as (name or uid); defaults to the image's USER.
+    #[arg(short = 'u', long, value_name = "USER")]
+    pub user: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -279,6 +285,9 @@ pub struct LogsArgs {
     /// Show only the last N lines.
     #[arg(long, value_name = "N")]
     pub tail: Option<usize>,
+    /// Show the VMM's diagnostics and machine-readable events instead of the guest console.
+    #[arg(long)]
+    pub vmm: bool,
 }
 
 #[derive(Args, Debug)]

@@ -1,4 +1,5 @@
-//! `flint run`: create + boot, then a shell or a command.
+//! `flint run`: create + boot, then the image command, a command you passed, or
+//! a shell.
 
 use std::io::{IsTerminal, Read, Write};
 use std::time::Instant;
@@ -43,6 +44,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         cmd: args.cmd.clone(),
         start: Some(true),
         parent: None,
+        net: args.net.clone(),
         kernel: None,
         rootfs: None,
     };
@@ -69,35 +71,18 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    if !vm.agent {
-        return Err(CliError::new(format!(
-            "{} booted, but this image has no guest agent, so flint cannot attach a shell or exec",
-            vm.name
-        ))
-        .hint(format!(
-            "the VM is running: `flint logs {}`, `flint snapshot {}`, `flint stop {}`; boot without attaching with `flint run -d`",
-            vm.name, vm.name, vm.name
-        )));
+    let explicit = !args.cmd.is_empty();
+    // Docker-like: no CMD means the image's default command; with no image
+    // command either, fall back to a shell.
+    let mut argv = if explicit { args.cmd.clone() } else { vm.cmd.clone() };
+    if argv.is_empty() {
+        argv = vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())];
     }
+    let tty = args.tty
+        || (!explicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
 
-    let shell = default_shell();
-    let interactive = args.cmd.is_empty();
-    let keep = args.keep;
-
-    let result: Result<i32, CliError> = if interactive && args.tty {
-        // Explicit TTY with no command is the same as the default shell.
-        attach_shell(ctx, &vm, &shell, None)
-    } else if interactive {
-        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            attach_shell(ctx, &vm, &shell, None)
-        } else {
-            // Piped stdin: behave like `sh` reading a script.
-            let mut stdin = Vec::new();
-            let _ = std::io::stdin().read_to_end(&mut stdin);
-            exec_stream(ctx, &vm, &shell, Some(stdin), None)
-        }
-    } else if args.tty {
-        attach_shell(ctx, &vm, &args.cmd, None)
+    let result: Result<i32, CliError> = if tty {
+        attach(ctx, &vm, &argv)
     } else {
         let piped = if !std::io::stdin().is_terminal() {
             let mut buf = Vec::new();
@@ -106,14 +91,14 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         } else {
             None
         };
-        exec_stream(ctx, &vm, &args.cmd, piped, None)
+        exec_stream(ctx, &vm, &argv, piped)
     };
 
     let exit = match result {
         Ok(code) => code,
         Err(e) => {
-            // Return before the cleanup below: an infrastructure error keeps the
-            // VM so its console can be inspected.
+            // Return before cleanup: an infrastructure/agent error keeps the VM
+            // so its console can be inspected.
             ctx.ui.warn(&format!(
                 "VM {} kept for inspection — `flint logs {}` · `flint rm {}`",
                 vm.name, vm.name, vm.name
@@ -122,7 +107,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         }
     };
 
-    if !keep {
+    if !args.keep {
         match ctx.client.remove_vm(&vm.name, true) {
             Ok(()) => ctx.ui.status(&ctx.ui.dim(&format!(
                 "{} removed · total {}",
@@ -135,8 +120,10 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
             )),
         }
     } else if !ctx.quiet {
-        ctx.ui
-            .status(&ctx.ui.dim(&format!("{} kept · flint stop {} / flint rm {}", vm.name, vm.name, vm.name)));
+        ctx.ui.status(&ctx.ui.dim(&format!(
+            "{} kept · flint stop {} / flint rm {}",
+            vm.name, vm.name, vm.name
+        )));
     }
     Ok(exit)
 }
@@ -147,29 +134,31 @@ fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
     }
     let check = ctx.ui.green("✓");
     let name = ctx.ui.bold(&vm.name);
-    let meta = ctx.ui.dim(&format!(
-        "{} · {} vCPU · {}",
-        vm.image,
-        vm.cpus,
-        format_mib(vm.mem_mib)
-    ));
+    let mut meta = format!("{} · {} vCPU · {}", vm.image, vm.cpus, format_mib(vm.mem_mib));
+    if let Some(net) = &vm.net {
+        if net != "none" {
+            meta.push_str(&format!(" · net {net}"));
+        }
+    }
+    if !vm.ports.is_empty() {
+        let ports: Vec<String> = vm.ports.iter().map(|p| p.to_string()).collect();
+        meta.push_str(&format!(" · -p {}", ports.join(" ")));
+    }
+    let meta = ctx.ui.dim(&meta);
     let boot = ctx.ui.cyan(&format!("booted in {}", format_ms(boot_ms)));
     eprintln!("{check} {name}  {meta}  {boot}");
 }
 
-fn default_shell() -> Vec<String> {
-    let shell = std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    vec![shell]
-}
-
-fn attach_shell(ctx: &Ctx, vm: &VmInfo, argv: &[String], workdir: Option<&str>) -> Result<i32, CliError> {
+fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String]) -> Result<i32, CliError> {
+    if !vm.agent {
+        return Err(no_agent(vm));
+    }
     let (rows, cols) = term::size();
     let req = ExecRequest {
         argv: argv.to_vec(),
         tty: true,
         rows: Some(rows),
         cols: Some(cols),
-        cwd: workdir.map(str::to_string),
         ..Default::default()
     };
     let session = ctx.client.shell(&vm.name, &req).map_err(CliError::from_client)?;
@@ -182,12 +171,13 @@ fn exec_stream(
     vm: &VmInfo,
     argv: &[String],
     stdin: Option<Vec<u8>>,
-    workdir: Option<&str>,
 ) -> Result<i32, CliError> {
+    if !vm.agent {
+        return Err(no_agent(vm));
+    }
     let req = ExecRequest {
         argv: argv.to_vec(),
         stdin: stdin.map(|b| flint_api::b64_encode(&b)),
-        cwd: workdir.map(str::to_string),
         ..Default::default()
     };
     let mut out = std::io::stdout().lock();
@@ -217,9 +207,12 @@ fn exec_stream(
         return Err(CliError::new(msg)
             .hint(format!("`flint logs {}` shows the console", vm.name)));
     }
-    if broken_pipe {
-        // Downstream (`head`, `grep -q`) closed the pipe: normal Unix exit.
-        return Ok(0);
-    }
-    Ok(status.code())
+    Ok(if broken_pipe { 0 } else { status.code() })
+}
+
+fn no_agent(vm: &VmInfo) -> CliError {
+    CliError::new(format!("VM {} has no reachable guest agent", vm.name)).hint(format!(
+        "the VM is running — `flint logs {}` shows the console; the image may need pulling again",
+        vm.name
+    ))
 }

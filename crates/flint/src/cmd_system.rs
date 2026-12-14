@@ -50,6 +50,14 @@ pub fn info(ctx: &Ctx) -> Result<i32, CliError> {
             ),
         ),
         ("image", info.default_image.clone()),
+        (
+            "images",
+            format!(
+                "{} ({})",
+                crate::cmd_vm::shorten(&info.image_store),
+                if info.image_store.is_empty() { "unset" } else { "OCI store" }
+            ),
+        ),
         ("data", crate::cmd_vm::shorten(&info.data_dir)),
         ("capabilities", info.capabilities.join(" ")),
     ];
@@ -94,26 +102,83 @@ pub fn images(ctx: &Ctx) -> Result<i32, CliError> {
 }
 
 pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
+    use std::io::IsTerminal;
     let t0 = Instant::now();
+    let tty = std::io::stderr().is_terminal() && !ctx.quiet && !ctx.json;
+    let mut last_phase = String::new();
     let resp = ctx
         .client
-        .pull_image(&args.image)
-        .map_err(CliError::from_client)?;
+        .pull_image_stream(&args.image, |p| {
+            if tty {
+                render_progress(&p);
+            } else if p.phase != last_phase {
+                last_phase = p.phase.clone();
+                if let Some(msg) = &p.message {
+                    if !ctx.quiet {
+                        eprintln!("{}: {msg}", p.phase);
+                    }
+                }
+            }
+        })
+        .map_err(|e| {
+            if tty {
+                eprint!("\r\x1b[2K");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
+            CliError::from_client(e)
+        })?;
+    if tty {
+        eprint!("\r\x1b[2K");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+    }
     if ctx.json {
         return ctx.by_json(&resp);
     }
     if !ctx.quiet {
         let what = if resp.pulled { "pulled" } else { "already available" };
         ctx.ui.say(&format!(
-            "{} {}  {} · {} in {}",
+            "{} {}  {} · {} · {}",
             ctx.ui.green("✓"),
             ctx.ui.bold(&resp.image.reference),
             ctx.ui.dim(what),
             crate::cmd_exec::human_bytes(resp.image.size_bytes),
-            format_ms(t0.elapsed().as_millis() as u64)
+            ctx.ui.cyan(&format_ms(t0.elapsed().as_millis() as u64))
         ));
     }
     Ok(0)
+}
+
+fn render_progress(p: &flint_api::ImageProgress) {
+    use std::io::Write;
+    let width = 26usize;
+    let frac = if p.overall_total > 0 {
+        (p.overall_done as f64 / p.overall_total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = (frac * width as f64).round() as usize;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
+    let size = if p.overall_total > 0 {
+        format!(
+            "{} / {}",
+            crate::cmd_exec::human_bytes(p.overall_done),
+            crate::cmd_exec::human_bytes(p.overall_total)
+        )
+    } else {
+        p.message.clone().unwrap_or_default()
+    };
+    let detail = p
+        .message
+        .as_deref()
+        .filter(|m| p.overall_total > 0)
+        .map(|m| format!("  {m}"))
+        .unwrap_or_default();
+    eprint!(
+        "\r\x1b[2K{} {:>3.0}% {bar} {size}{detail}",
+        p.phase,
+        frac * 100.0
+    );
+    let _ = std::io::stderr().flush();
 }
 
 pub fn events(ctx: &Ctx) -> Result<i32, CliError> {

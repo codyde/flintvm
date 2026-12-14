@@ -2,31 +2,40 @@
 //!
 //! Purpose: exercise every daemon, client and CLI path — boot, readiness, exec
 //! streaming, exit codes, files, snapshots, forks, logs, events — on machines
-//! where HVF is unavailable. It also stands in for the guest agent until the real
-//! one lands, implementing PROTOCOL.md §1 framing on an in-memory duplex.
+//! where HVF is unavailable. The fake guest agent listens on a real unix socket
+//! and speaks real flint-proto frames, so the daemon's production agent client is
+//! what gets tested.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use serde_json::{Value, json};
+use flint_proto::{Event, Request, read_message, write_message};
+use serde_json::json;
 
 use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend};
-use crate::agent::{self, AgentClient, BoxStream};
 use crate::error::{DResult, DaemonError};
 
 pub struct FakeBackend {
     boot_ms: u64,
     running: Mutex<HashSet<String>>,
+    listeners: Mutex<HashMap<String, std::sync::Arc<AtomicBool>>>,
     pid: u32,
 }
 
 impl FakeBackend {
     pub fn new(boot_ms: u64) -> Self {
-        Self { boot_ms, running: Mutex::new(HashSet::new()), pid: std::process::id() }
+        Self {
+            boot_ms,
+            running: Mutex::new(HashSet::new()),
+            listeners: Mutex::new(HashMap::new()),
+            pid: std::process::id(),
+        }
     }
 }
 
@@ -38,15 +47,10 @@ struct GuestCtx {
     fs: PathBuf,
 }
 
-fn append_log(spec: &StartSpec, line: &str) {
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&spec.console_log) {
+fn append_log(path: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
     }
-}
-
-fn write_text(spec: &StartSpec, text: &str) {
-    let _ = std::fs::write(&spec.console_log, text);
 }
 
 #[async_trait]
@@ -61,9 +65,9 @@ impl VmmBackend for FakeBackend {
 
     async fn start(&self, spec: &StartSpec) -> DResult<u32> {
         std::fs::create_dir_all(&spec.vm_dir)?;
-        write_text(
-            spec,
-            &format!(
+        std::fs::write(
+            &spec.console_log,
+            format!(
                 "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=0.1.0 uptime_ms={}\n",
                 spec.image,
                 spec.cpus,
@@ -72,33 +76,91 @@ impl VmmBackend for FakeBackend {
                 spec.rootfs.display(),
                 self.boot_ms
             ),
-        );
+        )?;
+        std::fs::write(
+            &spec.vmm_log,
+            format!(
+                "{}\n[flint-fake] console {}\n",
+                json!({"event": "running", "restored": spec.restore.is_some(), "ms": self.boot_ms}),
+                spec.console_log.display()
+            ),
+        )?;
+
+        // Bind the vsock UDS and serve the agent protocol for real.
+        let _ = std::fs::remove_file(&spec.vsock_uds);
+        let listener = UnixListener::bind(&spec.vsock_uds).map_err(|e| {
+            DaemonError::internal(format!("fake vsock bind {}: {e}", spec.vsock_uds.display()))
+        })?;
+        listener.set_nonblocking(true).ok();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let mut listeners = self.listeners.lock().unwrap();
+            if let Some(old) = listeners.remove(&spec.vm_id) {
+                old.store(true, Ordering::Relaxed);
+            }
+            listeners.insert(spec.vm_id.clone(), stop.clone());
+        }
+        let ctx = GuestCtx {
+            hostname: spec.name.clone(),
+            image: spec.image.clone(),
+            env: spec.env.clone(),
+            fs: spec.vm_dir.join("fs"),
+        };
+        std::fs::create_dir_all(&ctx.fs)?;
+        let vsock_path = spec.vsock_uds.clone();
+        std::thread::Builder::new()
+            .name(format!("fake-vsock-{}", spec.name))
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let ctx = ctx.clone();
+                            std::thread::spawn(move || serve_agent(stream, ctx));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = std::fs::remove_file(&vsock_path);
+            })
+            .map_err(|e| DaemonError::internal(format!("fake vsock thread: {e}")))?;
+
         self.running.lock().unwrap().insert(spec.vm_id.clone());
+        let _ = std::fs::write(spec.vm_dir.join("pid"), format!("{}\n", std::process::id()));
         Ok(self.pid)
     }
 
     async fn wait_ready(&self, spec: &StartSpec, pid: u32) -> DResult<Ready> {
+        tokio::time::sleep(std::time::Duration::from_millis(self.boot_ms)).await;
         if !self.running.lock().unwrap().contains(&spec.vm_id) {
             return Err(DaemonError::internal("fake VM disappeared before it was ready"));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(self.boot_ms)).await;
-        append_log(spec, &format!("[flint-fake] guest ready, pid {pid}"));
+        append_log(&spec.console_log, &format!("[flint-fake] guest ready, pid {pid}"));
         Ok(Ready { boot_ms: self.boot_ms, agent: true, pid })
     }
 
     async fn stop(&self, spec: &StartSpec, _pid: u32) -> DResult<()> {
         self.running.lock().unwrap().remove(&spec.vm_id);
-        append_log(spec, "[flint-fake] powered off");
+        if let Some(stop) = self.listeners.lock().unwrap().remove(&spec.vm_id) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        append_log(&spec.console_log, "[flint-fake] powered off");
+        append_log(
+            &spec.vmm_log,
+            &json!({"event": "exit", "reason": "poweroff", "ms": 0}).to_string(),
+        );
         Ok(())
     }
 
     async fn pause(&self, spec: &StartSpec, _pid: u32) -> DResult<()> {
-        append_log(spec, "[flint-fake] paused");
+        append_log(&spec.console_log, "[flint-fake] paused");
         Ok(())
     }
 
     async fn resume(&self, spec: &StartSpec, _pid: u32) -> DResult<()> {
-        append_log(spec, "[flint-fake] resumed");
+        append_log(&spec.console_log, "[flint-fake] resumed");
         Ok(())
     }
 
@@ -145,185 +207,218 @@ impl VmmBackend for FakeBackend {
         None
     }
 
-    async fn connect_agent(&self, spec: &StartSpec, _port: u32) -> std::io::Result<BoxStream> {
-        if !self.running.lock().unwrap().contains(&spec.vm_id) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                "fake VM is not running",
-            ));
+    fn cleanup(&self, spec: &StartSpec) {
+        if let Some(stop) = self.listeners.lock().unwrap().remove(&spec.vm_id) {
+            stop.store(true, Ordering::Relaxed);
         }
-        let (host, guest) = tokio::io::duplex(128 * 1024);
-        let ctx = GuestCtx {
-            hostname: spec.name.clone(),
-            image: spec.image.clone(),
-            env: spec.env.clone(),
-            fs: spec.vm_dir.join("fs"),
-        };
-        std::fs::create_dir_all(&ctx.fs)?;
-        tokio::spawn(async move {
-            service_guest(guest, ctx).await;
-        });
-        Ok(Box::new(host))
+        let _ = std::fs::remove_file(&spec.vsock_uds);
+        let _ = std::fs::remove_file(&spec.control_sock);
+        let _ = std::fs::remove_file(flint_agent_client::ready_socket_path(&spec.vsock_uds));
     }
-
-    fn cleanup(&self, _spec: &StartSpec) {}
 }
 
-async fn service_guest(mut io: tokio::io::DuplexStream, ctx: GuestCtx) {
-    let t0 = Instant::now();
+// ---------------------------------------------------------------------------
+// Fake guest agent (real frames over the unix socket)
+// ---------------------------------------------------------------------------
+
+fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
+    let mut rd = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if rd.read_line(&mut line).is_err() || !line.starts_with("CONNECT") {
+        return;
+    }
+    let port: u32 = line
+        .trim()
+        .strip_prefix("CONNECT ")
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(5252);
+    let mut wr = stream;
+    if writeln!(wr, "OK {port}").is_err() {
+        return;
+    }
+    let _ = wr.flush();
+    let started = Instant::now();
     loop {
-        let frame = match agent::read_frame(&mut io).await {
-            Ok(Some(v)) => v,
-            Ok(None) => return,
-            Err(_) => return,
+        let req: Request = match read_message(&mut rd) {
+            Ok(Some(r)) => r,
+            _ => return,
         };
-        let op = frame.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        let reply = match op {
-            "ping" => {
-                let _ = agent::write_frame(
-                    &mut io,
-                    &json!({
-                        "kind": "pong",
-                        "version": "0.1.0",
-                        "uptime_ms": t0.elapsed().as_millis() as u64,
-                        "image": ctx.image,
-                    }),
+        match req {
+            Request::Ping => {
+                if write_message(
+                    &mut wr,
+                    &Event::Pong {
+                        version: flint_proto::AGENT_VERSION.into(),
+                        uptime_ms: started.elapsed().as_millis() as u64,
+                    },
                 )
-                .await;
-                None
+                .is_err()
+                {
+                    return;
+                }
             }
-            "exec" => {
-                exec_op(&mut io, &frame, &ctx).await;
-                None
+            Request::Exec { argv, env: req_env, tty, rows: _, cols: _, cwd, user: _ } => {
+                let mut env = ctx.env.clone();
+                env.extend(req_env);
+                if write_message(&mut wr, &Event::Started { pid: 1 }).is_err() {
+                    return;
+                }
+                if tty {
+                    shell_session(&mut wr, &mut rd, &ctx, &env);
+                    continue;
+                }
+                let argv = if let Some(cwd) = cwd {
+                    let _ = cwd;
+                    argv
+                } else {
+                    argv
+                };
+                if argv.len() == 1 && argv[0] == "cat" {
+                    let mut data = Vec::new();
+                    loop {
+                        match read_message::<_, Request>(&mut rd) {
+                            Ok(Some(Request::Stdin { data: d })) => {
+                                if let Ok(mut b) = flint_proto::b64_decode(&d) {
+                                    data.append(&mut b);
+                                }
+                            }
+                            Ok(Some(Request::StdinClose)) | Err(_) | Ok(None) => break,
+                            Ok(Some(_)) => {}
+                        }
+                    }
+                    if !data.is_empty() {
+                        let _ = write_message(&mut wr, &Event::stdout(&data));
+                    }
+                    let _ = write_message(&mut wr, &Event::Exit { code: Some(0), signal: None });
+                    continue;
+                }
+                if argv.first().is_some_and(|a| a == "flint-fake-stream") {
+                    let _ = write_message(&mut wr, &Event::stdout(b"one\n"));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let _ = write_message(&mut wr, &Event::stdout(b"two\n"));
+                    let _ = write_message(&mut wr, &Event::stderr(b"warn: fake stderr\n"));
+                    let _ = write_message(&mut wr, &Event::Exit { code: Some(3), signal: None });
+                    continue;
+                }
+                let (out, err, code) = run_argv(&argv, &ctx, &env);
+                if !out.is_empty() {
+                    let _ = write_message(&mut wr, &Event::stdout(out.as_bytes()));
+                }
+                if !err.is_empty() {
+                    let _ = write_message(&mut wr, &Event::stderr(err.as_bytes()));
+                }
+                let _ = write_message(&mut wr, &Event::Exit { code: Some(code), signal: None });
             }
-            "read_file" => {
-                let path = frame.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                read_op(&mut io, path, &ctx).await;
-                None
+            Request::ReadFile { path } => {
+                match read_fs(&ctx, &path) {
+                    Ok(data) => {
+                        let _ = write_message(
+                            &mut wr,
+                            &Event::File { mode: 0o644, size: data.len() as u64 },
+                        );
+                        for chunk in data.chunks(64 * 1024) {
+                            let _ = write_message(&mut wr, &Event::chunk(chunk));
+                        }
+                        let _ = write_message(&mut wr, &Event::Eof);
+                    }
+                    Err(code) => {
+                        let _ = write_message(
+                            &mut wr,
+                            &Event::Error {
+                                message: format!("cannot read {path}"),
+                                code: code.into(),
+                            },
+                        );
+                        return;
+                    }
+                }
             }
-            "write_file" => {
-                write_op(&mut io, &frame, &ctx).await;
-                None
+            Request::WriteFile { path, mode: _, mkdirs } => {
+                let Some(p) = fs_path(&ctx, &path) else {
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::Error { message: "bad path".into(), code: "EINVAL".into() },
+                    );
+                    return;
+                };
+                if mkdirs.unwrap_or(false) {
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let _ = write_message(&mut wr, &Event::ready());
+                let mut data = Vec::new();
+                loop {
+                    match read_message::<_, Request>(&mut rd) {
+                        Ok(Some(Request::Chunk { data: d })) => {
+                            if let Ok(mut b) = flint_proto::b64_decode(&d) {
+                                data.append(&mut b);
+                            }
+                        }
+                        Ok(Some(Request::Eof)) | Err(_) | Ok(None) => break,
+                        Ok(Some(_)) => {}
+                    }
+                }
+                match std::fs::write(&p, &data) {
+                    Ok(()) => {
+                        let _ = write_message(&mut wr, &Event::Written { size: data.len() as u64 });
+                    }
+                    Err(e) => {
+                        let _ = write_message(
+                            &mut wr,
+                            &Event::Error { message: e.to_string(), code: "EIO".into() },
+                        );
+                        return;
+                    }
+                }
             }
-            "sync" => Some(json!({"kind": "synced"})),
-            "configure" => Some(json!({"kind": "configured"})),
-            "shutdown" => Some(json!({"kind": "ok"})),
-            other => Some(json!({"kind": "error", "message": format!("unknown op {other:?}"), "code": "EINVAL"})),
-        };
-        if let Some(r) = reply {
-            if agent::write_frame(&mut io, &r).await.is_err() {
+            Request::Sync { .. } => {
+                let _ = write_message(&mut wr, &Event::Synced);
+            }
+            Request::Configure { .. } => {
+                let _ = write_message(&mut wr, &Event::Configured);
+            }
+            Request::Shutdown { .. } => {
+                let _ = write_message(&mut wr, &Event::Ok);
+                return;
+            }
+            _ => {
+                let _ = write_message(
+                    &mut wr,
+                    &Event::Error { message: "unsupported in fake guest".into(), code: "UNSUPPORTED".into() },
+                );
                 return;
             }
         }
     }
 }
 
-fn b64(data: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(data)
-}
-
-async fn send(io: &mut tokio::io::DuplexStream, v: Value) {
-    let _ = agent::write_frame(io, &v).await;
-}
-
-async fn exec_op(io: &mut tokio::io::DuplexStream, frame: &Value, ctx: &GuestCtx) {
-    let argv: Vec<String> = frame
-        .get("argv")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    let tty = frame.get("tty").and_then(|v| v.as_bool()).unwrap_or(false);
-    if argv.is_empty() {
-        send(io, json!({"kind": "error", "message": "empty argv", "code": "EINVAL"})).await;
-        return;
-    }
-    let mut env = ctx.env.clone();
-    if let Some(e) = frame.get("env").and_then(|v| v.as_object()) {
-        for (k, v) in e {
-            if let Some(s) = v.as_str() {
-                env.insert(k.clone(), s.to_string());
-            }
-        }
-    }
-    send(io, json!({"kind": "started", "pid": 1})).await;
-    if tty {
-        shell_session(io, ctx, &env).await;
-        return;
-    }
-    // `cat` with no arguments reads stdin; the daemon has already queued any
-    // stdin frames and the close marker on this connection.
-    if argv.len() == 1 && argv[0] == "cat" {
-        let mut data = Vec::new();
-        loop {
-            match agent::read_frame(io).await {
-                Ok(Some(f)) => match f.get("op").and_then(|o| o.as_str()).unwrap_or("") {
-                    "stdin" | "chunk" => {
-                        if let Some(s) = f.get("data").and_then(|d| d.as_str()) {
-                            if let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
-                                data.append(&mut bytes);
-                            }
-                        }
-                    }
-                    "stdin_close" | "eof" => break,
-                    _ => {}
-                },
-                _ => break,
-            }
-        }
-        if !data.is_empty() {
-            send(io, json!({"kind": "stdout", "data": b64(&data)})).await;
-        }
-        send(io, json!({"kind": "exit", "code": 0})).await;
-        return;
-    }
-    if argv.first().is_some_and(|a| a == "flint-fake-stream") {
-        for chunk in ["one\n", "two\n"] {
-            send(io, json!({"kind": "stdout", "data": b64(chunk.as_bytes())})).await;
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        send(io, json!({"kind": "stderr", "data": b64(b"warn: fake stderr\n")})).await;
-        send(io, json!({"kind": "exit", "code": 3})).await;
-        return;
-    }
-    let (out, err, code) = run_argv(&argv, ctx, &env);
-    if !out.is_empty() {
-        send(io, json!({"kind": "stdout", "data": b64(out.as_bytes())})).await;
-    }
-    if !err.is_empty() {
-        send(io, json!({"kind": "stderr", "data": b64(err.as_bytes())})).await;
-    }
-    send(io, json!({"kind": "exit", "code": code})).await;
-}
-
-async fn shell_session(
-    io: &mut tokio::io::DuplexStream,
+fn shell_session(
+    wr: &mut UnixStream,
+    rd: &mut BufReader<UnixStream>,
     ctx: &GuestCtx,
     env: &BTreeMap<String, String>,
 ) {
     let prompt = format!("\r\nWelcome to flint (fake guest)\r\n{}:~# ", ctx.hostname);
-    send(io, json!({"kind": "stdout", "data": b64(prompt.as_bytes())})).await;
+    let _ = write_message(wr, &Event::stdout(prompt.as_bytes()));
     let mut line = String::new();
     loop {
-        let frame = match agent::read_frame(io).await {
-            Ok(Some(v)) => v,
+        let req: Request = match read_message(rd) {
+            Ok(Some(r)) => r,
             _ => return,
         };
-        match frame.get("op").and_then(|v| v.as_str()).unwrap_or("") {
-            "stdin" => {
-                let data = frame
-                    .get("data")
-                    .and_then(|d| d.as_str())
-                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-                    .unwrap_or_default();
+        match req {
+            Request::Stdin { data } => {
+                let Ok(bytes) = flint_proto::b64_decode(&data) else { continue };
                 let mut echo = Vec::new();
-                for b in data {
+                for b in bytes {
                     if b == b'\r' || b == b'\n' {
                         echo.extend_from_slice(b"\r\n");
                         let cmd = line.trim().to_string();
                         line.clear();
                         if cmd == "exit" || cmd == "logout" {
-                            send(io, json!({"kind": "stdout", "data": b64(&echo)})).await;
-                            send(io, json!({"kind": "exit", "code": 0})).await;
+                            let _ = write_message(wr, &Event::stdout(&echo));
+                            let _ = write_message(wr, &Event::Exit { code: Some(0), signal: None });
                             return;
                         }
                         if !cmd.is_empty() {
@@ -341,13 +436,14 @@ async fn shell_session(
                         echo.extend_from_slice(b"\x08 \x08");
                     }
                 }
-                send(io, json!({"kind": "stdout", "data": b64(&echo)})).await;
+                let _ = write_message(wr, &Event::stdout(&echo));
             }
-            "stdin_close" => {
-                send(io, json!({"kind": "exit", "code": 0})).await;
+            Request::StdinClose => {
+                let _ = write_message(wr, &Event::Exit { code: Some(0), signal: None });
                 return;
             }
-            _ => {}
+            Request::Resize { .. } | Request::Signal { .. } => {}
+            _ => return,
         }
     }
 }
@@ -378,61 +474,11 @@ fn read_fs(ctx: &GuestCtx, path: &str) -> Result<Vec<u8>, String> {
         return Ok(text.into_bytes());
     }
     let p = fs_path(ctx, path).ok_or_else(|| "EINVAL".to_string())?;
-    std::fs::read(&p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "ENOENT".into() } else { "EIO".into() })
+    std::fs::read(&p).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound { "ENOENT".into() } else { "EIO".into() }
+    })
 }
 
-async fn read_op(io: &mut tokio::io::DuplexStream, path: &str, ctx: &GuestCtx) {
-    match read_fs(ctx, path) {
-        Ok(data) => {
-            send(io, json!({"kind": "file", "mode": 0o644, "size": data.len()})).await;
-            for chunk in data.chunks(64 * 1024) {
-                send(io, json!({"kind": "chunk", "data": b64(chunk)})).await;
-            }
-            send(io, json!({"kind": "eof"})).await;
-        }
-        Err(code) => {
-            send(io, json!({"kind": "error", "message": format!("cannot read {path}"), "code": code})).await;
-        }
-    }
-}
-
-async fn write_op(io: &mut tokio::io::DuplexStream, frame: &Value, ctx: &GuestCtx) {
-    let path = frame.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let Some(p) = fs_path(ctx, path) else {
-        send(io, json!({"kind": "error", "message": "bad path", "code": "EINVAL"})).await;
-        return;
-    };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    send(io, json!({"kind": "ready"})).await;
-    let mut data = Vec::new();
-    loop {
-        let f = match agent::read_frame(io).await {
-            Ok(Some(v)) => v,
-            _ => return,
-        };
-        match f.get("op").and_then(|v| v.as_str()).unwrap_or("") {
-            "chunk" => {
-                if let Some(s) = f.get("data").and_then(|d| d.as_str()) {
-                    if let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
-                        data.append(&mut bytes);
-                    }
-                }
-            }
-            "eof" => break,
-            _ => {}
-        }
-    }
-    match std::fs::write(&p, &data) {
-        Ok(()) => send(io, json!({"kind": "written", "size": data.len()})).await,
-        Err(e) => {
-            send(io, json!({"kind": "error", "message": e.to_string(), "code": "EIO"})).await;
-        }
-    }
-}
-
-/// The fake guest's tiny command set.
 fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> (String, String, i32) {
     let cmd = argv[0].as_str();
     let args = &argv[1..];
@@ -450,11 +496,10 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
             }
         }
         "uname" => {
-            let line = if args.iter().any(|a| a == "-a") {
+            let line = if args.iter().any(|a| a == "-a") || args.is_empty() {
                 format!(
-                    "Linux {} 6.6.30-flint #1 SMP PREEMPT {} aarch64 Linux\n",
-                    ctx.hostname,
-                    chrono_like_now()
+                    "Linux {} 6.6.30-flint #1 SMP PREEMPT aarch64\n",
+                    ctx.hostname
                 )
             } else if args.iter().any(|a| a == "-m") {
                 "aarch64\n".into()
@@ -466,6 +511,17 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
         "hostname" => (format!("{}\n", ctx.hostname), String::new(), 0),
         "pwd" => ("/\n".into(), String::new(), 0),
         "whoami" => ("root\n".into(), String::new(), 0),
+        "python3" => {
+            // Enough for the demo commands the CLI tests run against a fake VM.
+            let script = args.iter().position(|a| a == "-c").and_then(|i| args.get(i + 1));
+            if let Some(script) = script {
+                if script.replace(' ', "") == "print(2+2)" {
+                    return ("4\n".into(), String::new(), 0);
+                }
+                return (format!("{script}\n"), String::new(), 0);
+            }
+            (String::new(), "python3: fake REPL needs -c\n".into(), 1)
+        }
         "cat" => {
             if args.is_empty() {
                 return (String::new(), "cat: missing operand\n".into(), 1);
@@ -531,11 +587,6 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
     }
 }
 
-fn chrono_like_now() -> String {
-    // Mon Dec 14 00:00:00 UTC 2026 — fixed is fine for a simulator.
-    "Mon Dec 14 00:00:00 UTC 2026".into()
-}
-
 fn run_script(script: &str, ctx: &GuestCtx, env: &BTreeMap<String, String>) -> (String, String, i32) {
     let mut out = String::new();
     let mut err = String::new();
@@ -567,20 +618,9 @@ fn run_script(script: &str, ctx: &GuestCtx, env: &BTreeMap<String, String>) -> (
     (out, err, code)
 }
 
-/// Convenience for tests: a fake agent connection to an already-running backend.
-pub async fn fake_agent(backend: &FakeBackend, spec: &StartSpec) -> std::io::Result<AgentClient> {
-    backend.connect_agent(spec, 5252).await.map(AgentClient::new)
-}
-
-#[allow(dead_code)]
-fn touch(path: &Path) {
-    let _ = std::fs::File::create(path);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::console_ready;
 
     fn spec(dir: &Path) -> StartSpec {
         StartSpec {
@@ -591,48 +631,44 @@ mod tests {
             rootfs: dir.join("rootfs"),
             cpus: 2,
             mem_mib: 512,
-            cmdline: "init=/sbin/flint-init".into(),
+            cmdline: "init=/sbin/flint-agent".into(),
             vm_dir: dir.to_path_buf(),
             store: dir.to_path_buf(),
             vsock_uds: dir.join("vsock.sock"),
             control_sock: dir.join("control.sock"),
             console_log: dir.join("console.log"),
+            vmm_log: dir.join("vmm.log"),
             restore: None,
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
+            net: Some("none".into()),
             boot_timeout_ms: 5_000,
-            expect_agent: false,
+            expect_agent: true,
         }
     }
 
     #[tokio::test]
-    async fn fake_boot_exec_and_snapshot() {
+    async fn fake_boot_and_real_agent_protocol() {
         let dir = tempfile::tempdir().unwrap();
         let spec = spec(dir.path());
         let b = FakeBackend::new(1);
         let pid = b.start(&spec).await.unwrap();
         let ready = b.wait_ready(&spec, pid).await.unwrap();
         assert!(ready.agent);
-        assert!(console_ready(&spec.console_log));
+        assert!(spec.console_log.exists());
 
-        let mut c = fake_agent(&b, &spec).await.unwrap();
-        let pong = c.ping().await.unwrap();
-        assert_eq!(pong["kind"], "pong");
+        let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
+        let pong = c.ping().unwrap();
+        assert_eq!(pong.version, flint_proto::AGENT_VERSION);
 
-        let c = fake_agent(&b, &spec).await.unwrap();
-        let mut out = Vec::new();
-        agent::exec(
-            c,
-            &flint_api::ExecRequest { argv: vec!["echo".into(), "hi".into()], ..Default::default() },
-            |e| {
-                if let flint_api::ExecEvent::Stdout(d) = e {
-                    out.extend_from_slice(&d);
-                }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(out, b"hi\n");
+        let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
+        let out = c.run(vec!["echo".into(), "hi".into()], Default::default()).unwrap();
+        assert_eq!(out.stdout, b"hi\n");
+        assert_eq!(out.code, Some(0));
+
+        let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
+        let out = c.run(vec!["sh".into(), "-c".into(), "exit 9".into()], Default::default()).unwrap();
+        assert_eq!(out.code, Some(9));
 
         let snap = b.snapshot(&spec, "base").await.unwrap();
         assert!(snap.path.join("manifest.json").exists());
@@ -642,39 +678,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_script_and_file_io() {
+    async fn fake_file_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let spec = spec(dir.path());
         let b = FakeBackend::new(0);
         b.start(&spec).await.unwrap();
-        let c = fake_agent(&b, &spec).await.unwrap();
-        let mut out = Vec::new();
-        let mut code = None;
-        agent::exec(
-            c,
-            &flint_api::ExecRequest {
-                argv: vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "echo out; echo err >&2; exit 9".into(),
-                ],
-                ..Default::default()
-            },
-            |e| match e {
-                flint_api::ExecEvent::Stdout(d) => out.extend_from_slice(&d),
-                flint_api::ExecEvent::Exit { code: c, .. } => code = c,
-                _ => {}
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(code, Some(9));
-        assert!(String::from_utf8_lossy(&out).contains("out"));
-
-        let c = fake_agent(&b, &spec).await.unwrap();
-        agent::write_file(c, "/tmp/hello.txt", 0o644, b"hey").await.unwrap();
-        let c = fake_agent(&b, &spec).await.unwrap();
-        let data = agent::read_file(c, "/tmp/hello.txt").await.unwrap();
+        let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
+        c.write_file("/tmp/hello.txt", Some(0o644), true, b"hey").unwrap();
+        let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
+        let (mode, data) = c.read_file("/tmp/hello.txt").unwrap();
+        assert_eq!(mode, 0o644);
         assert_eq!(data, b"hey");
     }
 }

@@ -1,28 +1,31 @@
 //! HTTP/1.1 + JSON API over a unix socket.
 //!
 //! Exec streams chunked NDJSON lines (`{"stream":"stdout","data":"<b64>"}`,
-//! `{"exit":N}`); `shell` upgrades to a raw bidirectional stream; `/v1/events`
-//! is SSE.
+//! `{"exit":N}`); `shell` upgrades to a raw bidirectional stream (client→server
+//! frames carry stdin/resize, server→client is raw terminal output);
+//! `/v1/events` is SSE and `/v1/images/pull?stream=1` streams progress.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use flint_api::*;
+use flint_proto::{Event as AgentEvent, ExecOptions, Request};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::agent;
 use crate::error::{DResult, DaemonError};
+use crate::images::ProgressFn;
 use crate::manager::Daemon;
+use crate::store::VmRow;
 
 pub fn router(d: Arc<Daemon>) -> Router {
     Router::new()
@@ -67,12 +70,7 @@ async fn info(State(d): State<Arc<Daemon>>) -> Json<Info> {
 }
 
 async fn list_vms(State(d): State<Arc<Daemon>>) -> DResult<Json<VmList>> {
-    let vms = d
-        .store
-        .list_vms()?
-        .into_iter()
-        .map(|r| r.info)
-        .collect();
+    let vms = d.store.list_vms()?.into_iter().map(|r| r.info).collect();
     Ok(Json(VmList { vms }))
 }
 
@@ -121,16 +119,19 @@ async fn resume_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DRe
 // exec: chunked NDJSON
 // ---------------------------------------------------------------------------
 
+fn no_agent_error(info: &VmInfo) -> DaemonError {
+    DaemonError::unavailable(
+        format!("VM {} has no reachable guest agent", info.name),
+        "the console is available with `flint logs NAME`; if the image was built without flint-agent, pull it again",
+    )
+}
+
 async fn exec_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Json(mut req): Json<ExecRequest>,
 ) -> DResult<Response> {
     let row = d.resolve_vm(&key)?;
-    // VM-level env applies to every exec; request-level values win.
-    for (k, v) in &row.info.env {
-        req.env.entry(k.clone()).or_insert_with(|| v.clone());
-    }
     d.require_running(&row)?;
     if !row.info.agent {
         return Err(no_agent_error(&row.info));
@@ -139,35 +140,72 @@ async fn exec_vm(
         return Err(DaemonError::bad_request("exec needs an argv")
             .with_hint("for example `flint exec NAME -- uname -a`"));
     }
-    let mut conn = d.agent_conn(&row, AGENT_PORT).await?;
-    agent::start_exec(&mut conn, &req).await.map_err(agent_io_error)?;
+    for (k, v) in &row.info.env {
+        req.env.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    if req.cwd.is_none() {
+        req.cwd = row.info.workdir.clone();
+    }
+    if req.user.is_none() {
+        req.user = row.info.user.clone();
+    }
 
-    let stream = futures_util::stream::unfold(
-        Some(conn),
-        |state| async move {
-            let mut conn = state?;
-            loop {
-                match agent::next_exec_event(&mut conn).await {
-                    Ok(ExecEvent::Exit { code, signal }) => {
-                        let line = encode_exec_event(&ExecEvent::Exit { code, signal });
-                        return Some((Ok::<_, Infallible>(Bytes::from(format!("{line}\n"))), None));
-                    }
-                    Ok(ExecEvent::Error(msg)) => {
-                        let line = encode_exec_event(&ExecEvent::Error(msg));
-                        return Some((Ok::<_, Infallible>(Bytes::from(format!("{line}\n"))), None));
-                    }
-                    Ok(ev) => {
-                        let line = encode_exec_event(&ev);
-                        return Some((Ok::<_, Infallible>(Bytes::from(format!("{line}\n"))), Some(conn)));
-                    }
-                    Err(e) => {
-                        let line = encode_exec_event(&ExecEvent::Error(e.to_string()));
-                        return Some((Ok::<_, Infallible>(Bytes::from(format!("{line}\n"))), None));
-                    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+    let d2 = Arc::clone(&d);
+    let row2 = row.clone();
+    tokio::task::spawn_blocking(move || {
+        let send = |ev: ExecEvent| {
+            let line = encode_exec_event(&ev);
+            let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+        };
+        let result = (|| -> std::io::Result<()> {
+            let mut client = d2
+                .connect_agent(&row2)
+                .map_err(|e| std::io::Error::other(e.body.error))?;
+            let opts = ExecOptions {
+                env: req.env.clone(),
+                cwd: req.cwd.clone(),
+                tty: false,
+                rows: None,
+                cols: None,
+                user: req.user.clone(),
+            };
+            let mut session = client.start_exec(req.argv.clone(), opts)?;
+            if let Some(stdin) = &req.stdin {
+                if let Ok(bytes) = b64_decode(stdin) {
+                    session.write_stdin(&bytes)?;
                 }
             }
-        },
-    );
+            session.close_stdin()?;
+            loop {
+                match session.next_event()? {
+                    None => return Ok(()),
+                    Some(AgentEvent::Stdout { data }) => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            send(ExecEvent::Stdout(bytes));
+                        }
+                    }
+                    Some(AgentEvent::Stderr { data }) => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            send(ExecEvent::Stderr(bytes));
+                        }
+                    }
+                    Some(AgentEvent::Exit { code, signal }) => {
+                        send(ExecEvent::Exit { code, signal });
+                        return Ok(());
+                    }
+                    Some(_) => {}
+                }
+            }
+        })();
+        if let Err(e) = result {
+            send(ExecEvent::Error(e.to_string()));
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-ndjson")
@@ -176,31 +214,14 @@ async fn exec_vm(
         .unwrap())
 }
 
-fn no_agent_error(info: &VmInfo) -> DaemonError {
-    DaemonError::unavailable(
-        format!(
-            "VM {} has no guest agent (bootstrap image)",
-            info.name
-        ),
-        "this image's init only answers ping; exec/shell/files need an image with flint-agent. `flint logs` and `flint stop` still work",
-    )
-}
-
-fn agent_io_error(e: std::io::Error) -> DaemonError {
-    DaemonError::unavailable(
-        format!("guest agent connection failed: {e}"),
-        "the VM may have just stopped; check `flint ls` and `flint logs NAME`",
-    )
-}
-
 // ---------------------------------------------------------------------------
-// shell: HTTP upgrade to a raw stream
+// shell: HTTP upgrade to framed client→server + raw server→client
 // ---------------------------------------------------------------------------
 
 async fn shell_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    req: Request,
+    req: axum::extract::Request,
 ) -> DResult<Response> {
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
@@ -230,6 +251,12 @@ async fn shell_vm(
     if exec_req.argv.is_empty() {
         exec_req.argv = vec!["/bin/sh".into()];
     }
+    if exec_req.cwd.is_none() {
+        exec_req.cwd = row.info.workdir.clone();
+    }
+    if exec_req.user.is_none() {
+        exec_req.user = row.info.user.clone();
+    }
     exec_req.tty = true;
 
     let d2 = Arc::clone(&d);
@@ -254,80 +281,135 @@ async fn shell_vm(
         .unwrap())
 }
 
-async fn run_shell<S>(d: Arc<Daemon>, row: crate::store::VmRow, req: ExecRequest, io: S) -> std::io::Result<()>
+async fn run_shell<S>(d: Arc<Daemon>, row: VmRow, req: ExecRequest, io: S) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let conn = d
-        .agent_conn(&row, AGENT_PORT)
-        .await
+    let spec = d
+        .spec_for(&row)
         .map_err(|e| std::io::Error::other(e.body.error))?;
-    let mut conn = conn;
-    agent::start_exec(&mut conn, &req).await?;
-    let boxed = conn.into_inner();
-    let (mut agent_r, mut agent_w) = tokio::io::split(boxed);
-    let (mut client_r, mut client_w) = tokio::io::split(io);
-
-    let stdin_task = async {
-        let mut buf = [0u8; 8192];
-        loop {
-            match client_r.read(&mut buf).await {
-                Ok(0) => {
-                    let _ = agent::write_frame(&mut agent_w, &serde_json::json!({"op":"stdin_close"})).await;
-                    return Ok::<(), std::io::Error>(());
-                }
-                Ok(n) => {
-                    use base64::Engine as _;
-                    let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                    agent::write_frame(&mut agent_w, &serde_json::json!({"op":"stdin","data":data})).await?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+    let uds = spec.vsock_uds.clone();
+    let opts = ExecOptions {
+        env: req.env.clone(),
+        cwd: req.cwd.clone(),
+        tty: true,
+        rows: req.rows,
+        cols: req.cols,
+        user: req.user.clone(),
     };
+    let argv = req.argv.clone();
+    let agent = tokio::task::spawn_blocking(move || {
+        let mut raw = crate::shell::RawAgent::connect(&uds)?;
+        raw.start_exec(argv, opts)?;
+        Ok::<_, std::io::Error>(raw)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))??;
 
-    let stdout_task = async {
-        loop {
-            let frame = match agent::read_frame(&mut agent_r).await {
-                Ok(f) => f,
-                Err(e) => {
-                    tracing::debug!("shell: agent read error: {e}");
-                    return Err(e);
+    let (mut wr, mut rd) = agent.into_parts();
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<crate::shell::ShellCmd>();
+    let writer = std::thread::Builder::new()
+        .name("shell-in".into())
+        .spawn(move || {
+            use flint_proto::write_message;
+            for cmd in cmd_rx {
+                let res = match cmd {
+                    crate::shell::ShellCmd::Stdin(bytes) => {
+                        write_message(&mut wr, &Request::stdin(&bytes))
+                    }
+                    crate::shell::ShellCmd::Resize(rows, cols) => {
+                        write_message(&mut wr, &Request::Resize { rows, cols })
+                    }
+                    crate::shell::ShellCmd::Close => {
+                        let _ = write_message(&mut wr, &Request::StdinClose);
+                        break;
+                    }
+                };
+                if res.is_err() {
+                    break;
                 }
-            };
-            let Some(v) = frame else { break };
-            match v.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
-                "stdout" | "stderr" => {
-                    let data = v.get("data").and_then(|d| d.as_str()).unwrap_or_default();
-                    use base64::Engine as _;
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                        client_w.write_all(&bytes).await?;
-                        client_w.flush().await?;
+            }
+        })?;
+
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Option<Bytes>>();
+    let reader = std::thread::Builder::new()
+        .name("shell-out".into())
+        .spawn(move || {
+            use flint_proto::read_message;
+            loop {
+                match read_message::<_, AgentEvent>(&mut rd) {
+                    Ok(Some(AgentEvent::Stdout { data }))
+                    | Ok(Some(AgentEvent::Stderr { data })) => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            if out_tx.send(Some(Bytes::from(bytes))).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(AgentEvent::Exit { .. })) | Ok(None) | Err(_) => break,
+                    Ok(Some(_)) => {}
+                }
+            }
+            let _ = out_tx.send(None);
+        })?;
+
+    let (mut client_r, mut client_w) = tokio::io::split(io);
+    let input = async {
+        loop {
+            let mut head = [0u8; 5];
+            if client_r.read_exact(&mut head).await.is_err() {
+                break;
+            }
+            let tag = head[0];
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len > 1024 * 1024 {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if client_r.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            match crate::shell::parse_shell_frame(tag, &payload) {
+                Some(cmd) => {
+                    if cmd_tx.send(cmd).is_err() {
+                        break;
                     }
                 }
-                "exit" => {
-                    client_w.flush().await?;
-                    break;
+                None => break,
+            }
+        }
+        let _ = cmd_tx.send(crate::shell::ShellCmd::Close);
+    };
+
+    let output = async {
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                Some(bytes) => {
+                    if client_w.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    let _ = client_w.flush().await;
                 }
-                "error" => {
-                    let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("agent error");
-                    client_w
-                        .write_all(format!("\r\n[flint] {msg}\r\n").as_bytes())
-                        .await?;
-                    break;
-                }
-                _ => {}
+                None => break,
             }
         }
         let _ = client_w.shutdown().await;
-        Ok::<(), std::io::Error>(())
     };
 
     tokio::select! {
-        r = stdin_task => r,
-        r = stdout_task => r,
+        _ = input => {}
+        _ = output => {}
     }
+    drop(cmd_tx);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            let _ = writer.join();
+            let _ = reader.join();
+        }),
+    )
+    .await;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +422,9 @@ pub struct LogQuery {
     follow: Option<String>,
     #[serde(default)]
     tail: Option<usize>,
+    /// "console" (default) or "vmm" for VMM diagnostics/events.
+    #[serde(default)]
+    source: Option<String>,
 }
 
 async fn logs_vm(
@@ -348,12 +433,15 @@ async fn logs_vm(
     Query(q): Query<LogQuery>,
 ) -> DResult<Response> {
     let row = d.resolve_vm(&key)?;
-    let path = std::path::PathBuf::from(&row.info.console_log);
+    let path = if q.source.as_deref() == Some("vmm") {
+        std::path::PathBuf::from(&row.info.vmm_log)
+    } else {
+        std::path::PathBuf::from(&row.info.console_log)
+    };
     let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
     if !path.exists() {
         std::fs::File::create(&path)?;
     }
-    // The prefix is history: the tail when requested, else the whole log so far.
     let mut history = match q.tail {
         Some(n) => crate::fsutil::tail_lines(&path, n)?,
         None => std::fs::read_to_string(&path).unwrap_or_default(),
@@ -367,46 +455,45 @@ async fn logs_vm(
             .body(Body::from(history))
             .unwrap());
     }
-    // Follow: serve the history, then poll for appends until the VM is gone.
     use tokio::io::{AsyncSeekExt, SeekFrom};
     let mut file = tokio::fs::File::open(&path).await?;
     file.seek(SeekFrom::End(0)).await?;
     let d2 = Arc::clone(&d);
     let vm_id = row.info.id.clone();
-    let prefix = futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
     let shutdown = d.shutdown_rx();
+    let prefix = futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
     let body_stream = futures_util::stream::unfold((file, d2, vm_id), move |(mut file, d, vm_id)| {
         let mut shutdown = shutdown.clone();
         async move {
-        loop {
-            if *shutdown.borrow() {
-                return None;
-            }
-            let mut buf = vec![0u8; 16 * 1024];
-            match file.read(&mut buf).await {
-                Ok(0) => {
-                    let active = d
-                        .store
-                        .get_vm(&vm_id)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.info.state.is_active())
-                        .unwrap_or(false);
-                    if !active {
-                        return None;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-                        _ = shutdown.changed() => return None,
-                    }
+            loop {
+                if *shutdown.borrow() {
+                    return None;
                 }
-                Ok(n) => {
-                    buf.truncate(n);
-                    return Some((Ok::<_, Infallible>(Bytes::from(buf)), (file, d, vm_id)));
+                let mut buf = vec![0u8; 16 * 1024];
+                match file.read(&mut buf).await {
+                    Ok(0) => {
+                        let active = d
+                            .store
+                            .get_vm(&vm_id)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.info.state.is_active())
+                            .unwrap_or(false);
+                        if !active {
+                            return None;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            _ = shutdown.changed() => return None,
+                        }
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        return Some((Ok::<_, Infallible>(Bytes::from(buf)), (file, d, vm_id)));
+                    }
+                    Err(_) => return None,
                 }
-                Err(_) => return None,
             }
-        }
         }
     });
     let stream = prefix.chain(body_stream);
@@ -438,8 +525,18 @@ async fn download_file(
     if !row.info.agent {
         return Err(no_agent_error(&row.info));
     }
-    let conn = d.agent_conn(&row, AGENT_PORT).await?;
-    let data = agent::read_file(conn, &q.path).await.map_err(|e| {
+    let d2 = Arc::clone(&d);
+    let row2 = row.clone();
+    let path = q.path.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        let mut client = d2
+            .connect_agent(&row2)
+            .map_err(|e| std::io::Error::other(e.body.error))?;
+        client.read_file(&path).map(|(_, data)| data)
+    })
+    .await
+    .map_err(|e| DaemonError::internal(format!("file task: {e}")))?
+    .map_err(|e| {
         DaemonError::new(StatusCode::BAD_REQUEST, format!("cannot read {}: {e}", q.path), "file_error")
     })?;
     Ok(Response::builder()
@@ -464,8 +561,18 @@ async fn upload_file(
         .as_deref()
         .and_then(|m| u32::from_str_radix(m.trim_start_matches("0o"), 8).ok())
         .unwrap_or(0o644);
-    let conn = d.agent_conn(&row, AGENT_PORT).await?;
-    agent::write_file(conn, &q.path, mode, &body).await.map_err(|e| {
+    let d2 = Arc::clone(&d);
+    let row2 = row.clone();
+    let path = q.path.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut client = d2
+            .connect_agent(&row2)
+            .map_err(|e| std::io::Error::other(e.body.error))?;
+        client.write_file(&path, Some(mode), true, &body)
+    })
+    .await
+    .map_err(|e| DaemonError::internal(format!("file task: {e}")))?
+    .map_err(|e| {
         DaemonError::new(
             StatusCode::BAD_REQUEST,
             format!("cannot write {}: {e}", q.path),
@@ -492,10 +599,7 @@ async fn list_snapshots(
     State(d): State<Arc<Daemon>>,
     Query(q): Query<Vec<(String, String)>>,
 ) -> DResult<Json<SnapshotList>> {
-    let vm = q
-        .iter()
-        .find(|(k, _)| k == "vm")
-        .map(|(_, v)| v.as_str());
+    let vm = q.iter().find(|(k, _)| k == "vm").map(|(_, v)| v.as_str());
     let snapshots = d.store.list_snapshots(vm)?;
     Ok(Json(SnapshotList { snapshots }))
 }
@@ -526,11 +630,51 @@ async fn list_images(State(d): State<Arc<Daemon>>) -> DResult<Json<ImageList>> {
     Ok(Json(ImageList { images: d.images.list().await? }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PullQuery {
+    #[serde(default)]
+    stream: Option<String>,
+}
+
 async fn pull_image(
     State(d): State<Arc<Daemon>>,
+    Query(q): Query<PullQuery>,
     Json(req): Json<PullImageRequest>,
-) -> DResult<Json<PullImageResponse>> {
-    Ok(Json(d.images.pull(&req.reference).await?))
+) -> DResult<Response> {
+    let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
+    if !stream {
+        let resp = d.images.pull(&req.reference, None).await?;
+        return Ok(Json(resp).into_response());
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+    let progress_tx = tx.clone();
+    let progress: ProgressFn = Arc::new(move |p: ImageProgress| {
+        if let Ok(line) = serde_json::to_string(&p) {
+            let _ = progress_tx.send(Ok(Bytes::from(format!("{line}\n"))));
+        }
+    });
+    let reference = req.reference.clone();
+    let d2 = Arc::clone(&d);
+    tokio::spawn(async move {
+        match d2.images.pull(&reference, Some(progress)).await {
+            Ok(resp) => {
+                let line = serde_json::json!({"image": resp.image, "pulled": resp.pulled}).to_string();
+                let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+            }
+            Err(e) => {
+                let line = serde_json::json!({"error": e.body.error, "hint": e.body.hint}).to_string();
+                let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap())
 }
 
 async fn delete_image(
@@ -579,4 +723,3 @@ async fn shutdown(State(d): State<Arc<Daemon>>) -> Json<serde_json::Value> {
     });
     Json(serde_json::json!({"ok": true}))
 }
-

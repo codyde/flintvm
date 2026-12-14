@@ -741,90 +741,112 @@ fn read_frame_deadline(
     }
 }
 
-/// Listen on `<vsock_uds>_5253` until `expected` ready frames arrive or
-/// `timeout` expires. This is the host side flintd needs; returned events are
-/// in arrival order.
+/// A bound guest→host readiness listener for `<vsock_uds>_5253`.
+///
+/// Bind this **before** spawning the VMM so the agent's first announce cannot
+/// race the listener, then [`ReadyListener::wait`] for the frame.
+pub struct ReadyListener {
+    listener: std::os::unix::net::UnixListener,
+    path: PathBuf,
+}
+
+impl ReadyListener {
+    pub fn bind(vsock_uds: &Path) -> io::Result<Self> {
+        use std::os::unix::net::UnixListener;
+
+        let path = ready_socket_path(vsock_uds);
+        // sun_path is 104 bytes on macOS, 108 on Linux; bind() reports EINVAL /
+        // ENAMETOOLONG with no hint, so check up front.
+        let max = if cfg!(target_os = "macos") { 104 } else { 108 };
+        if path.as_os_str().len() >= max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ready socket path {} is {} bytes (max {max} for AF_UNIX); use a shorter --vsock-uds",
+                    path.display(),
+                    path.as_os_str().len()
+                ),
+            ));
+        }
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| io::Error::new(e.kind(), format!("set_nonblocking(listener): {e}")))?;
+        Ok(Self { listener, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Wait until `expected` readiness frames arrive or `timeout` expires.
+    pub fn wait(&self, expected: usize, timeout: Duration) -> io::Result<Vec<ReadyInfo>> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+
+        while events.len() < expected {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
+                    // macOS, so bound the read with poll instead.
+                    match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
+                        Ok(Some(body)) => {
+                            match read_message::<_, Event>(&mut &body[..]) {
+                                Ok(Some(Event::Ready {
+                                    version: Some(version),
+                                    uptime_ms: Some(uptime_ms),
+                                    boot_id: Some(boot_id),
+                                })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
+                                Ok(Some(other)) => {
+                                    eprintln!("ready-listen: ignoring {}", describe(&other));
+                                }
+                                Ok(None) => {}
+                                Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            eprintln!("ready-listen: peer stalled mid-frame")
+                        }
+                        Err(e) => eprintln!("ready-listen: read: {e}"),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "ready-listen: got {} of {expected} events in {}s",
+                                events.len(),
+                                timeout.as_secs()
+                            ),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(events)
+    }
+}
+
+impl Drop for ReadyListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Bind and wait in one call (older convenience API).
 pub fn listen_ready(
     vsock_uds: &Path,
     expected: usize,
     timeout: Duration,
 ) -> io::Result<Vec<ReadyInfo>> {
-    use std::os::unix::net::UnixListener;
-
-    let path = ready_socket_path(vsock_uds);
-    // sun_path is 104 bytes on macOS, 108 on Linux; bind() reports EINVAL /
-    // ENAMETOOLONG with no hint, so check up front.
-    let max = if cfg!(target_os = "macos") { 104 } else { 108 };
-    if path.as_os_str().len() >= max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "ready socket path {} is {} bytes (max {max} for AF_UNIX); use a shorter --vsock-uds",
-                path.display(),
-                path.as_os_str().len()
-            ),
-        ));
-    }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| io::Error::new(e.kind(), format!("set_nonblocking(listener): {e}")))?;
-    let deadline = Instant::now() + timeout;
-    let mut events = Vec::new();
-
-    while events.len() < expected {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
-                // macOS, so bound the read with poll instead.
-                match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
-                    Ok(Some(body)) => {
-                        match read_message::<_, Event>(&mut &body[..]) {
-                            Ok(Some(Event::Ready {
-                                version: Some(version),
-                                uptime_ms: Some(uptime_ms),
-                                boot_id: Some(boot_id),
-                            })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
-                            Ok(Some(other)) => {
-                                eprintln!("ready-listen: ignoring {}", describe(&other));
-                            }
-                            Ok(None) => {}
-                            Err(e) => eprintln!("ready-listen: bad frame: {e}"),
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                        eprintln!("ready-listen: peer stalled mid-frame")
-                    }
-                    Err(e) => eprintln!("ready-listen: read: {e}"),
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "ready-listen: got {} of {expected} events in {}s",
-                            events.len(),
-                            timeout.as_secs()
-                        ),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&path);
-    Ok(events)
+    ReadyListener::bind(vsock_uds)?.wait(expected, timeout)
 }
-
 
 #[cfg(test)]
 mod round2_tests {

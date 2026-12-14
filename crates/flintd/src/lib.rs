@@ -3,7 +3,6 @@
 //! One process per host. Owns VM lifecycle, SQLite state, the image store and the
 //! HTTP API on `~/.flint/flintd.sock`.
 
-pub mod agent;
 pub mod api;
 pub mod backend;
 pub mod config;
@@ -15,6 +14,7 @@ pub mod images;
 pub mod manager;
 pub mod names;
 pub mod server;
+pub mod shell;
 pub mod store;
 
 pub use config::Config;

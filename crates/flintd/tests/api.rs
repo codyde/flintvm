@@ -244,7 +244,13 @@ fn shell_upgrade_is_bidirectional() {
         all.extend_from_slice(&buf[..n]);
         saw_prompt = String::from_utf8_lossy(&all).contains(":~#");
     }
-    session.write_all(b"echo interactive\n").unwrap();
+    let frame = |tag: u8, payload: &[u8]| {
+        let mut f = vec![tag];
+        f.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    };
+    session.write_all(&frame(0, b"echo interactive\n")).unwrap();
     session.flush().unwrap();
     let mut text = String::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -253,7 +259,8 @@ fn shell_upgrade_is_bidirectional() {
         text.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
     assert!(text.contains("interactive"), "shell output: {text:?}");
-    session.write_all(b"exit\n").unwrap();
+    session.write_all(&frame(1, &[0, 30, 0, 100])).unwrap();
+    session.write_all(&frame(0, b"exit\n")).unwrap();
     let mut tail = String::new();
     loop {
         match session.read(&mut buf) {

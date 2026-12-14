@@ -228,7 +228,7 @@ fn errors_are_one_line_with_a_hint() {
     assert_eq!(code(&out), 1);
     let err = stderr(&out);
     assert!(err.contains("error:") && err.contains("hint:"), "{err}");
-    assert!(err.contains("flint-image") || err.contains("FLINT_ROOTFS"), "{err}");
+    assert!(err.contains("local dev image") || err.contains("flint pull"), "{err}");
 }
 
 #[test]

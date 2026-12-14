@@ -2,8 +2,9 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use flint_api::ExecRequest;
+use flint_api::{ExecRequest, VmInfo};
 
 use crate::Ctx;
 use crate::error::CliError;
@@ -16,14 +17,8 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
     }
     let vm = ctx.client.get_vm(&args.name).map_err(CliError::from_client)?;
     if !vm.agent {
-        return Err(CliError::new(format!(
-            "VM {} has no guest agent (bootstrap image)",
-            vm.name
-        ))
-        .hint(format!(
-            "this image only answers ping; exec needs an image with flint-agent — `flint logs {}` shows the console",
-            vm.name
-        )));
+        return Err(CliError::new(format!("VM {} has no reachable guest agent", vm.name))
+            .hint(format!("`flint logs {}` shows the console", vm.name)));
     }
 
     if args.tty {
@@ -39,6 +34,7 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
             rows: Some(rows),
             cols: Some(cols),
             cwd: args.workdir,
+            user: args.user,
             ..Default::default()
         };
         let session = ctx.client.shell(&vm.name, &req).map_err(CliError::from_client)?;
@@ -57,6 +53,7 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
         argv: args.cmd,
         stdin: stdin.map(|b| flint_api::b64_encode(&b)),
         cwd: args.workdir,
+        user: args.user,
         ..Default::default()
     };
     let mut out = std::io::stdout().lock();
@@ -110,15 +107,13 @@ pub fn shell(ctx: &Ctx, args: crate::ShellArgs) -> Result<i32, CliError> {
     Ok(0)
 }
 
+/// Copy a file or directory. Directories go through `tar` over exec.
 pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
     let src_remote = remote_side(&args.src);
     let dst_remote = remote_side(&args.dst);
     match (src_remote, dst_remote) {
         (Some((vm, guest)), None) => {
-            let data = ctx
-                .client
-                .download(&vm, &guest)
-                .map_err(CliError::from_client)?;
+            let vm_info = ctx.client.get_vm(&vm).map_err(CliError::from_client)?;
             let mut dst = PathBuf::from(&args.dst);
             if args.dst.ends_with('/') || dst.is_dir() {
                 let base = Path::new(&guest)
@@ -134,21 +129,95 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                     })?;
                 }
             }
-            std::fs::write(&dst, &data)
-                .map_err(|e| CliError::new(format!("cannot write {}: {e}", dst.display())))?;
-            if !ctx.quiet {
-                ctx.ui.say(&format!(
-                    "{} {}  {} → {}",
-                    ctx.ui.green("✓"),
-                    human_bytes(data.len() as u64),
-                    format!("{vm}:{guest}"),
-                    dst.display()
-                ));
+            match ctx.client.download(&vm_info.name, &guest) {
+                Ok(data) => {
+                    std::fs::write(&dst, &data).map_err(|e| {
+                        CliError::new(format!("cannot write {}: {e}", dst.display()))
+                    })?;
+                    if !ctx.quiet {
+                        ctx.ui.say(&format!(
+                            "{} {}  {} → {}",
+                            ctx.ui.green("✓"),
+                            human_bytes(data.len() as u64),
+                            format!("{vm}:{guest}"),
+                            dst.display()
+                        ));
+                    }
+                    Ok(0)
+                }
+                Err(e) if e.status() == Some(400) => {
+                    // Not a regular file: try the directory path.
+                    std::fs::create_dir_all(&dst).map_err(|err| {
+                        CliError::new(format!("cannot create {}: {err}", dst.display()))
+                    })?;
+                    let tar = exec_capture(
+                        ctx,
+                        &vm_info,
+                        &["tar".into(), "-cf".into(), "-".into(), "-C".into(), guest.clone(), ".".into()],
+                        None,
+                    )?;
+                    if tar.code != 0 {
+                        return Err(CliError::new(format!(
+                            "cannot copy {vm}:{guest}: {}",
+                            String::from_utf8_lossy(&tar.stderr).trim()
+                        ))
+                        .hint("flint cp copies files and directories; the guest needs tar"));
+                    }
+                    extract_tar(&dst, &tar.stdout)?;
+                    if !ctx.quiet {
+                        ctx.ui.say(&format!(
+                            "{} {}  {} → {}",
+                            ctx.ui.green("✓"),
+                            human_bytes(tar.stdout.len() as u64),
+                            format!("{vm}:{guest}/"),
+                            dst.display()
+                        ));
+                    }
+                    Ok(0)
+                }
+                Err(e) => Err(CliError::from_client(e)),
             }
-            Ok(0)
         }
         (None, Some((vm, guest))) => {
             let src = PathBuf::from(&args.src);
+            let vm_info = ctx.client.get_vm(&vm).map_err(CliError::from_client)?;
+            if src.is_dir() {
+                let tar = create_tar(&src)?;
+                let mkdir = exec_capture(
+                    ctx,
+                    &vm_info,
+                    &["mkdir".into(), "-p".into(), guest.clone()],
+                    None,
+                )?;
+                if mkdir.code != 0 {
+                    return Err(CliError::new(format!(
+                        "cannot create {vm}:{guest}: {}",
+                        String::from_utf8_lossy(&mkdir.stderr).trim()
+                    )));
+                }
+                let unpack = exec_capture(
+                    ctx,
+                    &vm_info,
+                    &["tar".into(), "-xf".into(), "-".into(), "-C".into(), guest.clone()],
+                    Some(tar.clone()),
+                )?;
+                if unpack.code != 0 {
+                    return Err(CliError::new(format!(
+                        "cannot unpack into {vm}:{guest}: {}",
+                        String::from_utf8_lossy(&unpack.stderr).trim()
+                    ))
+                    .hint("the guest image needs tar (busybox tar is fine)"));
+                }
+                if !ctx.quiet {
+                    ctx.ui.say(&format!(
+                        "{} {}  {} → {vm}:{guest}",
+                        ctx.ui.green("✓"),
+                        human_bytes(tar.len() as u64),
+                        src.display()
+                    ));
+                }
+                return Ok(0);
+            }
             let data = std::fs::read(&src)
                 .map_err(|e| CliError::new(format!("cannot read {}: {e}", src.display())))?;
             use std::os::unix::fs::PermissionsExt;
@@ -175,6 +244,81 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
     }
 }
 
+fn create_tar(dir: &Path) -> Result<Vec<u8>, CliError> {
+    let out = Command::new("tar")
+        .args(["-cf", "-", "-C"])
+        .arg(dir)
+        .arg(".")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| CliError::new(format!("cannot run tar: {e}")))?;
+    if !out.status.success() {
+        return Err(CliError::new(format!(
+            "tar failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+fn extract_tar(dir: &Path, data: &[u8]) -> Result<(), CliError> {
+    let mut child = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CliError::new(format!("cannot run tar: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(data)
+            .map_err(|e| CliError::new(format!("tar stdin: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| CliError::new(format!("tar: {e}")))?;
+    if !out.status.success() {
+        return Err(CliError::new(format!(
+            "tar extract failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+struct Captured {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    code: i32,
+}
+
+fn exec_capture(
+    ctx: &Ctx,
+    vm: &VmInfo,
+    argv: &[String],
+    stdin: Option<Vec<u8>>,
+) -> Result<Captured, CliError> {
+    let req = ExecRequest {
+        argv: argv.to_vec(),
+        stdin: stdin.map(|b| flint_api::b64_encode(&b)),
+        ..Default::default()
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = ctx
+        .client
+        .exec(&vm.name, &req, |ev| match ev {
+            flint_api::ExecEvent::Stdout(d) => stdout.extend_from_slice(&d),
+            flint_api::ExecEvent::Stderr(d) => stderr.extend_from_slice(&d),
+            flint_api::ExecEvent::Error(m) => stderr.extend_from_slice(m.as_bytes()),
+            flint_api::ExecEvent::Exit { .. } => {}
+        })
+        .map_err(CliError::from_client)?;
+    Ok(Captured { stdout, stderr, code: status.code() })
+}
+
 fn remote_side(arg: &str) -> Option<(String, String)> {
     // A remote side is `name:/path` where the name is a VM name, so the prefix
     // must not look like an absolute path, a relative path or a URL scheme.
@@ -194,8 +338,9 @@ fn remote_side(arg: &str) -> Option<(String, String)> {
 pub fn logs(ctx: &Ctx, args: crate::LogsArgs) -> Result<i32, CliError> {
     let vm = ctx.client.get_vm(&args.name).map_err(CliError::from_client)?;
     let mut out = std::io::stdout().lock();
+    let source = if args.vmm { Some("vmm") } else { None };
     ctx.client
-        .logs(&vm.name, args.follow, args.tail, |chunk| {
+        .logs_source(&vm.name, args.follow, args.tail, source, |chunk| {
             let _ = out.write_all(chunk);
             let _ = out.flush();
         })

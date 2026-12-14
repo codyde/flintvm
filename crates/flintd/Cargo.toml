@@ -15,6 +15,9 @@ path = "src/main.rs"
 
 [dependencies]
 flint-api = { path = "../flint-api" }
+flint-image = { path = "../flint-image" }
+flint-proto = { path = "../flint-proto" }
+flint-agent-client = { path = "../flint-agent-client" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "query", "tokio", "http1"] }
 base64 = "0.22"

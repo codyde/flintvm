@@ -25,14 +25,25 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
             .say(&ctx.ui.dim("no VMs — create one with `flint run alpine`"));
         return Ok(0);
     }
-    let mut t = Table::new(&["NAME", "STATE", "IMAGE", "CPUS", "MEM", "AGE", "ID"]).right_align(&[3, 4]);
+    let mut t = Table::new(&["NAME", "STATE", "IMAGE", "CPUS", "MEM", "PORTS", "AGE", "ID"])
+        .right_align(&[3, 4]);
     for vm in &vms {
+        let ports = if vm.ports.is_empty() {
+            ctx.ui.dim("-")
+        } else {
+            vm.ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         t.row(vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),
             vm.image.clone(),
             vm.cpus.to_string(),
             format_mib(vm.mem_mib),
+            ports,
             format_age(vm.created_at_ms, flint_api::now_ms()),
             ctx.ui.dim(&vm.id),
         ]);
@@ -177,8 +188,11 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
         let env: Vec<String> = vm.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         lines.push(("env", env.join(" ")));
     }
+    if let Some(net) = &vm.net {
+        lines.push(("network", net.clone()));
+    }
     if !vm.ports.is_empty() {
-        let ports: Vec<String> = vm.ports.iter().map(|p| format!("{}->{}", p.host, p.guest)).collect();
+        let ports: Vec<String> = vm.ports.iter().map(|p| p.to_string()).collect();
         lines.push(("ports", ports.join(" ")));
     }
     lines.push(("dir", shorten(&vm.vm_dir)));

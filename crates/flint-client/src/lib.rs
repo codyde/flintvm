@@ -367,6 +367,64 @@ impl Client {
         )
     }
 
+    /// Pull with progress frames (`POST /v1/images/pull?stream=1`).
+    pub fn pull_image_stream(
+        &self,
+        reference: &str,
+        mut on_progress: impl FnMut(ImageProgress),
+    ) -> Result<PullImageResponse> {
+        let body = serde_json::to_vec(&PullImageRequest { reference: reference.into() })
+            .expect("request body serialises");
+        let (head, reader) = self.open(
+            "POST",
+            "/v1/images/pull?stream=1",
+            Some(("application/json", body)),
+            &[],
+        )?;
+        let mut body = ResponseBody::new(&head, reader);
+        if !(200..300).contains(&head.status) {
+            let mut raw = Vec::new();
+            let _ = body.read_to_end(&mut raw);
+            return Err(error_from_body(head.status, &raw));
+        }
+        let mut buf = Vec::new();
+        let mut pulled: Option<ImageInfo> = None;
+        loop {
+            buf.clear();
+            if read_line_bytes(&mut body, &mut buf)? == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| Error::Protocol(format!("bad pull frame: {e}: {line}")))?;
+            if let Some(err) = value.get("error") {
+                return Err(Error::Status {
+                    status: 400,
+                    body: ApiErrorBody {
+                        error: err.as_str().unwrap_or("pull failed").to_string(),
+                        code: "pull_failed".into(),
+                        hint: value.get("hint").and_then(|h| h.as_str()).map(str::to_string),
+                    },
+                });
+            }
+            if let Some(img) = value.get("image") {
+                let image: ImageInfo = serde_json::from_value(img.clone())
+                    .map_err(|e| Error::Protocol(format!("bad image: {e}")))?;
+                pulled = Some(image);
+            } else if value.get("phase").is_some() {
+                let p: ImageProgress = serde_json::from_value(value)
+                    .map_err(|e| Error::Protocol(format!("bad progress frame: {e}")))?;
+                on_progress(p);
+            }
+        }
+        let image = pulled.ok_or_else(|| Error::Protocol("pull ended without an image".into()))?;
+        Ok(PullImageResponse { image, pulled: true })
+    }
+
     pub fn list_snapshots(&self, vm: Option<&str>) -> Result<Vec<SnapshotInfo>> {
         let path = match vm {
             Some(v) => format!("/v1/snapshots?vm={}", percent(v)),
@@ -500,6 +558,18 @@ impl Client {
         id: &str,
         follow: bool,
         tail: Option<usize>,
+        on_chunk: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        self.logs_source(id, follow, tail, None, on_chunk)
+    }
+
+    /// Like [`Client::logs`], with `source = Some("vmm")` for VMM diagnostics.
+    pub fn logs_source(
+        &self,
+        id: &str,
+        follow: bool,
+        tail: Option<usize>,
+        source: Option<&str>,
         mut on_chunk: impl FnMut(&[u8]),
     ) -> Result<()> {
         let mut path = format!("/v1/vms/{}/logs", percent(id));
@@ -509,6 +579,9 @@ impl Client {
         }
         if let Some(n) = tail {
             qs.push(format!("tail={n}"));
+        }
+        if let Some(src) = source {
+            qs.push(format!("source={}", percent(src)));
         }
         if !qs.is_empty() {
             path.push('?');

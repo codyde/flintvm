@@ -142,10 +142,23 @@ pub struct VmInfo {
     pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Working directory for exec/shell (from the image config or a request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// User for exec/shell (from the image config: name or numeric uid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Network mode: "user", "socket_vmnet" or None for no NIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
     pub kernel: String,
     pub rootfs: String,
     pub vm_dir: String,
+    /// Guest console (what `flint logs` shows).
     pub console_log: String,
+    /// VMM diagnostics and machine-readable events.
+    #[serde(default)]
+    pub vmm_log: String,
     /// True when the real guest agent answered a ping.
     #[serde(default)]
     pub agent: bool,
@@ -179,6 +192,9 @@ pub struct CreateVmRequest {
     /// Fork from this snapshot id/name instead of a cold boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Network mode ("user" is the default; "none" disables the NIC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -208,9 +224,22 @@ pub struct SnapshotInfo {
     pub mem_mib: u64,
     pub cpus: u32,
     pub image: String,
+    /// Network mode of the source VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
     /// The source VM had a working guest agent when snapshotted.
     #[serde(default)]
     pub agent: bool,
+    /// Environment a fork should get for exec.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The source VM's effective command (image default or explicit).
+    #[serde(default)]
+    pub cmd: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -236,6 +265,9 @@ pub struct ExecRequest {
     pub rows: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
+    /// User name or numeric uid (from the image config by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// Optional stdin delivered before EOF (base64). Omit for an empty stdin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin: Option<String>,
@@ -372,11 +404,27 @@ pub struct Info {
     pub capabilities: Vec<String>,
     pub data_dir: String,
     pub socket: String,
+    #[serde(default)]
+    pub image_store: String,
     pub budget_mib: u64,
     pub used_mib: u64,
     pub uptime_s: u64,
     pub pid: u32,
     pub default_image: String,
+}
+
+/// One progress sample from `POST /v1/images/pull?stream=1`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImageProgress {
+    pub phase: String,
+    pub layer_index: usize,
+    pub layer_count: usize,
+    pub layer_done: u64,
+    pub layer_total: u64,
+    pub overall_done: u64,
+    pub overall_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
