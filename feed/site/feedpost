@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Append one post (JSON on stdin) to /srv/feed/posts.json."""
+import datetime, fcntl, json, os, sys, uuid
+
+FEED = "/srv/feed/posts.json"
+KINDS = {"highlight", "lowlight", "milestone", "update", "demo"}
+
+post = json.load(sys.stdin)
+for field in ("author", "title", "kind"):
+    if not post.get(field):
+        sys.exit(f"missing {field}")
+if post["kind"] not in KINDS:
+    sys.exit(f"kind must be one of {sorted(KINDS)}")
+post.setdefault("id", uuid.uuid4().hex[:12])
+post.setdefault("ts", datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+with open(FEED + ".lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    posts = json.load(open(FEED)) if os.path.exists(FEED) else []
+    posts.append(post)
+    tmp = FEED + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(posts, f, indent=1)
+    os.replace(tmp, FEED)
+print(post["id"])

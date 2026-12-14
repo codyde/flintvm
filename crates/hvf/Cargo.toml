@@ -1,0 +1,18 @@
+[package]
+name = "flint-hvf"
+version = "0.0.0"
+edition = "2024"
+description = "Apple Hypervisor.framework backend, lifted from libkrun (krun-hvf)"
+license = "Apache-2.0"
+
+[lib]
+name = "flint_hvf"
+path = "src/lib.rs"
+
+[dependencies]
+log = "0.4"
+flint_arch = { package = "flint-arch", path = "../arch" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,3 +1,4 @@
 target/
 spike/assets/
 *.vzvmsave
+vmstore/

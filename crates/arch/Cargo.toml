@@ -1,0 +1,16 @@
+[package]
+name = "flint-arch"
+version = "0.0.0"
+edition = "2024"
+description = "Architecture support (boot regs, FDT, sysreg tables) for the ignition VMM"
+license = "Apache-2.0"
+
+[lib]
+name = "flint_arch"
+path = "src/lib.rs"
+
+[dependencies]
+vm-fdt = "0.3"
+
+[dev-dependencies]
+fdt = "0.1"

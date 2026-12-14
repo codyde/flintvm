@@ -1,0 +1,17 @@
+[package]
+name = "flint-vmnet"
+version = "0.0.0"
+edition = "2024"
+description = "Guest networking: socket_vmnet daemon client backend (no sudo)"
+license = "Apache-2.0"
+
+[lib]
+name = "flint_vmnet"
+path = "src/lib.rs"
+
+[dependencies]
+flint_devices = { package = "flint-devices", path = "../devices" }
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

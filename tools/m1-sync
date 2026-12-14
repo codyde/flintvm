@@ -1,0 +1,12 @@
+#!/bin/bash
+# m1-sync <lane> [dir]: copy a worktree (default: current dir) to ~/flint/work/<lane> on the M1.
+# Excludes .git and target/. The remote copy is replaced, not merged.
+set -euo pipefail
+LANE="${1:?usage: m1-sync <lane> [dir]}"
+SRC="${2:-$PWD}"
+S=codys-m1-pro-rex.tailbc4743.ts.net
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+tar -C "$SRC" --exclude=.git --exclude=target --exclude='*.vzvmsave' -czf "$TMP/src.tgz" .
+rex -S $S cp "$TMP/src.tgz" ":/tmp/flint-sync-$LANE.tgz" >/dev/null
+"$(dirname "$0")/m1" "mkdir -p ~/flint/work/$LANE && cd ~/flint/work/$LANE && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + && tar -xzf /tmp/flint-sync-$LANE.tgz && rm /tmp/flint-sync-$LANE.tgz && echo synced ~/flint/work/$LANE"

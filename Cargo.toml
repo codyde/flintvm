@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/arch",
+    "crates/hvf",
+    "crates/devices",
+    "crates/vmm",
+    "crates/vmnet",
+    "crates/sandbox",
+    "crates/flint-vmm",
+]
+
+[workspace.package]
+license = "Apache-2.0"
+edition = "2024"

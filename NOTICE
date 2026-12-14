@@ -1,0 +1,14 @@
+flint
+Copyright 2026 the flint authors
+
+Licensed under the Apache License, Version 2.0; see LICENSE.
+
+This product includes software from ignition (https://github.com/vadika/ignition,
+revision 0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov, licensed under the Apache
+License, Version 2.0. The crates under crates/arch, crates/hvf, crates/devices,
+crates/vmm, crates/vmnet, crates/sandbox and crates/flint-vmm originate there and
+have been modified (renamed and extended).
+
+ignition's HVF backend (crates/hvf) is derived from libkrun
+(https://github.com/containers/libkrun), Copyright the libkrun authors, licensed
+under the Apache License, Version 2.0.

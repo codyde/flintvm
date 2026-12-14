@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Post to the flint build feed.
+
+  post --author NAME --role ROLE --kind highlight|lowlight|milestone|update|demo \
+       --title TITLE [--body TEXT | --body-file F] [--code-file F] \
+       [--metric "label=value" ...] [--image PNG ...] [--tag T ...]
+
+Body supports **bold**, `code`, [links](https://...) and ``` fenced blocks.
+Images are uploaded to the feed box and shown inline.
+"""
+import argparse, json, os, subprocess, sys, uuid
+
+BOX = os.environ.get("FLINT_FEED_BOX", "flint-feed")
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--author", required=True)
+ap.add_argument("--role", default="")
+ap.add_argument("--kind", required=True, choices=["highlight", "lowlight", "milestone", "update", "demo"])
+ap.add_argument("--title", required=True)
+ap.add_argument("--body", default="")
+ap.add_argument("--body-file")
+ap.add_argument("--code-file")
+ap.add_argument("--metric", action="append", default=[])
+ap.add_argument("--image", action="append", default=[])
+ap.add_argument("--tag", action="append", default=[])
+a = ap.parse_args()
+
+body = open(a.body_file).read() if a.body_file else a.body
+post = {"author": a.author, "role": a.role, "kind": a.kind, "title": a.title, "body": body, "tags": a.tag}
+if a.code_file:
+    post["code"] = open(a.code_file).read()[-6000:]
+post["metrics"] = [dict(zip(("label", "value"), m.split("=", 1))) for m in a.metric if "=" in m]
+
+images = []
+for path in a.image:
+    name = f"{uuid.uuid4().hex[:10]}{os.path.splitext(path)[1] or '.png'}"
+    subprocess.run(["hatchway", "cp", path, f"{BOX}:/srv/feed/img/{name}"], check=True, stdout=subprocess.DEVNULL)
+    images.append(f"img/{name}")
+post["images"] = images
+
+r = subprocess.run(["hatchway", "ssh", BOX, "/usr/local/bin/feedpost"], input=json.dumps(post),
+                   text=True, capture_output=True)
+if r.returncode != 0:
+    sys.exit(f"post failed: {r.stderr.strip() or r.stdout.strip()}")
+print("posted", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "")

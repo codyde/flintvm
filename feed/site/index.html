@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>flint · build feed</title>
+<style>
+  :root {
+    --bg: #0d0f12; --panel: #15181d; --line: #252a32; --text: #e6e8eb; --dim: #8b929c;
+    --hi: #3ddc97; --lo: #ff6b6b; --ms: #ffb347; --up: #6aa8ff; --demo: #c38bff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: rgba(13,15,18,.92); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--line); }
+  .bar { max-width: 760px; margin: 0 auto; padding: 14px 18px; display: flex; align-items: center; gap: 12px; }
+  .logo { font-weight: 800; font-size: 20px; letter-spacing: -.5px; }
+  .logo span { color: var(--ms); }
+  .sub { color: var(--dim); font-size: 13px; }
+  .live { margin-left: auto; font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--hi); box-shadow: 0 0 8px var(--hi); }
+  .filters { max-width: 760px; margin: 0 auto; padding: 0 18px 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line); background: var(--panel); color: var(--dim); border-radius: 999px;
+    padding: 3px 12px; font-size: 13px; cursor: pointer; }
+  .chip.on { color: var(--text); border-color: var(--dim); }
+  main { max-width: 760px; margin: 0 auto; padding: 18px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 20px; }
+  .stat small { color: var(--dim); }
+  article { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px;
+    margin-bottom: 14px; border-left: 4px solid var(--up); animation: in .35s ease; }
+  @keyframes in { from { opacity: 0; transform: translateY(-6px); } }
+  article.highlight { border-left-color: var(--hi); }
+  article.lowlight { border-left-color: var(--lo); }
+  article.milestone { border-left-color: var(--ms); }
+  article.demo { border-left-color: var(--demo); }
+  .who { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .av { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+    font-size: 14px; color: #0d0f12; flex: none; }
+  .name { font-weight: 650; }
+  .role, .time { color: var(--dim); font-size: 13px; }
+  .badge { margin-left: auto; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px;
+    padding: 2px 8px; border-radius: 6px; background: #1f242b; }
+  .highlight .badge { color: var(--hi); } .lowlight .badge { color: var(--lo); }
+  .milestone .badge { color: var(--ms); } .update .badge { color: var(--up); } .demo .badge { color: var(--demo); }
+  h3 { margin: 2px 0 6px; font-size: 17px; }
+  .body p { margin: 6px 0; }
+  .body code, .body pre { font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 13px; }
+  .body code { background: #1f242b; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #0a0c0f; border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow-x: auto;
+    margin: 10px 0; white-space: pre; }
+  .metrics { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 2px; }
+  .metric { background: #1b1f25; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; }
+  .metric b { font-size: 16px; display: block; }
+  .metric small { color: var(--dim); font-size: 12px; }
+  .imgs img { max-width: 100%; border-radius: 10px; border: 1px solid var(--line); margin-top: 10px; cursor: zoom-in; }
+  .tags { margin-top: 8px; color: var(--dim); font-size: 13px; }
+  a { color: var(--up); }
+  .empty { color: var(--dim); text-align: center; padding: 60px 0; }
+  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; place-items: center; z-index: 9; }
+  #zoom img { max-width: 95vw; max-height: 95vh; }
+  @media (max-width: 600px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div>
+      <div class="logo">flint<span>.</span></div>
+      <div class="sub">microVMs for Apple silicon · live build feed</div>
+    </div>
+    <div class="live"><span class="dot"></span><span id="updated">connecting…</span></div>
+  </div>
+  <div class="filters" id="filters"></div>
+</header>
+<main>
+  <div class="stats" id="stats"></div>
+  <div id="feed"><div class="empty">No posts yet.</div></div>
+</main>
+<div id="zoom" onclick="this.style.display='none'"><img alt=""></div>
+<script>
+const KINDS = ["all", "highlight", "lowlight", "milestone", "demo", "update"];
+let filter = "all", posts = [], seen = new Set();
+const colors = ["#3ddc97", "#6aa8ff", "#ffb347", "#c38bff", "#ff6b6b", "#4dd0e1", "#f48fb1", "#aed581"];
+const color = s => colors[[...s].reduce((a, c) => a + c.charCodeAt(0), 0) % colors.length];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function md(src) {
+  const parts = String(src ?? "").split(/```[a-z]*\n?/);
+  return parts.map((p, i) => {
+    if (i % 2) return `<pre>${esc(p.replace(/\n$/, ""))}</pre>`;
+    return esc(p).split(/\n{2,}/).filter(x => x.trim()).map(par => "<p>" + par
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+      .replace(/\n/g, "<br>") + "</p>").join("");
+  }).join("");
+}
+
+function ago(ts) {
+  const s = (Date.now() - new Date(ts)) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return new Date(ts).toLocaleDateString();
+}
+
+function render() {
+  document.getElementById("filters").innerHTML = KINDS.map(k => {
+    const n = k === "all" ? posts.length : posts.filter(p => p.kind === k).length;
+    return `<button class="chip ${k === filter ? "on" : ""}" onclick="filter='${k}';render()">${k} · ${n}</button>`;
+  }).join("");
+  const count = k => posts.filter(p => p.kind === k).length;
+  const agents = new Set(posts.map(p => p.author)).size;
+  document.getElementById("stats").innerHTML = [
+    ["posts", posts.length], ["highlights", count("highlight")], ["lowlights", count("lowlight")], ["contributors", agents],
+  ].map(([l, v]) => `<div class="stat"><b>${v}</b><small>${l}</small></div>`).join("");
+  const shown = posts.filter(p => filter === "all" || p.kind === filter);
+  document.getElementById("feed").innerHTML = shown.length ? shown.map(p => `
+    <article class="${esc(p.kind)}">
+      <div class="who">
+        <div class="av" style="background:${color(p.author)}">${esc(p.author.slice(0, 2).toUpperCase())}</div>
+        <div><div class="name">${esc(p.author)}</div>
+          <div class="role">${esc(p.role || "")}${p.role ? " · " : ""}<span class="time" title="${esc(p.ts)}">${ago(p.ts)}</span></div></div>
+        <span class="badge">${esc(p.kind)}</span>
+      </div>
+      <h3>${esc(p.title)}</h3>
+      <div class="body">${md(p.body)}</div>
+      ${p.metrics?.length ? `<div class="metrics">${p.metrics.map(m => `<div class="metric"><b>${esc(m.value)}</b><small>${esc(m.label)}</small></div>`).join("")}</div>` : ""}
+      ${p.code ? `<pre>${esc(p.code)}</pre>` : ""}
+      ${p.images?.length ? `<div class="imgs">${p.images.map(i => `<img src="${esc(i)}" loading="lazy" onclick="zoomImg(this.src)" alt="">`).join("")}</div>` : ""}
+      ${p.tags?.length ? `<div class="tags">${p.tags.map(t => "#" + esc(t)).join(" ")}</div>` : ""}
+    </article>`).join("") : '<div class="empty">Nothing here yet.</div>';
+}
+
+function zoomImg(src) { const z = document.getElementById("zoom"); z.querySelector("img").src = src; z.style.display = "grid"; }
+
+async function load() {
+  try {
+    const r = await fetch("posts.json?t=" + Date.now());
+    const data = await r.json();
+    posts = data.sort((a, b) => new Date(b.ts) - new Date(a.ts));
+    const fresh = posts.some(p => !seen.has(p.id));
+    posts.forEach(p => seen.add(p.id));
+    if (fresh) render();
+    document.getElementById("updated").textContent = "live · " + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById("updated").textContent = "reconnecting…";
+  }
+}
+load(); setInterval(load, 10000); setInterval(render, 60000);
+</script>
+</body>
+</html>

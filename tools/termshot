@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Render terminal output as a macOS-style terminal window PNG.
+
+  termshot --title "flint run alpine" --out shot.png < output.txt
+  termshot --cmd 'flint ls' --out shot.png < output.txt   # shows a prompt line first
+
+Lines starting with "$ " are drawn as prompts. ANSI colour codes are stripped.
+"""
+import argparse, html, os, re, subprocess, sys, tempfile
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--out", required=True)
+ap.add_argument("--title", default="Terminal")
+ap.add_argument("--cmd", help="prompt line drawn before the output")
+ap.add_argument("--width", type=int, default=980)
+a = ap.parse_args()
+
+text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", sys.stdin.read()).rstrip("\n")
+lines = ([f"$ {a.cmd}"] if a.cmd else []) + text.split("\n")
+lines = lines[-60:]
+
+def fmt(line):
+    if line.startswith("$ "):
+        return f'<span class="p">➜</span> <span class="c">{html.escape(line[2:])}</span>'
+    s = html.escape(line)
+    s = re.sub(r"\b(ok|OK|PASS|passed|ready|✓)\b", r'<span class="g">\1</span>', s)
+    s = re.sub(r"\b(error|ERROR|FAIL|failed|panicked)\b", r'<span class="r">\1</span>', s)
+    return s
+
+body = "\n".join(fmt(l) for l in lines)
+page = f"""<!doctype html><meta charset="utf-8"><style>
+body {{ margin:0; padding:28px; background:linear-gradient(135deg,#1d2b3a,#3b2a4a); width:{a.width}px; }}
+.w {{ background:#14161a; border-radius:12px; box-shadow:0 18px 50px rgba(0,0,0,.55); overflow:hidden; border:1px solid #2a2f37; }}
+.t {{ height:36px; display:flex; align-items:center; padding:0 14px; gap:8px; background:#1e2127; position:relative; }}
+.d {{ width:12px; height:12px; border-radius:50%; }}
+.n {{ position:absolute; left:0; right:0; text-align:center; color:#9aa3ad; font:13px -apple-system,"Noto Sans",sans-serif; }}
+pre {{ margin:0; padding:16px 18px 20px; color:#d8dee6; font:13.5px/1.55 "JetBrains Mono","Noto Sans Mono",monospace; white-space:pre-wrap; word-break:break-all; }}
+.p {{ color:#3ddc97; font-weight:700; }} .c {{ color:#fff; font-weight:600; }}
+.g {{ color:#3ddc97; }} .r {{ color:#ff6b6b; }}
+</style><div class="w"><div class="t"><span class="d" style="background:#ff5f57"></span><span class="d" style="background:#febc2e"></span><span class="d" style="background:#28c840"></span><div class="n">{html.escape(a.title)}</div></div><pre>{body}</pre></div>"""
+
+height = 140 + 21 * sum(max(1, len(l) // 110 + 1) for l in lines)
+with tempfile.TemporaryDirectory() as d:
+    src = os.path.join(d, "t.html")
+    open(src, "w").write(page)
+    out = os.path.abspath(a.out)
+    subprocess.run(["chromium", "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+                    f"--window-size={a.width + 56},{height}", f"--screenshot={out}", f"file://{src}"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(out)
