@@ -20,6 +20,21 @@ use crate::images::{ImageStore, LocalImageStore, OciImageStore};
 use crate::store::{StateStore, VmRow};
 use crate::{fsutil, names};
 
+/// Removes a half-created VM directory if the create fails before the row is
+/// inserted (an error after insert is handled by `remove_vm`).
+struct DirGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// Releases a reserved name when the create scope ends (success or error).
 /// After insert the store itself prevents duplicates, so holding the
 /// reservation for the rest of the function is harmless.
@@ -345,6 +360,10 @@ impl Daemon {
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
         std::fs::create_dir_all(dir.join("snapshots"))?;
+        let mut dir_guard = DirGuard {
+            path: dir.clone(),
+            keep: false,
+        };
         let console_log = dir.join("console.log");
         let vmm_log = dir.join("vmm.log");
         std::fs::File::create(&console_log)?;
@@ -404,6 +423,7 @@ impl Daemon {
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
+        dir_guard.keep = true;
         self.emit("vm.created", Some(&row.info), Some(row.info.state), None);
         let db_insert_ms = db_start.elapsed().as_millis() as u64;
 
@@ -496,6 +516,11 @@ impl Daemon {
 
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
+        std::fs::create_dir_all(dir.join("snapshots"))?;
+        let mut dir_guard = DirGuard {
+            path: dir.clone(),
+            keep: false,
+        };
 
         // Copy the snapshot and every ancestor into this VM's store: restore
         // resolves a chain of full + diff layers inside one store. This is a
@@ -520,7 +545,6 @@ impl Daemon {
         let chain_start = Instant::now();
         let copy_dir = dir.clone();
         tokio::task::spawn_blocking(move || -> DResult<()> {
-            std::fs::create_dir_all(copy_dir.join("snapshots"))?;
             for layer in chain.iter().rev() {
                 let src = PathBuf::from(&layer.path);
                 let dst = copy_dir.join("snapshots").join(&layer.name);
@@ -586,6 +610,7 @@ impl Daemon {
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
+        dir_guard.keep = true;
         self.emit_snapshot(
             "vm.forked",
             Some(&row.info),
