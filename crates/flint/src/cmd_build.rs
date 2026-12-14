@@ -8,11 +8,10 @@ use crate::Ctx;
 use crate::error::CliError;
 
 pub fn build(ctx: &Ctx, args: crate::BuildArgs) -> Result<i32, CliError> {
-    let file = args
-        .file
-        .canonicalize()
-        .map_err(|e| CliError::new(format!("cannot read {}: {e}", args.file.display()))
-            .hint("pass the Flintfile with -f PATH"))?;
+    let file = args.file.canonicalize().map_err(|e| {
+        CliError::new(format!("cannot read {}: {e}", args.file.display()))
+            .hint("pass the Flintfile with -f PATH")
+    })?;
     let recipe = std::fs::read_to_string(&file).map_err(|e| {
         CliError::new(format!("cannot read {}: {e}", file.display()))
             .hint("Flintfile instructions: FROM, RUN, COPY, ENV, WORKDIR, USER, CMD, ENTRYPOINT")
@@ -57,10 +56,10 @@ pub fn build(ctx: &Ctx, args: crate::BuildArgs) -> Result<i32, CliError> {
             crate::cmd_exec::human_bytes(resp.image.size_bytes),
             ctx.ui.cyan(&format!("{} ms", resp.build_ms))
         ));
-        ctx.ui.status(&ctx.ui.dim(&format!(
-            "run it with `flint run {}`",
-            resp.image.reference
-        )));
+        ctx.ui.status(
+            &ctx.ui
+                .dim(&format!("run it with `flint run {}`", resp.image.reference)),
+        );
     }
     Ok(0)
 }
@@ -76,10 +75,7 @@ pub fn build_agent(ctx: &Ctx) -> Result<ImageInfo, CliError> {
         tag: "agent".into(),
         recipe: include_str!("../../../images/agent/Flintfile").into(),
         context_dir: None,
-        labels: std::collections::BTreeMap::from([(
-            "flint.builtin".into(),
-            "agent".into(),
-        )]),
+        labels: std::collections::BTreeMap::from([("flint.builtin".into(), "agent".into())]),
         no_cache: false,
         cpus: None,
         mem_mib: None,
@@ -117,8 +113,7 @@ fn submit(ctx: &Ctx, req: &BuildImageRequest) -> Result<BuildImageResponse, CliE
                         last_step = (p.step, message.clone());
                         eprintln!(
                             "{} {}",
-                            ctx.ui
-                                .cyan(&format!("[{}/{}]", p.step, p.step_count)),
+                            ctx.ui.cyan(&format!("[{}/{}]", p.step, p.step_count)),
                             message
                         );
                     }

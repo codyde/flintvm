@@ -42,6 +42,6 @@ pub use progress::{Phase, Progress, ProgressSink};
 pub use recipe::{Recipe, Step, parse_recipe};
 pub use reference::Reference;
 pub use store::{
-    BuildOptions, DEFAULT_IMAGE, Image, PruneStats, Store, config_files,
-    default_manifest_ttl_secs, default_store_dir, human_bytes,
+    BuildOptions, DEFAULT_IMAGE, Image, PruneStats, Store, config_files, default_manifest_ttl_secs,
+    default_store_dir, human_bytes,
 };

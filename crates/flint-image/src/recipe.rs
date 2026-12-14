@@ -182,8 +182,8 @@ fn parse_command(rest: &str) -> std::result::Result<Vec<String>, String> {
         return Err("CMD/ENTRYPOINT cannot be empty".into());
     }
     if rest.starts_with('[') {
-        let argv: Vec<String> = serde_json::from_str(rest)
-            .map_err(|e| format!("invalid JSON command array: {e}"))?;
+        let argv: Vec<String> =
+            serde_json::from_str(rest).map_err(|e| format!("invalid JSON command array: {e}"))?;
         if argv.is_empty() {
             return Err("JSON command array is empty".into());
         }
@@ -198,9 +198,7 @@ fn parse_size(text: &str) -> std::result::Result<u64, String> {
     if s.is_empty() {
         return Err("empty size".into());
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (number, suffix) = s.split_at(split);
     let n: u64 = number
         .parse()
@@ -344,10 +342,9 @@ CMD echo hello
 
     #[test]
     fn parses_json_cmd_and_legacy_env_forms() {
-        let r = Recipe::parse(
-            "FROM alpine\nENV FOO bar baz\nCMD [\"/bin/sh\", \"-c\", \"echo hi\"]\n",
-        )
-        .unwrap();
+        let r =
+            Recipe::parse("FROM alpine\nENV FOO bar baz\nCMD [\"/bin/sh\", \"-c\", \"echo hi\"]\n")
+                .unwrap();
         assert_eq!(r.from, "alpine");
         assert_eq!(
             r.steps,

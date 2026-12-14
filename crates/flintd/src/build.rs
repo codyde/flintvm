@@ -55,9 +55,9 @@ impl Daemon {
 
         if !req.no_cache
             && let Ok(images) = self.images.list().await
-            && let Some(image) = images
-                .iter()
-                .find(|i| i.reference == req.tag && i.labels.get("flint.recipe") == Some(&recipe_hash))
+            && let Some(image) = images.iter().find(|i| {
+                i.reference == req.tag && i.labels.get("flint.recipe") == Some(&recipe_hash)
+            })
         {
             emit(
                 &progress,
@@ -77,7 +77,15 @@ impl Daemon {
             });
         }
 
-        emit(&progress, "resolve", 0, 0, format!("FROM {}", recipe.from), None, None);
+        emit(
+            &progress,
+            "resolve",
+            0,
+            0,
+            format!("FROM {}", recipe.from),
+            None,
+            None,
+        );
         let base_ref = recipe.from.clone();
         if let Err(e) = self.images.resolve(&base_ref).await {
             if e.status != axum::http::StatusCode::NOT_FOUND {
@@ -118,11 +126,7 @@ impl Daemon {
         let mut config = flint_image::ImageConfig {
             entrypoint: (!base.entrypoint.is_empty()).then(|| base.entrypoint.clone()),
             cmd: (!base.cmd.is_empty()).then(|| base.cmd.clone()),
-            env: base
-                .env
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect(),
+            env: base.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             working_dir: base.workdir.clone(),
             user: base.user.clone(),
             ..flint_image::ImageConfig::default()
@@ -173,12 +177,9 @@ impl Daemon {
                 return Err(e);
             }
         };
-        let vsock = self
-            .spec_for(&row)
-            .map(|s| s.vsock_uds)
-            .map_err(|e| {
-                DaemonError::internal(format!("build VM has no vsock socket: {}", e.body.error))
-            });
+        let vsock = self.spec_for(&row).map(|s| s.vsock_uds).map_err(|e| {
+            DaemonError::internal(format!("build VM has no vsock socket: {}", e.body.error))
+        });
         let vsock = match vsock {
             Ok(v) => v,
             Err(e) => {
@@ -201,36 +202,51 @@ impl Daemon {
             .await;
 
         let result = match result {
-            Ok(()) => (|| async {
-                // The disk must contain exactly the config the agent will read.
-                let files = flint_image::config_files(&config);
-                emit(&progress, "step", recipe.steps.len(), recipe.steps.len(), "writing /etc/flint defaults", None, None);
-                let _ = run_agent(
-                    &vsock,
-                    vec!["/bin/sh".into(), "-c".into(), "mkdir -p /etc/flint && rm -f /etc/flint/workdir /etc/flint/user".into()],
-                    root_opts("/".into(), BTreeMap::new()),
-                    None,
-                    None,
-                    0,
-                    0,
-                )
-                .await;
-                for (path, bytes) in files {
-                    write_guest_file(&vsock, &format!("/{path}"), &bytes).await?;
-                }
-                run_agent(
-                    &vsock,
-                    vec!["/bin/sh".into(), "-c".into(), "sync".into()],
-                    root_opts("/".into(), BTreeMap::new()),
-                    None,
-                    None,
-                    0,
-                    0,
-                )
-                .await?;
-                Ok::<(), DaemonError>(())
-            })()
-            .await,
+            Ok(()) => {
+                (|| async {
+                    // The disk must contain exactly the config the agent will read.
+                    let files = flint_image::config_files(&config);
+                    emit(
+                        &progress,
+                        "step",
+                        recipe.steps.len(),
+                        recipe.steps.len(),
+                        "writing /etc/flint defaults",
+                        None,
+                        None,
+                    );
+                    let _ = run_agent(
+                        &vsock,
+                        vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "mkdir -p /etc/flint && rm -f /etc/flint/workdir /etc/flint/user"
+                                .into(),
+                        ],
+                        root_opts("/".into(), BTreeMap::new()),
+                        None,
+                        None,
+                        0,
+                        0,
+                    )
+                    .await;
+                    for (path, bytes) in files {
+                        write_guest_file(&vsock, &format!("/{path}"), &bytes).await?;
+                    }
+                    run_agent(
+                        &vsock,
+                        vec!["/bin/sh".into(), "-c".into(), "sync".into()],
+                        root_opts("/".into(), BTreeMap::new()),
+                        None,
+                        None,
+                        0,
+                        0,
+                    )
+                    .await?;
+                    Ok::<(), DaemonError>(())
+                })()
+                .await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = result {
@@ -276,7 +292,15 @@ impl Daemon {
         let _ = self.remove_vm(&vm_id, true).await;
         let image = imported?;
         let build_ms = started.elapsed().as_millis() as u64;
-        emit(&progress, "done", recipe.steps.len(), recipe.steps.len(), format!("built {}", image.reference), None, None);
+        emit(
+            &progress,
+            "done",
+            recipe.steps.len(),
+            recipe.steps.len(),
+            format!("built {}", image.reference),
+            None,
+            None,
+        );
         Ok(BuildImageResponse {
             image,
             cached: false,
@@ -342,11 +366,7 @@ impl Daemon {
             emit(&progress, "step", n, total, desc.clone(), None, None);
             match step {
                 flint_image::Step::Run(command) => {
-                    let argv = vec![
-                        "/bin/sh".into(),
-                        "-c".into(),
-                        format!("set -e\n{command}"),
-                    ];
+                    let argv = vec!["/bin/sh".into(), "-c".into(), format!("set -e\n{command}")];
                     let opts = ExecOptions {
                         env: env.clone(),
                         cwd: Some(workdir.clone()),
@@ -366,7 +386,9 @@ impl Daemon {
                     )
                     .await
                     .map_err(|e| {
-                        DaemonError::bad_request(format!("build step {n}/{total} ({desc}) failed: {e}"))
+                        DaemonError::bad_request(format!(
+                            "build step {n}/{total} ({desc}) failed: {e}"
+                        ))
                     })?;
                 }
                 flint_image::Step::Copy { src, dst } => {
@@ -379,10 +401,7 @@ impl Daemon {
                         vec![
                             "/bin/sh".into(),
                             "-c".into(),
-                            format!(
-                                "mkdir -p {} && tar -xf - -C /",
-                                shell_quote(&target_parent)
-                            ),
+                            format!("mkdir -p {} && tar -xf - -C /", shell_quote(&target_parent)),
                         ],
                         opts,
                         Some(tar_bytes),
@@ -473,65 +492,70 @@ async fn run_agent(
     _total: usize,
 ) -> DResult<String> {
     let vsock = vsock.to_path_buf();
-    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
-        let mut client = AgentClient::connect_timeout(&vsock, Duration::from_secs(5))?;
-        let mut session = client.start_exec(argv, opts)?;
-        if let Some(input) = stdin {
-            for chunk in input.chunks(32 * 1024) {
-                session.write_stdin(chunk)?;
+    let (code, stdout, stderr) =
+        tokio::task::spawn_blocking(move || -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+            let mut client = AgentClient::connect_timeout(&vsock, Duration::from_secs(5))?;
+            let mut session = client.start_exec(argv, opts)?;
+            if let Some(input) = stdin {
+                for chunk in input.chunks(32 * 1024) {
+                    session.write_stdin(chunk)?;
+                }
+                session.close_stdin()?;
+            } else {
+                // Close the child's stdin so commands that probe it (apt, dpkg,
+                // interactive tools) see EOF instead of waiting forever.
+                let _ = session.close_stdin();
             }
-            session.close_stdin()?;
-        }
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut code = -1;
-        while let Some(ev) = session.next_event()? {
-            match ev {
-                Event::Stdout { data } => {
-                    if let Ok(bytes) = b64_decode(&data) {
-                        if let Some((Some(cb), step, total)) = &progress {
-                            cb(BuildProgress {
-                                phase: "step".into(),
-                                step: *step,
-                                step_count: *total,
-                                message: None,
-                                stream: Some("stdout".into()),
-                                data: Some(String::from_utf8_lossy(&bytes).into_owned()),
-                            });
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut code = -1;
+            while let Some(ev) = session.next_event()? {
+                match ev {
+                    Event::Stdout { data } => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            if let Some((Some(cb), step, total)) = &progress {
+                                cb(BuildProgress {
+                                    phase: "step".into(),
+                                    step: *step,
+                                    step_count: *total,
+                                    message: None,
+                                    stream: Some("stdout".into()),
+                                    data: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                                });
+                            }
+                            out.extend_from_slice(&bytes);
                         }
-                        out.extend_from_slice(&bytes);
                     }
-                }
-                Event::Stderr { data } => {
-                    if let Ok(bytes) = b64_decode(&data) {
-                        if let Some((Some(cb), step, total)) = &progress {
-                            cb(BuildProgress {
-                                phase: "step".into(),
-                                step: *step,
-                                step_count: *total,
-                                message: None,
-                                stream: Some("stderr".into()),
-                                data: Some(String::from_utf8_lossy(&bytes).into_owned()),
-                            });
+                    Event::Stderr { data } => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            if let Some((Some(cb), step, total)) = &progress {
+                                cb(BuildProgress {
+                                    phase: "step".into(),
+                                    step: *step,
+                                    step_count: *total,
+                                    message: None,
+                                    stream: Some("stderr".into()),
+                                    data: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                                });
+                            }
+                            err.extend_from_slice(&bytes);
                         }
-                        err.extend_from_slice(&bytes);
                     }
+                    Event::Exit { code: c, signal } => {
+                        code = c.unwrap_or_else(|| 128 + signal.unwrap_or(0));
+                        break;
+                    }
+                    Event::Error { message, .. } => {
+                        return Err(std::io::Error::other(message));
+                    }
+                    _ => {}
                 }
-                Event::Exit { code: c, signal } => {
-                    code = c.unwrap_or_else(|| 128 + signal.unwrap_or(0));
-                    break;
-                }
-                Event::Error { message, .. } => {
-                    return Err(std::io::Error::other(message));
-                }
-                _ => {}
             }
-        }
-        Ok((code, out, err))
-    })
-    .await
-    .map_err(|e| DaemonError::internal(format!("build agent task: {e}")))?
-    .map_err(|e| DaemonError::internal(format!("guest agent: {e}")))?;
+            Ok((code, out, err))
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("build agent task: {e}")))?
+        .map_err(|e| DaemonError::internal(format!("guest agent: {e}")))?;
     if code != 0 {
         let tail: String = String::from_utf8_lossy(&stderr)
             .lines()
@@ -542,14 +566,22 @@ async fn run_agent(
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
-        return Err(DaemonError::bad_request(format!(
-            "command exited {code}"
-        ))
-        .with_hint(if tail.is_empty() {
-            String::from_utf8_lossy(&stdout).chars().rev().take(600).collect::<String>().chars().rev().collect()
-        } else {
-            tail
-        }));
+        return Err(
+            DaemonError::bad_request(format!("command exited {code}")).with_hint(
+                if tail.is_empty() {
+                    String::from_utf8_lossy(&stdout)
+                        .chars()
+                        .rev()
+                        .take(600)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect()
+                } else {
+                    tail
+                },
+            ),
+        );
     }
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
@@ -591,7 +623,10 @@ fn join_path(workdir: &str, path: &str) -> String {
     if path.starts_with('/') {
         normalize_path(workdir, path)
     } else {
-        normalize_path(workdir, &format!("{}/{}", workdir.trim_end_matches('/'), path))
+        normalize_path(
+            workdir,
+            &format!("{}/{}", workdir.trim_end_matches('/'), path),
+        )
     }
 }
 
@@ -644,11 +679,17 @@ fn hash_recipe(recipe: &flint_image::Recipe, context_dir: Option<&str>) -> std::
                     Path::new(context).join(src)
                 };
                 let canonical = std::fs::canonicalize(&path)?;
-                parts.push(format!("COPY {src} {dst} {} {:?}", canonical.display(), hash_tree(&canonical)?));
+                parts.push(format!(
+                    "COPY {src} {dst} {} {:?}",
+                    canonical.display(),
+                    hash_tree(&canonical)?
+                ));
             }
         }
     }
-    Ok(flint_image::registry::sha256_prefixed(parts.join("\n").as_bytes()))
+    Ok(flint_image::registry::sha256_prefixed(
+        parts.join("\n").as_bytes(),
+    ))
 }
 
 fn hash_tree(path: &Path) -> std::io::Result<String> {
@@ -675,7 +716,9 @@ fn hash_tree(path: &Path) -> std::io::Result<String> {
         Ok(())
     }
     walk(path, &mut lines)?;
-    Ok(flint_image::registry::sha256_prefixed(lines.join("\n").as_bytes()))
+    Ok(flint_image::registry::sha256_prefixed(
+        lines.join("\n").as_bytes(),
+    ))
 }
 
 fn copy_tar(
@@ -722,7 +765,11 @@ fn copy_tar(
     Ok((bytes, target))
 }
 
-fn append_dir(builder: &mut Builder<Vec<u8>>, path: &str, meta: &std::fs::Metadata) -> std::io::Result<()> {
+fn append_dir(
+    builder: &mut Builder<Vec<u8>>,
+    path: &str,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<()> {
     let mut header = Header::new_gnu();
     header.set_entry_type(tar::EntryType::Directory);
     header.set_path(format!("{}/", path.trim_end_matches('/')))?;
@@ -788,4 +835,85 @@ fn append_tree(
     let mut data = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut data)?;
     builder.append(&header, data.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_helpers_normalise_and_join() {
+        assert_eq!(join_path("/work", "sub"), "/work/sub");
+        assert_eq!(join_path("/work", "/opt/x"), "/opt/x");
+        assert_eq!(parent_of("/work/hello.txt"), "/work");
+        assert_eq!(parent_of("file"), "/");
+    }
+
+    #[test]
+    fn env_step_replaces_existing_key() {
+        let mut config = flint_image::ImageConfig::default();
+        set_env(&mut config, "A", "1");
+        set_env(&mut config, "B", "2");
+        set_env(&mut config, "A", "3");
+        assert_eq!(config.env, vec!["A=3", "B=2"]);
+    }
+
+    #[test]
+    fn copy_tar_builds_guest_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("hello.txt"), b"hi").unwrap();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        std::fs::write(tmp.path().join("dir/a.txt"), b"a").unwrap();
+        let context = tmp.path().to_str().unwrap();
+
+        let (bytes, target) = copy_tar("hello.txt", "/work/hello.txt", Some(context), "/").unwrap();
+        assert_eq!(target, "/work/hello.txt");
+        let mut names = Vec::new();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        for entry in archive.entries().unwrap() {
+            names.push(
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        assert_eq!(names, vec!["work/hello.txt"]);
+
+        let (bytes, target) = copy_tar("hello.txt", "/work/", Some(context), "/").unwrap();
+        assert_eq!(target, "/work/hello.txt");
+        assert!(!bytes.is_empty());
+
+        let (bytes, target) = copy_tar("dir", "/opt/dir", Some(context), "/").unwrap();
+        assert_eq!(target, "/opt/dir");
+        let mut names = Vec::new();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        for entry in archive.entries().unwrap() {
+            names.push(
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        assert!(names.iter().any(|n| n == "opt/dir/a.txt"), "{names:?}");
+    }
+
+    #[test]
+    fn recipe_hash_tracks_copy_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f.txt"), b"one").unwrap();
+        let context = tmp.path().to_str().unwrap();
+        let recipe = flint_image::parse_recipe("FROM alpine\nCOPY f.txt /f\n").unwrap();
+        let h1 = hash_recipe(&recipe, Some(context)).unwrap();
+        let h2 = hash_recipe(&recipe, Some(context)).unwrap();
+        assert_eq!(h1, h2);
+        std::fs::write(tmp.path().join("f.txt"), b"two").unwrap();
+        let h3 = hash_recipe(&recipe, Some(context)).unwrap();
+        assert_ne!(h1, h3);
+    }
 }

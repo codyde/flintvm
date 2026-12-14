@@ -4,8 +4,8 @@
 //! HTTP API on `~/.flint/flintd.sock`.
 
 pub mod api;
-pub mod build;
 pub mod backend;
+pub mod build;
 pub mod config;
 pub mod control;
 pub mod error;

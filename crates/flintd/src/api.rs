@@ -22,8 +22,8 @@ use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::error::{DResult, DaemonError};
 use crate::build::BuildProgressFn;
+use crate::error::{DResult, DaemonError};
 use crate::images::ProgressFn;
 use crate::manager::Daemon;
 use crate::store::VmRow;
@@ -1045,8 +1045,7 @@ async fn pull_image(
                 }
                 Err(e) => {
                     let line =
-                        serde_json::json!({"error": e.body.error, "hint": e.body.hint})
-                            .to_string();
+                        serde_json::json!({"error": e.body.error, "hint": e.body.hint}).to_string();
                     let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
                 }
             }

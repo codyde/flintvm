@@ -348,13 +348,14 @@ impl Daemon {
         // `agent` is a bundled image: materialise it on first use so
         // `flint workspace create --image agent` works even if the caller never
         // ran `flint build` explicitly.
-        if image_ref == "agent" && self.images.kind() == "oci" {
-            if let Err(e) = self.images.resolve(&image_ref).await {
-                if e.status == axum::http::StatusCode::NOT_FOUND {
-                    Box::pin(self.ensure_builtin_agent(None)).await?;
-                } else {
-                    return Err(e);
-                }
+        if image_ref == "agent"
+            && self.images.kind() == "oci"
+            && let Err(e) = self.images.resolve(&image_ref).await
+        {
+            if e.status == axum::http::StatusCode::NOT_FOUND {
+                Box::pin(self.ensure_builtin_agent(None)).await?;
+            } else {
+                return Err(e);
             }
         }
         let image = self.images.resolve(&image_ref).await?;

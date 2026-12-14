@@ -398,7 +398,12 @@ pub struct LogsArgs {
 #[derive(Args, Debug)]
 pub struct BuildArgs {
     /// Flintfile to build.
-    #[arg(short = 'f', long = "file", value_name = "PATH", default_value = "Flintfile")]
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "PATH",
+        default_value = "Flintfile"
+    )]
     pub file: PathBuf,
     /// Name to register the image under.
     #[arg(short = 't', long = "tag", value_name = "NAME")]

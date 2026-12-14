@@ -497,7 +497,10 @@ impl ImageStore for OciImageStore {
         // Replacing an image: remove the old directory after a successful clone
         // would be ideal, but clone into a temp name first so a failed import
         // does not destroy the previous image.
-        let old = self.root.join("imported").join(format!(".old-{}-{}", name, std::process::id()));
+        let old = self
+            .root
+            .join("imported")
+            .join(format!(".old-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&old);
         if dir.is_dir() {
             std::fs::rename(&dir, &old)?;
@@ -537,11 +540,7 @@ impl ImageStore for OciImageStore {
         }
     }
 
-    async fn ensure_disk_size(
-        &self,
-        reference: &str,
-        min_bytes: u64,
-    ) -> Result<(), DaemonError> {
+    async fn ensure_disk_size(&self, reference: &str, min_bytes: u64) -> Result<(), DaemonError> {
         if let Some((meta, _)) = self.imported_meta(reference) {
             if meta.size_bytes >= min_bytes {
                 return Ok(());
