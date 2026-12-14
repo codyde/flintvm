@@ -4,6 +4,28 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **virtio-blk data loss.** The device rejected any request descriptor larger
+  than 1 MiB with `VIRTIO_BLK_S_IOERR`, but Linux virtio-blk submits 4 MiB
+  descriptors for large reads/writes. ext4 logged `failed to convert unwritten
+  extents ... potential data loss` and large files (packages, `python3`,
+  imported images) became holes/zeros after `flint stop` + import/reboot. Fixed
+  by copying descriptor data in bounded 1 MiB chunks (reads, writes and
+  GET_ID) instead of rejecting or pre-allocating the whole descriptor.
+- **Guest sync now reaches the host.** `VIRTIO_BLK_F_FLUSH` is advertised, so
+  guest `sync`/fsync sends `VIRTIO_BLK_T_FLUSH` and the VMM `fsync`s the disk
+  (previously the handler existed but the feature was never offered). Includes
+  lane/blkflush (8dc3c7d) with attribution. The device also `sync_all`s on
+  drop.
+- **`flint stop` is graceful.** It asks the guest agent to sync and power off
+  first (falling back to the control stop/signals for dead or agent-less VMs),
+  so the guest page cache is flushed before the VMM exits. A regression step
+  in `tests/e2e-mac.sh` writes 4×16 MiB files, stops the VM, imports the disk,
+  boots it and verifies `sha256sum -c`.
+
 ## [1.0.0] - 2026-12-14
 
 First stable release. Apple silicon and macOS 15+ only, built for trusted
