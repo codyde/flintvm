@@ -562,6 +562,7 @@ impl Daemon {
                     let _ = self.backend.stop(&spec, pid).await;
                     row.info.state = VmState::Error;
                     row.info.pid = None;
+                    row.info.last_error = Some(e.body.error.clone());
                     let _ = self.store.update_vm(&row);
                     self.emit(
                         "vm.state",
@@ -584,6 +585,18 @@ impl Daemon {
                 let _ = self.backend.stop(&spec, pid).await;
                 row.info.state = VmState::Error;
                 row.info.pid = None;
+                row.info.last_error = Some(match &e.body.hint {
+                    Some(hint) => {
+                        // The hint leads with the kernel panic / real cause.
+                        let line = hint.lines().next().unwrap_or("").trim();
+                        if line.is_empty() {
+                            e.body.error.clone()
+                        } else {
+                            format!("{}: {}", e.body.error, line)
+                        }
+                    }
+                    None => e.body.error.clone(),
+                });
                 self.store.update_vm(&row)?;
                 self.emit(
                     "vm.state",
@@ -1361,7 +1374,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path());
         let vm = d
-            .create_vm(CreateVmRequest { start: Some(false), ..Default::default() })
+            .create_vm(CreateVmRequest {
+                start: Some(false),
+                ..Default::default()
+            })
             .await
             .unwrap();
         let disk = Path::new(&vm.rootfs);
@@ -1509,10 +1525,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path());
         let vm = d
-            .create_vm(CreateVmRequest { cpus: Some(4), ..Default::default() })
+            .create_vm(CreateVmRequest {
+                cpus: Some(4),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        let err = d.snapshot_vm(&vm.name, Some("s".into()), "").await.unwrap_err();
+        let err = d
+            .snapshot_vm(&vm.name, Some("s".into()), "")
+            .await
+            .unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
         assert!(err.body.error.contains("at most 2"), "{}", err.body.error);
         assert!(err.body.hint.unwrap().contains("--cpus 2"));
