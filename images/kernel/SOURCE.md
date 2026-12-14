@@ -62,7 +62,8 @@ release:
 ```
 
 The full bundle contains the unmodified kernel tarball, `config-flint-aarch64`,
-`build.sh`, `kernel.env`, `bench.py`, the README and this file. The script
+`build.sh`, `filter-drift.awk`, `test-drift-filter.sh`, `kernel.env`,
+`bench.py`, the README and this file. The script
 prints the bundle's sha256 so it can be recorded next to the Image asset. The
 metadata-only variant is for a written source offer; it contains the pinned URL
 and sha256 instead of the tarball.

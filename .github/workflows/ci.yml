@@ -53,6 +53,9 @@ jobs:
             -p flint-api -p flint-client -p flintd -p flint \
             -p flint-proto -p flint-agent-client -p flint-image
 
+      - name: Test kernel config drift filter
+        run: images/kernel/test-drift-filter.sh
+
       # The agent is its own workspace (aarch64-musl in release, host in tests).
       - name: Test guest agent
         run: cargo test --manifest-path crates/flint-agent/Cargo.toml
