@@ -18,6 +18,8 @@ FWD_PORT=${FWD_PORT:-18080}
 MEM_MIB=${MEM_MIB:-512}
 EXTRA=${EXTRA:-}          # extra VMM flags, e.g. --no-sandbox for diagnosis
 RESTORE=${RESTORE:-0}     # 1: also test snapshot -> restore -> networking
+CONFIG=${CONFIG:-0}       # 1: boot through --config <vm.json> instead of flags
+DHCP=${DHCP:-1}           # 0: static-only guest + --no-net-dhcp
 RUST_LOG=${RUST_LOG:-flint_vmm=info}
 MKE2FS=/opt/homebrew/opt/e2fsprogs/sbin/mke2fs
 VM=$ROOT/target/release/flint-vmm
@@ -72,8 +74,12 @@ while [ $i -lt 40 ]; do
 done
 echo "--- after carrier wait: $(ip link show eth0 | head -1)"
 
-echo "--- DHCP (stock-image path: busybox udhcpc)"
-timeout 25 udhcpc -i eth0 -q -n -t 5 -T 3 2>&1 | tail -6
+if [ "__DHCP__" = 1 ]; then
+  echo "--- DHCP (stock-image path: busybox udhcpc)"
+  timeout 25 udhcpc -i eth0 -q -n -t 5 -T 3 2>&1 | tail -6
+else
+  echo "--- DHCP disabled (static cmdline path only)"
+fi
 echo "DHCP_ADDR=$(ip -4 addr show eth0 | awk '/inet /{print $2}')"
 echo "DHCP_ROUTE=$(ip route | head -1)"
 
@@ -151,8 +157,11 @@ echo "=== flint-net guest done ==="
 sync
 poweroff -f
 INIT
-sed -i '' -e "s/__HTTP_PORT__/$HTTP_PORT/g" "$WORK/rootfs/sbin/flint-init" 2>/dev/null \
-  || sed -i "s/__HTTP_PORT__/$HTTP_PORT/g" "$WORK/rootfs/sbin/flint-init"
+for sed_i in "-i ''" "-i"; do
+  # shellcheck disable=SC2086
+  sed $sed_i -e "s/__HTTP_PORT__/$HTTP_PORT/g" -e "s/__DHCP__/$DHCP/g" \
+    "$WORK/rootfs/sbin/flint-init" 2>/dev/null && break
+done
 chmod +x "$WORK/rootfs/sbin/flint-init"
 "$MKE2FS" -q -t ext4 -b 4096 -d "$WORK/rootfs" "$WORK/rootfs.ext4" 256M
 echo "== rootfs: $(du -h "$WORK/rootfs.ext4" | cut -f1) =="
@@ -162,10 +171,19 @@ echo "== rootfs: $(du -h "$WORK/rootfs.ext4" | cut -f1) =="
 codesign -s - -f --entitlements "$ROOT/flint.entitlements" "$VM"
 LOG1=$WORK/console.log
 LOG=$LOG1
-RUST_LOG="$RUST_LOG" "$VM" --net --port "$FWD_PORT:8080" --smp 2 --mem "$MEM_MIB" \
+if [ "$CONFIG" = 1 ]; then
+  cat > "$WORK/vm.json" <<JSON
+{"kernel":"$ASSETS/vmlinux","rootfs":"$WORK/rootfs.ext4","cmdline":"init=/sbin/flint-init",
+ "vcpus":2,"mem_mib":$MEM_MIB,"store":"$WORK/vmstore","control":"$WORK/ctl.sock",
+ "net":true,"net_ports":["$FWD_PORT:8080"]}
+JSON
+  RUST_LOG="$RUST_LOG" "$VM" --config "$WORK/vm.json" $EXTRA >"$LOG" 2>&1 &
+else
+  RUST_LOG="$RUST_LOG" "$VM" --net --port "$FWD_PORT:8080" --smp 2 --mem "$MEM_MIB" \
       --store "$WORK/vmstore" --control-sock "$WORK/ctl.sock" \
       --append "init=/sbin/flint-init" $EXTRA \
       "$ASSETS/vmlinux" "$WORK/rootfs.ext4" >"$LOG" 2>&1 &
+fi
 VM_PID=$!
 
 # Wait for the guest to be ready, then prove the forward from the host.
