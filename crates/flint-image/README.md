@@ -180,7 +180,7 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 ## Testing
 
 ```console
-$ cargo test -p flint-image                        # 33 pure-Rust tests
+$ cargo test -p flint-image                        # 34 pure-Rust tests
 $ cargo test -p flint-image -- --ignored           # xattr -> ext4 roundtrip
 $ cargo build --release -p flint-image
 $ ./target/release/flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike

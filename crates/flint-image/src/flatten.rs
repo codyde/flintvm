@@ -957,6 +957,69 @@ mod tests {
     }
 
     #[test]
+    fn long_paths_and_xattrs_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long_dir = "a".repeat(60) + "/" + &"b".repeat(60);
+        let long_path = format!("{long_dir}/payload.txt");
+        let layer = tmp.path().join("long.tar");
+        let xattrs = vec![("user.test".to_string(), b"value".to_vec())];
+        let data = b"payload";
+        let mut reader: &[u8] = data;
+        {
+            let mut writer = TarWriter::new(std::fs::File::create(&layer).unwrap());
+            writer
+                .append(TarEntry {
+                    path: &long_path,
+                    kind: Kind::Regular,
+                    mode: 0o644,
+                    uid: 12,
+                    gid: 34,
+                    mtime: 1_700_000_000,
+                    link: None,
+                    xattrs: &xattrs,
+                    device: None,
+                    data: Some(&mut reader),
+                    size: data.len() as u64,
+                })
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        let entries = scan_layer(&layer, tmp.path(), 0).unwrap();
+        let entry = entries.iter().find(|e| e.path == long_path).unwrap();
+        assert_eq!(entry.xattrs, xattrs);
+        assert_eq!(entry.uid, 12);
+        assert_eq!(entry.gid, 34);
+
+        let mut tree = FsTree::new();
+        tree.apply_layer(1, entries).unwrap();
+        let out = tmp.path().join("flat.tar");
+        tree.write_tar(&out).unwrap();
+
+        let mut archive = tar::Archive::new(std::fs::File::open(&out).unwrap());
+        let mut found = false;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap().to_string_lossy() == long_path {
+                found = true;
+                let mut seen = Vec::new();
+                for ext in entry.pax_extensions().unwrap().unwrap() {
+                    let ext = ext.unwrap();
+                    seen.push((
+                        String::from_utf8_lossy(ext.key_bytes()).into_owned(),
+                        ext.value_bytes().to_vec(),
+                    ));
+                }
+                assert!(
+                    seen.iter()
+                        .any(|(k, v)| k == "SCHILY.xattr.user.test" && v == b"value")
+                );
+            }
+        }
+        assert!(found, "long path missing from flattened tar");
+    }
+
+    #[test]
     fn content_bytes_counts_regular_files_only() {
         let t = tree(vec![vec![file("a"), file("b")]]);
         assert_eq!(t.content_bytes(), 6);
