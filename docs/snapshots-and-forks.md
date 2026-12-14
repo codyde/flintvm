@@ -61,10 +61,11 @@ Restore does not re-run the boot path:
 4. Let the agent reseed the guest clock and RNG (`sync` op), and re-establish
    vsock/net connections.
 
-On an M1 Pro, mapping and resuming takes **~6 ms**; the p50 time from "start
-restore" to "guest answers the agent" is **~28 ms**, including the vsock round
-trip. That is why `flint fork` feels instant: most of the work is page-table
-setup, not booting Linux.
+On the M1 Pro testbed, the time from "start restore" to "guest answers the
+agent" is **~30 ms**, including the vsock round trip. That is why `flint fork`
+feels instant: most of the work is page-table setup, not booting Linux. The
+vsock transport is explicitly reset on restore, so every clone starts with a
+clean agent connection.
 
 ## Forking
 
@@ -83,11 +84,10 @@ Measured on the M1 Pro testbed:
 
 | Measurement | Result |
 |---|---|
-| Snapshot a 256 MiB VM | ~77–112 ms (memory + disk clone); the 512 MiB image on disk dominates the bytes |
-| Fork 3 clones from a snapshot | ~131 ms total; each clone's boot banner ~38–42 ms |
-| Fork 4 VMs (VMM-level batch) | 124 ms |
-| 32 live clones of a 2 GiB guest | ~3 MB of private memory each in the probe (clean pages shared) |
-| Restore → guest reply | ~6 ms to resume, p50 28 ms to a reply |
+| Snapshot (2 vCPU, 512 MiB, sparse disk) | 37–100 ms |
+| Fork 4 VMs via the CLI | ~315–450 ms (quiet host; parallel restore) |
+| Restore → guest reply | ~30 ms |
+| Idle clone CPU | ~0.007% per VM |
 
 Numbers vary with host load, disk state and image size. The CLI banner includes
 daemon and APFS clone work; VMM-level numbers are lower.
@@ -96,7 +96,7 @@ daemon and APFS clone work; VMM-level numbers are lower.
 
 ```sh
 flint run -d --name base -m 256m alpine   # keep a warm VM
-flint snapshot base --name clean          # ~100 ms
+flint snapshot base --name clean          # 37–100 ms, 1–2 vCPU
 flint snapshots ls                        # VM NAME KIND MEM SIZE AGE ID
 flint fork clean -n 4                     # 4 running clones
 flint exec <clone> -- make test
@@ -108,28 +108,28 @@ flint snapshots rm base/clean
 itself be snapshotted, producing a diff layer whose parent is the snapshot it
 was restored from (as long as that parent is immutable).
 
-> **Alpha note:** the VMM restore path above is measured and works, but the
-> current integration build's post-restore `configure`/`sync` exchange with the
-> agent can fail, leaving CLI forks in the `error` state. See
-> [dx-review.md](dx-review.md) for the exact failure and status.
-
 ## Semantics and limitations
 
 - **Host-specific by design.** Snapshots contain CPU and device state for this
   VMM build and this Mac. Restoring on a different macOS build or chip is not
   supported; a host fingerprint check is planned. Treat snapshots as a fast
   local checkpoint, not a portable image format.
-- **Size is RAM + disk.** A 256 MiB VM snapshots to ~512 MiB on disk because the
-  256 MiB root disk is cloned alongside the 256 MiB memory file. APFS clones
-  share blocks until something writes, but a snapshot keeps its disk pinned.
+- **1–2 vCPU VMs in v0.1.** Snapshots of 4-vCPU VMs are refused with a hint;
+  multi-vCPU restore is on the roadmap.
+- **Size is RAM + disk, logical.** A 512 MiB VM with a 2 GiB root disk reports
+  ~2.5 GiB logical because the disk is cloned alongside guest RAM. APFS clones
+  share blocks until something writes, so the allocated size is much smaller;
+  `flint snapshots ls` reports logical size. A snapshot pins its disk until it
+  is deleted.
 - **Snapshots are plaintext.** `memory.bin` can contain keys, tokens and
   customer data; `disk.img` contains the guest filesystem. Protect `~/.flint`
   like you protect a VM disk. There is no encryption at rest yet.
 - **Entropy and time.** The agent reseeds the kernel RNG and sets the clock on
   restore. If the guest cannot be reached, the VMM logs a warning and continues;
   the clone shares the restored CRNG state until the kernel reseeds on its own.
-- **Identity.** Clones keep the snapshot's hostname and machine identity. Use
-  `flint exec` to change them, or bake a different identity into the image.
+- **Identity.** Each clone gets its own hostname and a distinct MAC address, but
+  inherits the image's machine-id and SSH host keys. Rotate those in the image
+  (or on first boot) if clones must not share them.
 - **Networking.** A restored VM reconnects its virtio-net queues and bounces the
   carrier so the guest's network manager sees a link event. Port forwards are
   re-established by the VMM.

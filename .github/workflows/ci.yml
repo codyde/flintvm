@@ -78,9 +78,9 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked
 
-      # Gating: the fake-backend and CLI e2e suites are green on macOS (they
-      # were previously advisory). Real-HVF tests still run on the self-hosted
-      # `hvf` job below, which is the VM gate.
+      # Gating: the fake-backend and CLI e2e suites (including the flint-image
+      # config test) are green on macOS. Real-HVF tests still run on the
+      # self-hosted `hvf` job below, which is the VM gate.
       - name: Test workspace
         run: cargo test --workspace --locked
 

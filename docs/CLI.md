@@ -67,7 +67,7 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
   config.json          optional: vm_budget_mib, kernel, rootfs, image, vmm_bin
   logs/flintd.log      daemon log
   kernels/flint-kernel-6.18.67-arm64   pinned guest kernel (auto-fetched)
-  assets/             flint-agent and optional vmlinux (release installers symlink here)
+  assets/             optional legacy/dev flint-agent and vmlinux
   images/              OCI image store: blobs, rootfs.ext4 bases, meta.json
   vms/<id>/
     disk.img           APFS clone of the image base (writable copy)

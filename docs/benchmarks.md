@@ -21,6 +21,26 @@ and the macOS memory-pressure level. **A run is only publishable if it started
 with 1-min load < 8 and zero foreign `flint-vmm` processes**; the harness
 enforces that with a gate and skips (rather than collects) a section otherwise.
 
+## Published results (placeholder — owned by the bench lane)
+
+> **PLACEHOLDER.** This table is intentionally empty. The first official
+> publishable run (quiet window, load < 8, zero foreign VMMs) is filled in by
+> the bench lane from `bench/report.py`; do not paste shared-host numbers here.
+> Until then, README quotes the measured ranges from the RC verification with
+> their conditions.
+
+| Section | Metric | Result | n | Conditions |
+|---|---|---|---|---|
+| cold | host spawn → agent pong | _pending_ | | 1/2 vCPU, 512 MiB |
+| run-cli | `flint run alpine -- echo hi` | _pending_ | | warm image |
+| restore | restore → guest reply | _pending_ | | |
+| snapshot | 2 vCPU, 512 MiB, sparse | _pending_ | | |
+| fork | 4 VMs via CLI | _pending_ | | |
+| exec | round trip p50 / ping p50 | _pending_ | | vsock |
+| density | idle CPU per clone | _pending_ | | |
+| net | guest throughput / forwards | _pending_ | | userspace IPv4 |
+| soak | 500 boot/restore cycles | _pending_ | | |
+
 ## How to run
 
 ```sh

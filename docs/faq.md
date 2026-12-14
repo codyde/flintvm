@@ -29,11 +29,12 @@ with the screen locked, so we write our own VMM state.
 
 ### How fast is it, really?
 
-On an M1 Pro: ~115 ms cold boot to guest init, ~6 ms snapshot restore, p50
-28 ms from restore to a guest reply, 4 forked VMs in 124 ms. A CLI `flint run`
-adds daemon and APFS clone work, typically reporting ~200–400 ms end to end
-under load. These are testbed ranges, not guarantees; [README](../README.md) has
-the exact numbers.
+On an M1 Pro (2 vCPU, 512 MiB): ~115 ms cold boot to guest init (raw VMM),
+~30 ms from restore to a guest reply, snapshots in 37–100 ms, and 4 forked VMs
+in ~315–450 ms via the CLI on a quiet host. A warm `flint run alpine -- echo hi`
+is p50 ~0.57 s end to end; exec round trip is 0.66 ms p50 and idle clones use
+~0.007% CPU. These are testbed ranges, not guarantees; [README](../README.md)
+has the conditions.
 
 ### Does it work with the screen locked?
 
@@ -49,7 +50,7 @@ rejected (there is no emulation).
 
 Yes, for `linux/arm64/v8`: flint resolves the manifest, flattens layers and
 builds an ext4 root disk, preserving ownership, xattrs and the image config.
-Pull first with `flint pull <image>`; `flint run` does not auto-pull yet.
+`flint run` auto-pulls a missing image with progress (or use `flint pull`).
 Images that need a container runtime's namespaces or multiple system services
 may need an init of their own.
 
@@ -70,21 +71,31 @@ files are plaintext and contain guest memory. See [SECURITY.md](../SECURITY.md).
 
 ### Does networking work without root?
 
-Yes. The VMM includes a userspace NAT (slirp-style): outbound TCP/UDP/DNS/ICMP
-and host→guest port forwarding (`-p 8080:80`), no sudo and no helper, on by
-default (`--net user`). `socket_vmnet` mode exists for a real LAN address but
-needs its privileged daemon.
+Yes. The VMM includes a userspace IPv4 NAT (slirp-style): outbound
+TCP/UDP/DNS/ICMP and host→guest port forwarding (`-p 8080:80`), no sudo and no
+helper, on by default (`--net user`). Measured throughput is ~190–500 MB/s.
+`socket_vmnet` mode exists for a real LAN address but needs its privileged
+daemon. IPv6 is not implemented in the userspace stack.
 
 ### Does `flint run` pull images automatically?
 
-Not yet. `flint pull alpine` first, then run it. The error message tells you
-this. Auto-pull is on the list.
+Yes. A missing image is pulled with progress on stderr; `-q` silences it. The
+pull is cached in `~/.flint/images`, so later runs need no network.
 
 ### Can I share folders with the host?
 
-`flint cp SRC DST` copies single files between host and guest (`NAME:/path`).
-There is no virtiofs/shared-folder mount yet. For a project directory, copy it
-in or serve it over the network.
+`flint cp SRC DST` copies files and directories between host and guest
+(`NAME:/path`; directories use tar over exec). There is no virtiofs/shared-folder
+mount yet. For a live project directory, copy it in or serve it over the
+network.
+
+### Can I run Docker inside flint?
+
+Yes. `docker:27-dind` boots and a plain `dockerd` starts inside the guest; the
+pinned kernel has cgroup v2, overlayfs and nftables NAT. flint does not manage
+containers for you — start `dockerd` and use the Docker CLI as usual:
+`flint run -d --name docker -m 1g docker:27-dind`, then
+`flint exec docker -- sh -c 'dockerd >/tmp/dockerd.log 2>&1 &'`.
 
 ### Can I use it with Kubernetes or Docker Compose?
 
@@ -100,11 +111,11 @@ local checkpoints. Exporting a disk image is a separate, future feature.
 
 ### Does `flint fork` work today?
 
-The VMM-level restore and copy-on-write memory sharing are measured and work.
-In the current alpha integration build, the daemon's post-restore
-`configure`/`sync` exchange with the guest agent can fail, leaving clones in the
-`error` state. That is being fixed; see [dx-review.md](dx-review.md) for the
-exact failure and status.
+Yes. `flint fork SNAPSHOT -n 4` restores clones in parallel, each with its own
+disk clone, MAC and clock/RNG reseed; 4 clones take ~315–450 ms on a quiet
+testbed. Snapshots are limited to 1–2 vCPU VMs in v0.1, so a 4-vCPU VM is
+refused with a hint. Clones inherit the image's machine-id and SSH host keys;
+rotate them if that matters to you.
 
 ### Where do images, VMs and snapshots live?
 
