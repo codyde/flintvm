@@ -174,15 +174,21 @@ for _ in $(seq 1 100); do
 done
 grep -q listening "$WORK/fwd.log" || die "forwarder did not start: $(cat "$WORK/fwd.log")"
 sed 's/^/      /' "$WORK/fwd.log"
-BODY=
-for _ in $(seq 1 50); do
-  BODY=$(curl -sS --max-time 5 http://127.0.0.1:18080/ 2>/dev/null) && break
-  sleep 0.1
-done
-[ "$BODY" = hello-from-guest ] || die "curl through forwarder gave: $BODY"
-BODY2=$(curl -sS --max-time 5 http://127.0.0.1:18080/)
-[ "$BODY2" = hello-from-guest ] || die "second curl through forwarder gave: $BODY2"
+# The one-shot nc responder needs a moment to (re)bind between connections;
+# retry like a real client would.
+fetch_guest() {
+  local i out
+  for i in $(seq 1 60); do
+    out=$(curl -sS --max-time 5 http://127.0.0.1:18080/ 2>/dev/null) || true
+    if [ "$out" = hello-from-guest ]; then printf '%s' "$out"; return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+BODY=$(fetch_guest) || die "curl through forwarder never returned the body"
+BODY2=$(fetch_guest) || die "second curl through forwarder never returned the body"
 echo "      curl: $BODY"
+echo "      curl: $BODY2"
 kill "$FWD_PID" 2>/dev/null || true
 wait "$FWD_PID" 2>/dev/null || true
 FWD_PID=
