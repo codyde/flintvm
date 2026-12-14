@@ -1228,6 +1228,10 @@ mod tests {
         let files: std::collections::BTreeMap<_, _> =
             flint_config_files(&cfg).into_iter().collect();
         assert_eq!(files["etc/flint/env"], b"A=1\nB=two\n");
+        assert_eq!(
+            files["etc/flint/version"],
+            format!("{SCHEMA_VERSION}\n").as_bytes()
+        );
         let cmd: serde_json::Value = serde_json::from_slice(&files["etc/flint/cmd.json"]).unwrap();
         assert_eq!(cmd["entrypoint"], serde_json::json!(["/bin/sh"]));
         assert_eq!(cmd["cmd"], serde_json::json!(["-c", "echo hi"]));
@@ -1236,8 +1240,11 @@ mod tests {
 
         let empty = flint_config_files(&ImageConfig::default());
         let paths: Vec<&str> = empty.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, vec!["etc/flint/env", "etc/flint/cmd.json"]);
-        let cmd: serde_json::Value = serde_json::from_slice(&empty[1].1).unwrap();
+        assert_eq!(
+            paths,
+            vec!["etc/flint/env", "etc/flint/version", "etc/flint/cmd.json"]
+        );
+        let cmd: serde_json::Value = serde_json::from_slice(&empty[2].1).unwrap();
         assert_eq!(cmd["entrypoint"], serde_json::json!([]));
         assert_eq!(cmd["cmd"], serde_json::json!([]));
     }
