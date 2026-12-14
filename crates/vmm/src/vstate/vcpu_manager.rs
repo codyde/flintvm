@@ -76,6 +76,11 @@ pub struct VcpuManager {
     /// Set by `request_snapshot`; cleared by the leader inside `run_loop`.
     snapshot_req: AtomicBool,
     snapshot_request: Mutex<Option<SnapshotRequest>>,
+    /// Set by `request_pause`; cleared by the pause rendezvous leader.
+    pause_req: AtomicBool,
+    /// True while every vCPU is parked by `request_pause`. Cleared by
+    /// `request_resume`; the parked vCPUs poll it.
+    paused: AtomicBool,
     /// Set by `request_checkpoint`; cleared by the checkpoint leader.
     checkpoint_req: AtomicBool,
     /// Set by `request_reset`; cleared by the reset leader.
@@ -141,6 +146,8 @@ impl VcpuManager {
             shutdown: AtomicBool::new(false),
             snapshot_req: AtomicBool::new(false),
             snapshot_request: Mutex::new(None),
+            pause_req: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             checkpoint_req: AtomicBool::new(false),
             reset_req: AtomicBool::new(false),
             reset_vtimer_offset: AtomicU64::new(0),
@@ -243,6 +250,11 @@ impl VcpuManager {
         if self.snapshot_handler.is_none() {
             return false;
         }
+        // A control client may issue a snapshot immediately after connecting; give
+        // the first vCPU a moment to register so the rendezvous has a participant.
+        if !self.wait_for_vcpus(Duration::from_millis(500)) {
+            return false;
+        }
         let Some(ids) = self.begin_rendezvous() else { return false };
         let (done, result) = mpsc::channel();
         *self.snapshot_request.lock().unwrap() = Some(SnapshotRequest {
@@ -252,6 +264,81 @@ impl VcpuManager {
         self.snapshot_req.store(true, Ordering::Release);
         Self::broadcast_exit(ids);
         result.recv().unwrap_or(false)
+    }
+
+    /// True once at least one vCPU thread has registered its HVF id.
+    pub fn has_vcpus(&self) -> bool {
+        !self.vcpuids.lock().unwrap().is_empty()
+    }
+
+    /// Wait up to `timeout` for the first vCPU to register (the window between a
+    /// `run*` call and the first `hv_vcpu_run`). Returns false on timeout/shutdown.
+    fn wait_for_vcpus(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.has_vcpus() {
+            if self.shutdown.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Pause every vCPU. Uses the same rendezvous machinery as a snapshot: CPU_ON
+    /// is frozen, every registered vCPU parks between two barriers, and the leader
+    /// flips `paused`. Waits briefly for the first vCPU to register (a control
+    /// client can connect the instant the socket exists), then blocks until the
+    /// guest is actually parked. Idempotent: pausing an already-paused guest is a
+    /// no-op success.
+    pub fn request_pause(&self) -> bool {
+        if self.paused.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.wait_for_vcpus(Duration::from_millis(500)) {
+            return false;
+        }
+        let Some(ids) = self.begin_rendezvous() else { return false };
+        self.pause_req.store(true, Ordering::Release);
+        Self::broadcast_exit(ids);
+        // The leader flips `paused` between the two barriers; wait for that.
+        while !self.paused.load(Ordering::Acquire) {
+            if self.shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Resume a paused guest. Releases the parked vCPUs and waits for them to
+    /// leave the pause rendezvous (clearing `rendezvous_active`) so a following
+    /// snapshot/checkpoint can start. No-op success when not paused.
+    pub fn request_resume(&self) -> bool {
+        if !self.paused.load(Ordering::Acquire) {
+            return true;
+        }
+        self.paused.store(false, Ordering::Release);
+        // Parked vCPUs wake within ~5 ms and meet at the departure barrier.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.rendezvous_active.load(Ordering::Acquire) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Whether the guest is currently parked by `request_pause`.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Ask every vCPU to exit and set the shutdown flag (control-socket `stop`).
+    /// The run loop returns as soon as the last vCPU thread joins; the caller is
+    /// responsible for replying to the control request around this call.
+    pub fn request_stop(&self) {
+        self.request_shutdown();
     }
 
     /// Request a checkpoint. Mirrors `request_snapshot`: freezes CPU_ON, latches
@@ -572,6 +659,35 @@ impl VcpuManager {
     /// otherwise. The request flags are monotonic until the leader clears them, so
     /// every vCPU observes them here within one run().
     fn try_rendezvous(self: &Arc<Self>, mpidr: u64, vcpu: &mut HvfVcpu) -> bool {
+        if self.pause_req.load(Ordering::Acquire) {
+            // Barrier 1: every vCPU parked; the leader latches `paused` while all
+            // others are held, so nobody can sneak another run() in.
+            let bar = self
+                .snap_barrier
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("snap_barrier set when pause_req is set");
+            if bar.wait().is_leader() {
+                self.pause_req.store(false, Ordering::Release);
+                self.paused.store(true, Ordering::Release);
+            }
+            // Barrier 2: `paused` is visible to every vCPU before it parks.
+            bar.wait();
+            // Park here until resume (or shutdown). `rendezvous_active` stays set
+            // so CPU_ON stays frozen and no other rendezvous can start.
+            while self.paused.load(Ordering::Acquire)
+                && !self.shutdown.load(Ordering::Acquire)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Departure barrier: the leader reopens CPU_ON only after every vCPU
+            // has left the park, so a resumed guest sees a coherent vCPU set.
+            if bar.wait().is_leader() {
+                self.rendezvous_active.store(false, Ordering::Release);
+            }
+            return true;
+        }
         if self.snapshot_req.load(Ordering::Acquire) {
             // Save our own registers (HVF thread-affinity) and meet every other
             // vCPU at the barrier.
@@ -921,5 +1037,25 @@ mod tests {
         m.request_reset();
         assert!(!m.reset_req.load(Ordering::Relaxed));
         assert!(!m.rendezvous_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pause_and_resume_before_vcpus_is_safe() {
+        let m = mgr(1);
+        // No vCPU has registered yet: pause reports false and leaves no rendezvous
+        // latched, so a later boot/snapshot is not blocked.
+        assert!(!m.request_pause());
+        assert!(!m.is_paused());
+        assert!(!m.rendezvous_active.load(Ordering::Relaxed));
+        // Resume on a running guest is a no-op success.
+        assert!(m.request_resume());
+    }
+
+    #[test]
+    fn request_stop_sets_shutdown_flag() {
+        let m = mgr(1);
+        assert!(!m.shutdown.load(Ordering::Acquire));
+        m.request_stop();
+        assert!(m.shutdown.load(Ordering::Acquire));
     }
 }
