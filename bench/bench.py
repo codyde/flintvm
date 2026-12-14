@@ -1133,9 +1133,12 @@ def main():
             b.save(name, payload)
             name, payload = bench_net(b)
             b.save(name, payload)
-            name, payload = bench_soak(b, args.n_soak)
-            b.save(name, payload)
+            # soak4 before the long soak: its own load is small, while 500 boot
+            # cycles would push the 1-minute load above the gate for the next
+            # section's start.
             name, payload = bench_soak4(b, args.n_soak4, args.soak4_rounds, args.soak4_concurrent)
+            b.save(name, payload)
+            name, payload = bench_soak(b, args.n_soak)
             b.save(name, payload)
     finally:
         # Never leave a benchmark VM behind.
