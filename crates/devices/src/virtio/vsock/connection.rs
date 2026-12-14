@@ -37,6 +37,9 @@ pub struct Connection {
     rx_cnt: Wrapping<u32>,
     fwd_cnt: Wrapping<u32>,
     txbuf: VecDeque<u8>,
+    /// The guest sent OP_SHUTDOWN: stop accepting data, finish flushing
+    /// guest->host bytes, then close (never discard buffered payload).
+    peer_shutdown: bool,
 }
 
 impl Connection {
@@ -52,6 +55,7 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            peer_shutdown: false,
         }
     }
 
@@ -69,6 +73,7 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            peer_shutdown: false,
         }
     }
 
@@ -144,6 +149,23 @@ impl Connection {
                 }
             }
         }
+        // Access to the guest is over, but the host may not have read all of
+        // the last burst yet: only now is it safe to close the host socket.
+        if self.peer_shutdown {
+            self.state = ConnState::Closed;
+        }
+    }
+
+    /// The guest closed its end (OP_SHUTDOWN). Flush whatever is still queued
+    /// for the host before the connection goes away, otherwise the tail of a
+    /// large response is lost and the host sees a truncated stream.
+    pub fn shutdown_from_guest(&mut self) {
+        if self.state != ConnState::Established {
+            self.state = ConnState::Closed;
+            return;
+        }
+        self.peer_shutdown = true;
+        self.flush_tx();
     }
 
     /// Read up to `min(peer_free, READ_CHUNK)` bytes of host->guest data. Returns
@@ -261,6 +283,18 @@ mod tests {
         let mut buf = [0u8; 8];
         app.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"OK 1100\n");
+    }
+
+    #[test]
+    fn guest_shutdown_flushes_before_closing() {
+        let (mut conn, mut app) = pair();
+        conn.enqueue_tx(b"tail");
+        assert_eq!(conn.state(), ConnState::Established);
+        conn.shutdown_from_guest();
+        assert_eq!(conn.state(), ConnState::Closed);
+        let mut buf = [0u8; 4];
+        app.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"tail");
     }
 
     #[test]
