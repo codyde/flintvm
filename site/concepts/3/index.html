@@ -173,7 +173,7 @@
         padding: 10px 10px 10px 22px;
       }
       .install code {
-        word-break: normal;
+        word-break: break-all;
         text-wrap: balance;
       }
       .install button {
@@ -406,6 +406,50 @@
           margin: 18px 0 24px;
         }
       }
+      nav a:nth-child(2) {
+        display: inline;
+      }
+      header nav a:first-child {
+        display: inline;
+      }
+      @media (max-width: 560px) {
+        header nav a:first-child {
+          display: none;
+        }
+      }
+      @media (max-width: 360px) {
+        nav {
+          gap: 8px;
+        }
+        .gh {
+          padding: 6px;
+        }
+      }
+      .install code {
+        word-break: normal;
+      }
+      #tools article p {
+        min-height: 0;
+      }
+      #tools .rows {
+        display: block;
+      }
+      #tools article {
+        display: grid;
+        align-items: center;
+      }
+      #tools article + article {
+        padding-top: 24px;
+        margin-top: 24px;
+      }
+      #tools article {
+        border-top-width: 1px;
+      }
+      @media (max-width: 740px) {
+        #tools article {
+          gap: 6px;
+        }
+      }
       html {
         --bg: #fffaf0;
         --ink: #201e1a;
@@ -611,7 +655,7 @@
           <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
         >flint</a
       ><nav
-        ><a href="#start">Quickstart</a><a href="#speed">Performance</a><a href="#faq">FAQ</a
+        ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
         ><a class="gh" href="https://github.com/codyde/flint">GitHub ↗</a></nav
       ></header
     ><main
@@ -803,7 +847,10 @@
         ><section id="start"
           ><div class="intro"
             ><h2>Your first workspace in 60 seconds</h2
-            ><p>After installation. First downloads vary by connection. Sample output is abbreviated.</p></div
+            ><p
+              >With flint installed and images cached. Allow a few extra minutes for the first agent build.
+              Output shown in excerpts.</p
+            ></div
           ><div class="rows"
             ><article
               ><div
@@ -849,10 +896,13 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
             ><article
               ><div
                 ><h3><b>3</b>Bring your repo</h3
-                ><p>Run from your repo. The alpine/git image includes Git for the checkout in /work.</p></div
+                ><p
+                  >Run inside your Git repo. flint builds the bundled agent image on first use and copies your
+                  checkout to /work.</p
+                ></div
               ><div
                 ><div class="cmd"
-                  ><code>flint workspace create demo --repo . --image alpine/git --net dev</code><button aria-label="Copy flint workspace create demo --repo . --image alpine/git --net dev"
+                  ><code>flint workspace create demo --image agent --repo . --net llm</code><button aria-label="Copy flint workspace create demo --image agent --repo . --net llm"
                     ><svg
                       width="19"
                       height="19"
@@ -866,7 +916,10 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
             ><article
               ><div
                 ><h3><b>4</b>Open a shell</h3
-                ><p>Work inside the VM, or connect your coding agent to flint via MCP.</p></div
+                ><p
+                  >Start Claude Code, Codex or opencode in the guest. Supply your own credentials at
+                  runtime.</p
+                ></div
               ><div
                 ><div class="cmd"
                   ><code>flint workspace shell demo</code><button aria-label="Copy flint workspace shell demo"
@@ -885,7 +938,7 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
             ><h2>Time to first reply</h2
             ><p
               >Median time to a guest agent reply on a quiet M1 Pro, excluding CLI overhead.
-              <a href="https://github.com/codyde/flint/blob/main/docs/benchmarks.md">Benchmarks ↗</a></p
+              <a href="benchmarks/">Explore all benchmarks →</a></p
             ></div
           ><div class="chart"
             ><div>Cold boot · 1 vCPU<strong>122 ms</strong><i style="--w: 100%"></i></div
@@ -963,6 +1016,69 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
                     >
                       <rect x="8" y="8" width="13" height="13" rx="2" />
                       <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="tools"
+          ><div class="intro"><h2>Inside the workspace</h2></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3>Build the agent image</h3
+                ><p
+                  >The bundled recipe includes Node, Python, uv and Git alongside the three coding agents. To
+                  build it explicitly, run this from the flint source tree.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint build -f images/agent/Flintfile -t agent</code><button aria-label="Copy flint build -f images/agent/Flintfile -t agent"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>Edit files live</h3
+                ><p
+                  >Instead of a private copy, mount your current folder with virtio-fs. Edits land on your Mac
+                  immediately. Use clone mode for independent forks and branch review.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace create web --image agent --mount .:/work</code><button aria-label="Copy flint workspace create web --image agent --mount .:/work"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>Connect an agent</h3
+                ><p
+                  >Run <code>flint mcp</code> as a stdio server so an agent can create workspaces, execute
+                  commands and review diffs. For Claude Code, register it like this:</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>claude mcp add flint -- flint mcp</code><button aria-label="Copy claude mcp add flint -- flint mcp"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
         ><section id="how"
           ><h2>How it works</h2
           ><div class="notes"
@@ -981,7 +1097,8 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
             ><div
               ><h3>Network access</h3
               ><p
-                >Choose <code>--net none</code> to block outbound traffic or set an allowlist like
+                >Use <code>--net dev</code> for registries and Git hosts, <code>--net llm</code> to add model
+                APIs, or <code>--net none</code> to block egress. For a custom list, try
                 <code>--net allow:github.com,pypi.org</code>. Check decisions with
                 <code>flint net log demo</code>.</p
               ></div

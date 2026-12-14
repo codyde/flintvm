@@ -27,4 +27,18 @@ Regroup the dots into rows of eight to see the scale of the measurement.
 A smiling pixel computer in a pastel landscape introduces a workspace as a home for an agent.
 Tactile controls and illustrated step markers make the guide approachable for a first-time VM user.
 
+### 6. [Alpine silicon](6/index.html)
+
+The Linux guest is a miniature landscape sitting on the VMM and Apple silicon.
+Orange marks the layers and actions, while the field-guide typography carries the onboarding story.
+
+## Benchmark studies
+
+[Alpine field guide](1/benchmarks/index.html) · [Silicon stack](3/benchmarks/index.html) · [Alpine silicon](6/benchmarks/index.html)
+
+The charts embed measurements from [the December 14 run](../../bench/results/2026-12-14.json).
+The source notes distinguish that suite from separate networking, workspace, storage and release measurements.
+The 0.33 ms exec median comes from the project brief; the published 1.0.0 result is 0.66 ms.
+
 Full-page Chromium captures: `shots/N-desktop.png` (1440 px) and `shots/N-mobile.png` (390 px).
+Benchmark pages use `shots/N-benchmarks-desktop.png` and `shots/N-benchmarks-mobile.png`.
