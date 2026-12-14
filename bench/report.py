@@ -86,16 +86,16 @@ def svg_lines(series, title, ylabel="ms", width=W, height=280, xlabel="sample"):
     xmax = max(p[0] for p in pts) or 1
     ymax = max(p[1] for p in pts) * 1.08 or 1
     inner = [grid(x0, y0, w, h, ymax), f'<line x1="{x0}" y1="{y0 + h}" x2="{x0 + w}" y2="{y0 + h}" stroke="#c9d1dd"/>']
-    for label, s, color in series:
-        if not s:
-            continue
+    for i, (label, s, color) in enumerate([(l, s, c) for l, s, c in series if s]):
         d = " ".join(
-            f"{'M' if i == 0 else 'L'}{x0 + w * (x / xmax):.1f},{y0 + h - h * (y / ymax):.1f}"
-            for i, (x, y) in enumerate(s)
+            f"{'M' if k == 0 else 'L'}{x0 + w * (x / xmax):.1f},{y0 + h - h * (y / ymax):.1f}"
+            for k, (x, y) in enumerate(s)
         )
         inner.append(f'<path d="{d}" fill="none" stroke="{color}" stroke-width="1.6"/>')
-        lx = x0 + 6
-        inner.append(f'<text x="{lx}" y="{y0 - 10}" font-size="11" fill="{color}">{esc(label)}</text>')
+        lx, ly = x0 + w - 150, y0 + 14 + i * 16
+        inner.append(f'<rect x="{lx - 8}" y="{ly - 11}" width="158" height="15" fill="#ffffff" opacity="0.85"/>')
+        inner.append(f'<line x1="{lx}" y1="{ly - 4}" x2="{lx + 18}" y2="{ly - 4}" stroke="{color}" stroke-width="2.5"/>')
+        inner.append(f'<text x="{lx + 24}" y="{ly}" font-size="11" fill="{color}">{esc(label)}</text>')
     inner.append(f'<text x="{x0}" y="{y0 + h + 20}" font-size="11" fill="#8a94a6">0 {xlabel}</text>')
     inner.append(f'<text x="{x0 + w}" y="{y0 + h + 20}" font-size="11" fill="#8a94a6" text-anchor="end">{xmax:.0f} {xlabel}</text>')
     inner.append(f'<text x="{x0 - 8}" y="{y0 + h + 20}" font-size="11" fill="#8a94a6" text-anchor="end"></text>')
@@ -187,7 +187,7 @@ def stat_table(st):
 <td>{nice(st.get('mean'))}</td><td>{nice(st.get('stdev'))}</td></tr></table>"""
 
 
-def hist_for(samples, title):
+def hist_for(samples, title, width=W):
     # replay the same binning as bench.py
     if not samples:
         return ""
@@ -195,12 +195,12 @@ def hist_for(samples, title):
     if hi == lo:
         hi = lo + 1
     bins = 14
-    width = (hi - lo) / bins
+    bw = (hi - lo) / bins
     counts = [0] * bins
     for v in samples:
-        counts[min(int((v - lo) / width), bins - 1)] += 1
-    edges = [round(lo + i * width, 2) for i in range(bins + 1)]
-    return svg_hist(edges, counts, title)
+        counts[min(int((v - lo) / bw), bins - 1)] += 1
+    edges = [round(lo + i * bw, 2) for i in range(bins + 1)]
+    return svg_hist(edges, counts, title, width=width)
 
 
 def section_cold(doc, compact=False):
@@ -224,7 +224,7 @@ def section_cold(doc, compact=False):
     if compact:
         out.append('<div class="grid2">')
         for k, r in all_st:
-            out.append(f'<div class="card">{hist_for(r.get("samples_ms", []), f"{r['cpus']} vCPU cold boot (n={r['n']})")}'
+            out.append(f'<div class="card">{hist_for(r.get("samples_ms", []), f"{r['cpus']} vCPU cold boot (n={r['n']})", width=540)}'
                        f'{stat_table(r.get("stats"))}</div>')
         out.append('</div>')
         return "".join(out)
@@ -273,7 +273,8 @@ def section_fork(doc):
 <div class="card"><table>
 <tr><th>N</th><th>replied</th><th>failed</th><th>wall (ms)</th><th>spawn spread (ms)</th><th>footprint p50 (MiB)</th><th>footprint max (MiB)</th><th>free Δ (MiB)</th></tr>
 {rows}</table>
-<p class="note">Wall time is measured from the first spawn to the last pong. Footprints sampled after every clone replied, before teardown. free Δ is vm_stat free-memory change across the fan-out (negative = consumed).</p></div>"""
+<p class="note">Wall time is measured from the first spawn to the last pong. Footprints sampled after every clone replied, before teardown.
+Free Δ is the vm_stat free-memory change across the fan-out. Load at run: {nice(r.get('loadavg', [0])[0], 2)}.</p></div>"""
 
 
 def section_density(doc):
@@ -291,11 +292,13 @@ def section_density(doc):
     status = "ok" if not r.get("failure") else "stopped"
     return f"""<h2>Density <span class="tag">idle restored 512 MiB clones</span></h2>
 <div class="card">{svg_lines([("sum of clone footprints", cum, "#4f7cff"), ("host free memory", free, "#12a37a")],
-                              f"clones fit: {r.get('clones')} / {r.get('max')} ({esc(status)})", ylabel="MiB")}
+                              f"clones fit: {r.get('clones')} / {r.get('max')} ({esc(status)})",
+                              ylabel="MiB", xlabel="clones")}
 <p class="note">first failure / stop reason: {esc(r.get('failure') or 'none (reached the cap)')}.
 Sum of phys_footprint {nice(r.get('sum_footprint_mib'))} MiB across {r.get('clones')} clones;
 free memory {r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} MiB.
-Each clone is a MAP_PRIVATE restore, so untouched pages stay shared.</p></div>"""
+Each clone is a MAP_PRIVATE restore, so untouched pages stay shared. Load at run:
+{nice(r.get('loadavg', [0])[0], 2)}, {r.get('other_vmms')} other VMMs.</p></div>"""
 
 
 def section_soak(doc):
@@ -318,10 +321,18 @@ def section_soak(doc):
 <div>{stat_table(boot.get('stats'))}<p class="note">boot cycles: {boot.get('n')}, failures {boot.get('failures')}, wall {boot.get('wall_s')} s</p></div>
 <div>{stat_table(rest.get('stats'))}<p class="note">restore cycles: {rest.get('n')}, failures {rest.get('failures')}, wall {rest.get('wall_s')} s</p></div>
 </div>
-<p class="note">leftovers: {len(lo.get('alive_vmms', []))} live VMMs, {lo.get('socket_files')} socket files,
-{len(lo.get('instance_dirs', []))} instance dirs ({lo.get('instance_mib')} MiB), {lo.get('log_files')} logs. '
-'Free memory {r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} MiB, '
-'compressed {r.get('mem_after', {}).get('compressed_mib')} MiB, swapouts {r.get('mem_after', {}).get('swapouts')}.</p>
+<p class="note">leftovers after the soak: {len(lo.get('alive_vmms', []))} live VMMs,
+{lo.get('socket_files')} socket files, {len(lo.get('instance_dirs', []))} instance dirs
+({lo.get('instance_mib')} MiB by du; APFS clone extents are shared) — restore cycles are SIGTERMed, which skips instance-dir cleanup;
+boot cycles stop through the control socket. A final graceful-stop probe
+{'removed its instance dir' if lo.get('graceful_stop_cleans_instance_dir') else 'did NOT remove its instance dir'}
+(rc {lo.get('graceful_stop_rc')}). Removed {lo.get('removed_after_measurement')} dirs and the socket files after
+measuring. Restore cycles killed: {rest.get('killed')}. Load during the soak:
+{nice(r.get('loadavg', [0])[0], 2)}. Free memory
+{r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} (after cycles) →
+{r.get('mem_final', {}).get('free_mib')} MiB (after cleanup); available (free+inactive)
+{r.get('mem_final', {}).get('available_mib')} MiB; memory free
+{r.get('free_pct')}%; pressure {r.get('pressure')}; swapouts {r.get('mem_final', {}).get('swapouts')}.</p>
 </div>"""
 
 

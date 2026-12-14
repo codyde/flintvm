@@ -1,0 +1,162 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>flint cold boot &amp; restore</title><style>
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 28px 32px 48px; background: #f4f6f9; color: #1d2433;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+.wrap { max-width: 1240px; margin: 0 auto; }
+h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.02em; }
+h2 { font-size: 19px; margin: 34px 0 10px; letter-spacing: -0.01em; }
+h2 .tag { font-size: 12px; font-weight: 500; color: #66718a; margin-left: 8px; }
+.sub { color: #66718a; margin: 0 0 18px; }
+.card { background: #fff; border: 1px solid #e3e8ef; border-radius: 12px; padding: 16px 18px;
+  margin: 12px 0; box-shadow: 0 1px 2px rgba(16,24,40,.04); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: right; padding: 6px 8px; border-bottom: 1px solid #eef1f5; }
+th:first-child, td:first-child { text-align: left; }
+th { color: #66718a; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+tr:last-child td { border-bottom: 0; }
+.kv { display: flex; flex-wrap: wrap; gap: 10px 26px; font-size: 13px; color: #3a465c; }
+.kv b { color: #1d2433; }
+.pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+  background: #eef2ff; color: #3451c6; }
+.ok { background: #e8f8f1; color: #0c7a57; }
+.bad { background: #fdecec; color: #b42318; }
+.warn { background: #fff6e5; color: #96590a; }
+.note { color: #66718a; font-size: 12.5px; margin: 8px 0 0; }
+.big { font-size: 30px; font-weight: 700; letter-spacing: -0.02em; }
+.big span { font-size: 14px; font-weight: 500; color: #66718a; margin-left: 4px; }
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.kpi { background: #fff; border: 1px solid #e3e8ef; border-radius: 12px; padding: 14px 16px; }
+.kpi .l { color: #66718a; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media print { body { background: #fff; padding: 0; } .card, .kpi { box-shadow: none; } }
+</style></head>
+<body><div class="wrap">
+<h1>flint cold boot &amp; restore</h1>
+<p class="sub">flint microVM performance — measured on Apple silicon with the real
+guest agent; every boot/restore is a full Hypervisor.framework VM driven through
+flint-vmm. Shared testbed: load and competing VMs are recorded for each run.</p>
+<div class="card"><div class="kv"><span>chip <b>Apple M1 Pro</b></span><span>macOS <b>27.2.1</b></span><span>host <b>8 cpu / 16.0 GiB</b></span><span>load (1/5/15) <b>158.57 / 155.56 / 141.40</b></span><span>other flint-vmm <b>11</b></span><span>pressure <b>1</b></span><span>free <b>734.6 MiB</b></span><span>VMM <b>617e7b731aa3a744</b></span><span>run at <b>2026-12-14T11:15:49Z</b></span></div></div>
+<h2>Cold boot <span class="tag">process start → first agent pong</span></h2><div class="kpis"><div class="kpi"><div class="l">1 vCPU · p50</div><div class="big">272.7<span>ms</span></div><div class="note">p90 291.6 ms · n=50 · failures 0</div></div><div class="kpi"><div class="l">2 vCPU · p50</div><div class="big">353.3<span>ms</span></div><div class="note">p90 630.8 ms · n=50 · failures 0</div></div></div><div class="grid2"><div class="card"><svg width="540" height="250" viewBox="0 0 540 250"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="1 vCPU cold boot (n=50)">
+  <rect width="540" height="250" fill="#ffffff"/>
+  <line x1="56" y1="200.0" x2="506" y2="200.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="56" y1="158.5" x2="506" y2="158.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="162.5" font-size="11" fill="#8a94a6" text-anchor="end">5</text>
+<line x1="56" y1="117.0" x2="506" y2="117.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="121.0" font-size="11" fill="#8a94a6" text-anchor="end">10</text>
+<line x1="56" y1="75.5" x2="506" y2="75.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="79.5" font-size="11" fill="#8a94a6" text-anchor="end">14</text>
+<line x1="56" y1="34.0" x2="506" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">19</text>
+<text x="48" y="24" font-size="10" fill="#8a94a6" text-anchor="end">count</text>
+<rect x="57.0" y="165.1" width="30.1" height="34.9" rx="2" fill="#4f7cff"/>
+<rect x="89.1" y="103.9" width="30.1" height="96.1" rx="2" fill="#4f7cff"/>
+<rect x="121.3" y="34.0" width="30.1" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="153.4" y="112.6" width="30.1" height="87.4" rx="2" fill="#4f7cff"/>
+<rect x="185.6" y="165.1" width="30.1" height="34.9" rx="2" fill="#4f7cff"/>
+<rect x="217.7" y="191.3" width="30.1" height="8.7" rx="2" fill="#4f7cff"/>
+<rect x="249.9" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="282.0" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="314.1" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="346.3" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="378.4" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="410.6" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="442.7" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="474.9" y="191.3" width="30.1" height="8.7" rx="2" fill="#4f7cff"/>
+<text x="56" y="218" font-size="11" fill="#8a94a6">245.9 ms</text>
+<text x="506" y="218" font-size="11" fill="#8a94a6" text-anchor="end">403.6 ms</text>
+<text x="56" y="20" font-size="13" font-weight="600" fill="#1d2433">1 vCPU cold boot (n=50)</text>
+</svg><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>50</td><td>245.9</td><td><b>272.7</b></td>
+<td>291.6</td><td>356.0</td><td>403.6</td>
+<td>276.6</td><td>21.9</td></tr></table></div><div class="card"><svg width="540" height="250" viewBox="0 0 540 250"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="2 vCPU cold boot (n=50)">
+  <rect width="540" height="250" fill="#ffffff"/>
+  <line x1="56" y1="200.0" x2="506" y2="200.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="56" y1="158.5" x2="506" y2="158.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="162.5" font-size="11" fill="#8a94a6" text-anchor="end">4</text>
+<line x1="56" y1="117.0" x2="506" y2="117.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="121.0" font-size="11" fill="#8a94a6" text-anchor="end">8</text>
+<line x1="56" y1="75.5" x2="506" y2="75.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="79.5" font-size="11" fill="#8a94a6" text-anchor="end">13</text>
+<line x1="56" y1="34.0" x2="506" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">17</text>
+<text x="48" y="24" font-size="10" fill="#8a94a6" text-anchor="end">count</text>
+<rect x="57.0" y="141.4" width="30.1" height="58.6" rx="2" fill="#4f7cff"/>
+<rect x="89.1" y="121.9" width="30.1" height="78.1" rx="2" fill="#4f7cff"/>
+<rect x="121.3" y="34.0" width="30.1" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="153.4" y="170.7" width="30.1" height="29.3" rx="2" fill="#4f7cff"/>
+<rect x="185.6" y="190.2" width="30.1" height="9.8" rx="2" fill="#4f7cff"/>
+<rect x="217.7" y="180.5" width="30.1" height="19.5" rx="2" fill="#4f7cff"/>
+<rect x="249.9" y="200.0" width="30.1" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="282.0" y="180.5" width="30.1" height="19.5" rx="2" fill="#4f7cff"/>
+<rect x="314.1" y="160.9" width="30.1" height="39.1" rx="2" fill="#4f7cff"/>
+<rect x="346.3" y="190.2" width="30.1" height="9.8" rx="2" fill="#4f7cff"/>
+<rect x="378.4" y="180.5" width="30.1" height="19.5" rx="2" fill="#4f7cff"/>
+<rect x="410.6" y="190.2" width="30.1" height="9.8" rx="2" fill="#4f7cff"/>
+<rect x="442.7" y="190.2" width="30.1" height="9.8" rx="2" fill="#4f7cff"/>
+<rect x="474.9" y="180.5" width="30.1" height="19.5" rx="2" fill="#4f7cff"/>
+<text x="56" y="218" font-size="11" fill="#8a94a6">261.2 ms</text>
+<text x="506" y="218" font-size="11" fill="#8a94a6" text-anchor="end">775.9 ms</text>
+<text x="56" y="20" font-size="13" font-weight="600" fill="#1d2433">2 vCPU cold boot (n=50)</text>
+</svg><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>50</td><td>261.2</td><td><b>353.3</b></td>
+<td>630.8</td><td>767.2</td><td>775.9</td>
+<td>416.3</td><td>136.1</td></tr></table></div></div><h2>Restore <span class="tag">snapshot once, then sequential restores → first pong</span></h2>
+<div class="card"><svg width="1160" height="250" viewBox="0 0 1160 250"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="restore (n=50, failures 0)">
+  <rect width="1160" height="250" fill="#ffffff"/>
+  <line x1="56" y1="200.0" x2="1126" y2="200.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="56" y1="158.5" x2="1126" y2="158.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="162.5" font-size="11" fill="#8a94a6" text-anchor="end">2</text>
+<line x1="56" y1="117.0" x2="1126" y2="117.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="121.0" font-size="11" fill="#8a94a6" text-anchor="end">5</text>
+<line x1="56" y1="75.5" x2="1126" y2="75.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="79.5" font-size="11" fill="#8a94a6" text-anchor="end">8</text>
+<line x1="56" y1="34.0" x2="1126" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">10</text>
+<text x="48" y="24" font-size="10" fill="#8a94a6" text-anchor="end">count</text>
+<rect x="57.0" y="166.8" width="74.4" height="33.2" rx="2" fill="#4f7cff"/>
+<rect x="133.4" y="150.2" width="74.4" height="49.8" rx="2" fill="#4f7cff"/>
+<rect x="209.9" y="183.4" width="74.4" height="16.6" rx="2" fill="#4f7cff"/>
+<rect x="286.3" y="133.6" width="74.4" height="66.4" rx="2" fill="#4f7cff"/>
+<rect x="362.7" y="34.0" width="74.4" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="439.1" y="133.6" width="74.4" height="66.4" rx="2" fill="#4f7cff"/>
+<rect x="515.6" y="133.6" width="74.4" height="66.4" rx="2" fill="#4f7cff"/>
+<rect x="592.0" y="117.0" width="74.4" height="83.0" rx="2" fill="#4f7cff"/>
+<rect x="668.4" y="133.6" width="74.4" height="66.4" rx="2" fill="#4f7cff"/>
+<rect x="744.9" y="150.2" width="74.4" height="49.8" rx="2" fill="#4f7cff"/>
+<rect x="821.3" y="133.6" width="74.4" height="66.4" rx="2" fill="#4f7cff"/>
+<rect x="897.7" y="166.8" width="74.4" height="33.2" rx="2" fill="#4f7cff"/>
+<rect x="974.1" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="1050.6" y="133.6" width="74.4" height="66.4" rx="2" fill="#4f7cff"/>
+<text x="56" y="218" font-size="11" fill="#8a94a6">32.0 ms</text>
+<text x="1126" y="218" font-size="11" fill="#8a94a6" text-anchor="end">51.8 ms</text>
+<text x="56" y="20" font-size="13" font-weight="600" fill="#1d2433">restore (n=50, failures 0)</text>
+</svg>
+<table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>50</td><td>32.0</td><td><b>41.2</b></td>
+<td>47.8</td><td>51.6</td><td>51.8</td>
+<td>41.4</td><td>4.9</td></tr></table>
+<p class="note">per-clone phys_footprint p50 6.2 MiB,
+max 6.4 MiB; free memory after 566.0 MiB.</p>
+</div><h2>Guest networking <span class="tag">tools/net-smoke.sh on the same host <span class="pill ok">ok</span></span></h2>
+<div class="card"><table>
+<tr><th>metric</th><th>value</th></tr>
+<tr><td>DHCP lease</td><td>10.0.2.15</td></tr>
+<tr><td>DNS</td><td>resolved</td></tr>
+<tr><td>HTTP / HTTPS body</td><td>577 B / 577 B</td></tr>
+<tr><td>tiny GET latency (mean)</td><td>2.70 ms</td></tr>
+<tr><td>50 MiB download</td><td>156.2 MiB/s</td></tr>
+<tr><td>host → guest forward</td><td>ok</td></tr>
+</table>
+<p class="note">load 158.57 during the run; 11 other flint-vmm processes.</p></div>
+
+<p class="note" style="margin-top:28px">Generated by bench/report.py from 2026-12-14T11:15:49Z.
+Charts are inline SVG; this file has no external dependencies.</p>
+</div></body></html>

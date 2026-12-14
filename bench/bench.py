@@ -413,29 +413,47 @@ class Bench:
         self.spawned.append(p.pid)
         return p
 
-    def stop(self, p, graceful=True, timeout=3.0):
+    def stop(self, p, graceful=True, timeout=10.0):
+        """Stop a VM. Graceful = control-socket `stop` (runs the VMM's cleanup);
+        otherwise SIGTERM (the benchmark's "kill", which skips cleanup).
+
+        Important: never SIGTERM a process that is already exiting from a
+        graceful stop - p.poll() stays None until the kernel reaps it, and the
+        signal would turn a clean exit into -15 (and skip instance-dir cleanup).
+        """
         meta = p._flint
         if p.poll() is None and graceful:
             try:
                 meta["stop_reply"] = control(meta["ctl"], {"op": "stop"}, timeout=2.0)
             except (OSError, ValueError, TimeoutError) as e:
                 meta["stop_error"] = repr(e)
-        if p.poll() is None:
+        killed = not graceful
+        if p.poll() is None and not graceful:
+            # "kill": SIGTERM right away, then wait; SIGKILL only if it refuses.
             try:
                 os.killpg(os.getpgid(p.pid), 15)
             except (ProcessLookupError, PermissionError):
                 pass
         try:
-            p.wait(timeout=timeout)
+            p.wait(timeout=timeout if graceful else 3.0)
         except subprocess.TimeoutExpired:
+            killed = True
             try:
-                os.killpg(os.getpgid(p.pid), 9)
+                os.killpg(os.getpgid(p.pid), 15)
             except (ProcessLookupError, PermissionError):
                 pass
             try:
-                p.wait(timeout=5)
+                p.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                pass
+                try:
+                    os.killpg(os.getpgid(p.pid), 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        meta["killed"] = killed or not graceful
         meta["logf"].close()
         return p.returncode
 
@@ -693,16 +711,12 @@ def is_flint_vmm(pid):
 
 
 def dir_stats(path):
-    files = 0
-    bytes_ = 0
-    for root, _, names in os.walk(path):
-        for n in names:
-            files += 1
-            try:
-                bytes_ += os.lstat(os.path.join(root, n)).st_size
-            except OSError:
-                pass
-    return files, bytes_
+    """(files, KiB on disk via du). Instance disks are APFS clonefiles; du is the
+    number a user sees (`du -sh`), while st_size reports 256 MiB per clone."""
+    files = sum(len(names) for _, _, names in os.walk(path))
+    rc, out = run(["du", "-sk", str(path)])
+    kib = int(out.split()[0]) if rc == 0 and out.split() else 0
+    return files, kib * 1024
 
 
 def bench_soak(b, n):
@@ -711,9 +725,14 @@ def bench_soak(b, n):
     b.wait_quiet()
     if not (b.store / "snapshots" / "bench").exists() and not make_snapshot(b):
         return section, {"error": "snapshot failed"}
+    # Scope the leak counters to the soak itself.
+    run_dir = b.work / "run"
+    for old in run_dir.glob("*.sock"):
+        old.unlink(missing_ok=True)
+    shutil.rmtree(b.store / "instances", ignore_errors=True)
 
     def cycles(kind, count):
-        samples, fails = [], 0
+        samples, fails, killed = [], 0, 0
         t_start = time.monotonic()
         for i in range(count):
             tag = f"soak-{kind}"
@@ -723,12 +742,17 @@ def bench_soak(b, n):
                 b.fail(f"soak-{kind}", f"{kind} {i} failed: {pong}", p)
             else:
                 samples.append(ms)
-            b.stop(p)
+            # boot cycles stop through the control socket; restore cycles are
+            # killed, which is what `flint stop` on a parked restored guest does
+            # in the soak's terms and deliberately skips instance-dir cleanup.
+            b.stop(p, graceful=(kind == "boot"))
+            if p._flint.get("killed") and kind == "restore":
+                killed += 1
             if (i + 1) % 50 == 0:
                 print(f"  {kind} {i+1}/{count}  last={ms and round(ms,1)} ms  fails={fails}  "
                       f"elapsed={(time.monotonic()-t_start):.0f}s")
         return {
-            "n": count, "failures": fails,
+            "n": count, "failures": fails, "killed": killed,
             "samples_ms": [round(x, 2) for x in samples],
             "stats": percentiles(samples),
             "wall_s": round(time.monotonic() - t_start, 1),
@@ -747,6 +771,26 @@ def bench_soak(b, n):
     inst = b.store / "instances"
     inst_dirs = sorted(p.name for p in inst.iterdir()) if inst.exists() else []
     inst_files, inst_bytes = dir_stats(inst) if inst.exists() else (0, 0)
+
+    # One more restore, stopped through the control socket: does the VMM remove
+    # its CoW instance dir when it exits on its own? (SIGTERM cannot.)
+    before = len(inst_dirs)
+    p, ms, pong = b.cycle("soak-graceful", restore="bench", ping_timeout=30.0)
+    graceful_ok = ms is not None
+    rc = b.stop(p) if graceful_ok else None
+    after = len(list(inst.iterdir())) if inst.exists() else 0
+    graceful_cleans = graceful_ok and after == before
+
+    # Remove only what this benchmark created; the base snapshot/store stays.
+    removed = 0
+    if inst.exists():
+        for d in list(inst.iterdir()):
+            shutil.rmtree(d, ignore_errors=True)
+            removed += 1
+    for old in run_dir.glob("*.sock"):
+        old.unlink(missing_ok=True)
+    time.sleep(2.0)  # let exited VMMs' pages be reclaimed before sampling
+    mem_final = vm_stat()
     payload = {
         "boot": boot, "restore": restore,
         "leftovers": {
@@ -755,9 +799,13 @@ def bench_soak(b, n):
             "log_files": logs,
             "instance_dirs": inst_dirs,
             "instance_files": inst_files,
-            "instance_mib": round(inst_bytes / 2**20, 1),
+            "instance_mib": round(inst_bytes / 2**20, 2),
+            "graceful_stop_cleans_instance_dir": graceful_cleans,
+            "graceful_stop_rc": rc,
+            "removed_after_measurement": removed,
         },
-        "mem_before": mem_before, "mem_after": mem_after,
+        "mem_before": mem_before, "mem_after": mem_after, "mem_final": mem_final,
+        "free_pct": memory_free_pct(),
         "loadavg": loadavg(), "other_vmms": other_vmms(b.spawned),
     }
     print(f"  boot p50={boot['stats'].get('p50')} ms fails={boot['failures']}; "
