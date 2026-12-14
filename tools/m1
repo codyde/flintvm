@@ -2,7 +2,8 @@
 # m1 '<shell command>': run a command on the M1 testbed through Rex (zsh, Rust toolchain
 # first on PATH), then print its combined output and "[exit N]".
 # M1_TIMEOUT (default 600s) bounds the remote command.
-S=codys-m1-pro-rex.tailbc4743.ts.net
+S="${FLINT_M1_HOST:-$(cat "$(dirname "$0")/.m1host" 2>/dev/null)}"
+[ -n "$S" ] || { echo "set FLINT_M1_HOST or write the Rex host to tools/.m1host" >&2; exit 98; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 id=$$$RANDOM$RANDOM
