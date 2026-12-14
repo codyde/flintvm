@@ -121,6 +121,15 @@ impl DeviceManager {
         Ok(typed)
     }
 
+    /// Allocate one SPI without a bus-visible device (for pseudo devices whose
+    /// state lives outside guest RAM/MMIO, e.g. VMGenID). Returns the zero-based
+    /// FDT SPI index and its IRQ line. Allocate AFTER `setup_devices` on both boot
+    /// and restore so the index matches what the guest FDT/GIC saw.
+    pub fn alloc_irq(&mut self) -> Result<(u32, Arc<dyn IrqLine>), DeviceMgrError> {
+        let (_, spi) = self.resources.alloc(0)?;
+        Ok((spi, self.irq_for(spi)))
+    }
+
     /// Restore one device at its SAVED base/SPI (exact replay, not freshly
     /// allocated). `build` constructs the device fresh; `rec.state` is then applied
     /// via `MmioDevice::restore`. Returns the typed handle.

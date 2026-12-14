@@ -53,6 +53,16 @@ pub enum FdtDevice {
     Rtc(MmioDev),
     /// ignition snapshot-fuzz device -> `ignition,fuzz` node (two reg ranges).
     Fuzz(FuzzDev),
+    /// VMGenID (`microsoft,vmgenid`): a 16-byte generation ID the guest maps and
+    /// re-reads when its interrupt fires (Linux reseeds its CRNG on a change).
+    VmGenId(VmGenIdDev),
+}
+
+/// VMGenID DT node description: where the 16-byte ID lives and its SPI.
+pub struct VmGenIdDev {
+    pub addr: u64,
+    pub size: u64,
+    pub irq: u32,
 }
 
 /// GICv3 placement, supplied by the GIC milestone. Parameterized so FDT
@@ -107,6 +117,7 @@ pub fn generate(cfg: &FdtConfig) -> Result<Vec<u8>, vm_fdt::Error> {
             FdtDevice::VirtioMmio(m) => create_virtio_node(&mut fdt, m)?,
             FdtDevice::Rtc(m) => create_rtc_node(&mut fdt, m)?,
             FdtDevice::Fuzz(f) => create_fuzz_node(&mut fdt, f)?,
+            FdtDevice::VmGenId(v) => create_vmgenid_node(&mut fdt, v)?,
         }
     }
 
@@ -260,6 +271,15 @@ fn create_fuzz_node(fdt: &mut FdtWriter, f: &FuzzDev) -> Result<(), vm_fdt::Erro
     // harness reads both from this `reg` (or uses the fixed GPAs directly).
     fdt.property_array_u64("reg", &[f.ctrl_addr, f.ctrl_size, f.win_addr, f.win_size])?;
     // No "interrupts": the doorbell is a trapping store handled inline by the VMM.
+    fdt.end_node(node)?;
+    Ok(())
+}
+
+fn create_vmgenid_node(fdt: &mut FdtWriter, v: &VmGenIdDev) -> Result<(), vm_fdt::Error> {
+    let node = fdt.begin_node(&format!("vmgenid@{:x}", v.addr))?;
+    fdt.property_string("compatible", "microsoft,vmgenid")?;
+    fdt.property_array_u64("reg", &[v.addr, v.size])?;
+    fdt.property_array_u32("interrupts", &[IRQ_TYPE_SPI, v.irq, IRQ_TYPE_EDGE_RISING])?;
     fdt.end_node(node)?;
     Ok(())
 }
@@ -489,6 +509,27 @@ mod tests {
     }
 
     #[test]
+    fn vmgenid_node_matches_the_linux_dt_binding() {
+        let mut cfg = sample();
+        cfg.devices.push(FdtDevice::VmGenId(VmGenIdDev {
+            addr: 0x0920_0000,
+            size: 16,
+            irq: 7,
+        }));
+        let blob = generate(&cfg).unwrap();
+        let fdt = Fdt::new(&blob).unwrap();
+        let node = fdt.find_node("/vmgenid@9200000").expect("vmgenid node");
+        assert_eq!(dt_str(node.property("compatible").unwrap().value), "microsoft,vmgenid");
+        assert_eq!(
+            be_u64s(node.property("reg").unwrap().value),
+            vec![0x0920_0000, 16]
+        );
+        assert_eq!(
+            be_u32s(node.property("interrupts").unwrap().value),
+            vec![0, 7, 1] // SPI, index, rising edge
+        );
+    }
+
     fn rtc_node_is_pl031_without_interrupts() {
         let mut cfg = sample();
         cfg.devices.push(FdtDevice::Rtc(MmioDev { addr: 0x0901_0000, size: 0x1000, irq: 3 }));
