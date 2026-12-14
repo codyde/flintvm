@@ -21,8 +21,8 @@ BIN=$ROOT/crates/flint-agent/target/$TARGET/release/flint-agent
 # takes precedence over the crate's .cargo/config.toml rustflags, so restate
 # the musl link settings here.
 export RUSTFLAGS="-C link-self-contained=yes -C target-feature=+crt-static \
--C remap-path-prefix=$ROOT=/flint \
--C remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+--remap-path-prefix=$ROOT=/flint \
+--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 export CARGO_INCREMENTAL=0
 
 echo "building flint-agent ($TARGET)"

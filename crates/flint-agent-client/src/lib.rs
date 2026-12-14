@@ -697,6 +697,19 @@ pub fn listen_ready(
     use std::os::unix::net::UnixListener;
 
     let path = ready_socket_path(vsock_uds);
+    // sun_path is 104 bytes on macOS, 108 on Linux; bind() reports EINVAL /
+    // ENAMETOOLONG with no hint, so check up front.
+    let max = if cfg!(target_os = "macos") { 104 } else { 108 };
+    if path.as_os_str().len() >= max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ready socket path {} is {} bytes (max {max} for AF_UNIX); use a shorter --vsock-uds",
+                path.display(),
+                path.as_os_str().len()
+            ),
+        ));
+    }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
@@ -755,11 +768,8 @@ mod round2_tests {
     use flint_proto::{AGENT_VERSION, write_message};
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "flint-agent-r2-{tag}-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        // Short on purpose: AF_UNIX paths on macOS are limited to 104 bytes.
+        let dir = PathBuf::from(format!("/tmp/flint-r2-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
