@@ -244,6 +244,30 @@ else
   fail "imported disk + network"
 fi
 
+# 10c. disk persistence across stop + import --------------------------------
+# Regression for the 1 MiB descriptor cap: large writes (4 MiB virtio-blk bios)
+# were rejected with IOERR, so data files became holes and disks imported from
+# a stopped VM were corrupt (python3 SIGSEGV, torn apt lists).
+begin "disk persistence stop + import"
+if "$FLINT" exec e2e -- sh -c 'mkdir -p /root/diag && for i in 1 2 3 4; do dd if=/dev/urandom of=/root/diag/f$i bs=1M count=16 status=none || exit 1; done && cd /root/diag && sha256sum f1 f2 f3 f4 > SUMS && sync' >/dev/null 2>&1; then
+  "$FLINT" stop e2e >/dev/null 2>&1
+  disk=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print([v["rootfs"] for v in json.load(sys.stdin) if v["name"]=="e2e"][0])' 2>/dev/null)
+  if [ -n "$disk" ] && "$FLINT" images import e2e-persist "$disk" >/dev/null 2>&1 &&
+     "$FLINT" run -d --name e2e-persist-run e2e-persist >/dev/null 2>&1; then
+    sleep 0.6
+    if "$FLINT" exec e2e-persist-run -- sh -c 'cd /root/diag && sha256sum -c SUMS' >/dev/null 2>&1; then
+      pass "data survives stop + import (4x16 MiB files verified)"
+    else
+      fail "data survives stop + import" "sha256sum -c failed in imported VM"
+    fi
+    "$FLINT" rm -f e2e-persist-run >/dev/null 2>&1
+  else
+    fail "data survives stop + import" "import or boot failed"
+  fi
+else
+  fail "data survives stop + import" "could not write test data in guest"
+fi
+
 # 11. clean up -------------------------------------------------------------
 begin "rm all"
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')
