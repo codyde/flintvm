@@ -549,6 +549,22 @@ impl VmmBackend for ProcessBackend {
     }
 
     async fn stop(&self, spec: &StartSpec, pid: u32) -> DResult<()> {
+        // Prefer a graceful guest poweroff: the agent syncs and powers off so
+        // the guest page cache is flushed, and the VMM fsyncs the disk on exit.
+        // Falls through to the control stop / signals for dead or agent-less VMs.
+        let uds = spec.vsock_uds.clone();
+        let graceful = tokio::task::spawn_blocking(move || -> bool {
+            match AgentClient::connect_timeout(&uds, Duration::from_millis(300)) {
+                Ok(mut c) => c.shutdown(false).is_ok(),
+                Err(_) => false,
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if graceful && wait_dead(pid, Duration::from_secs(4)).await {
+            self.cleanup(spec);
+            return Ok(());
+        }
         let reply = control::request(
             &spec.control_sock,
             &json!({"op": "stop"}),
