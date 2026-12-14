@@ -1740,7 +1740,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
               ><p
                 >Add <code>--secret KEY=@file</code> at creation to supply <code>KEY</code> from a local file named <code>file</code>. Keep it outside your repo.</p
               ><p
-                >Before a snapshot, flint tries to remove managed secrets from the guest agent’s environment and <code>/run/secrets</code>. Capture can proceed if cleanup fails. Running processes may retain copies even after cleanup. Snapshot RAM and disk images are stored in plaintext on your Mac.</p
+                >Before a snapshot, fork or warm stop, flint removes managed secrets from the guest agent’s environment and <code>/run/secrets</code>, and refuses to capture unless the agent confirms both are empty (override with <code>--allow-secrets-in-snapshot</code>). Running processes may still hold copies they already read. Snapshot RAM and disk images are stored in plaintext on your Mac.</p
               ></div
             ></div
           ></section
