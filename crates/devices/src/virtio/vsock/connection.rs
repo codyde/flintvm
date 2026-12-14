@@ -9,12 +9,15 @@ use std::os::unix::net::UnixStream;
 /// Our advertised RX buffer capacity (bytes the guest may send us before waiting
 /// for a credit update). Also bounds a single host->guest read.
 pub const BUF_ALLOC: u32 = 64 * 1024;
-/// Max payload per host->guest RW packet. The Linux virtio-vsock driver posts
-/// one 4 KiB buffer per RX descriptor, and a packet must fit entirely in the
-/// buffers of a single descriptor chain (the driver treats each used buffer as
-/// one complete packet). 4096 - 44-byte vsock header keeps every packet within
-/// one 4 KiB buffer; a larger READ_CHUNK silently truncates at the guest.
-pub const READ_CHUNK: usize = 4096 - 44;
+/// Max payload per host->guest RW packet.
+///
+/// The Linux virtio-vsock driver posts one 4 KiB page per RX descriptor and
+/// carves an skb out of it, so the writable area is `SKB_WITH_OVERHEAD(4096)`
+/// = 3776 bytes on arm64 (320 bytes of `skb_shared_info`). A packet must fit
+/// entirely in one descriptor (the driver treats each used buffer as one
+/// complete packet), otherwise the device truncates it and the byte stream
+/// desynchronises. 3000 leaves room for the 44-byte vsock header with margin.
+pub const READ_CHUNK: usize = 3000;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ConnState {
@@ -256,11 +259,12 @@ mod tests {
     }
 
     #[test]
-    fn host_to_guest_packets_fit_one_4k_driver_buffer() {
-        // Linux's virtio-vsock driver hands out one 4 KiB buffer per descriptor
-        // and treats each used buffer as one whole packet (44-byte header +
-        // payload). Anything larger is silently truncated and corrupts the
-        // stream, so READ_CHUNK must leave room for the header.
-        assert!(READ_CHUNK + 44 <= 4096, "READ_CHUNK={READ_CHUNK}");
+    fn host_to_guest_packets_fit_one_guest_rx_buffer() {
+        // Linux arm64 posts SKB_WITH_OVERHEAD(4096) = 3776 writable bytes per
+        // RX descriptor and treats each used buffer as one whole packet
+        // (44-byte header + payload). Anything larger is truncated and
+        // corrupts the stream, so READ_CHUNK must leave room for the header.
+        const ARM64_SKB_DATA: usize = 3776;
+        assert!(READ_CHUNK + 44 <= ARM64_SKB_DATA, "READ_CHUNK={READ_CHUNK}");
     }
 }
