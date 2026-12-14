@@ -2,13 +2,13 @@
 # Build a flint release tarball for Apple silicon macOS.
 #
 #   scripts/release.sh --kernel ~/flint/assets/vmlinux
-#   scripts/release.sh --kernel /path/to/Image --version 1.0.1
+#   scripts/release.sh --kernel /path/to/Image --version 0.1.1
 #
 # Produces dist/flint-<version>-darwin-arm64.tar.gz with:
 #
 #   flint-<version>-darwin-arm64/
 #     bin/{flint,flintd,flint-vmm}
-#     share/flint/{vmlinux,flint-agent}
+#     share/flint/{vmlinux,flint-agent,Flintfile,presets.json}
 #     LICENSE  NOTICE  README.md
 #
 # and dist/flint-<version>-darwin-arm64.tar.gz.sha256. It does not tag, push or
@@ -35,8 +35,8 @@ usage() {
 Options:
   --kernel PATH        arm64 Linux Image to ship (default: $FLINT_KERNEL, then
                        ~/flint/assets/vmlinux, then dist/vmlinux)
-  --version VERSION    release version, e.g. 1.0.1 (default: VERSION env, the
-                       nearest git tag, the workspace Cargo version, 1.0.1)
+  --version VERSION    release version, e.g. 0.1.1 (default: VERSION env, the
+                       nearest git tag, the workspace Cargo version, 0.1.1)
   --out DIR            output directory (default: dist)
   --jobs N             cargo build parallelism (default: cargo's choice)
   --allow-any-kernel   skip the arm64 Image magic check (not recommended)
@@ -86,7 +86,7 @@ fi
 if [ -z "$VERSION" ]; then
   VERSION="$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 fi
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-0.1.1}"
 VERSION="${VERSION#v}"
 case "$VERSION" in
   *[!0-9A-Za-z.+-]*) die "version $VERSION contains characters that are not safe in a filename" ;;
@@ -160,6 +160,12 @@ install -m 0755 target/release/flintd "$STAGE/bin/flintd"
 install -m 0755 target/release/flint-vmm "$STAGE/bin/flint-vmm"
 install -m 0644 "$KERNEL" "$STAGE/share/flint/vmlinux"
 install -m 0755 "$AGENT" "$STAGE/share/flint/flint-agent"
+# Runtime data files found at <exe>/../share/flint (embedded fallbacks exist,
+# but the installed layout ships the editable copies).
+[ -f images/agent/Flintfile ] || die "images/agent/Flintfile is missing"
+[ -f crates/flint-net/presets.json ] || die "crates/flint-net/presets.json is missing"
+install -m 0644 images/agent/Flintfile "$STAGE/share/flint/Flintfile"
+install -m 0644 crates/flint-net/presets.json "$STAGE/share/flint/presets.json"
 install -m 0644 LICENSE NOTICE README.md "$STAGE/"
 
 # --- sign ------------------------------------------------------------------

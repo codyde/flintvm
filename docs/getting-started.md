@@ -43,7 +43,7 @@ curl -fsSL .../install.sh | sh -s -- --prefix /opt/homebrew
 or pin a version:
 
 ```sh
-curl -fsSL .../install.sh | sh -s -- --version 1.0.1
+curl -fsSL .../install.sh | sh -s -- --version 0.1.1
 ```
 
 A Homebrew tap (`codyde/flint/flint`) is prepared in
@@ -65,7 +65,7 @@ flint doctor
 ✓ images                  1 image · 2.00 GiB logical · ~/.flint/images
 ✓ e2fsprogs               mke2fs · /opt/homebrew/opt/e2fsprogs/sbin/mke2fs
 ✓ disk space              17 GiB free
-✓ flintd                  1.0.1 (process) on ~/.flint/flintd.sock
+✓ flintd                  0.1.1 (process) on ~/.flint/flintd.sock
 
 all 10 checks passed
 ```
@@ -222,6 +222,35 @@ flint exec docker -- docker run --rm hello-world
 yourself is the one extra step. flint does not manage containers — it gives you
 a machine where Docker works.
 
+## Agent workspaces, the agent image, and host mounts
+
+A workspace is a persistent microVM for agent work: a repo under `/work`,
+warm stop/resume, forks, secrets, ports and git diff/pull.
+
+```sh
+flint run agent                                   # builds the bundled agent image on first use
+flint workspace create demo --image agent --repo .   # isolated copy of the repo
+flint workspace exec demo -- sh -c 'cd /work && ls'
+flint workspace fork demo -n 4 --name-prefix task-
+flint workspace diff task-… ; flint workspace pull task-… --branch attempt-1
+flint workspace stop demo                         # warm snapshot; `start` resumes
+flint mcp                                         # stdio MCP server for agents
+```
+
+Prefer live edits on the host directory? Use `--mount` (virtio-fs):
+
+```sh
+flint workspace create web --image agent --mount .:/work
+flint run --mount ./cache:/cache:ro alpine -- ls /cache
+```
+
+`flint build -f Flintfile -t NAME` builds an image from a recipe in a throwaway
+VM; OCI image schema is 3, and older images rebuild from cached layers
+automatically (`flint pull IMAGE --refresh` forces it). Network egress can be
+restricted per VM with `--net full|none|dev|llm|allow:…` and changed live with
+`flint net policy NAME SPEC`; see [workspaces.md](workspaces.md),
+[virtio-fs.md](virtio-fs.md), [CLI.md](CLI.md) and [NETWORKING.md](NETWORKING.md).
+
 ## The daemon
 
 `flint` auto-starts `flintd` on first use. The daemon owns VM state
@@ -284,7 +313,7 @@ rm -rf ~/.flint
 | `kernel: flint kernel not installed` | `flint pull alpine` fetches the pinned kernel, or set `FLINT_KERNEL` to an uncompressed arm64 Image. |
 | `flint-vmm exited before the guest was ready` | Run `flint logs NAME --vmm`; the hint shows the console tail. Usually the kernel has no virtio-blk or the init path is wrong (`FLINT_INIT`). |
 | `no VM matching "x"` | `flint ls` shows names; `flint run` creates one. |
-| Snapshot refused | 1.0 snapshots VMs with at most 2 vCPUs; recreate with `--cpus 2`. |
+| Snapshot refused | 0.1 snapshots VMs with at most 2 vCPUs; recreate with `--cpus 2`. |
 | First command is slow | `flintd` starts on demand and the first image pull is cached; later runs are fast. |
 | VM tests fail in CI | GitHub's hosted macOS runners cannot use HVF. Use a self-hosted Mac. |
 

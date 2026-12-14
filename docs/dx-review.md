@@ -285,7 +285,7 @@ the build and the Linux pure-crate suite gate. The self-hosted `hvf` job runs
 ## How this was tested
 
 - Release tarball built with
-  `scripts/release.sh --version 1.0.0 --kernel ~/flint/assets/vmlinux` on the
+  `scripts/release.sh --version 0.1.1 --kernel ~/flint/assets/vmlinux` on the
   M1 Pro; installed with `install.sh` into a fresh `HOME` from the local tarball
   (`FLINT_INSTALL_FROM`) with the real sha256.
 - `flint --help`, every subcommand `--help`, `flint doctor`, `info`, `ls`,

@@ -64,6 +64,14 @@ pub fn build(ctx: &Ctx, args: crate::BuildArgs) -> Result<i32, CliError> {
     Ok(0)
 }
 
+/// The bundled agent Flintfile: prefer the copy next to the binary
+/// (`<exe>/../share/flint/Flintfile`), fall back to the embedded one.
+fn bundled_agent_recipe() -> String {
+    flint_api::find_asset("Flintfile")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| include_str!("../../../images/agent/Flintfile").to_string())
+}
+
 /// Build the bundled `agent` image if it is not already registered.
 pub fn build_agent(ctx: &Ctx) -> Result<ImageInfo, CliError> {
     if let Ok(images) = ctx.client.list_images()
@@ -73,7 +81,7 @@ pub fn build_agent(ctx: &Ctx) -> Result<ImageInfo, CliError> {
     }
     let req = BuildImageRequest {
         tag: "agent".into(),
-        recipe: include_str!("../../../images/agent/Flintfile").into(),
+        recipe: bundled_agent_recipe(),
         context_dir: None,
         labels: std::collections::BTreeMap::from([("flint.builtin".into(), "agent".into())]),
         no_cache: false,

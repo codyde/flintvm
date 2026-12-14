@@ -1,0 +1,126 @@
+#!/bin/bash
+# Stamp a release version everywhere it is reported.
+#
+#   scripts/set-version.sh 0.1.1
+#   scripts/set-version.sh 0.1.1 --sha256 <tarball-sha256>
+#
+# The current version is read from [workspace.package] version in Cargo.toml.
+# The script rewrites every tracked text file that mentions it: workspace and
+# standalone Cargo.toml versions, Cargo.lock entries for local packages,
+# AGENT_VERSION and test/e2e fixtures, the Homebrew formula URL/tarball name
+# (and sha256 when --sha256 is given), install.sh / release.sh examples,
+# README and docs (including docs/PROTOCOL.md examples), and the top release
+# section + link of CHANGELOG.md. Historical CHANGELOG sections are untouched.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+NEW="${1:-}"
+[ -n "$NEW" ] || { echo "usage: scripts/set-version.sh <version> [--sha256 <hex>]" >&2; exit 2; }
+shift
+NEW="${NEW#v}"
+SHA=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sha256) SHA="${2:?--sha256 needs a hex digest}"; shift 2 ;;
+    --sha256=*) SHA="${1#*=}"; shift ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "set-version: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$NEW" in
+  *[!0-9A-Za-z.+-]*|"") echo "set-version: invalid version: $NEW" >&2; exit 2 ;;
+esac
+if [ -n "$SHA" ]; then
+  case "$SHA" in
+    *[!0-9a-f]*|"") echo "set-version: --sha256 must be lowercase hex" >&2; exit 2 ;;
+  esac
+fi
+
+OLD="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+[ -n "$OLD" ] || { echo "set-version: cannot read workspace version from Cargo.toml" >&2; exit 1; }
+
+echo "set-version: $OLD -> $NEW"
+
+python3 - "$OLD" "$NEW" "$SHA" <<'PY'
+import os, re, subprocess, sys
+old, new, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def tracked():
+    out = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
+    return [p.decode() for p in out.split(b"\0") if p]
+
+# Refuse to collide with an older CHANGELOG heading.
+if os.path.exists("CHANGELOG.md"):
+    cl = open("CHANGELOG.md").read()
+    heads = re.findall(r"^## \[([^\]]+)\]", cl, re.M)
+    if new in heads and old in heads and new != old:
+        sys.exit(f"set-version: CHANGELOG already has a [{new}] heading (old is {old})")
+
+changed = []
+def write(path, text):
+    open(path, "w").write(text)
+    changed.append(path)
+
+for path in tracked():
+    if not os.path.isfile(path):
+        continue
+    try:
+        text = open(path, encoding="utf-8").read()
+    except (UnicodeDecodeError, IsADirectoryError):
+        continue  # binary
+    if old not in text:
+        continue
+    if path == "CHANGELOG.md":
+        # Only the current (top) section and its link line; history stays put.
+        m = re.search(r"^## \[", text, re.M)
+        if m:
+            nxt = re.search(r"^## \[", text[m.end():], re.M)
+            end = m.end() + nxt.start() if nxt else len(text)
+            top = text[m.start():end].replace(old, new)
+            rest = text[end:].replace(f"[{old}]:", f"[{new}]:")
+            # keep the old link as history if that section still exists
+            new_text = text[:m.start()] + top + rest
+        else:
+            new_text = text
+        if sha:
+            pass
+        if new_text != text:
+            write(path, new_text)
+        continue
+    if path == "Cargo.lock" or path.endswith("/Cargo.lock"):
+        # Only local packages: `name = "flint*"\nversion = "OLD"`.
+        def repl(m):
+            return m.group(0).replace(old, new)
+        new_text = re.sub(r'(?m)^name = "(?:flint[^"]*)"\nversion = "' + re.escape(old) + r'"', repl, text)
+        if new_text != text:
+            write(path, new_text)
+        continue
+    new_text = text.replace(old, new)
+    if path == "packaging/homebrew/flint.rb" and sha:
+        new_text = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', new_text)
+    if new_text != text:
+        write(path, new_text)
+
+# The formula sha can be set even when the version string did not change.
+if sha and "packaging/homebrew/flint.rb" not in changed:
+    p = "packaging/homebrew/flint.rb"
+    if os.path.exists(p):
+        t = open(p).read()
+        t2 = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', t)
+        if t2 != t:
+            write(p, t2)
+
+for p in sorted(set(changed)):
+    print("  updated", p)
+if not changed:
+    print("  (no files changed)")
+PY
+
+echo
+echo "Next:"
+echo "  cargo check -p flint -p flintd   # refresh hashes if Cargo.lock changed"
+echo "  scripts/release.sh --version $NEW --kernel ~/flint/assets/vmlinux-flint"
+echo "  scripts/set-version.sh $NEW --sha256 <tarball sha256>   # after the build"
