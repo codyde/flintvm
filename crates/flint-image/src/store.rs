@@ -1236,8 +1236,11 @@ mod tests {
 
         let empty = flint_config_files(&ImageConfig::default());
         let paths: Vec<&str> = empty.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, vec!["etc/flint/env", "etc/flint/cmd.json"]);
-        let cmd: serde_json::Value = serde_json::from_slice(&empty[1].1).unwrap();
+        assert_eq!(
+            paths,
+            vec!["etc/flint/env", "etc/flint/version", "etc/flint/cmd.json"]
+        );
+        let cmd: serde_json::Value = serde_json::from_slice(&empty[2].1).unwrap();
         assert_eq!(cmd["entrypoint"], serde_json::json!([]));
         assert_eq!(cmd["cmd"], serde_json::json!([]));
     }

@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use flint_agent_client::{AgentClient, ReadyListener};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, has_event, tail_of};
+use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, tail_of};
 use crate::config::Config;
 use crate::control;
 use crate::error::{DResult, DaemonError};
@@ -331,6 +331,7 @@ impl VmmBackend for ProcessBackend {
         let started = Instant::now();
         let timeout = Duration::from_millis(spec.boot_timeout_ms.max(1_000));
         let deadline = started + timeout;
+        let mut watch = super::EventWatch::new(&spec.vmm_log);
 
         let dead_error = |backend: &Self, detail: String| {
             let code = backend.note_exit(pid);
@@ -342,34 +343,45 @@ impl VmmBackend for ProcessBackend {
         };
 
         if let Some(restore) = &spec.restore {
-            // A restore resumes without re-running init: wait until the VMM is
-            // running (event or control socket), then ping, reseed and report.
-            let mut running_event = false;
+            // A restore resumes without re-running init. Wait for the VMM's
+            // `running` event, then a single agent op (`sync` with hostname)
+            // proves the agent is alive and reseeds clock/RNG.
+            let mut running_ms = None;
+            let mut last_probe = started;
             while Instant::now() < deadline {
-                if !self.is_alive(spec, pid).await {
-                    return Err(dead_error(self, format!("while restoring {restore}")));
-                }
-                if has_event(&spec.vmm_log, "running") {
-                    running_event = true;
+                if watch.has_event("running") {
+                    running_ms = Some(started.elapsed().as_millis() as u64);
                     break;
                 }
-                if control::request(
-                    &spec.control_sock,
-                    &json!({"op": "info"}),
-                    Duration::from_millis(120),
-                )
-                .await
-                .is_ok()
+                let now = Instant::now();
+                // Fast path is the event (a few ms). Fall back to the control
+                // socket for logs without events; not worth probing earlier.
+                if now > started + Duration::from_millis(100)
+                    && now.duration_since(last_probe) > Duration::from_millis(25)
                 {
-                    break;
+                    last_probe = now;
+                    if control::request(
+                        &spec.control_sock,
+                        &json!({"op": "info"}),
+                        Duration::from_millis(20),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        running_ms = Some(started.elapsed().as_millis() as u64);
+                        break;
+                    }
+                    if !self.is_alive(spec, pid).await {
+                        return Err(dead_error(self, format!("while restoring {restore}")));
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            if !running_event && !self.is_alive(spec, pid).await {
+            if running_ms.is_none() && !self.is_alive(spec, pid).await {
                 return Err(dead_error(self, format!("while restoring {restore}")));
             }
-            // One operation per connection (PROTOCOL §1). Configure and sync
-            // prove the agent is alive, so this needs no separate ping.
+            let running_ms = running_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64);
+            let sync_start = Instant::now();
             let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
             let sync_deadline = Instant::now() + timeout;
@@ -378,12 +390,10 @@ impl VmmBackend for ProcessBackend {
                 let mut last: Option<std::io::Error> = None;
                 loop {
                     let attempt = (|| -> std::io::Result<()> {
-                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
+                        let mut c =
+                            AgentClient::connect_timeout(&uds, Duration::from_millis(1000))?;
                         c.set_timeout(Some(Duration::from_secs(2)))?;
-                        c.configure(Some(name.clone()), None)?;
-                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(5))?;
-                        c.set_timeout(Some(Duration::from_secs(2)))?;
-                        c.sync()
+                        c.sync_with_hostname(Some(name.clone()))
                     })();
                     match attempt {
                         Ok(()) => return Ok::<(), std::io::Error>(()),
@@ -397,7 +407,7 @@ impl VmmBackend for ProcessBackend {
                             )
                         }));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             });
             tokio::time::timeout(timeout + Duration::from_secs(1), sync)
@@ -412,20 +422,28 @@ impl VmmBackend for ProcessBackend {
                 boot_ms: started.elapsed().as_millis() as u64,
                 agent: true,
                 pid,
+                vmm_running_ms: Some(running_ms),
+                agent_ready_ms: Some(sync_start.elapsed().as_millis() as u64),
             });
         }
 
-        // Cold boot: wait until the vCPUs are actually executing, then race the
-        // guest's readiness push against a ping. Either proves the agent is up;
-        // the push usually wins and avoids a vsock round trip.
+        // Cold boot: wait until the vCPUs are executing, then race the guest's
+        // readiness push against a ping. Either proves the agent is up; the push
+        // usually wins and avoids a vsock round trip on the critical path.
         let listener = self.take_ready(&spec.vm_id);
         let run_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-        while !has_event(&spec.vmm_log, "running") && Instant::now() < run_deadline {
+        let mut running_ms = None;
+        while Instant::now() < run_deadline {
+            if watch.has_event("running") {
+                running_ms = Some(started.elapsed().as_millis() as u64);
+                break;
+            }
             if !self.is_alive(spec, pid).await {
                 return Err(dead_error(self, String::new()));
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        let agent_start = Instant::now();
 
         let push_uds = spec.vsock_uds.clone();
         let push = async move {
@@ -451,6 +469,7 @@ impl VmmBackend for ProcessBackend {
         };
         match ready {
             Ok(_) => {
+                let agent_ready_ms = agent_start.elapsed().as_millis() as u64;
                 let uds = push_uds;
                 let name = spec.name.clone();
                 tokio::spawn(async move {
@@ -468,6 +487,8 @@ impl VmmBackend for ProcessBackend {
                     boot_ms: started.elapsed().as_millis() as u64,
                     agent: true,
                     pid,
+                    vmm_running_ms: running_ms,
+                    agent_ready_ms: Some(agent_ready_ms),
                 })
             }
             Err(e) => {

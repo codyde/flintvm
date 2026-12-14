@@ -205,16 +205,36 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         mem_mib,
         start: Some(!args.no_start),
     };
-    let vms = ctx
+    let resp = ctx
         .client
         .fork_vm(&args.source, &req)
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
+    let vms = &resp.vms;
     if ctx.json {
-        return ctx.by_json(&vms);
+        return ctx.by_json(vms);
+    }
+    if args.timings && !ctx.quiet {
+        let mut t = Table::new(&[
+            "NAME", "TOTAL", "COPY", "DB", "SPAWN", "RUNNING", "SYNC", "FINAL",
+        ])
+        .right_align(&[1, 2, 3, 4, 5, 6, 7]);
+        for c in &resp.timings {
+            t.row(vec![
+                c.name.clone(),
+                format!("{} ms", c.total_ms),
+                format!("{} ms", c.chain_copy_ms),
+                format!("{} ms", c.db_insert_ms),
+                format!("{} ms", c.spawn_ms),
+                format!("{} ms", c.vmm_running_ms),
+                format!("{} ms", c.agent_sync_ms),
+                format!("{} ms", c.finalize_ms),
+            ]);
+        }
+        eprint!("{}", t.render());
     }
     let mut t = Table::new(&["NAME", "STATE", "BOOT"]).right_align(&[2]);
-    for vm in &vms {
+    for vm in vms {
         t.row(vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),

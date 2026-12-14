@@ -158,6 +158,8 @@ impl VmmBackend for FakeBackend {
             boot_ms: self.boot_ms,
             agent: true,
             pid,
+            vmm_running_ms: Some(0),
+            agent_ready_ms: Some(0),
         })
     }
 

@@ -78,13 +78,10 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked
 
-      # Build is the gate. The full suite does not pass on macOS yet: the
-      # daemon's fake-backend tests (3 in flintd) and the CLI e2e tests (5 in
-      # flint) fail after the agent-client rework, while the same tests pass on
-      # Linux. Keep them visible, don't block until they are fixed; the
-      # self-hosted hvf job is the real VM gate. See docs/dx-review.md.
-      - name: Test workspace (advisory while the fake backend is fixed)
-        continue-on-error: true
+      # Gating: the fake-backend and CLI e2e suites are green on macOS (they
+      # were previously advisory). Real-HVF tests still run on the self-hosted
+      # `hvf` job below, which is the VM gate.
+      - name: Test workspace
         run: cargo test --workspace --locked
 
       - name: Cross-build the guest agent

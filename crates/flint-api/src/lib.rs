@@ -204,6 +204,60 @@ pub struct VmInfo {
     /// Last failure message, for `ls --wide` / `inspect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Phase breakdown from the create call (not persisted; present on the
+    /// response to `POST /v1/vms` and `flint run --timings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<VmTimings>,
+}
+
+/// Where a started VM's boot time went (milliseconds).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartTimings {
+    /// Process spawn call.
+    pub spawn_ms: u64,
+    /// Spawn → VMM reported `running`.
+    pub vmm_running_ms: u64,
+    /// Running → agent ready (push/sync) confirmed.
+    pub agent_ready_ms: u64,
+    /// Recording Running, filters/forwarders, events.
+    pub finalize_ms: u64,
+    /// Spawn → ready as measured by the backend.
+    pub boot_ms: u64,
+}
+
+/// Breakdown for a cold `flint run` create.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmTimings {
+    pub image_ms: u64,
+    pub disk_clone_ms: u64,
+    pub db_insert_ms: u64,
+    pub spawn_ms: u64,
+    pub vmm_running_ms: u64,
+    pub agent_ready_ms: u64,
+    pub finalize_ms: u64,
+    pub boot_ms: u64,
+}
+
+/// Breakdown for one fork clone (milliseconds, from the daemon's clock).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneTiming {
+    pub name: String,
+    pub vm_id: String,
+    pub total_ms: u64,
+    pub chain_copy_ms: u64,
+    pub db_insert_ms: u64,
+    pub spawn_ms: u64,
+    pub vmm_running_ms: u64,
+    pub agent_sync_ms: u64,
+    pub finalize_ms: u64,
+}
+
+/// `POST /v1/vms/{id}/fork` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkResponse {
+    pub vms: Vec<VmInfo>,
+    #[serde(default)]
+    pub timings: Vec<CloneTiming>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -331,6 +385,9 @@ pub struct ExecRequest {
     /// image cmd when `argv` is empty) instead of a plain argv exec.
     #[serde(default)]
     pub image_exec: bool,
+    /// Remove the VM in the background once this exec exits (ephemeral `run`).
+    #[serde(default)]
+    pub cleanup: bool,
 }
 
 /// One line of the streaming exec response (`application/x-ndjson`):

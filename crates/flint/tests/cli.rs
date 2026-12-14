@@ -91,17 +91,30 @@ fn code(o: &Output) -> i32 {
 #[test]
 fn run_executes_and_removes_the_vm() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "--", "echo", "hello"]);
+    let out = f.flint(&["run", "--timings", "--", "echo", "hello"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "hello\n");
+    assert!(stderr(&out).contains("create timings"), "{}", stderr(&out));
     assert!(
         stderr(&out).contains("booted in"),
         "stderr: {}",
         stderr(&out)
     );
-    // Default (no --keep) removes it.
-    let ls = f.flint(&["ls"]);
-    assert!(stdout(&ls).contains("no VMs"), "ls: {}", stdout(&ls));
+    // Default (no --keep) removes it; the daemon does the teardown after the
+    // exec stream ends so the CLI can return the exit code first.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let ls = f.flint(&["ls"]);
+        if stdout(&ls).contains("no VMs") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "VM still present: {}",
+            stdout(&ls)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]

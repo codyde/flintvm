@@ -609,13 +609,8 @@ impl Client {
         })
     }
 
-    pub fn fork_vm(&self, id: &str, req: &ForkRequest) -> Result<Vec<VmInfo>> {
-        self.request_body::<ForkRequest, VmList>(
-            "POST",
-            &format!("/v1/vms/{}/fork", percent(id)),
-            req,
-        )
-        .map(|l| l.vms)
+    pub fn fork_vm(&self, id: &str, req: &ForkRequest) -> Result<ForkResponse> {
+        self.request_body("POST", &format!("/v1/vms/{}/fork", percent(id)), req)
     }
 
     // -- streaming ---------------------------------------------------------

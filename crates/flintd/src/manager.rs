@@ -276,10 +276,13 @@ impl Daemon {
                     req.start,
                     req.net.clone(),
                 )
-                .await;
+                .await
+                .map(|(vm, _)| vm);
         }
+        let image_start = Instant::now();
         let image_ref = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
         let image = self.images.resolve(&image_ref).await?;
+        let image_ms = image_start.elapsed().as_millis() as u64;
         let name = self.unique_name(req.name.clone())?;
         let cpus = req
             .cpus
@@ -317,6 +320,7 @@ impl Daemon {
         let vmm_log = dir.join("vmm.log");
         std::fs::File::create(&console_log)?;
         std::fs::File::create(&vmm_log)?;
+        let disk_start = Instant::now();
         let disk = dir.join("disk.img");
         fsutil::clone_file(&image.disk, &disk).map_err(|e| {
             DaemonError::internal(format!(
@@ -332,6 +336,7 @@ impl Daemon {
             std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| DaemonError::internal(format!("chmod {}: {e}", disk.display())))?;
         }
+        let disk_clone_ms = disk_start.elapsed().as_millis() as u64;
 
         let cmdline_extra = format!("init={} flint.hostname={name}", self.cfg.init);
         let info = VmInfo {
@@ -362,17 +367,40 @@ impl Daemon {
             vmm_log: vmm_log.display().to_string(),
             agent: false,
             last_error: None,
+            timings: None,
         };
         let row = VmRow {
             info,
             cmdline_extra,
         };
+        let db_start = Instant::now();
         self.store.insert_vm(&row)?;
         self.emit("vm.created", Some(&row.info), Some(row.info.state), None);
+        let db_insert_ms = db_start.elapsed().as_millis() as u64;
 
         if req.start.unwrap_or(true) {
-            match self.start_vm(&id).await {
-                Ok(vm) => Ok(vm),
+            match self.start_vm_timed(&id).await {
+                Ok((mut vm, st)) => {
+                    let timings = VmTimings {
+                        image_ms,
+                        disk_clone_ms,
+                        db_insert_ms,
+                        spawn_ms: st.spawn_ms,
+                        vmm_running_ms: st.vmm_running_ms,
+                        agent_ready_ms: st.agent_ready_ms,
+                        finalize_ms: st.finalize_ms,
+                        boot_ms: st.boot_ms,
+                    };
+                    tracing::debug!(
+                        vm = %vm.name,
+                        image_ms, disk_clone_ms, db_insert_ms, spawn_ms = st.spawn_ms,
+                        vmm_running_ms = st.vmm_running_ms, agent_ready_ms = st.agent_ready_ms,
+                        finalize_ms = st.finalize_ms, boot_ms = st.boot_ms,
+                        "run create phases"
+                    );
+                    vm.timings = Some(timings);
+                    Ok(vm)
+                }
                 Err(e) => {
                     if matches!(
                         e.status,
@@ -402,7 +430,8 @@ impl Daemon {
         mem_mib: Option<u64>,
         start: Option<bool>,
         net_override: Option<String>,
-    ) -> DResult<VmInfo> {
+    ) -> DResult<(VmInfo, CloneTiming)> {
+        let total_start = Instant::now();
         let requested_name = match (requested_name, name_prefix) {
             (Some(name), _) => Some(name),
             (None, Some(prefix)) => {
@@ -434,10 +463,11 @@ impl Daemon {
 
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
-        std::fs::create_dir_all(dir.join("snapshots"))?;
 
         // Copy the snapshot and every ancestor into this VM's store: restore
-        // resolves a chain of full + diff layers inside one store.
+        // resolves a chain of full + diff layers inside one store. This is a
+        // blocking file operation, so clones forked together copy in parallel on
+        // the blocking pool instead of serialising on the async thread.
         let mut chain: Vec<SnapshotInfo> = vec![snap.clone()];
         let mut cursor = snap.clone();
         while let Some(parent_name) = cursor.parent.clone() {
@@ -454,20 +484,29 @@ impl Daemon {
             chain.push(parent.clone());
             cursor = parent;
         }
-        for layer in chain.iter().rev() {
-            let src = PathBuf::from(&layer.path);
-            let dst = dir.join("snapshots").join(&layer.name);
-            fsutil::clone_dir(&src, &dst).map_err(|e| {
-                DaemonError::internal(format!(
-                    "could not copy snapshot layer {}: {e}",
-                    src.display()
-                ))
-            })?;
-        }
+        let chain_start = Instant::now();
+        let copy_dir = dir.clone();
+        tokio::task::spawn_blocking(move || -> DResult<()> {
+            std::fs::create_dir_all(copy_dir.join("snapshots"))?;
+            for layer in chain.iter().rev() {
+                let src = PathBuf::from(&layer.path);
+                let dst = copy_dir.join("snapshots").join(&layer.name);
+                fsutil::clone_dir(&src, &dst).map_err(|e| {
+                    DaemonError::internal(format!(
+                        "could not copy snapshot layer {}: {e}",
+                        src.display()
+                    ))
+                })?;
+            }
+            std::fs::File::create(copy_dir.join("console.log"))?;
+            std::fs::File::create(copy_dir.join("vmm.log"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("fork copy task failed: {e}")))??;
+        let chain_copy_ms = chain_start.elapsed().as_millis() as u64;
         let console_log = dir.join("console.log");
         let vmm_log = dir.join("vmm.log");
-        std::fs::File::create(&console_log)?;
-        std::fs::File::create(&vmm_log)?;
 
         let info = VmInfo {
             id: id.clone(),
@@ -505,12 +544,14 @@ impl Daemon {
             vmm_log: vmm_log.display().to_string(),
             agent: snap.agent,
             last_error: None,
+            timings: None,
         };
         // Restores take their command line from the snapshot, not from us.
         let row = VmRow {
             info,
             cmdline_extra: String::new(),
         };
+        let db_start = Instant::now();
         self.store.insert_vm(&row)?;
         self.emit_snapshot(
             "vm.forked",
@@ -519,22 +560,55 @@ impl Daemon {
             Some(format!("forked from snapshot {}", snap.name)),
             Some(&snap.name),
         );
-        if start.unwrap_or(true) {
-            match self.start_vm(&id).await {
-                Ok(vm) => Ok(vm),
+        let db_insert_ms = db_start.elapsed().as_millis() as u64;
+
+        let mut timing = CloneTiming {
+            name: row.info.name.clone(),
+            vm_id: id.clone(),
+            chain_copy_ms,
+            db_insert_ms,
+            ..Default::default()
+        };
+        let vm = if start.unwrap_or(true) {
+            match self.start_vm_timed(&id).await {
+                Ok((vm, st)) => {
+                    timing.spawn_ms = st.spawn_ms;
+                    timing.vmm_running_ms = st.vmm_running_ms;
+                    timing.agent_sync_ms = st.agent_ready_ms;
+                    timing.finalize_ms = st.finalize_ms;
+                    vm
+                }
                 Err(e) => {
                     // A failed restore never produced a usable VM; keep the error
                     // text (with the VMM tail) but don't litter `flint ls`.
                     let _ = self.remove_vm(&id, true).await;
-                    Err(e)
+                    return Err(e);
                 }
             }
         } else {
-            Ok(row.info)
-        }
+            row.info.clone()
+        };
+        timing.total_ms = total_start.elapsed().as_millis() as u64;
+        tracing::debug!(
+            vm = %timing.name,
+            total_ms = timing.total_ms,
+            chain_copy_ms = timing.chain_copy_ms,
+            db_insert_ms = timing.db_insert_ms,
+            spawn_ms = timing.spawn_ms,
+            vmm_running_ms = timing.vmm_running_ms,
+            agent_sync_ms = timing.agent_sync_ms,
+            finalize_ms = timing.finalize_ms,
+            "fork clone phases"
+        );
+        Ok((vm, timing))
     }
 
     pub async fn start_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        self.start_vm_timed(key).await.map(|(info, _)| info)
+    }
+
+    /// `start_vm` with a phase breakdown for `--timings` / debug logs.
+    async fn start_vm_timed(self: &Arc<Self>, key: &str) -> DResult<(VmInfo, StartTimings)> {
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
         let guard = self.lock_for(&id);
@@ -544,7 +618,7 @@ impl Daemon {
             .get_vm(&id)?
             .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
         match row.info.state {
-            VmState::Running => return Ok(row.info),
+            VmState::Running => return Ok((row.info, StartTimings::default())),
             VmState::Paused => {
                 return Err(
                     DaemonError::conflict(format!("VM {} is paused", row.info.name))
@@ -584,6 +658,7 @@ impl Daemon {
             None,
         );
 
+        let spawn_start = Instant::now();
         let pid = match self.backend.start(&spec).await {
             Ok(pid) => pid,
             Err(e) => {
@@ -601,9 +676,11 @@ impl Daemon {
         };
         row.info.pid = Some(pid);
         self.store.update_vm(&row)?;
+        let spawn_ms = spawn_start.elapsed().as_millis() as u64;
 
         match self.backend.wait_ready(&spec, pid).await {
             Ok(ready) => {
+                let finalize_start = Instant::now();
                 row.info.state = VmState::Running;
                 row.info.boot_ms = Some(ready.boot_ms);
                 row.info.agent = ready.agent;
@@ -629,7 +706,23 @@ impl Daemon {
                     Some(format!("ready in {} ms", ready.boot_ms)),
                 );
                 self.spawn_monitor(spec, pid);
-                Ok(row.info)
+                let timings = StartTimings {
+                    spawn_ms,
+                    vmm_running_ms: ready.vmm_running_ms.unwrap_or(0),
+                    agent_ready_ms: ready.agent_ready_ms.unwrap_or(0),
+                    finalize_ms: finalize_start.elapsed().as_millis() as u64,
+                    boot_ms: ready.boot_ms,
+                };
+                tracing::debug!(
+                    vm = %row.info.name,
+                    spawn_ms = timings.spawn_ms,
+                    vmm_running_ms = timings.vmm_running_ms,
+                    agent_ready_ms = timings.agent_ready_ms,
+                    finalize_ms = timings.finalize_ms,
+                    boot_ms = timings.boot_ms,
+                    "vm started"
+                );
+                Ok((row.info, timings))
             }
             Err(e) => {
                 let _ = self.backend.stop(&spec, pid).await;
@@ -926,7 +1019,7 @@ impl Daemon {
         self: &Arc<Self>,
         source: &str,
         req: ForkRequest,
-    ) -> DResult<Vec<VmInfo>> {
+    ) -> DResult<ForkResponse> {
         let count = req.count.unwrap_or(1).clamp(1, 32);
         if req.name.is_some() && count > 1 {
             return Err(DaemonError::bad_request(
@@ -1002,10 +1095,14 @@ impl Daemon {
         }
         let results = futures_util::future::join_all(futures).await;
         let mut out = Vec::new();
+        let mut timings = Vec::new();
         let mut first_error = None;
         for r in results {
             match r {
-                Ok(vm) => out.push(vm),
+                Ok((vm, timing)) => {
+                    out.push(vm);
+                    timings.push(timing);
+                }
                 Err(e) => {
                     if first_error.is_none() {
                         first_error = Some(e);
@@ -1016,7 +1113,7 @@ impl Daemon {
         if out.is_empty() {
             return Err(first_error.unwrap_or_else(|| DaemonError::internal("fork failed")));
         }
-        Ok(out)
+        Ok(ForkResponse { vms: out, timings })
     }
 
     pub async fn delete_snapshot(&self, key: &str, force: bool) -> DResult<()> {
@@ -1613,7 +1710,8 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .vms;
         assert_eq!(forks.len(), 4);
         assert!(forks.iter().all(|f| f.state == VmState::Running));
         assert!(
@@ -1760,6 +1858,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .vms
             .remove(0);
         d.delete_snapshot("base", true).await.unwrap();
         d.remove_vm(&fork.name, true).await.unwrap();
