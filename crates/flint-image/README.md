@@ -191,10 +191,10 @@ Measured on the M1 Pro testbed (fresh store, anonymous Docker Hub):
 | image | pull+build | disk (sparse) | allocated | content |
 |---|---|---|---|---|
 | alpine:3.21 | 1.4 s | 2.0 GiB | 9.6 MiB | 8.2 MiB |
-| debian:bookworm-slim | 3.2 s | 2.0 GiB | 80.5 MiB | 93.2 MiB |
-| ubuntu:24.04 | 3.1 s | 2.0 GiB | 80.8 MiB | 96.6 MiB |
-| python:3.12-slim | 4.5 s | 2.0 GiB | 123.6 MiB | 134.9 MiB |
+| debian:bookworm-slim | 3.5 s | 2.0 GiB | 80.5 MiB | 93.2 MiB |
+| ubuntu:24.04 | 3.2 s | 2.0 GiB | 80.8 MiB | 96.6 MiB |
+| python:3.12-slim | 4.8 s | 2.0 GiB | 123.6 MiB | 134.9 MiB |
 
 Both alpine and ubuntu disks mount as ext4 under `flint-vmm` and reach
-`FLINT_READY` in 78 ms / 111 ms with the stand-in init; `/etc/passwd` is
+`FLINT_READY` in 70 ms / 63 ms with the stand-in init; `/etc/passwd` is
 owned by uid 0 inside the image.
