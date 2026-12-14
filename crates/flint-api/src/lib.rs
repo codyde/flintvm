@@ -367,6 +367,10 @@ pub struct WorkspaceCreateRequest {
 pub struct WorkspaceStopRequest {
     #[serde(default)]
     pub cold: bool,
+    /// Allow the stop snapshot to proceed even when the guest agent cannot
+    /// confirm secrets were cleared (secrets may remain in memory/snapshot).
+    #[serde(default)]
+    pub allow_secrets_in_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -383,6 +387,10 @@ pub struct WorkspaceForkRequest {
     /// Allow forks to share writable host mounts with the source workspace.
     #[serde(default)]
     pub allow_shared_writes: bool,
+    /// Allow the internal fork snapshot even when secrets cannot be confirmed
+    /// cleared (secrets may remain in the snapshot).
+    #[serde(default)]
+    pub allow_secrets_in_snapshot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
 }
@@ -575,6 +583,10 @@ pub struct CreateSnapshotRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Snapshot anyway when agent-managed secrets cannot be confirmed cleared.
+    /// The snapshot may then contain secrets still held in guest memory.
+    #[serde(default)]
+    pub allow_secrets_in_snapshot: bool,
 }
 
 // ---------------------------------------------------------------------------

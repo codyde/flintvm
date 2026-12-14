@@ -27,6 +27,17 @@ struct DirGuard {
     keep: bool,
 }
 
+/// Secret-scrub policy for one snapshot target.
+struct SnapshotSecretPolicy {
+    /// Map to re-inject into the live VM after snapshotting (`None` = no
+    /// agent-managed secret mechanism for this VM).
+    map: Option<BTreeMap<String, String>>,
+    /// The VM currently has (or may have) secrets that need scrubbing.
+    configured: bool,
+    /// Workspace VMs/forks, whose current set may be empty but still stale.
+    managed: bool,
+}
+
 impl Drop for DirGuard {
     fn drop(&mut self) {
         if !self.keep {
@@ -1191,6 +1202,19 @@ impl Daemon {
         name: Option<String>,
         labels: BTreeMap<String, String>,
     ) -> DResult<SnapshotInfo> {
+        self.snapshot_vm_with_options(key, name, labels, false)
+            .await
+    }
+
+    /// Snapshot a running VM. Managed secrets are scrubbed and confirmed gone
+    /// before the memory snapshot unless `allow_secrets_in_snapshot` is set.
+    pub async fn snapshot_vm_with_options(
+        self: &Arc<Self>,
+        key: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+        allow_secrets_in_snapshot: bool,
+    ) -> DResult<SnapshotInfo> {
         let request_labels = labels;
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
@@ -1243,26 +1267,88 @@ impl Daemon {
             }
         };
         let spec = self.spec_for(&row)?;
-        // Secrets never belong in a snapshot: ask the agent to clear its map and
-        // /run/secrets first, snapshot, then put them back into the live VM.
-        // Forks re-inject from the 0600 file only with --keep-secrets.
-        let secret_map = self
-            .store
-            .get_workspace_by_vm(&id)?
-            .map(|w| crate::workspace::read_secrets(&self.cfg, &w.name))
-            .filter(|m| !m.is_empty());
-        let mut scrubbed = false;
-        if secret_map.is_some() {
-            match self.set_agent_secrets(&row, BTreeMap::new()).await {
-                Ok(()) => scrubbed = true,
-                Err(e) => {
-                    tracing::warn!(vm = %row.info.name, "could not scrub secrets before snapshot: {}", e.body.error)
+        // Secrets never belong in a snapshot. Ask the agent to clear its map
+        // and /run/secrets, confirm both are empty with `secrets_status`, then
+        // snapshot and put the map back into the live VM. Fail closed unless
+        // the caller explicitly accepts secrets in the snapshot.
+        let policy = self.snapshot_secret_policy(&row.info)?;
+        let secret_map = policy.map;
+        let mut needs_scrub = policy.configured;
+        if policy.managed && !needs_scrub {
+            // A workspace with no currently-stored secrets (or a clear fork)
+            // can still have leftovers if an earlier live update failed.
+            if let Ok(status) = self.agent_secrets_status(&row).await
+                && !status.is_empty()
+            {
+                needs_scrub = true;
+            }
+        }
+        let mut set_ok = false;
+        if needs_scrub {
+            let scrub_err: Option<String> = match self
+                .set_agent_secrets(&row, BTreeMap::new())
+                .await
+            {
+                Ok(()) => {
+                    set_ok = true;
+                    match self.agent_secrets_status(&row).await {
+                        Ok(status) if status.is_empty() => None,
+                        Ok(status) => Some(format!(
+                            "agent still reports {} managed secret{} and {} /run/secrets entr{} after clearing",
+                            status.count,
+                            if status.count == 1 { "" } else { "s" },
+                            status.files,
+                            if status.files == 1 { "y" } else { "ies" }
+                        )),
+                        Err(e) => Some(format!(
+                            "could not confirm the scrub via secrets_status: {}",
+                            e.body.error
+                        )),
+                    }
+                }
+                Err(e) => Some(format!(
+                    "could not clear agent-managed secrets: {}",
+                    e.body.error
+                )),
+            };
+            if let Some(reason) = scrub_err {
+                if allow_secrets_in_snapshot {
+                    let msg = format!(
+                        "snapshot {snap_name} was taken with secrets still in the guest: {reason} (--allow-secrets-in-snapshot)"
+                    );
+                    tracing::warn!(vm = %row.info.name, "{msg}");
+                    self.emit_snapshot(
+                        "snapshot.warning",
+                        Some(&row.info),
+                        Some(row.info.state),
+                        Some(msg),
+                        Some(&snap_name),
+                    );
+                } else {
+                    if set_ok
+                        && let Some(map) = secret_map.clone()
+                        && !map.is_empty()
+                        && let Err(e) = self.set_agent_secrets(&row, map).await
+                    {
+                        tracing::warn!(vm = %row.info.name, "could not restore secrets after refused snapshot: {}", e.body.error);
+                    }
+                    let hint = format!(
+                        "make sure the guest agent is reachable and supports secrets_status (`flint logs {}`); rebuild old images with `flint pull {} --refresh`. To snapshot anyway with secrets still in guest memory (the snapshot will contain them), pass --allow-secrets-in-snapshot",
+                        row.info.name, row.info.image
+                    );
+                    return Err(DaemonError::new(
+                        axum::http::StatusCode::PRECONDITION_FAILED,
+                        format!("refusing to snapshot VM {}: {reason}", row.info.name),
+                        "secrets_not_cleared",
+                    )
+                    .with_hint(hint));
                 }
             }
         }
         let outcome = self.backend.snapshot(&spec, &snap_name).await;
-        if scrubbed
+        if set_ok
             && let Some(map) = secret_map
+            && !map.is_empty()
             && let Err(e) = self.set_agent_secrets(&row, map).await
         {
             tracing::warn!(vm = %row.info.name, "could not restore secrets after snapshot: {}", e.body.error);
@@ -2244,6 +2330,67 @@ impl Daemon {
         .map_err(|e| DaemonError::internal(format!("agent secrets: {e}")))
     }
 
+    /// Residual secret state from the guest agent (map + `/run/secrets`).
+    async fn agent_secrets_status(
+        &self,
+        row: &VmRow,
+    ) -> DResult<flint_agent_client::SecretsStatus> {
+        let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
+        tokio::task::spawn_blocking(
+            move || -> std::io::Result<flint_agent_client::SecretsStatus> {
+                let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
+                c.set_timeout(Some(Duration::from_secs(5)))?;
+                c.secrets_status()
+            },
+        )
+        .await
+        .map_err(|e| DaemonError::internal(format!("secrets status task: {e}")))?
+        .map_err(|e| DaemonError::internal(format!("agent secrets status: {e}")))
+    }
+
+    /// What secret map should a VM be scrubbed of and get back after a
+    /// snapshot?
+    fn snapshot_secret_policy(&self, info: &VmInfo) -> DResult<SnapshotSecretPolicy> {
+        if let Some(w) = self.store.get_workspace_by_vm(&info.id)? {
+            let map = crate::workspace::read_secrets(&self.cfg, &w.name);
+            let configured = !map.is_empty();
+            return Ok(SnapshotSecretPolicy {
+                map: Some(map),
+                configured,
+                managed: true,
+            });
+        }
+        let workspace_fork = info.labels.contains_key("flint.workspace_src")
+            || info.labels.contains_key("flint.workspace");
+        if workspace_fork {
+            let keep = info
+                .labels
+                .get("flint.secrets")
+                .map(|s| s == "keep")
+                .unwrap_or(false);
+            if keep {
+                // The fork may have been injected earlier even if the source
+                // file has since been removed; fail closed on the label.
+                let map = self.secret_plan_for(info).unwrap_or_default();
+                return Ok(SnapshotSecretPolicy {
+                    map: Some(map),
+                    configured: true,
+                    managed: true,
+                });
+            }
+            return Ok(SnapshotSecretPolicy {
+                map: Some(BTreeMap::new()),
+                configured: false,
+                managed: true,
+            });
+        }
+        Ok(SnapshotSecretPolicy {
+            map: None,
+            configured: false,
+            managed: false,
+        })
+    }
+
     fn workspace_touch(&self, ws_name: &str) {
         let now = now_ms();
         {
@@ -2602,6 +2749,15 @@ impl Daemon {
         name: &str,
         cold: bool,
     ) -> DResult<WorkspaceInfo> {
+        self.stop_workspace_with_options(name, cold, false).await
+    }
+
+    pub async fn stop_workspace_with_options(
+        self: &Arc<Self>,
+        name: &str,
+        cold: bool,
+        allow_secrets_in_snapshot: bool,
+    ) -> DResult<WorkspaceInfo> {
         let w = self.resolve_workspace(name)?;
         let row = self
             .store
@@ -2633,7 +2789,12 @@ impl Daemon {
         let prefix = if cold { "ws-cold" } else { "ws-state" };
         let snap_name = self.unique_internal_snapshot_name(&row.info.id, prefix);
         let snap = self
-            .snapshot_vm(&row.info.id, Some(snap_name.clone()), BTreeMap::new())
+            .snapshot_vm_with_options(
+                &row.info.id,
+                Some(snap_name.clone()),
+                BTreeMap::new(),
+                allow_secrets_in_snapshot,
+            )
             .await?;
         // Stop the VMM (plain VM stop, bypassing the workspace guard).
         self.stop_vm_impl(&row.info.id).await?;
@@ -2761,10 +2922,16 @@ impl Daemon {
             )));
         }
         let snap_name = self.unique_internal_snapshot_name(&row.info.id, "ws-fork");
-        let snap = self
-            .snapshot_vm(&row.info.id, Some(snap_name), BTreeMap::new())
-            .await?;
         let keep_secrets = req.keep_secrets;
+        let allow_secrets_in_snapshot = req.allow_secrets_in_snapshot;
+        let snap = self
+            .snapshot_vm_with_options(
+                &row.info.id,
+                Some(snap_name),
+                BTreeMap::new(),
+                allow_secrets_in_snapshot,
+            )
+            .await?;
         let fork_req = ForkRequest {
             count: Some(req.count.unwrap_or(1)),
             name: req.name,
@@ -3447,6 +3614,86 @@ mod tests {
         );
         std::fs::create_dir_all(&host).unwrap();
         d.start_workspace("share").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secret_scrub_failure_refuses_snapshot_unless_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let mut rx = d.subscribe();
+        let ws = d
+            .create_workspace(WorkspaceCreateRequest {
+                name: "sec".into(),
+                secrets: BTreeMap::from([("API_KEY".to_string(), "s3cret".to_string())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        crate::backend::fake::set_secret_scrub_failure(&ws.vm_id, true);
+
+        // Refused before any snapshot file is written.
+        let err = d
+            .snapshot_vm("sec", Some("blocked".into()), BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.body.error.contains("refusing to snapshot VM sec"),
+            "{}",
+            err.body.error
+        );
+        assert!(
+            err.body
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("--allow-secrets-in-snapshot")
+        );
+        assert!(d.store.list_snapshots(Some(&ws.vm_id)).unwrap().is_empty());
+
+        // Warm stop snapshots too, so it must fail closed and leave the VM up.
+        let err = d.stop_workspace("sec", false).await.unwrap_err();
+        assert!(
+            err.body.error.contains("refusing to snapshot"),
+            "{}",
+            err.body.error
+        );
+        assert_eq!(d.resolve_vm("sec").unwrap().info.state, VmState::Running);
+
+        // Explicit override proceeds and emits a warning event.
+        while rx.try_recv().is_ok() {}
+        let snap = d
+            .snapshot_vm_with_options("sec", Some("leaky".into()), BTreeMap::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(snap.name, "leaky");
+        let mut saw_warning = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.kind == "snapshot.warning" {
+                assert!(
+                    ev.message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("secrets still in the guest"),
+                    "{:?}",
+                    ev.message
+                );
+                saw_warning = true;
+            }
+        }
+        assert!(saw_warning, "expected a snapshot.warning event");
+
+        // The live VM still has its secret after the overridden snapshot.
+        let row = d.resolve_vm("sec").unwrap();
+        let out = d
+            .connect_agent(&row)
+            .unwrap()
+            .run(
+                vec!["printenv".into(), "API_KEY".into()],
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(out.stdout, b"s3cret\n");
+        crate::backend::fake::set_secret_scrub_failure(&ws.vm_id, false);
     }
 
     #[tokio::test]

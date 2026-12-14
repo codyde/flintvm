@@ -75,11 +75,37 @@ fn write_files(dir: &Path, old: &BTreeMap<String, String>, new: &BTreeMap<String
     }
 }
 
+/// E2E-only hook: when this file exists, clearing secrets fails. Lets the
+/// macOS e2e exercise the daemon's fail-closed scrub check with a real VM,
+/// without shipping a separate fake agent image.
+const TEST_SCRUB_BLOCK: &str = "/run/flint-test-secrets-stuck";
+
 /// Replace the managed secret set (empty clears) and rewrite `/run/secrets`.
-pub fn apply(new: BTreeMap<String, String>) {
+pub fn apply(new: BTreeMap<String, String>) -> std::io::Result<()> {
+    if new.is_empty() && Path::new(TEST_SCRUB_BLOCK).exists() {
+        return Err(std::io::Error::other(
+            "test hook: secret scrub is blocked by /run/flint-test-secrets-stuck",
+        ));
+    }
     let mut g = store().lock().unwrap_or_else(|e| e.into_inner());
     write_files(&dir(), &g, &new);
     *g = new;
+    Ok(())
+}
+
+fn count_entries(dir: &Path) -> std::io::Result<usize> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.filter_map(|e| e.ok()).count()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+/// Residual secret state for the daemon's pre-snapshot confirmation:
+/// `(map_entries, /run/secrets_entries)`.
+pub fn status() -> std::io::Result<(usize, usize)> {
+    let count = store().lock().unwrap_or_else(|e| e.into_inner()).len();
+    Ok((count, count_entries(&dir())?))
 }
 
 /// Current secrets as env defaults for exec.
@@ -120,6 +146,28 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_counts_directory_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-agent-secrets-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert_eq!(count_entries(&dir).unwrap(), 0);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(count_entries(&dir).unwrap(), 0);
+        std::fs::write(dir.join("A"), b"1").unwrap();
+        std::fs::write(dir.join("B"), b"2").unwrap();
+        assert_eq!(count_entries(&dir).unwrap(), 2);
+        std::fs::remove_file(dir.join("A")).unwrap();
+        std::fs::remove_file(dir.join("B")).unwrap();
+        assert_eq!(count_entries(&dir).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

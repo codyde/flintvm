@@ -928,7 +928,9 @@ async fn snapshot_vm(
     Path(key): Path<String>,
     Json(req): Json<CreateSnapshotRequest>,
 ) -> DResult<Response> {
-    let snap = d.snapshot_vm(&key, req.name, req.labels).await?;
+    let snap = d
+        .snapshot_vm_with_options(&key, req.name, req.labels, req.allow_secrets_in_snapshot)
+        .await?;
     Ok((StatusCode::CREATED, Json(snap)).into_response())
 }
 
@@ -1054,7 +1056,10 @@ async fn stop_workspace(
     Path(name): Path<String>,
     Json(req): Json<WorkspaceStopRequest>,
 ) -> DResult<Json<WorkspaceInfo>> {
-    Ok(Json(d.stop_workspace(&name, req.cold).await?))
+    Ok(Json(
+        d.stop_workspace_with_options(&name, req.cold, req.allow_secrets_in_snapshot)
+            .await?,
+    ))
 }
 
 async fn fork_workspace(

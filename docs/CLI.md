@@ -95,13 +95,13 @@ never written into the image; they are runtime secrets.
 | `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
-| `snapshot NAME [--name S] [--label k=v]` | snapshot a running VM with at most 2 vCPUs (0.1 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels |
+| `snapshot NAME [--name S] [--label k=v] [--allow-secrets-in-snapshot]` | snapshot a running VM with at most 2 vCPUs (0.1 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels. Refuses if managed secrets cannot be confirmed cleared; the override snapshots anyway with a `snapshot.warning` event |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
 | `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p HOST:GUEST] [--mount HOST:GUEST[:ro]] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace |
 | `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
 | `workspace exec NAME -- CMD` / `workspace shell NAME` | starts/resumes the workspace first; also works on forks |
-| `workspace stop NAME [--cold]` / `workspace start NAME` | default warm stop snapshots memory+disk (~20 ms resume, processes intact); `--cold` keeps only the disk |
-| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--no-start]` | parallel clones from the workspace's current state; secrets are cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely) |
+| `workspace stop NAME [--cold] [--allow-secrets-in-snapshot]` / `workspace start NAME` | default warm stop snapshots memory+disk (~20 ms resume, processes intact); `--cold` keeps only the disk; refuses if managed secrets cannot be confirmed cleared unless overridden |
+| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--allow-secrets-in-snapshot] [--no-start]` | parallel clones from the workspace's current state; secrets are scrubbed and confirmed cleared before the internal snapshot (fail-closed unless `--allow-secrets-in-snapshot`); clones get secrets cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely) |
 | `workspace diff NAME` / `workspace pull NAME [--branch B]` | clone mode: git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree). With a `--mount …:/work` live workspace, `pull` reports that the host directory is already the source of truth |
 | `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
 | `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
@@ -184,7 +184,7 @@ POST /v1/vms/{key}/connect?port=N  HTTP upgrade to a raw bidirectional guest vso
 GET  /v1/vms/{key}/shell           HTTP upgrade to a raw bidirectional stream
 GET  /v1/vms/{key}/logs            ?follow=1&tail=N
 GET/PUT /v1/vms/{key}/files?path=  guest agent file access
-POST /v1/vms/{key}/snapshots       {"name": "...", "labels": {...}}
+POST /v1/vms/{key}/snapshots       {"name": "...", "labels": {...}, "allow_secrets_in_snapshot": false}
 POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "start": true}
                                    → {"vms": [...], "timings": [{name, total_ms, chain_copy_ms, db_insert_ms, spawn_ms, vmm_running_ms, agent_sync_ms, finalize_ms}]}
 GET  /v1/snapshots?vm=NAME&label=k=v   list
@@ -195,8 +195,8 @@ POST /v1/workspaces/gc            {freed_bytes, pruned, workspaces:[{name,disk_b
 GET/DELETE /v1/workspaces/{name}  inspect / remove (?force=1 survives forks)
 GET/POST /v1/workspaces/{name}/secrets   names only / {set:{...}, unset:[names]} → names
 POST /v1/workspaces/{name}/start  start or resume (warm restore or cold boot)
-POST /v1/workspaces/{name}/stop   {"cold": false} → warm snapshot+stop; {"cold": true} keeps disk only
-POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "start"} → {"vms": [...]}
+POST /v1/workspaces/{name}/stop   {"cold": false, "allow_secrets_in_snapshot": false} → warm snapshot+stop; {"cold": true} keeps disk only
+POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "allow_secrets_in_snapshot", "start"} → {"vms": [...]}
 POST /v1/workspaces/{name}/diff   {"diff": "...", "base_commit": "..."}
 POST /v1/workspaces/{name}/pull   {"branch"?} → {"branch", "commit", "host_repo"}
 GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress; "agent" builds the bundled image)
@@ -237,6 +237,7 @@ One JSON object per `data:` line:
 | `workspace.forked` | `workspace fork` created clones (`snapshot` names the source checkpoint) |
 | `workspace.removed` | workspace metadata and secrets deleted |
 | `snapshot.created` / `snapshot.removed` | snapshot lifecycle (`snapshot` field) |
+| `snapshot.warning` | `--allow-secrets-in-snapshot` proceeded although agent secrets could not be confirmed cleared |
 | `daemon` | daemon notes |
 
 `labels` mirrors the VM's labels; `vm_id`/`vm_name` are stable so supervisors can
@@ -280,16 +281,21 @@ flint workspace rm demo
   the API listing (inspect shows names only). At boot/resume the agent receives
   them over vsock (additive `secrets` op / `sync` field), exports them as
   default env for every exec and mirrors them as `0600` files under
-  `/run/secrets` (tmpfs). Before any snapshot the agent's secret map and
-  `/run/secrets` are cleared, then re-injected into the live workspace; forks
-  get an explicit `clear` (default) or, with `--keep-secrets`, the workspace's
-  stored secrets. Caveat: processes already running at snapshot time still
-  carry whatever secrets were in their own memory/env; snapshots are plaintext
-  at rest, so protect the data dir accordingly.
+  `/run/secrets` (tmpfs). Before any snapshot (including `workspace fork` and
+  warm stop) flintd clears the agent map and `/run/secrets`, then confirms via
+  the additive `secrets_status` op that both are empty; if the clear or
+  confirmation fails the snapshot is refused unless
+  `--allow-secrets-in-snapshot` is passed (which emits `snapshot.warning`). On
+  success the map is re-injected into the live workspace; forks get an explicit
+  `clear` (default) or, with `--keep-secrets`, the stored secrets. Scrubbing
+  exactly removes the agent's managed references, not copies already held by
+  running processes (env/argv/heap/children), files elsewhere, or freed bytes
+  in guest RAM; snapshots are plaintext at rest, so protect the data dir.
 - **Forks:** `workspace fork` snapshots the workspace's current state (secrets
   scrubbed) and restores N clones in parallel; clones are regular VMs with
   `flint.workspace_src` / `flint.secrets` labels, so `workspace diff/exec/pull`
-  accept fork names. Workspaces support at most 2 vCPUs in 0.1 (snapshot limit).
+  accept fork names. Workspace forks with `keep` labels are also treated as
+  secret-bearing for scrub checks even if the source secret file changed. Workspaces support at most 2 vCPUs in 0.1 (snapshot limit).
 - **Ports:** `-p HOST:GUEST` forwards are owned by the workspace VM: they are
   bound on create/start, closed on stop and re-bound on resume. A connection to
   a paused workspace's forward resumes it before the guest is contacted (the
@@ -351,7 +357,7 @@ Tools: `workspace_create` (name, image, repo, cpus, mem, mounts, ports, net,
 env, secrets, host_repo, idle_secs), `workspace_exec` (name, command or argv,
 cwd), `workspace_read_file` (name, path), `workspace_write_file` (name, path,
 content, mode), `workspace_fork` (name, count, name_prefix, clone_name,
-keep_secrets, allow_shared_writes, start), `workspace_diff` (name),
+keep_secrets, allow_shared_writes, allow_secrets_in_snapshot, start), `workspace_diff` (name),
 `workspace_pull` (name, branch),
 `workspace_rm` (name, force). Secret values given as strings may use `@file` or
 `env:VAR` and are resolved in the MCP server process.

@@ -339,15 +339,20 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
                 do_configure(Some(h), None)?;
             }
             if let Some(map) = secrets {
-                crate::secrets::apply(map);
+                crate::secrets::apply(map)?;
             }
             do_sync(unix_time_ns, &entropy)?;
             out.send(&Event::Synced);
             Ok(())
         }
         Request::Secrets { secrets } => {
-            crate::secrets::apply(secrets);
+            crate::secrets::apply(secrets)?;
             out.send(&Event::SecretsApplied);
+            Ok(())
+        }
+        Request::SecretsStatus => {
+            let (count, files) = crate::secrets::status()?;
+            out.send(&Event::SecretsStatus { count, files });
             Ok(())
         }
         Request::Configure { hostname, net } => {

@@ -302,6 +302,10 @@ pub struct SnapshotArgs {
     /// Pause the VM before snapshotting and leave it paused.
     #[arg(long, hide = true)]
     pub leave_paused: bool,
+    /// Snapshot even if the guest agent cannot confirm managed secrets were
+    /// cleared. The snapshot will contain secrets still held in guest memory.
+    #[arg(long)]
+    pub allow_secrets_in_snapshot: bool,
 }
 
 #[derive(Args, Debug)]

@@ -628,12 +628,23 @@ impl Client {
         name: Option<&str>,
         labels: std::collections::BTreeMap<String, String>,
     ) -> Result<SnapshotInfo> {
+        self.snapshot_vm_with_options(id, name, labels, false)
+    }
+
+    pub fn snapshot_vm_with_options(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        labels: std::collections::BTreeMap<String, String>,
+        allow_secrets_in_snapshot: bool,
+    ) -> Result<SnapshotInfo> {
         self.request_body(
             "POST",
             &format!("/v1/vms/{}/snapshots", percent(id)),
             &CreateSnapshotRequest {
                 name: name.map(str::to_string),
                 labels,
+                allow_secrets_in_snapshot,
             },
         )
     }
@@ -769,10 +780,22 @@ impl Client {
     }
 
     pub fn stop_workspace(&self, name: &str, cold: bool) -> Result<WorkspaceInfo> {
+        self.stop_workspace_with_options(name, cold, false)
+    }
+
+    pub fn stop_workspace_with_options(
+        &self,
+        name: &str,
+        cold: bool,
+        allow_secrets_in_snapshot: bool,
+    ) -> Result<WorkspaceInfo> {
         self.request_body(
             "POST",
             &format!("/v1/workspaces/{}/stop", percent(name)),
-            &WorkspaceStopRequest { cold },
+            &WorkspaceStopRequest {
+                cold,
+                allow_secrets_in_snapshot,
+            },
         )
     }
 

@@ -93,6 +93,7 @@ fn tool_defs() -> Value {
                     "clone_name": {"type": "string"},
                     "keep_secrets": {"type": "boolean"},
                     "allow_shared_writes": {"type": "boolean"},
+                    "allow_secrets_in_snapshot": {"type": "boolean"},
                     "start": {"type": "boolean"}
                 },
                 "required": ["name"]
@@ -294,6 +295,10 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .unwrap_or(false),
                 allow_shared_writes: args
                     .get("allow_shared_writes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                allow_secrets_in_snapshot: args
+                    .get("allow_secrets_in_snapshot")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 start: args.get("start").and_then(|v| v.as_bool()),

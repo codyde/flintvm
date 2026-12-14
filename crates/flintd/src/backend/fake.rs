@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -32,6 +32,22 @@ pub struct FakeBackend {
     pid: u32,
 }
 
+/// VM ids whose fake guest agent rejects clearing secrets (tests).
+fn scrub_failures() -> &'static Mutex<HashSet<String>> {
+    static FAILURES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FAILURES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Make the fake guest for `vm_id` fail any attempt to clear secrets.
+pub fn set_secret_scrub_failure(vm_id: &str, fail: bool) {
+    let mut g = scrub_failures().lock().unwrap();
+    if fail {
+        g.insert(vm_id.to_string());
+    } else {
+        g.remove(vm_id);
+    }
+}
+
 impl FakeBackend {
     pub fn new(boot_ms: u64) -> Self {
         Self {
@@ -46,6 +62,7 @@ impl FakeBackend {
 
 #[derive(Clone)]
 struct GuestCtx {
+    vm_id: String,
     hostname: String,
     image: String,
     env: BTreeMap<String, String>,
@@ -119,6 +136,7 @@ impl VmmBackend for FakeBackend {
             .unwrap()
             .insert(spec.vm_id.clone(), std::sync::Arc::clone(&secrets));
         let ctx = GuestCtx {
+            vm_id: spec.vm_id.clone(),
             hostname: spec.name.clone(),
             image: spec.image.clone(),
             env: spec.env.clone(),
@@ -507,8 +525,19 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 let _ = write_message(&mut wr, &Event::Synced);
             }
             Request::Secrets { secrets } => {
+                if secrets.is_empty() && scrub_failures().lock().unwrap().contains(&ctx.vm_id) {
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::error("simulated secret scrub failure", "EIO"),
+                    );
+                    return;
+                }
                 *ctx.secrets.lock().unwrap() = secrets;
                 let _ = write_message(&mut wr, &Event::SecretsApplied);
+            }
+            Request::SecretsStatus => {
+                let count = ctx.secrets.lock().unwrap().len();
+                let _ = write_message(&mut wr, &Event::SecretsStatus { count, files: 0 });
             }
             Request::Configure { .. } => {
                 let _ = write_message(&mut wr, &Event::Configured);
