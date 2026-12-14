@@ -1006,7 +1006,7 @@ impl Daemon {
         }
         if row.info.cpus > 2 {
             return Err(DaemonError::conflict(format!(
-                "VM {} has {} vCPUs; snapshots and forks support at most 2 in v0.1",
+                "VM {} has {} vCPUs; snapshots and forks support at most 2 in 1.0",
                 row.info.name, row.info.cpus
             ))
             .with_hint("recreate it with `--cpus 2` (the default) to snapshot or fork"));
@@ -1110,7 +1110,7 @@ impl Daemon {
             }
             Err(e) => return Err(e),
         };
-        // Resources are fixed by the snapshot in v0.1; accept the flags only
+        // Resources are fixed by the snapshot in 1.0; accept the flags only
         // when they match so scripts can be explicit without silently differing.
         if let Some(cpus) = req.cpus
             && cpus != snap.cpus
@@ -1121,7 +1121,7 @@ impl Daemon {
                     snap.cpus,
                     if snap.cpus == 1 { "" } else { "s" }
                 ))
-                .with_hint("fork resources are fixed by the snapshot in v0.1; snapshot a VM with the size you want"));
+                .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
             }
         }
         if let Some(mem) = req.mem_mib
@@ -1133,7 +1133,7 @@ impl Daemon {
                     format_mib(snap.mem_mib),
                     format_mib(mem)
                 ))
-                .with_hint("fork resources are fixed by the snapshot in v0.1; snapshot a VM with the size you want"));
+                .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
             }
         }
         // Restores in parallel: the whole point of forks is that N clones take

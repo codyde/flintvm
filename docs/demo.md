@@ -63,27 +63,28 @@ flint rm -f $(flint ls --json | python3 -c 'import json,sys; print(" ".join(v["n
 
 ```console
 $ flint run alpine -- uname -a
-✓ eager-toucan  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 228 ms
-Linux eager-toucan 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
-eager-toucan removed · total 1.99 s
+✓ brave-ibex  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 158 ms
+Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
+brave-ibex removed in the background · total 1.76 s
 
 $ flint snapshot app --name clean
-✓ app  snapshot clean saved in 44 ms · 2.50 GiB logical
+✓ app  snapshot clean saved in 140 ms · 2.50 GiB logical
 
 $ flint fork clean -n 8
-NAME             STATE    BOOT
-quiet-puffin     running  2.46 s
-lucid-finch      running  2.45 s
-wandering-koala  running  2.11 s
-brave-beetle     running  2.10 s
-lively-shark     running  2.10 s
-proud-parrot     running  2.10 s
-bright-dolphin   running  2.44 s
-bold-eagle       running  2.45 s
-forked 8 VMs from clean in 2.47 s
+NAME          STATE    BOOT
+hidden-tapir  running  568 ms
+wild-falcon   running  569 ms
+spry-orca     running  574 ms
+fancy-finch   running  577 ms
+silent-wren   running  573 ms
+witty-lynx    running  574 ms
+rosy-whale    running   85 ms
+solar-marlin  running  569 ms
+forked 8 VMs from clean in 604 ms
 ```
 
-Fork times vary with host load; a quiet testbed shows ~315–450 ms for 4 VMs.
+Fork times vary with host load (the official quiet-window run shows ~110–130 ms
+for 8 VMs); the first run above included the 1567 ms image pull.
 `flint ls --json` is the machine-readable form used above.
 
 ## Optional beats (if you have time)
@@ -96,9 +97,10 @@ Fork times vary with host load; a quiet testbed shows ~315–450 ms for 4 VMs.
 
 ## Do not say
 
-- "Instant" without the number; say "~115 ms to guest init, ~0.57 s from the
-  CLI including daemon and disk setup".
-- "Secure isolation" — v0.1 is for trusted workloads.
+- "Instant" without the number; say "cold boot p50 122 ms (1 vCPU) / 151 ms
+  (2 vCPU), restore → reply 18.9 ms p50, ~200 ms from the CLI, fork 8 in
+  ~110–130 ms".
+- "Secure isolation" — 1.0 is for trusted workloads.
 - "Docker replacement" — it is a machine where Docker runs, not a container
   manager.
-- "Unlimited vCPUs" — v0.1 snapshots 1–2 vCPU VMs; the CLI enforces it.
+- "Unlimited vCPUs" — 1.0 snapshots at most 2 vCPU VMs; the CLI enforces it.

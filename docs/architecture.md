@@ -101,7 +101,7 @@ snapshot never leaves a half-written directory. Restore maps `memory.bin` with
 `MAP_PRIVATE`, which is what makes forks share clean pages. Diff layers store
 only dirty pages (`dirty.idx` + packed pages) against an immutable parent.
 Restore emits a vsock transport reset so each clone starts with a clean agent
-connection. v0.1 snapshots VMs with 1–2 vCPUs; 4-vCPU snapshots are refused.
+connection. 1.0 snapshots VMs with at most 2 vCPUs; more are refused.
 Details and the numbers are in
 [snapshots-and-forks.md](snapshots-and-forks.md).
 
@@ -163,7 +163,7 @@ sees a normal Ethernet NIC at `10.0.2.15/24`, gateway/DNS at
 `10.0.2.2`/`10.0.2.3`, and host ports are forwarded to guest ports. Because it
 is ordinary host sockets owned by the VMM, there is no root daemon, no vmnet
 entitlement, and no network-extension. A DHCP server covers images that ignore
-the kernel cmdline. Measured throughput is ~190–500 MB/s. `socket_vmnet` mode
+the kernel cmdline. Measured throughput is ~556–714 MiB/s. `socket_vmnet` mode
 exists for users who want a real LAN address and are willing to install its
 privileged daemon; IPv6 is not implemented in the userspace stack.
 

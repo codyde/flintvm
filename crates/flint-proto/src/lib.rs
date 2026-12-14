@@ -28,7 +28,7 @@ pub const READY_PORT: u32 = 5253;
 pub const HOST_CID: u32 = 2;
 
 /// Version reported by `ping`.
-pub const AGENT_VERSION: &str = "0.1.0";
+pub const AGENT_VERSION: &str = "1.0.0";
 
 /// Largest allowed frame body, in bytes (1 MiB).
 pub const MAX_FRAME: usize = 1 << 20;
@@ -675,7 +675,7 @@ mod tests {
                 })
                 .unwrap()
             ),
-            json(r#"{"kind":"pong","version":"0.1.0","uptime_ms":42}"#)
+            json(r#"{"kind":"pong","version":"1.0.0","uptime_ms":42}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::exit_code(3)).unwrap()),
@@ -712,8 +712,8 @@ mod tests {
             json(r#"{"kind":"ready"}"#)
         );
         assert_eq!(
-            json(&serde_json::to_string(&Event::agent_ready("0.1.0", 175, "boot-1")).unwrap()),
-            json(r#"{"kind":"ready","version":"0.1.0","uptime_ms":175,"boot_id":"boot-1"}"#)
+            json(&serde_json::to_string(&Event::agent_ready("1.0.0", 175, "boot-1")).unwrap()),
+            json(r#"{"kind":"ready","version":"1.0.0","uptime_ms":175,"boot_id":"boot-1"}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::Connected).unwrap()),
@@ -738,7 +738,7 @@ mod tests {
 
         // And they parse back.
         for raw in [
-            r#"{"kind":"pong","version":"0.1.0","uptime_ms":1}"#,
+            r#"{"kind":"pong","version":"1.0.0","uptime_ms":1}"#,
             r#"{"kind":"started","pid":7}"#,
             r#"{"kind":"stdout","data":"aGk="}"#,
             r#"{"kind":"stderr","data":"aGk="}"#,
@@ -748,7 +748,7 @@ mod tests {
             r#"{"kind":"chunk","data":"aGk="}"#,
             r#"{"kind":"eof"}"#,
             r#"{"kind":"ready"}"#,
-            r#"{"kind":"ready","version":"0.1.0","uptime_ms":1,"boot_id":"b"}"#,
+            r#"{"kind":"ready","version":"1.0.0","uptime_ms":1,"boot_id":"b"}"#,
             r#"{"kind":"connected"}"#,
             r#"{"kind":"written","size":1}"#,
             r#"{"kind":"synced"}"#,
