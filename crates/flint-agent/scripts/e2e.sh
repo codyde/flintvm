@@ -121,6 +121,16 @@ PTY_OUT=$("$CLIENT" --uds "$VSOCK" exec --tty --rows 30 --cols 100 -- tty)
 echo "      $PTY_OUT"
 case "$PTY_OUT" in *"/dev/pts/"*) ok "PTY allocated" ;; *) die "no PTY: $PTY_OUT" ;; esac
 
+say "exec env/cwd, user and stdin"
+CMB=$(printf '/tmp\nbar')
+CMB_OUT=$("$CLIENT" --uds "$VSOCK" exec --cwd /tmp --env FOO=bar -- sh -c 'pwd; echo $FOO')
+[ "$CMB_OUT" = "$CMB" ] || die "env/cwd output: $CMB_OUT"
+UID_OUT=$("$CLIENT" --uds "$VSOCK" exec --user nobody -- id -u)
+[ "$UID_OUT" = 65534 ] || die "--user nobody gave uid $UID_OUT"
+STDIN_OUT=$("$CLIENT" --uds "$VSOCK" exec --stdin /etc/hostname -- cat)
+[ "$STDIN_OUT" = demo ] || die "--stdin cat gave $STDIN_OUT"
+ok "cwd/env, --user nobody (uid 65534) and --stdin all work"
+
 say "5 MiB write_file/read_file round trip"
 dd if=/dev/urandom of="$WORK/big.bin" bs=1048576 count=5 2>/dev/null
 "$CLIENT" --uds "$VSOCK" put "$WORK/big.bin" /tmp/big.bin
