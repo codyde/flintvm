@@ -363,6 +363,34 @@ fn remote_side(arg: &str) -> Option<(String, String)> {
     Some((name.to_string(), path.to_string()))
 }
 
+/// `flint connect NAME PORT`: raw stdio ↔ guest vsock port, like `nc`.
+pub fn connect(ctx: &Ctx, args: crate::ConnectArgs) -> Result<i32, CliError> {
+    let session = ctx
+        .client
+        .connect_guest(&args.name, args.port)
+        .map_err(CliError::from_client)?;
+    let mut writer = session
+        .try_clone()
+        .map_err(|e| CliError::new(format!("connect: {e}")))?;
+    let writer_thread = std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let _ = std::io::copy(&mut stdin, &mut writer);
+        let _ = writer.flush();
+    });
+    let mut reader = session;
+    let mut stdout = std::io::stdout().lock();
+    let result = std::io::copy(&mut reader, &mut stdout);
+    let _ = stdout.flush();
+    // The writer thread blocks on stdin; the process exits after the guest
+    // closes, so detach instead of joining an interactive stdin read.
+    drop(writer_thread);
+    match result {
+        Ok(_) => Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+        Err(e) => Err(CliError::new(format!("connect: {e}"))),
+    }
+}
+
 pub fn logs(ctx: &Ctx, args: crate::LogsArgs) -> Result<i32, CliError> {
     let vm = ctx
         .client

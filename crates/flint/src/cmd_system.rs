@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use flint_api::{ImageList, format_age, format_mib, format_ms};
+use flint_api::{format_age, format_mib, format_ms};
 
 use crate::Ctx;
 use crate::daemon;
@@ -102,26 +102,85 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
-pub fn images(ctx: &Ctx) -> Result<i32, CliError> {
+pub fn images(ctx: &Ctx, args: crate::ImagesArgs) -> Result<i32, CliError> {
+    match args.cmd.unwrap_or(crate::ImagesCmd::Ls) {
+        crate::ImagesCmd::Ls => list_images(ctx),
+        crate::ImagesCmd::Import { name, path, label } => {
+            let labels = crate::parse_kv(&label)?;
+            let abs = std::fs::canonicalize(&path).map_err(|e| {
+                CliError::new(format!("cannot read {}: {e}", path.display()))
+                    .hint("pass a path to an ext4 disk on this Mac")
+            })?;
+            let info = ctx
+                .client
+                .import_image(&name, &abs.display().to_string(), labels)
+                .map_err(CliError::from_client)?;
+            if ctx.json {
+                return ctx.by_json(&info);
+            }
+            if !ctx.quiet {
+                ctx.ui.say(&format!(
+                    "{} {}  imported · {} · {}",
+                    ctx.ui.green("✓"),
+                    ctx.ui.bold(&info.reference),
+                    crate::cmd_exec::human_bytes(info.size_bytes),
+                    ctx.ui.dim(&info.id)
+                ));
+                ctx.ui.status(
+                    &ctx.ui
+                        .dim(&format!("run it with `flint run {}`", info.reference)),
+                );
+            }
+            Ok(0)
+        }
+        crate::ImagesCmd::Rm { reference } => {
+            ctx.client
+                .delete_image(&reference)
+                .map_err(CliError::from_client)?;
+            if !ctx.quiet {
+                ctx.ui.say(&format!(
+                    "{} {}  {}",
+                    ctx.ui.green("✓"),
+                    ctx.ui.bold(&reference),
+                    ctx.ui.dim("removed")
+                ));
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn list_images(ctx: &Ctx) -> Result<i32, CliError> {
     let images = ctx.client.list_images().map_err(CliError::from_client)?;
     if ctx.json {
-        return ctx.by_json(&ImageList { images });
+        return ctx.by_json(&images);
     }
     if images.is_empty() {
         ctx.ui.say(
             &ctx.ui
-                .dim("no images — `flint pull alpine` registers the local image"),
+                .dim("no images — `flint pull alpine` or `flint images import NAME ./disk.ext4`"),
         );
         return Ok(0);
     }
-    let mut t =
-        Table::new(&["REFERENCE", "ID", "SIZE (LOGICAL)", "ROOTFS", "AGE"]).right_align(&[2]);
+    let mut t = Table::new(&["REFERENCE", "KIND", "ID", "SIZE (LOGICAL)", "LABELS", "AGE"])
+        .right_align(&[3]);
     for img in &images {
+        let labels = img
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
         t.row(vec![
             ctx.ui.bold(&img.reference),
+            img.kind.clone(),
             ctx.ui.dim(&img.id),
             crate::cmd_exec::human_bytes(img.size_bytes),
-            ctx.ui.dim(&crate::cmd_vm::shorten(&img.rootfs)),
+            if labels.is_empty() {
+                ctx.ui.dim("-")
+            } else {
+                labels
+            },
             format_age(img.created_at_ms, flint_api::now_ms()),
         ]);
     }

@@ -28,15 +28,17 @@ inspected.
 | Command | Notes |
 |---|---|
 | `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--net user\|none`, `--label`, `-t`, `-d`, `--keep` |
-| `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error`, `--json` |
+| `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error` or `--filter label=k=v`, `--json` (array) |
 | `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` cwd, `-u` user |
 | `shell NAME [-- SHELL]` | interactive PTY, resize forwarded (Ctrl-] detaches) |
+| `connect NAME PORT` | raw stdio ↔ guest vsock port (like `nc`); 5252 is flint-agent |
 | `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
-| `snapshot NAME [--name S]` | snapshot a running 1-2 vCPU VM (v0.1 restore limit; `--cpus 4` VMs are refused with a hint) |
-| `snapshots ls [--vm NAME]` / `snapshots rm KEY` | `KEY` is a name, id or `VM/NAME` |
-| `fork SOURCE [-n N] [--name X] [--no-start]` | fork a snapshot (or a VM's latest), restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed |
+| `snapshot NAME [--name S] [--label k=v]` | snapshot a running 1-2 vCPU VM (v0.1 restore limit; `--cpus 4` VMs are refused with a hint); inherits VM labels |
+| `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
+| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--no-start]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot |
+| `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops; `--vmm` shows VMM events/diagnostics |
 | `pull IMAGE` / `images` | OCI → ext4 with progress bars; images are shared read-only bases, cloned per VM |
 | `inspect NAME` | full details, `--json` |
@@ -96,24 +98,54 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
 
 ```
 GET  /v1/info                      host, versions, capabilities, budget
-GET  /v1/vms                       {"vms": [...]}
+GET  /v1/vms                       {"vms": [...]}; `?label=k=v` filters (repeatable)
 POST /v1/vms                       create (and boot unless start=false)
 GET/DELETE /v1/vms/{key}           ?force=1 to remove a running VM
 POST /v1/vms/{key}/start|stop|pause|resume
-POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}; body may set env/cwd/user/stdin
+POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}; body may set env/cwd/user/stdin/image_exec
+POST /v1/vms/{key}/connect?port=N  HTTP upgrade to a raw bidirectional guest vsock stream
 GET  /v1/vms/{key}/shell           HTTP upgrade to a raw bidirectional stream
 GET  /v1/vms/{key}/logs            ?follow=1&tail=N
 GET/PUT /v1/vms/{key}/files?path=  guest agent file access
-POST /v1/vms/{key}/snapshots       {"name": "..."}
-POST /v1/vms/{key}/fork            {"count": N, "name": "...", "start": true}
-GET  /v1/snapshots?vm=NAME         list; DELETE /v1/snapshots/{key}
+POST /v1/vms/{key}/snapshots       {"name": "...", "labels": {...}}
+POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "start": true}
+GET  /v1/snapshots?vm=NAME&label=k=v   list
+POST /v1/snapshots/prune           {"dry_run": false} → {"pruned": ["vm/name", ...]}
+DELETE /v1/snapshots/{key}?force=1 remove (refuses if live forks use it)
 GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress)
+POST /v1/images/import             {"name": "...", "path": "/host/disk.ext4", "labels": {...}}
 GET  /v1/events                    SSE
 POST /v1/shutdown                  graceful daemon exit
 ```
 
 Errors are `{"error": "...", "code": "...", "hint": "..."}` with a 4xx/5xx status.
 The CLI prints the error and hint as two lines and exits non-zero.
+
+### Event schema (`GET /v1/events`, SSE)
+
+One JSON object per `data:` line:
+
+```json
+{"seq":42,"at_ms":1797...,"kind":"vm.ready","vm_id":"ab12...","vm_name":"web",
+ "state":"running","message":"ready in 287 ms","labels":{"suite":"e2e"},"snapshot":null}
+```
+
+| `kind` | when |
+|---|---|
+| `vm.created` | a new VM record (cold boot or `--no-start`) |
+| `vm.starting` | boot started |
+| `vm.ready` | guest+agent ready, adoption after restart, resume |
+| `vm.stopped` | stopped by user or reconciled after a daemon restart |
+| `vm.exited` | the VM process exited on its own (`state: stopped`, message has the code) |
+| `vm.removed` | record and files deleted |
+| `vm.forked` | a clone was created from a snapshot (`snapshot` names it) |
+| `vm.error` | boot/forward failure (see `last_error`) |
+| `vm.state` | pause/resume transitions |
+| `snapshot.created` / `snapshot.removed` | snapshot lifecycle (`snapshot` field) |
+| `daemon` | daemon notes |
+
+`labels` mirrors the VM's labels; `vm_id`/`vm_name` are stable so supervisors can
+join on them. List commands print a plain array under `--json`.
 
 ## Testing
 
@@ -134,3 +166,4 @@ macOS 15+ on Apple silicon and a signed `flint-vmm`.
   exposed yet.
 - No TCP listener/bearer token yet (unix socket only).
 - `cp` needs `tar` in the guest for directories (busybox tar is enough).
+- Fork vCPUs/memory are fixed by the snapshot in v0.1 (mismatched overrides are refused).

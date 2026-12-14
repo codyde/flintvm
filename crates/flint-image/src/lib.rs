@@ -36,7 +36,7 @@ pub use assets::{
 pub use config::ImageConfig;
 pub use error::{Error, Result};
 pub use ext4::{ToolPaths, clone_disk};
-pub use manifest::{ImageMeta, ResolvedImage, Timings};
+pub use manifest::{ImageMeta, ResolvedImage, SCHEMA_VERSION, Timings};
 pub use progress::{Phase, Progress, ProgressSink};
 pub use reference::Reference;
 pub use store::{

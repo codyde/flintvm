@@ -224,6 +224,22 @@ impl VmmBackend for FakeBackend {
         None
     }
 
+    async fn connect_guest(
+        &self,
+        spec: &StartSpec,
+        port: u32,
+    ) -> std::io::Result<super::BoxStream> {
+        if !self.running.lock().unwrap().contains(&spec.vm_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "fake VM is not running",
+            ));
+        }
+        super::vsock_connect(&spec.vsock_uds, port)
+            .await
+            .map(|s| Box::new(s) as super::BoxStream)
+    }
+
     fn cleanup(&self, spec: &StartSpec) {
         if let Some(stop) = self.listeners.lock().unwrap().remove(&spec.vm_id) {
             stop.store(true, Ordering::Relaxed);

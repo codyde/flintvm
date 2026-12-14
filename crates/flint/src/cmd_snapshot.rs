@@ -1,8 +1,9 @@
 //! Snapshots and forks.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use flint_api::{ForkRequest, SnapshotList, VmList, format_age, format_mib, format_ms};
+use flint_api::{ForkRequest, format_age, format_mib, format_ms, parse_size_mib};
 
 use crate::Ctx;
 use crate::cmd_exec::human_bytes;
@@ -10,34 +11,41 @@ use crate::error::CliError;
 use crate::ui::Table;
 
 pub fn snapshot(ctx: &Ctx, args: crate::SnapshotArgs) -> Result<i32, CliError> {
+    let labels = crate::parse_kv(&args.labels)?;
     let t0 = Instant::now();
     let snap = ctx
         .client
-        .snapshot_vm(&args.name, args.snapshot_name.as_deref())
+        .snapshot_vm(&args.name, args.snapshot_name.as_deref(), labels)
         .map_err(CliError::from_client)?;
     if ctx.json {
         return ctx.by_json(&snap);
     }
     if !ctx.quiet {
         ctx.ui.say(&format!(
-            "{} {}  snapshot {} saved in {} · {}",
+            "{} {}  snapshot {} saved in {} · {} logical",
             ctx.ui.green("✓"),
             ctx.ui.bold(&snap.vm_name),
             ctx.ui.bold(&snap.name),
             ctx.ui.cyan(&format_ms(t0.elapsed().as_millis() as u64)),
-            ctx.ui
-                .dim(&format!("{} logical", human_bytes(snap.size_bytes)))
+            ctx.ui.dim(&human_bytes(snap.size_bytes))
         ));
     }
     Ok(0)
 }
 
 pub fn snapshots(ctx: &Ctx, args: crate::SnapshotsArgs) -> Result<i32, CliError> {
-    match args.cmd.unwrap_or(crate::SnapshotsCmd::Ls { vm: None }) {
-        crate::SnapshotsCmd::Ls { vm } => list(ctx, vm.as_deref()),
-        crate::SnapshotsCmd::Rm { key } => {
+    match args.cmd.unwrap_or(crate::SnapshotsCmd::Ls {
+        vm: None,
+        label: Vec::new(),
+    }) {
+        crate::SnapshotsCmd::Ls { vm, label } => {
+            let labels = crate::parse_kv(&label)?;
+            list(ctx, vm.as_deref(), &labels)
+        }
+        crate::SnapshotsCmd::Inspect { key } => inspect(ctx, &key),
+        crate::SnapshotsCmd::Rm { key, force } => {
             ctx.client
-                .delete_snapshot(&key)
+                .delete_snapshot(&key, force)
                 .map_err(CliError::from_client)?;
             if !ctx.quiet {
                 ctx.ui.say(&format!(
@@ -49,16 +57,91 @@ pub fn snapshots(ctx: &Ctx, args: crate::SnapshotsArgs) -> Result<i32, CliError>
             }
             Ok(0)
         }
+        crate::SnapshotsCmd::Prune { dry_run } => {
+            let pruned = ctx
+                .client
+                .prune_snapshots(dry_run)
+                .map_err(CliError::from_client)?;
+            if ctx.json {
+                return ctx.by_json(&pruned);
+            }
+            if pruned.is_empty() {
+                ctx.ui.say(&ctx.ui.dim("nothing to prune"));
+            } else {
+                for name in &pruned {
+                    ctx.ui.say(&format!(
+                        "{} {}  {}",
+                        ctx.ui.green(if dry_run { "·" } else { "✓" }),
+                        ctx.ui.bold(name),
+                        ctx.ui.dim(if dry_run { "would remove" } else { "removed" })
+                    ));
+                }
+                if !ctx.quiet {
+                    ctx.ui.status(&ctx.ui.dim(&format!(
+                        "{} snapshot{}{}",
+                        pruned.len(),
+                        if pruned.len() == 1 { "" } else { "s" },
+                        if dry_run {
+                            " would be pruned"
+                        } else {
+                            " pruned"
+                        }
+                    )));
+                }
+            }
+            Ok(0)
+        }
     }
 }
 
-fn list(ctx: &Ctx, vm: Option<&str>) -> Result<i32, CliError> {
-    let snapshots = ctx
+fn inspect(ctx: &Ctx, key: &str) -> Result<i32, CliError> {
+    let s = ctx
         .client
-        .list_snapshots(vm)
+        .get_snapshot(key)
         .map_err(CliError::from_client)?;
     if ctx.json {
-        return ctx.by_json(&SnapshotList { snapshots });
+        return ctx.by_json(&s);
+    }
+    let ui = &ctx.ui;
+    let mut lines: Vec<(&str, String)> = vec![
+        ("vm", ui.bold(&s.vm_name)),
+        ("name", ui.bold(&s.name)),
+        ("id", s.id.clone()),
+        ("kind", s.kind.clone()),
+        ("memory", format_mib(s.mem_mib)),
+        ("cpus", s.cpus.to_string()),
+        ("size", format!("{} logical", human_bytes(s.size_bytes))),
+        (
+            "created",
+            format!("{} ago", format_age(s.created_at_ms, flint_api::now_ms())),
+        ),
+        ("image", s.image.clone()),
+        ("path", crate::cmd_vm::shorten(&s.path)),
+    ];
+    if let Some(parent) = &s.parent {
+        lines.push(("parent", parent.clone()));
+    }
+    if let Some(net) = &s.net {
+        lines.push(("network", net.clone()));
+    }
+    if !s.labels.is_empty() {
+        let labels: Vec<String> = s.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        lines.push(("labels", labels.join(" ")));
+    }
+    let width = lines.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (k, v) in lines {
+        println!("{}  {}", ui.dim(&format!("{k:width$}")), v);
+    }
+    Ok(0)
+}
+
+fn list(ctx: &Ctx, vm: Option<&str>, labels: &BTreeMap<String, String>) -> Result<i32, CliError> {
+    let snapshots = ctx
+        .client
+        .list_snapshots_labeled(vm, labels)
+        .map_err(CliError::from_client)?;
+    if ctx.json {
+        return ctx.by_json(&snapshots);
     }
     if snapshots.is_empty() {
         ctx.ui.say(
@@ -67,15 +150,35 @@ fn list(ctx: &Ctx, vm: Option<&str>) -> Result<i32, CliError> {
         );
         return Ok(0);
     }
-    let mut t = Table::new(&["VM", "NAME", "KIND", "MEM", "SIZE (LOGICAL)", "AGE", "ID"])
-        .right_align(&[3, 4]);
+    let mut t = Table::new(&[
+        "VM",
+        "NAME",
+        "KIND",
+        "MEM",
+        "SIZE (LOGICAL)",
+        "LABELS",
+        "AGE",
+        "ID",
+    ])
+    .right_align(&[3, 4]);
     for s in &snapshots {
+        let labels = s
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
         t.row(vec![
             ctx.ui.bold(&s.vm_name),
             s.name.clone(),
             s.kind.clone(),
             format_mib(s.mem_mib),
             human_bytes(s.size_bytes),
+            if labels.is_empty() {
+                ctx.ui.dim("-")
+            } else {
+                labels
+            },
             format_age(s.created_at_ms, flint_api::now_ms()),
             ctx.ui.dim(&s.id),
         ]);
@@ -86,9 +189,20 @@ fn list(ctx: &Ctx, vm: Option<&str>) -> Result<i32, CliError> {
 
 pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
+    let labels = crate::parse_kv(&args.labels)?;
+    let mem_mib = match &args.mem {
+        Some(m) => {
+            Some(parse_size_mib(m).map_err(|e| CliError::new(e).hint("examples: 512m, 1g"))?)
+        }
+        None => None,
+    };
     let req = ForkRequest {
         count: Some(args.count),
         name: args.name.clone(),
+        name_prefix: args.name_prefix.clone(),
+        labels,
+        cpus: args.cpus,
+        mem_mib,
         start: Some(!args.no_start),
     };
     let vms = ctx
@@ -97,7 +211,7 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
     if ctx.json {
-        return ctx.by_json(&VmList { vms });
+        return ctx.by_json(&vms);
     }
     let mut t = Table::new(&["NAME", "STATE", "BOOT"]).right_align(&[2]);
     for vm in &vms {

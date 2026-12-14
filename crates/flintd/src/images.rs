@@ -33,6 +33,13 @@ pub type ProgressFn = Arc<dyn Fn(ImageProgress) + Send + Sync>;
 pub trait ImageStore: Send + Sync {
     /// Short backend name for `/v1/info` capabilities.
     fn kind(&self) -> &'static str;
+    /// Register a prebuilt ext4 disk under `name`.
+    async fn import(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        labels: BTreeMap<String, String>,
+    ) -> Result<ImageInfo, DaemonError>;
     /// Root directory that holds image data (for `flint info` / doctor).
     fn root(&self) -> String;
     async fn list(&self) -> Result<Vec<ImageInfo>, DaemonError>;
@@ -53,6 +60,80 @@ pub struct OciImageStore {
     root: PathBuf,
     cfg_kernel: Option<PathBuf>,
     agent: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ImportedMeta {
+    name: String,
+    digest: String,
+    size_bytes: u64,
+    created_at_ms: i64,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+/// Validate a name usable with `flint run NAME`.
+pub fn validate_import_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 63 {
+        return Err("image name must be 1-63 characters".into());
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err("image name must start with a lowercase letter or digit".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("image name may contain lowercase letters, digits, '.', '_' or '-'".into());
+    }
+    Ok(())
+}
+
+/// Check the ext4 superblock magic (0xEF53 at 1024 + 0x38) and a sane size.
+pub fn validate_ext4(path: &std::path::Path) -> Result<u64, String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let size = meta.len();
+    if size < 1024 * 1024 {
+        return Err(format!(
+            "{} is only {} bytes; an ext4 disk should be at least 1 MiB",
+            path.display(),
+            size
+        ));
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut head = vec![0u8; 2048];
+    f.read_exact(&mut head)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let magic = u16::from_le_bytes([head[1024 + 0x38], head[1024 + 0x39]]);
+    if magic != 0xEF53 {
+        return Err(format!(
+            "{} does not look like an ext4 filesystem (superblock magic {magic:#06x})",
+            path.display()
+        ));
+    }
+    Ok(size)
+}
+
+fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::Digest as _;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 impl OciImageStore {
@@ -125,6 +206,79 @@ impl OciImageStore {
         }
     }
 
+    fn imported_dir(&self, name: &str) -> PathBuf {
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.root.join("imported").join(safe)
+    }
+
+    fn imported_meta(&self, name: &str) -> Option<(ImportedMeta, PathBuf)> {
+        let dir = self.imported_dir(name);
+        let meta: ImportedMeta =
+            serde_json::from_slice(&std::fs::read(dir.join("meta.json")).ok()?).ok()?;
+        let disk = dir.join("disk.img");
+        disk.is_file().then_some((meta, disk))
+    }
+
+    fn imported_info(&self, meta: &ImportedMeta, disk: &Path) -> ImageInfo {
+        ImageInfo {
+            reference: meta.name.clone(),
+            id: short_id(&meta.digest),
+            size_bytes: meta.size_bytes,
+            kernel: self
+                .cfg_kernel
+                .as_ref()
+                .map(|k| k.display().to_string())
+                .unwrap_or_default(),
+            rootfs: disk.display().to_string(),
+            created_at_ms: meta.created_at_ms,
+            labels: meta.labels.clone(),
+            kind: "imported".into(),
+        }
+    }
+
+    async fn ensure_current(&self, reference: &str) -> Result<(), DaemonError> {
+        let store = self.open()?;
+        let meta = store
+            .load_meta(reference)
+            .map_err(|e| Self::map_error(reference, e))?;
+        if meta.schema >= flint_image::SCHEMA_VERSION {
+            return Ok(());
+        }
+        tracing::info!(
+            image = reference,
+            schema = meta.schema,
+            "image built by an older flint; rebuilding from cached layers"
+        );
+        let agent = self.agent()?;
+        let opts = flint_image::BuildOptions {
+            agent: Some(agent),
+            keep_tar: false,
+            ..flint_image::BuildOptions::default()
+        };
+        let root = self.root.clone();
+        let reference = reference.to_string();
+        tokio::task::spawn_blocking(move || {
+            let store = flint_image::Store::open(&root)
+                .map_err(|e| DaemonError::internal(format!("cannot open image store: {e}")))?;
+            store
+                .rebuild(&reference, &opts, None)
+                .map_err(|e| OciImageStore::map_error(&reference, e))?;
+            Ok::<(), DaemonError>(())
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("image rebuild task: {e}")))??;
+        Ok(())
+    }
+
     fn api_image(&self, img: &flint_image::Image) -> Result<ImageInfo, DaemonError> {
         let mut labels = img.meta.config.labels.clone();
         labels.insert("requested".into(), img.meta.requested.clone());
@@ -145,6 +299,7 @@ impl OciImageStore {
             rootfs: img.disk.display().to_string(),
             created_at_ms: (img.meta.created_at as i64) * 1000,
             labels,
+            kind: "oci".into(),
         })
     }
 
@@ -181,11 +336,40 @@ impl ImageStore for OciImageStore {
 
     async fn list(&self) -> Result<Vec<ImageInfo>, DaemonError> {
         let store = self.open()?;
-        let images = store.list().map_err(|e| Self::map_error("images", e))?;
-        images.iter().map(|i| self.api_image(i)).collect()
+        let mut out: Vec<ImageInfo> = store
+            .list()
+            .map_err(|e| Self::map_error("images", e))?
+            .iter()
+            .filter_map(|i| self.api_image(i).ok())
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(self.root.join("imported")) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some((meta, disk)) = self.imported_meta(name)
+                {
+                    out.push(self.imported_info(&meta, &disk));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.reference.cmp(&b.reference));
+        Ok(out)
     }
 
     async fn resolve(&self, reference: &str) -> Result<ResolvedImage, DaemonError> {
+        if let Some((meta, disk)) = self.imported_meta(reference) {
+            let kernel = self.kernel()?;
+            let info = self.imported_info(&meta, &disk);
+            return Ok(ResolvedImage {
+                info,
+                kernel,
+                disk,
+                command: Vec::new(),
+                env: dev_env(),
+                workdir: Some("/".into()),
+                user: None,
+            });
+        }
+        self.ensure_current(reference).await?;
         let store = self.open()?;
         let img = store
             .get(reference)
@@ -243,6 +427,7 @@ impl ImageStore for OciImageStore {
                     rootfs: image.disk.display().to_string(),
                     created_at_ms: (image.meta.created_at as i64) * 1000,
                     labels,
+                    kind: "oci".into(),
                 }
             };
             Ok::<_, DaemonError>(info)
@@ -255,7 +440,41 @@ impl ImageStore for OciImageStore {
         })
     }
 
+    async fn import(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        labels: BTreeMap<String, String>,
+    ) -> Result<ImageInfo, DaemonError> {
+        validate_import_name(name).map_err(DaemonError::bad_request)?;
+        let size = validate_ext4(path).map_err(DaemonError::bad_request)?;
+        let digest = sha256_file(path)
+            .map_err(|e| DaemonError::internal(format!("cannot hash {}: {e}", path.display())))?;
+        let dir = self.imported_dir(name);
+        std::fs::create_dir_all(&dir)?;
+        let disk = dir.join("disk.img");
+        crate::fsutil::clone_file(path, &disk)
+            .map_err(|e| DaemonError::internal(format!("cannot import {}: {e}", path.display())))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o444));
+        let meta = ImportedMeta {
+            name: name.to_string(),
+            digest,
+            size_bytes: size,
+            created_at_ms: flint_api::now_ms(),
+            labels,
+        };
+        let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
+        std::fs::write(dir.join("meta.json"), json)?;
+        Ok(self.imported_info(&meta, &disk))
+    }
+
     async fn remove(&self, reference: &str) -> Result<(), DaemonError> {
+        let imported = self.imported_dir(reference);
+        if imported.is_dir() {
+            std::fs::remove_dir_all(&imported)?;
+            return Ok(());
+        }
         let store = self.open()?;
         store
             .remove(reference)
@@ -332,6 +551,7 @@ impl LocalImageStore {
             rootfs: rootfs.display().to_string(),
             created_at_ms: flint_api::now_ms(),
             labels: [("source".to_string(), "local-dev".to_string())].into(),
+            kind: "local".into(),
         })
     }
 }
@@ -392,6 +612,18 @@ impl ImageStore for LocalImageStore {
         })
     }
 
+    async fn import(
+        &self,
+        _name: &str,
+        _path: &std::path::Path,
+        _labels: BTreeMap<String, String>,
+    ) -> Result<ImageInfo, DaemonError> {
+        Err(DaemonError::unavailable(
+            "the dev image store cannot import disks",
+            "use the OCI image store (do not set FLINT_FAKE_VMM) for imports",
+        ))
+    }
+
     async fn remove(&self, _reference: &str) -> Result<(), DaemonError> {
         Err(DaemonError::conflict(
             "the local dev image cannot be removed; it is served from config",
@@ -435,6 +667,25 @@ mod tests {
         let err = store.resolve("debian").await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
         assert!(err.body.hint.unwrap().contains("local dev image"));
+    }
+
+    #[test]
+    fn import_validation() {
+        assert!(validate_import_name("my-image_1.0").is_ok());
+        assert!(validate_import_name("Bad Name").is_err());
+        assert!(validate_import_name("-lead").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("disk.ext4");
+        let mut bytes = vec![0u8; 2 * 1024 * 1024];
+        bytes[1024 + 0x38] = 0x53;
+        bytes[1024 + 0x39] = 0xEF;
+        std::fs::write(&good, &bytes).unwrap();
+        assert_eq!(validate_ext4(&good).unwrap(), bytes.len() as u64);
+
+        let bad = dir.path().join("bad.ext4");
+        std::fs::write(&bad, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        assert!(validate_ext4(&bad).is_err());
     }
 
     #[test]

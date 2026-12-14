@@ -624,6 +624,16 @@ impl VmmBackend for ProcessBackend {
     async fn exit_code(&self, pid: u32) -> Option<i32> {
         self.exits.lock().unwrap().get(&pid).copied()
     }
+
+    async fn connect_guest(
+        &self,
+        spec: &StartSpec,
+        port: u32,
+    ) -> std::io::Result<super::BoxStream> {
+        super::vsock_connect(&spec.vsock_uds, port)
+            .await
+            .map(|s| Box::new(s) as super::BoxStream)
+    }
 }
 
 #[allow(dead_code)]

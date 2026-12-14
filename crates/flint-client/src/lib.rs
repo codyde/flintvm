@@ -369,6 +369,23 @@ impl Client {
         self.request::<VmList>("GET", "/v1/vms").map(|l| l.vms)
     }
 
+    /// List VMs filtered by labels (all must match).
+    pub fn list_vms_with_labels(
+        &self,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<VmInfo>> {
+        let mut path = String::from("/v1/vms");
+        let qs: Vec<String> = labels
+            .iter()
+            .map(|(k, v)| format!("label={}", percent(&format!("{k}={v}"))))
+            .collect();
+        if !qs.is_empty() {
+            path.push('?');
+            path.push_str(&qs.join("&"));
+        }
+        self.request::<VmList>("GET", &path).map(|l| l.vms)
+    }
+
     pub fn get_vm(&self, id: &str) -> Result<VmInfo> {
         self.request("GET", &format!("/v1/vms/{}", percent(id)))
     }
@@ -454,10 +471,39 @@ impl Client {
         })
     }
 
+    pub fn get_snapshot(&self, key: &str) -> Result<SnapshotInfo> {
+        self.request("GET", &format!("/v1/snapshots/{}", percent(key)))
+    }
+
+    pub fn delete_image(&self, reference: &str) -> Result<()> {
+        self.request_empty(
+            "DELETE",
+            &format!("/v1/images/{}", percent(reference)),
+            &serde_json::json!({}),
+        )
+    }
+
     pub fn list_snapshots(&self, vm: Option<&str>) -> Result<Vec<SnapshotInfo>> {
-        let path = match vm {
-            Some(v) => format!("/v1/snapshots?vm={}", percent(v)),
-            None => "/v1/snapshots".to_string(),
+        self.list_snapshots_labeled(vm, &std::collections::BTreeMap::new())
+    }
+
+    /// Snapshots with label filters.
+    pub fn list_snapshots_labeled(
+        &self,
+        vm: Option<&str>,
+        labels: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<SnapshotInfo>> {
+        let mut qs = Vec::new();
+        if let Some(v) = vm {
+            qs.push(format!("vm={}", percent(v)));
+        }
+        for (k, v) in labels {
+            qs.push(format!("label={}", percent(&format!("{k}={v}"))));
+        }
+        let path = if qs.is_empty() {
+            "/v1/snapshots".to_string()
+        } else {
+            format!("/v1/snapshots?{}", qs.join("&"))
         };
         self.request::<SnapshotList>("GET", &path)
             .map(|l| l.snapshots)
@@ -510,22 +556,76 @@ impl Client {
         self.request_empty("DELETE", &path, &serde_json::json!({}))
     }
 
-    pub fn snapshot_vm(&self, id: &str, name: Option<&str>) -> Result<SnapshotInfo> {
+    pub fn snapshot_vm(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        labels: std::collections::BTreeMap<String, String>,
+    ) -> Result<SnapshotInfo> {
         self.request_body(
             "POST",
             &format!("/v1/vms/{}/snapshots", percent(id)),
             &CreateSnapshotRequest {
                 name: name.map(str::to_string),
+                labels,
             },
         )
     }
 
-    pub fn delete_snapshot(&self, id: &str) -> Result<()> {
-        self.request_empty(
-            "DELETE",
-            &format!("/v1/snapshots/{}", percent(id)),
-            &serde_json::json!({}),
+    pub fn delete_snapshot(&self, id: &str, force: bool) -> Result<()> {
+        let path = if force {
+            format!("/v1/snapshots/{}?force=1", percent(id))
+        } else {
+            format!("/v1/snapshots/{}", percent(id))
+        };
+        self.request_empty("DELETE", &path, &serde_json::json!({}))
+    }
+
+    /// Remove orphaned snapshot records/directories.
+    pub fn prune_snapshots(&self, dry_run: bool) -> Result<Vec<String>> {
+        self.request_body::<_, PruneSnapshotsResponse>(
+            "POST",
+            "/v1/snapshots/prune",
+            &PruneSnapshotsRequest { dry_run },
         )
+        .map(|r| r.pruned)
+    }
+
+    /// Register a prebuilt ext4 disk as an image.
+    pub fn import_image(
+        &self,
+        name: &str,
+        path: &str,
+        labels: std::collections::BTreeMap<String, String>,
+    ) -> Result<ImageInfo> {
+        self.request_body(
+            "POST",
+            "/v1/images/import",
+            &ImportImageRequest {
+                name: name.to_string(),
+                path: path.to_string(),
+                labels,
+            },
+        )
+    }
+
+    /// Upgrade to a raw bidirectional stream to an arbitrary guest vsock port.
+    pub fn connect_guest(&self, id: &str, port: u16) -> Result<ShellSession> {
+        let (head, reader) = self.open(
+            "POST",
+            &format!("/v1/vms/{}/connect?port={port}", percent(id)),
+            Some(("application/json", b"{}".to_vec())),
+            &[("Connection", "Upgrade"), ("Upgrade", "flint-connect")],
+        )?;
+        if head.status != 101 {
+            let mut body = ResponseBody::new(&head, reader);
+            let mut raw = Vec::new();
+            let _ = body.read_to_end(&mut raw);
+            return Err(error_from_body(head.status, &raw));
+        }
+        Ok(ShellSession {
+            inner: reader.into_inner(),
+        })
     }
 
     pub fn fork_vm(&self, id: &str, req: &ForkRequest) -> Result<Vec<VmInfo>> {

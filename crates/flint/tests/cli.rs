@@ -134,7 +134,7 @@ fn run_keep_ls_table_and_json() {
 
     let json = f.flint(&["--json", "ls"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
-    let vms = v["vms"].as_array().unwrap();
+    let vms = v.as_array().unwrap();
     assert_eq!(vms.len(), 1);
     assert_eq!(vms[0]["name"], "kept");
     assert_eq!(vms[0]["state"], "running");
@@ -197,7 +197,7 @@ fn snapshot_snapshots_fork_and_rm() {
     let fork = f.flint(&["fork", "base", "-n", "2", "--json"]);
     assert_eq!(code(&fork), 0, "{}", stderr(&fork));
     let v: serde_json::Value = serde_json::from_str(&stdout(&fork)).unwrap();
-    assert_eq!(v["vms"].as_array().unwrap().len(), 2);
+    assert_eq!(v.as_array().unwrap().len(), 2);
 
     let human = f.flint(&["fork", "base", "-n", "1"]);
     assert!(stdout(&human).contains("running"), "{}", stdout(&human));
@@ -205,8 +205,12 @@ fn snapshot_snapshots_fork_and_rm() {
     let ls = f.flint(&["ls"]);
     assert_eq!(stdout(&ls).lines().count(), 5, "{}", stdout(&ls)); // header + 1 + 2 + 1
 
-    // A snapshot cannot be removed twice.
-    assert_eq!(code(&f.flint(&["snapshots", "rm", "base"])), 0);
+    // The snapshot has forks; removing it needs --force, then it is gone.
+    let refused = f.flint(&["snapshots", "rm", "base"]);
+    assert_eq!(code(&refused), 1);
+    assert!(stderr(&refused).contains("--force"), "{}", stderr(&refused));
+    let forced = f.flint(&["snapshots", "rm", "base", "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
     assert_eq!(code(&f.flint(&["snapshots", "rm", "base"])), 1);
 }
 

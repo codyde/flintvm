@@ -134,7 +134,9 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
     assert_eq!(err.status(), Some(400));
 
     // Snapshot and fork.
-    let snap = c.snapshot_vm("web", Some("clean")).unwrap();
+    let snap = c
+        .snapshot_vm("web", Some("clean"), Default::default())
+        .unwrap();
     assert_eq!(snap.name, "clean");
     assert_eq!(snap.vm_name, "web");
     assert_eq!(snap.kind, "full");
@@ -366,7 +368,7 @@ fn events_stream_reports_state_changes() {
             events.push(ev);
             if events
                 .iter()
-                .any(|e| e.kind == "vm.state" && e.state == Some(VmState::Stopped))
+                .any(|e| e.kind == "vm.stopped" && e.state == Some(VmState::Stopped))
             {
                 break;
             }
@@ -376,7 +378,7 @@ fn events_stream_reports_state_changes() {
     assert!(
         events
             .iter()
-            .any(|e| e.kind == "vm.state" && e.state == Some(VmState::Stopped)),
+            .any(|e| e.kind == "vm.stopped" && e.state == Some(VmState::Stopped)),
         "{events:?}"
     );
     // Sequence numbers increase.
@@ -438,6 +440,100 @@ fn restart_reconciles_running_vms_to_stopped() {
     let after = c.get_vm("phoenix").unwrap();
     assert_eq!(after.state, VmState::Stopped);
     assert!(after.pid.is_none());
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn labels_filter_snapshots_and_fork_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    let labels: std::collections::BTreeMap<String, String> = [
+        ("suite".to_string(), "e2e".to_string()),
+        ("team".to_string(), "dx".to_string()),
+    ]
+    .into();
+    let vm = c
+        .create_vm(&CreateVmRequest {
+            name: Some("labelled".into()),
+            labels: labels.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut one = std::collections::BTreeMap::new();
+    one.insert("suite".to_string(), "e2e".to_string());
+    assert_eq!(c.list_vms_with_labels(&one).unwrap().len(), 1);
+    one.insert("team".to_string(), "other".to_string());
+    assert!(c.list_vms_with_labels(&one).unwrap().is_empty());
+
+    // Snapshot labels, fork labels and name prefix.
+    let snap = c
+        .snapshot_vm(
+            &vm.name,
+            Some("base"),
+            [("stage".to_string(), "warm".to_string())].into(),
+        )
+        .unwrap();
+    assert_eq!(snap.labels["stage"], "warm");
+    assert_eq!(snap.labels["suite"], "e2e");
+    let forks = c
+        .fork_vm(
+            "base",
+            &ForkRequest {
+                count: Some(2),
+                name_prefix: Some("job-".into()),
+                labels: [("fork".to_string(), "yes".to_string())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(forks.len(), 2);
+    for f in &forks {
+        assert!(f.name.starts_with("job-"), "{}", f.name);
+        assert_eq!(f.labels["stage"], "warm");
+        assert_eq!(f.labels["fork"], "yes");
+        assert_eq!(f.labels["suite"], "e2e");
+    }
+
+    // A snapshot with forks cannot be removed without force.
+    let err = c.delete_snapshot("base", false).unwrap_err();
+    assert_eq!(err.status(), Some(409));
+    assert!(err.hint().unwrap().contains("--force"));
+    c.delete_snapshot("base", true).unwrap();
+    assert!(c.get_snapshot("base").is_err());
+
+    // Prune removes records whose directory disappeared.
+    let snap2 = c
+        .snapshot_vm(&vm.name, Some("gone"), Default::default())
+        .unwrap();
+    std::fs::remove_dir_all(&snap2.path).unwrap();
+    let pruned = c.prune_snapshots(false).unwrap();
+    assert!(pruned.iter().any(|p| p.ends_with("/gone")), "{pruned:?}");
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn raw_connect_reaches_the_guest_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    c.create_vm(&CreateVmRequest {
+        name: Some("raw".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = c.connect_guest("raw", 5252).unwrap();
+    session
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    flint_proto::write_message(&mut session, &flint_proto::Request::Ping).unwrap();
+    let ev = flint_proto::read_message::<_, flint_proto::Event>(&mut session)
+        .unwrap()
+        .expect("pong");
+    match ev {
+        flint_proto::Event::Pong { version, .. } => assert_eq!(version, flint_proto::AGENT_VERSION),
+        other => panic!("expected pong, got {other:?}"),
+    }
     stop_daemon(&socket, handle);
 }
 
