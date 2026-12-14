@@ -1688,13 +1688,24 @@ fn main() {
     )
     .expect("add boot_timer");
 
+    // VMGenID: a 16-byte generation ID in its own page. Linux maps it through the
+    // DT node and reseeds its CRNG when the interrupt fires after a clone. The SPI
+    // is allocated last, after every device, so a restore allocates the same index.
+    let (vmgenid_spi, _vmgenid_irq) = mgr.alloc_irq().expect("vmgenid SPI");
+    let mut fdt_devices = mgr.fdt_devices();
+    fdt_devices.push(fdt::FdtDevice::VmGenId(fdt::VmGenIdDev {
+        addr: layout::VMGENID_ADDR,
+        size: layout::VMGENID_SIZE,
+        irq: vmgenid_spi,
+    }));
+
     // Build and place the device tree.
     let cfg = FdtConfig {
         mem_base: layout::RAM_BASE,
         mem_size: ram_size,
         cpu_mpidrs: (0..smp).map(mpidr_for).collect(),
         cmdline: cmdline.clone(),
-        devices: mgr.fdt_devices(),
+        devices: fdt_devices,
         gic: gic.fdt_info(),
         initrd: None,
     };
@@ -1705,6 +1716,10 @@ fn main() {
     // Map the populated RAM into the guest.
     vm.map_memory(host_addr, layout::RAM_BASE, ram_size)
         .expect("hv_vm_map failed");
+
+    // VMGenID's page is mapped after RAM (HVF wants the main memory region in
+    // place first; mapping it earlier fails with "error registering memory").
+    setup_vmgenid_page(&mut vm).expect("vmgenid page");
 
     // Arm dirty-page tracking: write-protect all guest RAM (drop WRITE) so the
     // first guest write to each page traps as a DirtyFault. The shared tracker
@@ -1887,6 +1902,40 @@ fn host_random(buf: &mut [u8]) {
         if let Ok(mut f) = fs::File::open("/dev/urandom") {
             let _ = f.read_exact(buf);
         }
+    }
+}
+
+/// Map a 4 KiB host page for the VMGenID generation ID and seed it with random
+/// bytes. The page is mapped at a fixed GPA outside guest RAM, so restoring does
+/// not need to touch the snapshot: the restore hook rewrites it.
+fn setup_vmgenid_page(vm: &mut Vm) -> io::Result<usize> {
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            layout::VMGENID_PAGE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANON | libc::MAP_PRIVATE,
+            -1,
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        return Err(io::Error::other("mmap vmgenid page failed"));
+    }
+    refresh_vmgenid(page as usize);
+    vm.map_memory(page as u64, layout::VMGENID_ADDR, layout::VMGENID_PAGE)
+        .map_err(|e| io::Error::other(format!("hv_vm_map vmgenid: {e}")))?;
+    Ok(page as usize)
+}
+
+/// Overwrite the 16-byte generation ID with fresh host randomness. Called at
+/// boot and again for every restore/clone before its interrupt is raised.
+fn refresh_vmgenid(host: usize) {
+    let mut id = [0u8; layout::VMGENID_SIZE as usize];
+    host_random(&mut id);
+    // SAFETY: `host` points at the 4 KiB VMGenID page, mapped for the process.
+    unsafe {
+        std::ptr::copy_nonoverlapping(id.as_ptr(), host as *mut u8, id.len());
     }
 }
 
@@ -2202,6 +2251,12 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
             .map(|t| std::sync::Arc::new(t.clone()) as std::sync::Arc<dyn DirtySink>),
     };
     setup_devices(&mut mgr, &mut ctx, Mode::Restore(&snap.devices))?;
+    // Match the boot-time SPI allocation order: VMGenID's IRQ is allocated after
+    // all recorded devices. The FDT is already in the restored RAM; only the
+    // generation ID and interrupt are fresh.
+    let (_vmgenid_spi, vmgenid_irq) =
+        mgr.alloc_irq().map_err(|e| io::Error::other(format!("vmgenid SPI: {e:?}")))?;
+    let vmgenid_host = setup_vmgenid_page(&mut vm)?;
     let gpu_handle = ctx.gpu_mmio.clone();
     let t_dev = restore_start.elapsed();
 
@@ -2232,6 +2287,17 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     // 7. Set up the interactive console (raw terminal + stdin reader).
     let termios = TermiosGuard::new();
     let mut manager = VcpuManager::new(snap.config.vcpu_count, bus);
+    {
+        let irq = vmgenid_irq.clone();
+        manager.set_post_restore_hook(Box::new(move || {
+            refresh_vmgenid(vmgenid_host);
+            // Pulse the SPI: the Linux driver re-reads the ID on the interrupt
+            // and reseeds when it changed. The GIC latches the edge even though
+            // no vCPU is running yet (barrier 3 gates guest execution).
+            irq.set_spi(true);
+            irq.set_spi(false);
+        }));
+    }
     let q_console = restore_start.elapsed();
 
     let write_name = name.unwrap_or_else(names::generate);
