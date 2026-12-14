@@ -66,10 +66,13 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
   images/              OCI image store: blobs, rootfs.ext4 bases, meta.json
   vms/<id>/
     disk.img           APFS clone of the image base (writable copy)
-    console.log        VMM diagnostics + guest console
-    control.sock       line-JSON VMM control
-    vsock.sock         Firecracker-style vsock UDS
+    console.log        guest console
+    vmm.log            VMM diagnostics + machine-readable events
     snapshots/<name>/  vmstate, memory, gic, disk, manifest
+
+/tmp/flint-<uid>/<id>/ # short socket paths (AF_UNIX limit is 104 bytes)
+    vsock.sock          Firecracker-style vsock UDS (+ vsock.sock_5253)
+    control.sock        line-JSON VMM control
 ```
 
 ## Environment
@@ -77,6 +80,7 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
 | Variable | Effect |
 |---|---|
 | `FLINT_DATA_DIR` | replace `~/.flint` |
+| `FLINT_RUN_DIR` | per-VM socket directory (default `/tmp/flint-<uid>`) |
 | `FLINT_SOCKET` | API socket path |
 | `FLINT_KERNEL` | guest kernel override (default: pinned flint kernel, cached under ~/.flint/kernels) |
 | `FLINT_AGENT` | flint-agent binary injected into images |

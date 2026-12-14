@@ -45,6 +45,12 @@ impl Daemon {
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(&cfg.vms_dir)?;
         std::fs::create_dir_all(&cfg.log_dir)?;
+        std::fs::create_dir_all(&cfg.run_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cfg.run_dir, std::fs::Permissions::from_mode(0o700));
+        }
         if let Some(dir) = cfg.socket.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -1198,8 +1204,8 @@ impl Daemon {
             cmdline: row.cmdline_extra.clone(),
             vm_dir: dir.clone(),
             store: dir,
-            vsock_uds: PathBuf::from(&info.vm_dir).join("vsock.sock"),
-            control_sock: PathBuf::from(&info.vm_dir).join("control.sock"),
+            vsock_uds: self.cfg.run_dir.join(&info.id).join("vsock.sock"),
+            control_sock: self.cfg.run_dir.join(&info.id).join("control.sock"),
             console_log: PathBuf::from(&info.console_log),
             vmm_log: PathBuf::from(&info.vmm_log),
             clone_id: restore.as_ref().map(|_| clone_id_for(&info.id)),

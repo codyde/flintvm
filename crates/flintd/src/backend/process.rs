@@ -249,6 +249,9 @@ impl VmmBackend for ProcessBackend {
             }
         }
         std::fs::create_dir_all(&spec.vm_dir)?;
+        if let Some(dir) = spec.vsock_uds.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let _ = std::fs::remove_file(&spec.control_sock);
         let _ = std::fs::remove_file(&spec.vsock_uds);
         let _ = std::fs::remove_file(flint_agent_client::ready_socket_path(&spec.vsock_uds));

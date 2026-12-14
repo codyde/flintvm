@@ -91,6 +91,9 @@ impl VmmBackend for FakeBackend {
         )?;
 
         // Bind the vsock UDS and serve the agent protocol for real.
+        if let Some(dir) = spec.vsock_uds.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let _ = std::fs::remove_file(&spec.vsock_uds);
         let listener = UnixListener::bind(&spec.vsock_uds).map_err(|e| {
             DaemonError::internal(format!("fake vsock bind {}: {e}", spec.vsock_uds.display()))

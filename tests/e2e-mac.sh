@@ -143,27 +143,33 @@ if [ "$count" = "5" ]; then pass "label filter (5 VMs)"; else fail "label filter
 # 7. raw connect to the agent (5252) and ping ------------------------------
 begin "connect 5252 + ping"
 if python3 - "$FLINT" <<'PY'
-import json, os, select, struct, subprocess, sys
+import json, os, select, struct, subprocess, sys, time
 flint = sys.argv[1]
 p = subprocess.Popen([flint, "connect", "e2e", "5252"], stdin=subprocess.PIPE,
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 frame = json.dumps({"op": "ping"}).encode()
+
+def read_exact(n, deadline):
+    buf = b""
+    while len(buf) < n:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            sys.exit("timeout reading the agent frame")
+        r, _, _ = select.select([p.stdout], [], [], remaining)
+        if not r:
+            sys.exit("timeout reading the agent frame")
+        chunk = os.read(p.stdout.fileno(), n - len(buf))
+        if not chunk:
+            err = p.stderr.read().decode(errors="replace").strip()
+            sys.exit(f"connection closed before a frame: {err}")
+        buf += chunk
+    return buf
+
+deadline = time.time() + 8
 p.stdin.write(struct.pack(">I", len(frame)) + frame)
 p.stdin.flush()
-buf = b""
-while len(buf) < 4:
-    r, _, _ = select.select([p.stdout], [], [], 5)
-    if not r:
-        sys.exit("timeout waiting for frame header")
-    buf += os.read(p.stdout.fileno(), 4 - len(buf))
-n = struct.unpack(">I", buf)[0]
-body = b""
-while len(body) < n:
-    r, _, _ = select.select([p.stdout], [], [], 5)
-    if not r:
-        sys.exit("timeout waiting for frame body")
-    body += os.read(p.stdout.fileno(), n - len(body))
-event = json.loads(body)
+n = struct.unpack(">I", read_exact(4, deadline))[0]
+event = json.loads(read_exact(n, deadline))
 p.kill()
 if event.get("kind") != "pong":
     sys.exit(f"unexpected frame: {event}")
@@ -185,8 +191,11 @@ fi
 
 # 9. import a prebuilt disk (round-trip through the store) -----------------
 begin "images import"
-cp "$("$FLINT" images --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["rootfs"])')" "$TMP/import.ext4"
-if "$FLINT" images import e2e-import "$TMP/import.ext4" --label origin=e2e >/dev/null 2>&1 &&
+MKE2FS=$(command -v mke2fs 2>/dev/null || true)
+[ -n "$MKE2FS" ] || MKE2FS=$(ls /opt/homebrew/opt/e2fsprogs/sbin/mke2fs 2>/dev/null || true)
+truncate -s 16m "$TMP/import.ext4"
+"$MKE2FS" -q -t ext4 -F "$TMP/import.ext4" >/dev/null 2>&1
+if [ -x "$MKE2FS" ] && "$FLINT" images import e2e-import "$TMP/import.ext4" --label origin=e2e >/dev/null 2>&1 &&
    "$FLINT" images --json | python3 -c '
 import json,sys
 imgs=json.load(sys.stdin)
