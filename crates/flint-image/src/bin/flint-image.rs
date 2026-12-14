@@ -1,0 +1,508 @@
+//! Developer CLI for the image store.
+//!
+//! `flint-image pull alpine:3.21` downloads, flattens and builds a bootable
+//! arm64 ext4 root disk, printing progress on stderr. The daemon uses the same
+//! library API, so this binary doubles as a debugging tool.
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use flint_image::{
+    BuildOptions, Image, Phase, Progress, Store, default_store_dir, human_bytes,
+};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("flint-image: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn usage() -> &'static str {
+    "flint-image: OCI images to bootable arm64 ext4 root disks
+
+USAGE:
+  flint-image [--store DIR] <COMMAND> [ARGS]
+
+COMMANDS:
+  pull <REFERENCE>     Resolve, download layers, flatten and build the ext4 disk
+  build <REFERENCE>    Rebuild the disk from cached layers (no registry calls
+                       unless a blob is missing)
+  ls                   List built images
+  info <REFERENCE>     Print an image's metadata
+  resolve <REFERENCE>  Resolve a reference and print its arm64 manifest/layers
+  rm <REFERENCE>       Remove a built image (layer blobs are kept)
+  clone <REFERENCE> <DEST>
+                       Clone the base disk to a writable per-VM disk
+  path <REFERENCE>     Print the image's root disk path
+
+OPTIONS:
+  --store DIR          Image store root (default ~/.flint/images, $FLINT_IMAGE_STORE)
+  --agent PATH         Agent binary to inject (default $FLINT_AGENT or
+                       ~/.flint/assets/flint-agent)
+  --size SIZE          Explicit sparse disk size, e.g. 2G, 1536M
+  --no-tar             Do not keep the flattened rootfs.tar
+  --threads N          Parallel layer downloads (default 4)
+  --json               Machine-readable output
+
+EXAMPLES:
+  flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike
+  flint-image pull python:3.12-slim --size 4G
+  flint-image ls
+  flint-image clone docker.io/library/alpine:3.21 /tmp/vm-alpine.ext4
+"
+}
+
+#[derive(Default)]
+struct Cli {
+    store: Option<PathBuf>,
+    command: Option<String>,
+    positional: Vec<String>,
+    agent: Option<PathBuf>,
+    size: Option<u64>,
+    keep_tar: bool,
+    threads: Option<usize>,
+    json: bool,
+}
+
+fn run() -> Result<(), String> {
+    let mut cli = Cli {
+        keep_tar: true,
+        ..Cli::default()
+    };
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => {
+                print!("{}", usage());
+                return Ok(());
+            }
+            "--store" => {
+                cli.store = Some(PathBuf::from(
+                    args.next().ok_or("--store needs a directory")?,
+                ));
+            }
+            "--agent" => {
+                cli.agent = Some(PathBuf::from(
+                    args.next().ok_or("--agent needs a path")?,
+                ));
+            }
+            "--size" => {
+                let value = args.next().ok_or("--size needs a value")?;
+                cli.size = Some(parse_size(&value)?);
+            }
+            "--threads" => {
+                let value = args.next().ok_or("--threads needs a number")?;
+                cli.threads = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("invalid --threads value {value:?}"))?,
+                );
+            }
+            "--no-tar" => cli.keep_tar = false,
+            "--json" => cli.json = true,
+            "-V" | "--version" => {
+                println!("flint-image {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option {other:?}\n\n{}", usage()));
+            }
+            other => {
+                if cli.command.is_none() {
+                    cli.command = Some(other.to_string());
+                } else {
+                    cli.positional.push(other.to_string());
+                }
+            }
+        }
+    }
+
+    let command = cli
+        .command
+        .clone()
+        .ok_or_else(|| format!("missing command\n\n{}", usage()))?;
+    let store_dir = cli.store.clone().unwrap_or_else(default_store_dir);
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+
+    match command.as_str() {
+        "pull" | "build" => {
+            let reference = cli
+                .positional
+                .first()
+                .ok_or_else(|| format!("{command} needs an image reference"))?;
+            let opts = BuildOptions {
+                agent: cli.agent.clone(),
+                disk_size: cli.size,
+                keep_tar: cli.keep_tar,
+                layer_threads: cli.threads.unwrap_or(4),
+                ..BuildOptions::default()
+            };
+            let printer = Mutex::new(Printer::new());
+            let callback = |progress: Progress| {
+                printer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .render(&progress);
+            };
+            let image = if command == "pull" {
+                store.pull(reference, &opts, Some(&callback))
+            } else {
+                store.rebuild(reference, &opts, Some(&callback))
+            }
+            .map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&image.meta).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_image(&image);
+            }
+        }
+        "ls" | "list" => {
+            let images = store.list().map_err(|e| e.to_string())?;
+            if cli.json {
+                let metas: Vec<_> = images.iter().map(|i| &i.meta).collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&metas).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_list(&images);
+            }
+        }
+        "info" => {
+            let reference = cli
+                .positional
+                .first()
+                .ok_or("info needs an image reference")?;
+            let image = store.get(reference).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&image.meta).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_image(&image);
+            }
+        }
+        "resolve" => {
+            let reference = cli
+                .positional
+                .first()
+                .ok_or("resolve needs an image reference")?;
+            let resolved = store.resolve(reference).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resolved).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("reference   {}", resolved.reference);
+                println!("manifest    {}", resolved.manifest_digest);
+                println!("config      {}", resolved.config_digest);
+                println!(
+                    "platform    {}/{}",
+                    resolved.os,
+                    match &resolved.variant {
+                        Some(v) => format!("{}/{v}", resolved.architecture),
+                        None => resolved.architecture.clone(),
+                    }
+                );
+                println!("layers      {}", resolved.layers.len());
+                for (index, layer) in resolved.layers.iter().enumerate() {
+                    println!(
+                        "  {:2}. {}  {:>10}  {}",
+                        index + 1,
+                        layer.digest,
+                        human_bytes(layer.size),
+                        layer.media_type
+                    );
+                }
+                let command = resolved.config.command();
+                if !command.is_empty() {
+                    println!("command     {}", command.join(" "));
+                }
+                if let Some(dir) = &resolved.config.working_dir {
+                    println!("workdir     {dir}");
+                }
+                if let Some(user) = &resolved.config.user {
+                    println!("user        {user}");
+                }
+                if !resolved.config.env.is_empty() {
+                    println!("env         {}", resolved.config.env.join(" "));
+                }
+            }
+        }
+        "rm" | "remove" => {
+            let reference = cli.positional.first().ok_or("rm needs an image reference")?;
+            store.remove(reference).map_err(|e| e.to_string())?;
+            if !cli.json {
+                println!("removed {reference}");
+            }
+        }
+        "clone" => {
+            let reference = cli
+                .positional
+                .first()
+                .ok_or("clone needs an image reference")?;
+            let dest = cli
+                .positional
+                .get(1)
+                .ok_or("clone needs a destination path")?;
+            let image = store.get(reference).map_err(|e| e.to_string())?;
+            image
+                .clone_to(Path::new(dest))
+                .map_err(|e| e.to_string())?;
+            if !cli.json {
+                println!("cloned {reference} -> {dest}");
+            }
+        }
+        "path" => {
+            let reference = cli
+                .positional
+                .first()
+                .ok_or("path needs an image reference")?;
+            let image = store.get(reference).map_err(|e| e.to_string())?;
+            println!("{}", display_path(&image.disk));
+        }
+        other => return Err(format!("unknown command {other:?}\n\n{}", usage())),
+    }
+    Ok(())
+}
+
+fn parse_size(value: &str) -> Result<u64, String> {
+    let text = value.trim().to_ascii_lowercase();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let (number, suffix) = text.split_at(split);
+    let multiplier: u64 = match suffix {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024u64.pow(4),
+        other => return Err(format!("unknown size suffix {other:?}")),
+    };
+    let number: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid size {value:?}"))?;
+    if !number.is_finite() || number <= 0.0 {
+        return Err(format!("invalid size {value:?}"));
+    }
+    let bytes = (number * multiplier as f64).round() as u64;
+    if bytes == 0 {
+        return Err(format!("size {value:?} is too small"));
+    }
+    Ok(bytes)
+}
+
+struct Printer {
+    tty: bool,
+    last_phase: Option<Phase>,
+    last_percent: i64,
+    line_open: bool,
+}
+
+impl Printer {
+    fn new() -> Self {
+        Self {
+            tty: std::io::stderr().is_terminal(),
+            last_phase: None,
+            last_percent: -1,
+            line_open: false,
+        }
+    }
+
+    fn render(&mut self, progress: &Progress) {
+        let mut err = std::io::stderr().lock();
+        if !self.tty {
+            let percent = (progress.overall_fraction() * 100.0) as i64;
+            let phase_changed = self.last_phase != Some(progress.phase);
+            let noteworthy = progress.phase == Phase::Downloading
+                && percent >= self.last_percent + 10;
+            if phase_changed || noteworthy || progress.phase == Phase::Done {
+                let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
+                self.last_percent = percent;
+            }
+            self.last_phase = Some(progress.phase);
+            return;
+        }
+
+        match progress.phase {
+            Phase::Downloading | Phase::Verifying => {
+                let width = 26;
+                let fraction = if progress.phase == Phase::Verifying {
+                    progress.overall_fraction()
+                } else {
+                    progress.overall_fraction()
+                };
+                let filled = (fraction * width as f32).round() as usize;
+                let bar = format!(
+                    "{}{}",
+                    "#".repeat(filled.min(width)),
+                    "-".repeat(width - filled.min(width))
+                );
+                let _ = write!(
+                    err,
+                    "\r\x1b[2K{} [{}] {:3.0}%  {:>9}/{:<9}  layer {}/{}",
+                    progress.phase,
+                    bar,
+                    fraction * 100.0,
+                    human_bytes(progress.overall_done),
+                    human_bytes(progress.overall_total),
+                    (progress.layer_index + 1).min(progress.layer_count),
+                    progress.layer_count
+                );
+                let _ = err.flush();
+                self.line_open = true;
+            }
+            _ => {
+                if self.line_open {
+                    let _ = write!(err, "\r\x1b[2K");
+                    self.line_open = false;
+                }
+                let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
+            }
+        }
+        self.last_phase = Some(progress.phase);
+        if progress.phase == Phase::Done && self.line_open {
+            let _ = write!(err, "\r\x1b[2K");
+            self.line_open = false;
+        }
+    }
+}
+
+fn describe(progress: &Progress) -> String {
+    if let Some(message) = &progress.message {
+        return message.clone();
+    }
+    if let Some(digest) = &progress.layer_digest {
+        format!(
+            "{digest} {}/{} ({}%)",
+            human_bytes(progress.layer_done),
+            human_bytes(progress.layer_total),
+            (progress.layer_fraction() * 100.0) as u32
+        )
+    } else {
+        format!(
+            "{} of {}",
+            human_bytes(progress.overall_done),
+            human_bytes(progress.overall_total)
+        )
+    }
+}
+
+fn print_image(image: &Image) {
+    let meta = &image.meta;
+    println!("image       {}", meta.reference);
+    println!("digest      {}", meta.digest);
+    println!(
+        "platform    {}/{}",
+        meta.os,
+        match &meta.variant {
+            Some(v) => format!("{}/{}", meta.architecture, v),
+            None => meta.architecture.clone(),
+        }
+    );
+    let command = meta.config.command();
+    if !command.is_empty() {
+        println!("command     {}", command.join(" "));
+    }
+    if let Some(dir) = &meta.config.working_dir {
+        println!("workdir     {dir}");
+    }
+    if let Some(user) = &meta.config.user {
+        println!("user        {user}");
+    }
+    if !meta.config.env.is_empty() {
+        println!("env         {}", meta.config.env.join(" "));
+    }
+    println!(
+        "disk        {}  {} sparse, {} allocated",
+        display_path(&image.disk),
+        human_bytes(meta.disk_bytes),
+        human_bytes(meta.disk_alloc_bytes)
+    );
+    if let Some(tar) = &image.tar {
+        let size = std::fs::metadata(tar).map(|m| m.len()).unwrap_or(0);
+        println!("tar         {}  {}", display_path(tar), human_bytes(size));
+    }
+    println!(
+        "content     {} in {} layers",
+        human_bytes(meta.content_bytes),
+        meta.layers.len()
+    );
+    println!(
+        "timings     resolve {} ms, download {} ms, flatten {} ms, mke2fs {} ms, metadata {} ms, total {} ms",
+        meta.timings.resolve_ms,
+        meta.timings.download_ms,
+        meta.timings.flatten_ms,
+        meta.timings.mke2fs_ms,
+        meta.timings.fixup_ms,
+        meta.timings.total_ms
+    );
+}
+
+fn print_list(images: &[Image]) {
+    if images.is_empty() {
+        println!("no images (try: flint-image pull alpine:3.21)");
+        return;
+    }
+    println!(
+        "{:<48} {:>10} {:>10} {:>8}  {}",
+        "REFERENCE", "DISK", "ALLOC", "LAYERS", "AGE"
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for image in images {
+        let meta = &image.meta;
+        let age = now.saturating_sub(meta.created_at);
+        println!(
+            "{:<48} {:>10} {:>10} {:>8}  {}",
+            truncate(&meta.reference, 48),
+            human_bytes(meta.disk_bytes),
+            human_bytes(meta.disk_alloc_bytes),
+            meta.layers.len(),
+            duration(age)
+        );
+    }
+}
+
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}d", seconds / 86400)
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if let Ok(stripped) = path.strip_prefix(&home) {
+            return format!("~/{}", stripped.display());
+        }
+    }
+    path.display().to_string()
+}

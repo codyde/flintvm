@@ -8,6 +8,7 @@ members = [
     "crates/vmnet",
     "crates/sandbox",
     "crates/flint-vmm",
+    "crates/flint-image",
 ]
 
 [workspace.package]

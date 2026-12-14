@@ -1,0 +1,492 @@
+//! ext4 root-disk construction and APFS cloning.
+//!
+//! We run as an ordinary macOS user, so we cannot chown files while extracting
+//! an image. Homebrew's e2fsprogs is built `--without-libarchive`, so
+//! `mke2fs -d rootfs.tar` is unavailable here (it errors in
+//! `__populate_fs_from_tar`). The fallback that keeps ownership exact:
+//!
+//! 1. extract the flattened tar into a staging directory as ourselves;
+//! 2. `mke2fs -t ext4 -F -d <staging> <sparse file>` (preserves modes, setuid,
+//!    symlinks, hardlinks and timestamps);
+//! 3. replay the tar's uid/gid, xattrs and device nodes into the image with a
+//!    `debugfs` command script (`sif`, `ea_set`, `mknod`).
+//!
+//! `debugfs` writes inodes directly and recomputes checksums, so the result is
+//! byte-identical in ownership terms to a root-run extraction.
+
+use std::collections::HashSet;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::BufReader;
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use crate::error::{Error, Result};
+use crate::flatten::normalize_path;
+
+#[derive(Clone, Debug)]
+pub struct ToolPaths {
+    pub mke2fs: PathBuf,
+    pub debugfs: PathBuf,
+}
+
+impl ToolPaths {
+    /// Locate e2fsprogs, preferring Homebrew's keg (which is not on PATH by
+    /// default: Homebrew does not link sbin binaries).
+    pub fn discover() -> Result<Self> {
+        let mke2fs = std::env::var_os("FLINT_MKE2FS")
+            .map(PathBuf::from)
+            .or_else(|| {
+                [
+                    "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs",
+                    "/usr/local/opt/e2fsprogs/sbin/mke2fs",
+                    "/opt/homebrew/sbin/mke2fs",
+                    "/usr/local/sbin/mke2fs",
+                    "/sbin/mke2fs",
+                    "/usr/sbin/mke2fs",
+                    "/usr/bin/mke2fs",
+                ]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| is_executable(p))
+            })
+            .or_else(|| find_in_path("mke2fs"))
+            .ok_or_else(|| {
+                Error::Other(
+                    "mke2fs not found. Install e2fsprogs (`brew install e2fsprogs`) or set FLINT_MKE2FS"
+                        .into(),
+                )
+            })?;
+
+        let debugfs = std::env::var_os("FLINT_DEBUGFS")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sibling = mke2fs.with_file_name("debugfs");
+                is_executable(&sibling).then_some(sibling)
+            })
+            .or_else(|| find_in_path("debugfs"))
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "debugfs not found next to {}; install e2fsprogs or set FLINT_DEBUGFS",
+                    mke2fs.display()
+                ))
+            })?;
+
+        Ok(ToolPaths { mke2fs, debugfs })
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(bin))
+        .find(|p| is_executable(p))
+}
+
+/// A metadata fixup recorded from the flattened tar.
+#[derive(Debug)]
+struct Fixup {
+    path: String,
+    uid: u32,
+    gid: u32,
+    xattrs: Vec<(String, PathBuf)>,
+    device: Option<(char, u32, u32)>,
+}
+
+pub struct Ext4Build {
+    pub entries: usize,
+    pub mke2fs_ms: u64,
+    pub fixup_ms: u64,
+    pub disk_bytes: u64,
+}
+
+/// Populate `disk` (a pre-sized sparse file) from `tar`.
+pub fn build_ext4(
+    tar: &Path,
+    disk: &Path,
+    staging: &Path,
+    xattr_dir: &Path,
+    disk_bytes: u64,
+    tools: &ToolPaths,
+) -> Result<Ext4Build> {
+    if let Some(parent) = disk.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Sparse file first; mke2fs fills the metadata and leaves free space holey.
+    {
+        let file = File::create(disk)?;
+        file.set_len(disk_bytes)?;
+        file.sync_all().ok();
+    }
+
+    let (fixups, entries) = extract_flattened(tar, staging, xattr_dir)?;
+
+    let mke2fs_start = Instant::now();
+    run_mke2fs(&tools.mke2fs, staging, disk)?;
+    let mke2fs_ms = mke2fs_start.elapsed().as_millis() as u64;
+
+    let fixup_start = Instant::now();
+    apply_fixups(&tools.debugfs, disk, &fixups, xattr_dir)?;
+    let fixup_ms = fixup_start.elapsed().as_millis() as u64;
+
+    // The base disk is immutable by contract: per-VM disks are clones.
+    let mut perms = fs::metadata(disk)?.permissions();
+    perms.set_mode(0o444);
+    fs::set_permissions(disk, perms)?;
+
+    Ok(Ext4Build {
+        entries,
+        mke2fs_ms,
+        fixup_ms,
+        disk_bytes,
+    })
+}
+
+fn run_mke2fs(mke2fs: &Path, staging: &Path, disk: &Path) -> Result<()> {
+    let output = Command::new(mke2fs)
+        .args([
+            "-t",
+            "ext4",
+            "-F",
+            "-q",
+            "-b",
+            "4096",
+            "-I",
+            "256",
+            "-m",
+            "0",
+            "-O",
+            "^has_journal",
+            "-d",
+        ])
+        .arg(staging)
+        .arg(disk)
+        .output()
+        .map_err(Error::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("__populate_fs_from_tar") {
+            return Err(Error::Other(
+                "this mke2fs lacks libarchive tar support; flint-image builds ext4 from a staging directory instead"
+                    .into(),
+            ));
+        }
+        return Err(Error::Tool {
+            tool: mke2fs.to_path_buf(),
+            stderr: format!(
+                "{}{}",
+                stderr,
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn extract_flattened(
+    tar_path: &Path,
+    staging: &Path,
+    xattr_dir: &Path,
+) -> Result<(Vec<Fixup>, usize)> {
+    fs::create_dir_all(staging)?;
+    fs::create_dir_all(xattr_dir)?;
+    let file = File::open(tar_path)?;
+    let mut archive = tar::Archive::new(BufReader::with_capacity(1024 * 1024, file));
+    archive.set_preserve_mtime(true);
+    archive.set_unpack_xattrs(false);
+
+    let mut fixups = Vec::new();
+    let mut seen_case_folded: HashSet<String> = HashSet::new();
+    let mut xattr_counter = 0usize;
+    let mut entries = 0usize;
+    let case_sensitive_fs = std::env::var_os("FLINT_CASE_SENSITIVE_STORE").is_some();
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let raw = entry.path()?.to_string_lossy().into_owned();
+        let Some(rel) = normalize_path(&raw)? else {
+            continue;
+        };
+        entries += 1;
+
+        if !case_sensitive_fs && cfg!(target_os = "macos") {
+            let folded = rel.to_lowercase();
+            if !seen_case_folded.insert(folded) {
+                return Err(Error::Other(format!(
+                    "image has paths that collide on a case-insensitive filesystem (APFS): {rel:?}"
+                )));
+            }
+        }
+
+        let header = entry.header();
+        let etype = header.entry_type();
+        let uid = header.uid().unwrap_or(0) as u32;
+        let gid = header.gid().unwrap_or(0) as u32;
+        let device = if etype.is_character_special() {
+            Some(('c', header.device_major().ok().flatten().unwrap_or(0), header.device_minor().ok().flatten().unwrap_or(0)))
+        } else if etype.is_block_special() {
+            Some(('b', header.device_major().ok().flatten().unwrap_or(0), header.device_minor().ok().flatten().unwrap_or(0)))
+        } else {
+            None
+        };
+        let xattrs = read_xattrs(&mut entry)?;
+
+        if device.is_none() {
+            if let Some(parent) = Path::new(&rel).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(staging.join(parent))?;
+                }
+            }
+            let unpacked = entry.unpack_in(staging)?;
+            if !unpacked {
+                return Err(Error::Other(format!(
+                    "tar entry {rel:?} escaped the staging directory"
+                )));
+            }
+        }
+
+        // Write xattr payloads to files for `debugfs ea_set -f`.
+        let mut xattr_files = Vec::new();
+        for (name, value) in xattrs {
+            let file = xattr_dir.join(format!("{xattr_counter}.bin"));
+            xattr_counter += 1;
+            fs::write(&file, &value)?;
+            xattr_files.push((name, file));
+        }
+
+        fixups.push(Fixup {
+            path: format!("/{rel}"),
+            uid,
+            gid,
+            xattrs: xattr_files,
+            device,
+        });
+    }
+
+    // mke2fs creates / as 0:0 already, but be explicit in case a layer changed
+    // root metadata.
+    fixups.push(Fixup {
+        path: "/".to_string(),
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        device: None,
+    });
+    Ok((fixups, entries))
+}
+
+fn read_xattrs(entry: &mut tar::Entry<'_, BufReader<File>>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if let Some(extensions) = entry.pax_extensions()? {
+        for ext in extensions {
+            let ext = ext?;
+            let key = ext.key_bytes();
+            let name = if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
+                name
+            } else if let Some(name) = key.strip_prefix(b"LIBARCHIVE.xattr.") {
+                name
+            } else {
+                continue;
+            };
+            out.push((
+                String::from_utf8_lossy(name).into_owned(),
+                ext.value_bytes().to_vec(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn apply_fixups(
+    debugfs: &Path,
+    disk: &Path,
+    fixups: &[Fixup],
+    xattr_dir: &Path,
+) -> Result<()> {
+    let script_path = xattr_dir.join("fixups.debugfs");
+    let mut script = String::new();
+    for fixup in fixups {
+        let path = quote_debugfs_path(&fixup.path)?;
+        script.push_str(&format!("sif {path} uid {}\n", fixup.uid));
+        script.push_str(&format!("sif {path} gid {}\n", fixup.gid));
+        for (name, file) in &fixup.xattrs {
+            script.push_str(&format!(
+                "ea_set -f {} {path} {}\n",
+                shell_quote_path(file),
+                name
+            ));
+        }
+        if let Some((kind, major, minor)) = fixup.device {
+            script.push_str(&format!("mknod {path} {kind} {major} {minor}\n"));
+        }
+    }
+    fs::write(&script_path, script)?;
+
+    let output = Command::new(debugfs)
+        .arg("-w")
+        .arg("-f")
+        .arg(&script_path)
+        .arg(disk)
+        .output()
+        .map_err(Error::Io)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(Error::Tool {
+            tool: debugfs.to_path_buf(),
+            stderr: format!("{stderr}\n{stdout}"),
+        });
+    }
+    // debugfs reports per-command failures on stdout but still exits 0.
+    if stdout.contains("File not found by ext2_lookup")
+        || stdout.contains("while trying to open")
+        || stderr.contains("Illegal")
+    {
+        return Err(Error::Tool {
+            tool: debugfs.to_path_buf(),
+            stderr: format!("{stderr}\n{}", tail(&stdout, 20)),
+        });
+    }
+    Ok(())
+}
+
+fn tail(text: &str, lines: usize) -> String {
+    text.lines()
+        .rev()
+        .take(lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn quote_debugfs_path(path: &str) -> Result<String> {
+    if path.contains('\n') || path.contains('\r') {
+        return Err(Error::Other(format!(
+            "cannot represent newline in image path {path:?}"
+        )));
+    }
+    Ok(format!(
+        "\"{}\"",
+        path.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    format!("\"{}\"", path.to_string_lossy().replace('\\', "\\\\"))
+}
+
+/// Pick the image size: content plus a little filesystem overhead and the
+/// configured headroom, but never below the default (2 GiB for flint).
+pub fn choose_disk_size(
+    content_bytes: u64,
+    requested: Option<u64>,
+    headroom: u64,
+    default_size: u64,
+) -> Result<u64> {
+    let overhead = content_bytes / 8;
+    let needed = content_bytes
+        .saturating_add(overhead)
+        .saturating_add(headroom);
+    let chosen = match requested {
+        Some(size) if size < needed => {
+            return Err(Error::Other(format!(
+                "requested disk size {} MiB is too small for this image (need at least {} MiB)",
+                size / (1024 * 1024),
+                needed.div_ceil(1024 * 1024)
+            )));
+        }
+        Some(size) => size,
+        None => default_size.max(needed),
+    };
+    // mke2fs works best on whole MiB sizes.
+    const MIB: u64 = 1024 * 1024;
+    Ok(chosen.div_ceil(MIB) * MIB)
+}
+
+/// Clone a base disk to a per-VM writable disk.
+///
+/// On APFS this is `clonefile(2)`: instant and copy-on-write. Anywhere else
+/// (non-APFS volume, Linux dev host) it falls back to a regular copy, and the
+/// destination is made writable.
+pub fn clone_disk(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dst.exists() {
+        fs::remove_file(dst)?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let src_c = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| Error::Other("source path contains a NUL byte".into()))?;
+        let dst_c = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| Error::Other("destination path contains a NUL byte".into()))?;
+        // SAFETY: both C strings are valid and NUL-terminated.
+        let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+        if rc == 0 {
+            let mut perms = fs::metadata(dst)?.permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(dst, perms)?;
+            return Ok(());
+        }
+        // ENOTSUP / EXDEV / EPERM: fall through to a byte copy. Keep the errno
+        // for the error message if the copy also fails.
+    }
+
+    fs::copy(src, dst)?;
+    let mut perms = fs::metadata(dst)?.permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(dst, perms)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_size_default_is_two_gib() {
+        assert_eq!(
+            choose_disk_size(10 * 1024 * 1024, None, 256 * 1024 * 1024, 2 << 30).unwrap(),
+            2 << 30
+        );
+    }
+
+    #[test]
+    fn disk_size_grows_for_large_content() {
+        let content = 3 * 1024 * 1024 * 1024u64;
+        let size = choose_disk_size(content, None, 256 * 1024 * 1024, 2 << 30).unwrap();
+        assert!(size > content);
+        assert_eq!(size % (1024 * 1024), 0);
+    }
+
+    #[test]
+    fn rejects_too_small_request() {
+        assert!(choose_disk_size(1024 * 1024 * 1024, Some(64 * 1024 * 1024), 0, 0).is_err());
+    }
+
+    #[test]
+    fn debugfs_paths_are_quoted() {
+        assert_eq!(quote_debugfs_path("/a b").unwrap(), "\"/a b\"");
+        assert_eq!(quote_debugfs_path("/a\"b").unwrap(), "\"/a\\\"b\"");
+    }
+}
