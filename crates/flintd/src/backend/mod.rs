@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
-use crate::error::DResult;
+use crate::error::{DResult, DaemonError};
 
 /// A raw bidirectional guest stream (an arbitrary vsock port).
 pub trait RawStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -100,6 +100,9 @@ pub struct StartSpec {
     /// Restores of an agent-image snapshot must see the agent answer; bootstrap
     /// images (spike init) do not have one.
     pub expect_agent: bool,
+    /// Managed secrets to install at start/restore. `None` leaves the guest's
+    /// current set alone; `Some(map)` replaces it (empty clears, used for forks).
+    pub secrets: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +147,19 @@ pub trait VmmBackend: Send + Sync {
     async fn pause(&self, spec: &StartSpec, pid: u32) -> DResult<()>;
     async fn resume(&self, spec: &StartSpec, pid: u32) -> DResult<()>;
     async fn snapshot(&self, spec: &StartSpec, name: &str) -> DResult<SnapshotOutcome>;
+
+    /// Send one JSON request to the VM's VMM control socket (net policy / log).
+    /// Default implementation talks to `spec.control_sock`; the fake backend
+    /// keeps the default and fails cleanly when no socket is listening.
+    async fn control(
+        &self,
+        spec: &StartSpec,
+        value: &serde_json::Value,
+    ) -> DResult<serde_json::Value> {
+        crate::control::request(&spec.control_sock, value, std::time::Duration::from_secs(3))
+            .await
+            .map_err(|e| DaemonError::internal(format!("VMM control socket: {e}")))
+    }
 
     /// True while the VM's process (and therefore the guest) is alive.
     async fn is_alive(&self, spec: &StartSpec, pid: u32) -> bool;

@@ -1,6 +1,6 @@
 [package]
 name = "flint-net"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Userspace (slirp-style) guest networking for flint: no root, no daemons"
 license = "Apache-2.0"
@@ -13,6 +13,8 @@ path = "src/lib.rs"
 flint-devices = { package = "flint-devices", path = "../devices" }
 libc = "0.2"
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 smoltcp = { version = "0.12", default-features = false, features = [
     "std",
     "alloc",

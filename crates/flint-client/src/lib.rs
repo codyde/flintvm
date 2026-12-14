@@ -594,6 +594,25 @@ impl Client {
         self.request("POST", &format!("/v1/vms/{}/resume", percent(id)))
     }
 
+    /// A running VM's egress policy (as the VMM reports it).
+    pub fn net_policy(&self, id: &str) -> Result<serde_json::Value> {
+        self.request("GET", &format!("/v1/vms/{}/net", percent(id)))
+    }
+
+    /// Change a running VM's egress policy live.
+    pub fn set_net_policy(&self, id: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        self.request_body("POST", &format!("/v1/vms/{}/net", percent(id)), body)
+    }
+
+    /// A running VM's bounded egress audit log.
+    pub fn net_log(&self, id: &str, since: Option<u64>, limit: usize) -> Result<serde_json::Value> {
+        let mut path = format!("/v1/vms/{}/net/log?limit={}", percent(id), limit);
+        if let Some(s) = since {
+            path.push_str(&format!("&since={s}"));
+        }
+        self.request("GET", &path)
+    }
+
     pub fn remove_vm(&self, id: &str, force: bool) -> Result<()> {
         let path = if force {
             format!("/v1/vms/{}?force=1", percent(id))
@@ -690,6 +709,66 @@ impl Client {
 
     pub fn fork_vm(&self, id: &str, req: &ForkRequest) -> Result<ForkResponse> {
         self.request_body("POST", &format!("/v1/vms/{}/fork", percent(id)), req)
+    }
+
+    // -- workspaces --------------------------------------------------------
+
+    pub fn create_workspace(&self, req: &WorkspaceCreateRequest) -> Result<WorkspaceInfo> {
+        self.request_body("POST", "/v1/workspaces", req)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let list: WorkspaceList = self.request("GET", "/v1/workspaces")?;
+        Ok(list.workspaces)
+    }
+
+    pub fn get_workspace(&self, name: &str) -> Result<WorkspaceInfo> {
+        self.request("GET", &format!("/v1/workspaces/{}", percent(name)))
+    }
+
+    pub fn delete_workspace(&self, name: &str, force: bool) -> Result<()> {
+        let path = if force {
+            format!("/v1/workspaces/{}?force=1", percent(name))
+        } else {
+            format!("/v1/workspaces/{}", percent(name))
+        };
+        self.request_no_body("DELETE", &path)
+    }
+
+    pub fn start_workspace(&self, name: &str) -> Result<WorkspaceInfo> {
+        self.request("POST", &format!("/v1/workspaces/{}/start", percent(name)))
+    }
+
+    pub fn stop_workspace(&self, name: &str, cold: bool) -> Result<WorkspaceInfo> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/stop", percent(name)),
+            &WorkspaceStopRequest { cold },
+        )
+    }
+
+    pub fn fork_workspace(&self, name: &str, req: &WorkspaceForkRequest) -> Result<ForkResponse> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/fork", percent(name)),
+            req,
+        )
+    }
+
+    pub fn workspace_diff(&self, name: &str) -> Result<WorkspaceDiffResponse> {
+        self.request("POST", &format!("/v1/workspaces/{}/diff", percent(name)))
+    }
+
+    pub fn workspace_pull(
+        &self,
+        name: &str,
+        req: &WorkspacePullRequest,
+    ) -> Result<WorkspacePullResponse> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/pull", percent(name)),
+            req,
+        )
     }
 
     // -- streaming ---------------------------------------------------------

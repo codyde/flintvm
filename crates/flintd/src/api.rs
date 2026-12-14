@@ -43,8 +43,26 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/vms/{key}/logs", get(logs_vm))
         .route("/v1/vms/{key}/files", get(download_file).put(upload_file))
         .route("/v1/vms/{key}/connect", post(connect_vm))
+        .route(
+            "/v1/vms/{key}/net",
+            get(net_policy_get).post(net_policy_set),
+        )
+        .route("/v1/vms/{key}/net/log", get(net_log_get))
         .route("/v1/vms/{key}/snapshots", post(snapshot_vm))
         .route("/v1/vms/{key}/fork", post(fork_vm))
+        .route(
+            "/v1/workspaces",
+            get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/v1/workspaces/{name}",
+            get(get_workspace).delete(delete_workspace),
+        )
+        .route("/v1/workspaces/{name}/start", post(start_workspace))
+        .route("/v1/workspaces/{name}/stop", post(stop_workspace))
+        .route("/v1/workspaces/{name}/fork", post(fork_workspace))
+        .route("/v1/workspaces/{name}/diff", post(diff_workspace))
+        .route("/v1/workspaces/{name}/pull", post(pull_workspace))
         .route("/v1/snapshots", get(list_snapshots))
         .route("/v1/snapshots/prune", post(prune_snapshots))
         .route(
@@ -162,6 +180,7 @@ async fn connect_vm(
     Query(q): Query<ConnectQuery>,
     req: axum::extract::Request,
 ) -> DResult<Response> {
+    d.ensure_awake_for_use(&key).await?;
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
     let (parts, _body) = req.into_parts();
@@ -184,6 +203,9 @@ async fn connect_vm(
         )
     })?;
     let name = row.info.name.clone();
+    let vm_id = row.info.id.clone();
+    d.workspace_activity_begin_vm(&vm_id);
+    let act_daemon = Arc::clone(&d);
     tokio::spawn(async move {
         match on_upgrade.await {
             Ok(upgraded) => {
@@ -192,6 +214,7 @@ async fn connect_vm(
             }
             Err(e) => tracing::debug!(vm = %name, "connect upgrade failed: {e}"),
         }
+        act_daemon.workspace_activity_end_vm(&vm_id);
     });
     Ok(Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -249,6 +272,7 @@ async fn exec_vm(
             .map_err(|e| DaemonError::bad_request(format!("bad exec request: {e}")))?;
         (exec, None)
     };
+    d.ensure_awake_for_use(&key).await?;
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
     if !row.info.agent {
@@ -291,6 +315,9 @@ async fn exec_vm(
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
+    let activity_vm = row.info.id.clone();
+    d.workspace_activity_begin_vm(&activity_vm);
+    let activity_daemon = Arc::clone(&d);
     // `flint run` asks the daemon to clean up so the CLI can return the exit
     // code without waiting for VMM shutdown and disk removal.
     let cleanup = req.cleanup;
@@ -392,6 +419,7 @@ async fn exec_vm(
                 }
             });
         }
+        activity_daemon.workspace_activity_end_vm(&activity_vm);
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -414,6 +442,7 @@ async fn shell_vm(
     Path(key): Path<String>,
     req: axum::extract::Request,
 ) -> DResult<Response> {
+    d.ensure_awake_for_use(&key).await?;
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
     if !row.info.agent {
@@ -458,7 +487,10 @@ async fn shell_vm(
         match on_upgrade.await {
             Ok(upgraded) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
+                let vm_id = row.info.id.clone();
+                d.workspace_activity_begin_vm(&vm_id);
                 let ended = run_shell(d2, row, exec_req, io).await;
+                d.workspace_activity_end_vm(&vm_id);
                 if let Err(e) = ended {
                     tracing::debug!(vm = %name, "shell ended: {e}");
                 } else if cleanup && let Err(e) = d.remove_vm(&name, true).await {
@@ -634,6 +666,34 @@ pub struct LogQuery {
     source: Option<String>,
 }
 
+async fn net_policy_get(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+) -> DResult<Json<serde_json::Value>> {
+    Ok(Json(d.net_policy(&key).await?))
+}
+
+async fn net_policy_set(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> DResult<Json<serde_json::Value>> {
+    Ok(Json(d.set_net_policy(&key, body).await?))
+}
+
+async fn net_log_get(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    Query(q): Query<Vec<(String, String)>>,
+) -> DResult<Json<serde_json::Value>> {
+    let get = |name: &str| q.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let since = get("since").and_then(|s| s.parse::<u64>().ok());
+    let limit = get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100);
+    Ok(Json(d.net_log(&key, since, limit).await?))
+}
+
 async fn logs_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
@@ -729,6 +789,7 @@ async fn download_file(
     Path(key): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> DResult<Response> {
+    d.ensure_awake_for_use(&key).await?;
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
     if !row.info.agent {
@@ -764,6 +825,7 @@ async fn upload_file(
     Query(q): Query<FileQuery>,
     body: Bytes,
 ) -> DResult<StatusCode> {
+    d.ensure_awake_for_use(&key).await?;
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
     if !row.info.agent {
@@ -852,6 +914,78 @@ async fn fork_vm(
     Json(req): Json<ForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
     Ok(Json(d.fork_snapshot(&key, req).await?))
+}
+
+// ---------------------------------------------------------------------------
+// workspaces
+// ---------------------------------------------------------------------------
+
+async fn list_workspaces(State(d): State<Arc<Daemon>>) -> DResult<Json<WorkspaceList>> {
+    Ok(Json(WorkspaceList {
+        workspaces: d.list_workspaces()?,
+    }))
+}
+
+async fn create_workspace(
+    State(d): State<Arc<Daemon>>,
+    Json(req): Json<WorkspaceCreateRequest>,
+) -> DResult<Json<WorkspaceInfo>> {
+    Ok(Json(d.create_workspace(req).await?))
+}
+
+async fn get_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<Json<WorkspaceInfo>> {
+    Ok(Json(d.inspect_workspace(&name)?))
+}
+
+async fn delete_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> DResult<StatusCode> {
+    let force = matches!(q.force.as_deref(), Some("1" | "true" | "yes"));
+    d.remove_workspace(&name, force).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn start_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<Json<WorkspaceInfo>> {
+    Ok(Json(d.start_workspace(&name).await?))
+}
+
+async fn stop_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+    Json(req): Json<WorkspaceStopRequest>,
+) -> DResult<Json<WorkspaceInfo>> {
+    Ok(Json(d.stop_workspace(&name, req.cold).await?))
+}
+
+async fn fork_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+    Json(req): Json<WorkspaceForkRequest>,
+) -> DResult<Json<ForkResponse>> {
+    Ok(Json(d.fork_workspace(&name, req).await?))
+}
+
+async fn diff_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<Json<WorkspaceDiffResponse>> {
+    Ok(Json(d.workspace_diff(&name).await?))
+}
+
+async fn pull_workspace(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+    Json(req): Json<WorkspacePullRequest>,
+) -> DResult<Json<WorkspacePullResponse>> {
+    Ok(Json(d.workspace_pull(&name, req).await?))
 }
 
 // ---------------------------------------------------------------------------

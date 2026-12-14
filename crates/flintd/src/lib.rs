@@ -17,6 +17,7 @@ pub mod names;
 pub mod server;
 pub mod shell;
 pub mod store;
+pub mod workspace;
 
 pub use config::Config;
 pub use error::DaemonError;

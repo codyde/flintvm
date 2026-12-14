@@ -21,10 +21,14 @@ use serde_json::json;
 use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend};
 use crate::error::{DResult, DaemonError};
 
+type SecretMap = std::sync::Arc<Mutex<BTreeMap<String, String>>>;
+type SecretMaps = Mutex<HashMap<String, SecretMap>>;
+
 pub struct FakeBackend {
     boot_ms: u64,
     running: Mutex<HashSet<String>>,
     listeners: Mutex<HashMap<String, std::sync::Arc<AtomicBool>>>,
+    secret_maps: SecretMaps,
     pid: u32,
 }
 
@@ -34,6 +38,7 @@ impl FakeBackend {
             boot_ms,
             running: Mutex::new(HashSet::new()),
             listeners: Mutex::new(HashMap::new()),
+            secret_maps: Mutex::new(HashMap::new()),
             pid: std::process::id(),
         }
     }
@@ -44,6 +49,7 @@ struct GuestCtx {
     hostname: String,
     image: String,
     env: BTreeMap<String, String>,
+    secrets: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
     fs: PathBuf,
 }
 
@@ -72,7 +78,7 @@ impl VmmBackend for FakeBackend {
         std::fs::write(
             &spec.console_log,
             format!(
-                "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=1.0.0 uptime_ms={}\n",
+                "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=1.0.1 uptime_ms={}\n",
                 spec.image,
                 spec.cpus,
                 spec.mem_mib,
@@ -107,14 +113,19 @@ impl VmmBackend for FakeBackend {
             }
             listeners.insert(spec.vm_id.clone(), stop.clone());
         }
+        let secrets = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        self.secret_maps
+            .lock()
+            .unwrap()
+            .insert(spec.vm_id.clone(), std::sync::Arc::clone(&secrets));
         let ctx = GuestCtx {
             hostname: spec.name.clone(),
             image: spec.image.clone(),
             env: spec.env.clone(),
+            secrets,
             fs: spec.vm_dir.join("fs"),
         };
         std::fs::create_dir_all(&ctx.fs)?;
-        let vsock_path = spec.vsock_uds.clone();
         std::thread::Builder::new()
             .name(format!("fake-vsock-{}", spec.name))
             .spawn(move || {
@@ -134,7 +145,6 @@ impl VmmBackend for FakeBackend {
                         Err(_) => break,
                     }
                 }
-                let _ = std::fs::remove_file(&vsock_path);
             })
             .map_err(|e| DaemonError::internal(format!("fake vsock thread: {e}")))?;
 
@@ -145,6 +155,16 @@ impl VmmBackend for FakeBackend {
 
     async fn wait_ready(&self, spec: &StartSpec, pid: u32) -> DResult<Ready> {
         tokio::time::sleep(std::time::Duration::from_millis(self.boot_ms)).await;
+        if let Some(secrets) = &spec.secrets {
+            if let Some(map) = self.secret_maps.lock().unwrap().get(&spec.vm_id) {
+                *map.lock().unwrap() = secrets.clone();
+            } else {
+                self.secret_maps.lock().unwrap().insert(
+                    spec.vm_id.clone(),
+                    std::sync::Arc::new(Mutex::new(secrets.clone())),
+                );
+            }
+        }
         if !self.running.lock().unwrap().contains(&spec.vm_id) {
             return Err(DaemonError::internal(
                 "fake VM disappeared before it was ready",
@@ -315,7 +335,8 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 cwd,
                 user: _,
             } => {
-                let mut env = ctx.env.clone();
+                let mut env = ctx.secrets.lock().unwrap().clone();
+                env.extend(ctx.env.clone());
                 env.extend(req_env);
                 if write_message(&mut wr, &Event::Started { pid: 1 }).is_err() {
                     return;
@@ -471,8 +492,15 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     }
                 }
             }
-            Request::Sync { .. } => {
+            Request::Sync { secrets, .. } => {
+                if let Some(map) = secrets {
+                    *ctx.secrets.lock().unwrap() = map;
+                }
                 let _ = write_message(&mut wr, &Event::Synced);
+            }
+            Request::Secrets { secrets } => {
+                *ctx.secrets.lock().unwrap() = secrets;
+                let _ = write_message(&mut wr, &Event::SecretsApplied);
             }
             Request::Configure { .. } => {
                 let _ = write_message(&mut wr, &Event::Configured);
@@ -701,6 +729,25 @@ fn run_argv(
                 }
             }
         }
+        "mkdir" => {
+            let mut err = String::new();
+            let mut code = 0;
+            for a in args.iter().filter(|a| !a.starts_with('-')) {
+                match fs_path(ctx, a) {
+                    Some(p) => {
+                        if let Err(e) = std::fs::create_dir_all(&p) {
+                            err.push_str(&format!("mkdir: {a}: {e}\n"));
+                            code = 1;
+                        }
+                    }
+                    None => {
+                        err.push_str(&format!("mkdir: {a}: Invalid argument\n"));
+                        code = 1;
+                    }
+                }
+            }
+            (String::new(), err, code)
+        }
         "true" => (String::new(), String::new(), 0),
         "false" => (String::new(), String::new(), 1),
         "sh" | "ash" | "bash" => {
@@ -795,6 +842,7 @@ mod tests {
             net: Some("none".into()),
             boot_timeout_ms: 5_000,
             expect_agent: true,
+            secrets: None,
         }
     }
 

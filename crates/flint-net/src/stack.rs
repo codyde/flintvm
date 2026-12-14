@@ -37,8 +37,9 @@ use smoltcp::wire::{
     IpListenEndpoint, IpProtocol, Ipv4Address, Ipv4Repr, TcpPacket, UdpPacket, UdpRepr,
 };
 
-use crate::dhcp;
-use crate::wire;
+use crate::dns;
+use crate::policy::{Mode, Policy, PolicyHandle};
+use crate::{dhcp, wire};
 
 /// Per-direction TCP buffer per connection (window is capped at 64 KiB by TCP).
 const TCP_BUF: usize = 64 * 1024;
@@ -131,6 +132,12 @@ pub struct NetConfig {
     pub forwards: Vec<PortForward>,
     /// Answer DHCP DISCOVER/REQUEST (stock images that do not read the cmdline).
     pub dhcp: bool,
+    /// Egress policy. Defaults to `full`, which is the pre-policy behaviour plus
+    /// the default LAN/metadata block (see `policy.rs`).
+    pub policy: Policy,
+    /// Emit one JSON `{"event":"net.denied",...}` line to stderr per denial, so
+    /// flintd can forward it on its event stream.
+    pub emit_denial_events: bool,
 }
 
 impl NetConfig {
@@ -146,6 +153,8 @@ impl NetConfig {
             dns_server: None,
             forwards: Vec::new(),
             dhcp: true,
+            policy: Policy::full(),
+            emit_denial_events: false,
         }
     }
 }
@@ -166,6 +175,10 @@ pub struct NetStats {
     pub host_connect_errors: AtomicU64,
     pub open_conns: AtomicU64,
     pub open_flows: AtomicU64,
+    pub tcp_denied: AtomicU64,
+    pub udp_denied: AtomicU64,
+    pub dns_denied: AtomicU64,
+    pub icmp_denied: AtomicU64,
 }
 
 /// A frozen copy for logging / `--json`.
@@ -184,6 +197,10 @@ pub struct StatsSnapshot {
     pub host_connect_errors: u64,
     pub open_conns: usize,
     pub open_flows: usize,
+    pub tcp_denied: u64,
+    pub udp_denied: u64,
+    pub dns_denied: u64,
+    pub icmp_denied: u64,
 }
 
 impl NetStats {
@@ -203,6 +220,10 @@ impl NetStats {
             host_connect_errors: g(&self.host_connect_errors),
             open_conns: g(&self.open_conns) as usize,
             open_flows: g(&self.open_flows) as usize,
+            tcp_denied: g(&self.tcp_denied),
+            udp_denied: g(&self.udp_denied),
+            dns_denied: g(&self.dns_denied),
+            icmp_denied: g(&self.icmp_denied),
         }
     }
 }
@@ -291,6 +312,10 @@ struct Conn {
     host_write_shutdown: bool,
     guest_fin_sent: bool,
     last: Instant,
+    /// Audit-log entry for this connection (updated with byte counters).
+    audit_seq: Option<u64>,
+    bytes_tx: u64,
+    bytes_rx: u64,
 }
 
 struct DnsRetry {
@@ -306,6 +331,11 @@ struct UdpFlow {
     real: SocketAddrV4,
     last: Instant,
     dns: Option<DnsRetry>,
+    /// The queried name for a DNS flow (used to grant the answer IPs).
+    dns_name: Option<String>,
+    audit_seq: Option<u64>,
+    bytes_tx: u64,
+    bytes_rx: u64,
 }
 
 type ConnectDone = (u64, io::Result<TcpStream>);
@@ -330,6 +360,11 @@ pub struct NetStack {
     next_conn_id: u64,
     next_sport: u16,
     t0: Instant,
+    policy: PolicyHandle,
+    policy_gen: u64,
+    /// Aborted listener sockets waiting to be removed once smoltcp has emitted
+    /// their RST (denied connections); removed in `reap`.
+    retired: Vec<SocketHandle>,
     last_report: Option<Instant>,
     /// The guest's MAC as last seen on the wire. Normally the configured one, but
     /// after a snapshot restore the device state (and MAC) resume while this stack
@@ -397,6 +432,8 @@ impl NetStack {
         };
 
         let (connect_tx, connect_rx) = mpsc::channel();
+        let policy = PolicyHandle::new(cfg.policy.clone(), cfg.gateway_ip, cfg.prefix_len);
+        let policy_gen = policy.generation();
         Ok(Self {
             cfg,
             iface,
@@ -416,6 +453,9 @@ impl NetStack {
             next_conn_id: 1,
             next_sport: 40_000,
             t0: Instant::now(),
+            policy,
+            policy_gen,
+            retired: Vec::new(),
             last_report: None,
             learned_guest_mac: None,
             announce_at: [0u64, 300, 1000, 2000, 3500]
@@ -427,6 +467,52 @@ impl NetStack {
 
     pub fn cfg(&self) -> &NetConfig {
         &self.cfg
+    }
+
+    /// Shared egress policy + audit log (clone into the VMM control handler).
+    pub fn policy(&self) -> PolicyHandle {
+        self.policy.clone()
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    /// Append an audit entry; emit a `net.denied` event for denials when the
+    /// config asks for it (flintd forwards those to its event stream).
+    fn audit(
+        &mut self,
+        action: &str,
+        proto: &str,
+        ip: Ipv4Addr,
+        port: u16,
+        domain: Option<&str>,
+        reason: &str,
+    ) -> u64 {
+        let seq = self
+            .policy
+            .audit_push(action, proto, &ip.to_string(), port, domain, reason);
+        if action == "deny" && self.cfg.emit_denial_events {
+            let dom = match domain {
+                Some(d) => format!("\"{d}\""),
+                None => "null".to_string(),
+            };
+            eprintln!(
+                "{{\"event\":\"net.denied\",\"proto\":\"{proto}\",\"ip\":\"{ip}\",\"port\":{port},\"domain\":{dom},\"reason\":\"{reason}\"}}"
+            );
+        }
+        seq
+    }
+
+    fn deny(
+        &mut self,
+        proto: &str,
+        ip: Ipv4Address,
+        port: u16,
+        domain: Option<&str>,
+        reason: &str,
+    ) -> u64 {
+        self.audit("deny", proto, std4(ip), port, domain, reason)
     }
 
     /// The resolvers DNS is forwarded to (empty if none were found).
@@ -497,6 +583,13 @@ impl NetStack {
             }
             IpProtocol::Udp => self.on_udp(&ip, l4, guest_mac),
             IpProtocol::Icmp => {
+                let now = self.now_ms();
+                if !self.policy.check_ip_port(std4(ip.dst_addr), 0, now).allow {
+                    self.stats.icmp_denied.fetch_add(1, Ordering::Relaxed);
+                    let reason = self.policy.check_ip_port(std4(ip.dst_addr), 0, now).reason;
+                    self.deny("icmp", ip.dst_addr, 0, None, reason);
+                    return;
+                }
                 if let Some(reply) = wire::icmp_echo_reply_frame(
                     self.cfg.host_mac,
                     guest_mac,
@@ -558,9 +651,146 @@ impl NetStack {
 
         let guest = SocketAddrV4::new(std4(ip.src_addr), src_port);
         let virt = SocketAddrV4::new(std4(ip.dst_addr), dst_port);
-        let real = self.map_virt(virt);
-        let is_dns = virt.ip() == &self.cfg.dns_ip && virt.port() == 53;
 
+        // DNS to the gateway's DNS alias is filtered by name, not by IP.
+        if virt.ip() == &self.cfg.dns_ip && virt.port() == 53 {
+            self.on_dns_query(&body, ip, src_port, guest_mac);
+            return;
+        }
+
+        let now = self.now_ms();
+        let decision = self.policy.check_ip_port(*virt.ip(), virt.port(), now);
+        let existing = self
+            .flows
+            .iter()
+            .position(|f| f.guest == guest && f.virt == virt);
+        if !decision.allow {
+            self.stats.udp_denied.fetch_add(1, Ordering::Relaxed);
+            if existing.is_none() {
+                let domain = self.policy.grant_for(*virt.ip(), now);
+                self.deny(
+                    "udp",
+                    ip.dst_addr,
+                    dst_port,
+                    domain.as_deref(),
+                    decision.reason,
+                );
+            }
+            // Tell the guest immediately instead of letting it time out.
+            let frame = wire::icmp_prohibited_frame(
+                self.cfg.host_mac,
+                guest_mac,
+                ip.dst_addr,
+                std4(ip.src_addr),
+                ip,
+                l4,
+            );
+            self.tx_frame(frame);
+            if let Some(i) = existing {
+                self.flows.remove(i);
+            }
+            return;
+        }
+
+        let real = self.map_virt(virt);
+        let idx = match existing {
+            Some(i) => i,
+            None => {
+                if self.flows.len() >= MAX_FLOWS {
+                    self.stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+                    return;
+                };
+                if sock.set_nonblocking(true).is_err() {
+                    return;
+                }
+                self.stats.udp_flows_total.fetch_add(1, Ordering::Relaxed);
+                let domain = self.policy.grant_for(*virt.ip(), now);
+                let seq = self.audit(
+                    "allow",
+                    "udp",
+                    *virt.ip(),
+                    virt.port(),
+                    domain.as_deref(),
+                    decision.reason,
+                );
+                self.flows.push(UdpFlow {
+                    host: sock,
+                    guest,
+                    virt,
+                    real,
+                    last: Instant::now(),
+                    dns: None,
+                    dns_name: None,
+                    audit_seq: Some(seq),
+                    bytes_tx: 0,
+                    bytes_rx: 0,
+                });
+                self.flows.len() - 1
+            }
+        };
+
+        {
+            let flow = &mut self.flows[idx];
+            flow.last = Instant::now();
+            flow.real = real;
+            match flow.host.send_to(&body, SocketAddr::V4(real)) {
+                Ok(n) => {
+                    flow.bytes_tx += n as u64;
+                    self.stats
+                        .udp_rx_bytes
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => log::debug!("udp send to {real} failed: {e}"),
+            }
+        }
+    }
+
+    /// A DNS query to the gateway's DNS alias: allow/deny by QNAME, forward
+    /// allowed queries, and refuse denied ones with an in-band REFUSED reply.
+    fn on_dns_query(&mut self, body: &[u8], ip: &Ipv4Repr, src_port: u16, guest_mac: [u8; 6]) {
+        let parsed = dns::parse_query(body);
+        let name = parsed.as_ref().map(|q| q.name.clone()).unwrap_or_default();
+        let decision = match &parsed {
+            Some(q) => self.policy.check_dns(&q.name),
+            None => crate::policy::Decision {
+                allow: false,
+                reason: "malformed DNS query",
+            },
+        };
+        if !decision.allow {
+            self.stats.dns_denied.fetch_add(1, Ordering::Relaxed);
+            self.deny(
+                "dns",
+                self.cfg.dns_ip,
+                53,
+                if name.is_empty() { None } else { Some(&name) },
+                decision.reason,
+            );
+            if let Some(q) = &parsed
+                && let Some(resp) = dns::refusal_response(body, q)
+            {
+                let frame = wire::udp_frame(
+                    self.cfg.host_mac,
+                    guest_mac,
+                    self.cfg.dns_ip,
+                    53,
+                    std4(ip.src_addr),
+                    src_port,
+                    &resp,
+                );
+                self.tx_frame(frame);
+            }
+            return;
+        }
+
+        let guest = SocketAddrV4::new(std4(ip.src_addr), src_port);
+        let virt = SocketAddrV4::new(self.cfg.dns_ip, 53);
+        let real = self.map_virt(virt);
+        self.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
         let idx = match self
             .flows
             .iter()
@@ -579,39 +809,56 @@ impl NetStack {
                     return;
                 }
                 self.stats.udp_flows_total.fetch_add(1, Ordering::Relaxed);
-                if is_dns {
-                    self.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
-                }
                 self.flows.push(UdpFlow {
                     host: sock,
                     guest,
                     virt,
                     real,
                     last: Instant::now(),
-                    dns: is_dns.then(|| DnsRetry {
-                        query: body.clone(),
+                    dns: Some(DnsRetry {
+                        query: body.to_vec(),
                         next: 1,
                         deadline: Instant::now() + DNS_RETRY,
                     }),
+                    dns_name: None,
+                    audit_seq: None,
+                    bytes_tx: 0,
+                    bytes_rx: 0,
                 });
                 self.flows.len() - 1
             }
         };
-
         {
             let flow = &mut self.flows[idx];
             flow.last = Instant::now();
             flow.real = real;
-            match flow.host.send_to(&body, SocketAddr::V4(real)) {
+            flow.dns_name = Some(name.clone());
+            if let Some(dns) = flow.dns.as_mut() {
+                dns.query.clear();
+                dns.query.extend_from_slice(body);
+                dns.next = 1;
+                dns.deadline = Instant::now() + DNS_RETRY;
+            }
+            match flow.host.send_to(body, SocketAddr::V4(real)) {
                 Ok(n) => {
+                    flow.bytes_tx += n as u64;
                     self.stats
                         .udp_rx_bytes
                         .fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => log::debug!("udp send to {real} failed: {e}"),
+                Err(e) => log::debug!("dns send to {real} failed: {e}"),
             }
         }
+        let seq = self.audit(
+            "allow",
+            "dns",
+            self.cfg.dns_ip,
+            53,
+            Some(&name),
+            decision.reason,
+        );
+        self.policy.audit_update(seq, body.len() as u64, 0);
     }
 
     /// The guest's MAC to address replies to.
@@ -709,6 +956,7 @@ impl NetStack {
     pub fn drive(&mut self) -> Vec<Vec<u8>> {
         self.drain_wake();
         self.drain_rx_queue();
+        self.apply_policy_if_changed();
         self.apply_connect_results();
         self.accept_forwards();
         self.poll_iface();
@@ -729,6 +977,58 @@ impl NetStack {
             .tx_frames
             .fetch_add(out.len() as u64, Ordering::Relaxed);
         out
+    }
+
+    /// A live policy update revoked what established connections/flows are
+    /// allowed to reach: reset those sockets (the guest sees RST) and drop UDP
+    /// flows, so the change takes effect immediately rather than at the next
+    /// connection.
+    fn apply_policy_if_changed(&mut self) {
+        let generation = self.policy.generation();
+        if generation == self.policy_gen {
+            return;
+        }
+        self.policy_gen = generation;
+        let now = self.now_ms();
+        let pol = self.policy.clone();
+        let mut revoke: Vec<(usize, Ipv4Addr, u16, Option<String>)> = Vec::new();
+        for (i, c) in self.conns.iter().enumerate() {
+            if !pol.check_ip_port(*c.virt.ip(), c.virt.port(), now).allow {
+                let domain = pol.grant_for(*c.virt.ip(), now);
+                revoke.push((i, *c.virt.ip(), c.virt.port(), domain));
+            }
+        }
+        let revoked = revoke.len();
+        for (i, ip, port, domain) in revoke.into_iter().rev() {
+            let handle = self.conns[i].handle;
+            self.audit(
+                "deny",
+                "tcp",
+                ip,
+                port,
+                domain.as_deref(),
+                "policy updated: revoked",
+            );
+            self.sockets.get_mut::<tcp::Socket>(handle).abort();
+        }
+        let pol2 = self.policy.clone();
+        let mut removed = 0usize;
+        self.flows.retain(|f| {
+            let keep =
+                f.dns.is_some() || pol2.check_ip_port(*f.virt.ip(), f.virt.port(), now).allow;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        if removed > 0 {
+            self.stats
+                .dropped_frames
+                .fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        log::info!(
+            "net policy updated (generation {generation}, {revoked} connections revoked, {removed} udp flows dropped)"
+        );
     }
 
     fn drain_wake(&mut self) {
@@ -856,6 +1156,9 @@ impl NetStack {
             host_write_shutdown: false,
             guest_fin_sent: false,
             last: Instant::now(),
+            audit_seq: None,
+            bytes_tx: 0,
+            bytes_rx: 0,
         });
         self.next_conn_id += 1;
         self.stats.tcp_conns_total.fetch_add(1, Ordering::Relaxed);
@@ -932,6 +1235,44 @@ impl NetStack {
         let (IpAddress::Ipv4(lip), IpAddress::Ipv4(rip)) = (local.addr, remote.addr);
         let virt = SocketAddrV4::new(std4(lip), local.port);
         let guest = SocketAddrV4::new(std4(rip), remote.port);
+
+        // DNS over TCP would bypass name filtering; only `full` may use it.
+        if virt.port() == 53
+            && *virt.ip() == self.cfg.dns_ip
+            && self.policy.policy().mode != Mode::Full
+        {
+            self.stats.tcp_denied.fetch_add(1, Ordering::Relaxed);
+            self.deny(
+                "tcp",
+                lip,
+                53,
+                None,
+                "DNS over TCP blocked by policy (UDP DNS is filtered)",
+            );
+            self.sockets.get_mut::<tcp::Socket>(slot.handle).abort();
+            self.retired.push(slot.handle);
+            return;
+        }
+
+        let now = self.now_ms();
+        let decision = self.policy.check_ip_port(*virt.ip(), virt.port(), now);
+        if !decision.allow {
+            self.stats.tcp_denied.fetch_add(1, Ordering::Relaxed);
+            let domain = self.policy.grant_for(*virt.ip(), now);
+            self.deny("tcp", lip, virt.port(), domain.as_deref(), decision.reason);
+            self.sockets.get_mut::<tcp::Socket>(slot.handle).abort();
+            self.retired.push(slot.handle);
+            return;
+        }
+        let domain = self.policy.grant_for(*virt.ip(), now);
+        let seq = self.audit(
+            "allow",
+            "tcp",
+            *virt.ip(),
+            virt.port(),
+            domain.as_deref(),
+            decision.reason,
+        );
         let real = self.map_virt(virt);
         let id = self.next_conn_id;
         self.next_conn_id += 1;
@@ -948,6 +1289,9 @@ impl NetStack {
             host_write_shutdown: false,
             guest_fin_sent: false,
             last: Instant::now(),
+            audit_seq: Some(seq),
+            bytes_tx: 0,
+            bytes_rx: 0,
         });
         self.stats.tcp_conns_total.fetch_add(1, Ordering::Relaxed);
         log::debug!("tcp {guest} -> {virt} (host {real})");
@@ -979,6 +1323,14 @@ impl NetStack {
     }
 
     fn pump_conn(&mut self, i: usize) {
+        self.pump_conn_inner(i);
+        if let Some(seq) = self.conns.get(i).and_then(|c| c.audit_seq) {
+            let (tx, rx) = (self.conns[i].bytes_tx, self.conns[i].bytes_rx);
+            self.policy.audit_update(seq, tx, rx);
+        }
+    }
+
+    fn pump_conn_inner(&mut self, i: usize) {
         let handle = self.conns[i].handle;
 
         // 1. guest -> out buffer
@@ -992,6 +1344,7 @@ impl NetStack {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             c.out.extend_from_slice(&buf[..n]);
+                            c.bytes_tx += n as u64;
                             self.stats
                                 .tcp_rx_bytes
                                 .fetch_add(n as u64, Ordering::Relaxed);
@@ -1064,6 +1417,7 @@ impl NetStack {
                 let n = sock.send_slice(&c.back).unwrap_or(0);
                 if n > 0 {
                     c.back.drain(..n);
+                    c.bytes_rx += n as u64;
                     self.stats
                         .tcp_tx_bytes
                         .fetch_add(n as u64, Ordering::Relaxed);
@@ -1098,6 +1452,7 @@ impl NetStack {
                     if off < n {
                         c.back.extend_from_slice(&buf[off..n]);
                     }
+                    c.bytes_rx += off as u64;
                     self.stats
                         .tcp_tx_bytes
                         .fetch_add(off as u64, Ordering::Relaxed);
@@ -1117,44 +1472,58 @@ impl NetStack {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let resolvers = self.resolvers.clone();
         let guest_mac = self.guest_mac();
-        for flow in &mut self.flows {
+        let now = self.now_ms();
+        let is_allow = self.policy.policy().mode == Mode::Allow;
+        for i in 0..self.flows.len() {
             loop {
-                match flow.host.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        // Only accept datagrams back from the target we chose (plus
-                        // any configured resolver for a DNS flow).
-                        let expected = SocketAddr::V4(flow.real);
-                        let is_dns_reply = flow.dns.is_some()
-                            && resolvers.iter().any(|r| SocketAddr::V4(*r) == from);
-                        if from != expected && !is_dns_reply {
-                            log::debug!("udp flow: dropping datagram from unexpected {from}");
-                            continue;
-                        }
-                        flow.last = Instant::now();
-                        // The reply appears to come from the virtual destination.
-                        out.push(wire::udp_frame(
-                            self.cfg.host_mac,
-                            guest_mac,
-                            *flow.virt.ip(),
-                            flow.virt.port(),
-                            *flow.guest.ip(),
-                            flow.guest.port(),
-                            &buf[..n],
-                        ));
-                        self.stats
-                            .udp_tx_bytes
-                            .fetch_add(n as u64, Ordering::Relaxed);
-                    }
+                let (n, from) = match self.flows[i].host.recv_from(&mut buf) {
+                    Ok(v) => v,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
                         log::debug!("udp recv failed: {e}");
                         break;
                     }
+                };
+                // Only accept datagrams back from the target we chose (plus any
+                // configured resolver for a DNS flow).
+                let expected = SocketAddr::V4(self.flows[i].real);
+                let is_dns = self.flows[i].dns.is_some();
+                let is_dns_reply = is_dns && resolvers.iter().any(|r| SocketAddr::V4(*r) == from);
+                if from != expected && !is_dns_reply {
+                    log::debug!("udp flow: dropping datagram from unexpected {from}");
+                    continue;
                 }
+                self.flows[i].last = Instant::now();
+                self.flows[i].bytes_rx += n as u64;
+                if is_dns && is_allow {
+                    // A response for an allowed name: its A records become
+                    // allowed destination IPs for their TTL.
+                    if let Some(name) = self.flows[i].dns_name.clone() {
+                        let grants = dns::parse_a_answers(&buf[..n]);
+                        self.policy.grant_dns(&grants, &name, now);
+                    }
+                }
+                out.push(wire::udp_frame(
+                    self.cfg.host_mac,
+                    guest_mac,
+                    *self.flows[i].virt.ip(),
+                    self.flows[i].virt.port(),
+                    *self.flows[i].guest.ip(),
+                    self.flows[i].guest.port(),
+                    &buf[..n],
+                ));
+                self.stats
+                    .udp_tx_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
             }
         }
         for frame in out {
             self.tx_frame(frame);
+        }
+        for f in &self.flows {
+            if let Some(seq) = f.audit_seq {
+                self.policy.audit_update(seq, f.bytes_tx, f.bytes_rx);
+            }
         }
     }
 
@@ -1227,13 +1596,24 @@ impl NetStack {
             dns.deadline = now + DNS_RETRY;
             if let Ok(n) = flow.host.send_to(&dns.query, SocketAddr::V4(target)) {
                 log::debug!("dns: retrying via {target}");
-                let _ = n;
+                flow.bytes_tx += n as u64;
             }
         }
     }
 
     fn reap(&mut self) {
         let now = Instant::now();
+        // Denied connections: their RST has been emitted by the poll above;
+        // recycle the socket now so a refusal costs no persistent memory.
+        let mut still = Vec::new();
+        for h in self.retired.drain(..) {
+            if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Closed {
+                self.sockets.remove(h);
+            } else {
+                still.push(h);
+            }
+        }
+        self.retired = still;
         let mut i = 0;
         while i < self.conns.len() {
             let handle = self.conns[i].handle;

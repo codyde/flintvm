@@ -7,7 +7,7 @@ shared Linux VM — with Firecracker-class boot times, millisecond-scale snapsho
 restores, and copy-on-write forks. `flint run alpine` should feel like
 `docker run`, except `uname -a` says `aarch64 Linux` and the VM is yours.
 
-> **Status: 1.0.0.** Apple silicon and macOS 15+ only. Built for
+> **Status: 1.0.1.** Apple silicon and macOS 15+ only. Built for
 > trusted workloads — there is no security boundary between guest and Mac yet.
 > See [Status and limitations](#status-and-limitations).
 
@@ -70,7 +70,7 @@ solar-marlin  running  569 ms
 forked 8 VMs from clean in 604 ms
 ```
 
-Real output from the 1.0.0 build on an M1 Pro / macOS 27.2.1 (shared testbed).
+Real output from the 1.0.1 build on an M1 Pro / macOS 27.2.1 (shared testbed).
 The official benchmark run — cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU),
 `flint run alpine -- echo hi` p50 ~200 ms, fork 8 ~110–130 ms, 64 idle clones
 in 393 MiB, 714 MiB/s network — is in [docs/benchmarks.md](docs/benchmarks.md).
@@ -137,6 +137,8 @@ flint run                          # boot the default image, open a shell
 flint run alpine -- uname -a       # run a command, exit with its status
 flint run --name web -p 8080:80 nginx
 flint run -d --name web alpine     # boot in the background
+flint run --net dev -- pip install requests   # egress allowlist (registries, git)
+flint run --net none -- ip addr    # no egress at all; forwards still work
 flint ls                           # NAME STATE IMAGE CPUS MEM PORTS AGE ID
 flint exec web -- cat /etc/os-release
 flint shell web                    # interactive PTY; Ctrl-] detaches
@@ -157,7 +159,7 @@ Every read command accepts `--json`; `ls --filter label=k=v` filters by label.
 
 Environment overrides: `FLINT_DATA_DIR`, `FLINT_SOCKET`, `FLINT_KERNEL`,
 `FLINT_AGENT`, `FLINT_ASSETS`, `FLINT_VMM`, `FLINT_NET`,
-`FLINT_VM_BUDGET_MIB`. The daemon also reads `~/.flint/config.json`
+`FLINT_VM_BUDGET_MIB`, `FLINT_NET_PRESETS`. The daemon also reads `~/.flint/config.json`
 (`flint daemon config set kernel …`).
 
 ## How it works
@@ -196,6 +198,12 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
   DNS, ICMP and host→guest port forwards, owned by the VMM process. Measured
   throughput is ~556–714 MiB/s. `socket_vmnet` mode is available for a real LAN
   address but needs its privileged daemon.
+- **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
+  filters DNS by name (denied names get `REFUSED`, allowed answers become
+  allowed IPs for their TTL), blocks raw IPs, the host LAN and cloud metadata,
+  and resets denied TCP/UDP with RST / ICMP. Policies change live
+  (`flint net policy NAME …`), and every decision lands in a bounded audit log
+  (`flint net log NAME`, `net.denied` events).
 - **Docker inside a guest.** `docker:27-dind` boots, a plain `dockerd` starts in
   the guest, containers get the guest's userspace network, and images can be
   pulled from Docker Hub. Try `flint run -d --name docker docker:27-dind`, then
@@ -227,7 +235,7 @@ and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
 | 4-vCPU soak | 200 sequential + 4×16 concurrent restores, **0 failures** | p50 18.4 ms; every clone pinged |
 | Guest network throughput | **556–714 MiB/s** | userspace NAT, 50 MiB download |
 | Guest network latency | **0.7 ms** per tiny GET | 100 sequential requests |
-| `flint run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 1.0.0 |
+| `flint run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 1.0.1 |
 | Exec round trip | 0.66 ms p50 | vsock |
 | Agent ping | 0.24 ms p50 | vsock |
 
@@ -236,7 +244,7 @@ runs. Known outliers are listed in [docs/benchmarks.md](docs/benchmarks.md): the
 first restore after the snapshot's memory file leaves the page cache costs
 0.2–1.2 s, and about one restore in 500 shows a ~1 s first reply (open item).
 
-First-run experience on 1.0.0, measured end to end: `install.sh` **0.43 s**,
+First-run experience on 1.0.1, measured end to end: `install.sh` **0.43 s**,
 then `flint run alpine -- uname -a` **2.38 s** including the 1.57 s image pull;
 the guest itself booted in 158 ms. Warm `flint run alpine -- echo hi` was
 164–187 ms end to end in three consecutive runs.

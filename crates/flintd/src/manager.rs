@@ -17,7 +17,7 @@ use crate::backend::{StartSpec, VmmBackend};
 use crate::config::Config;
 use crate::error::{DResult, DaemonError};
 use crate::images::{ImageStore, LocalImageStore, OciImageStore};
-use crate::store::{StateStore, VmRow};
+use crate::store::{StateStore, VmRow, WorkspaceRow};
 use crate::{fsutil, names};
 
 /// Removes a half-created VM directory if the create fails before the row is
@@ -49,6 +49,12 @@ impl Drop for NameGuard<'_> {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct WorkspaceActivity {
+    last_ms: i64,
+    busy: usize,
+}
+
 /// Port forwards owned by one VM.
 struct Forwarders {
     stop: Arc<AtomicBool>,
@@ -67,6 +73,9 @@ pub struct Daemon {
     /// Names handed to a create but not inserted yet. Concurrent forks check
     /// and insert separately; without this two clones can pick one name.
     reserved_names: Mutex<HashSet<String>>,
+    /// In-memory workspace activity: last use (ms) and in-flight operations.
+    /// Kept beside the DB so idle-pause checks never need a write lock.
+    workspace_activity: Mutex<HashMap<String, WorkspaceActivity>>,
     forwarders: Mutex<HashMap<String, Forwarders>>,
     shutdown: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -118,6 +127,7 @@ impl Daemon {
             seq: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
             reserved_names: Mutex::new(HashSet::new()),
+            workspace_activity: Mutex::new(HashMap::new()),
             forwarders: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             shutdown_tx,
@@ -294,13 +304,23 @@ impl Daemon {
         let mode = requested
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.cfg.net.clone());
-        match mode.as_str() {
-            "user" | "socket_vmnet" | "none" => Ok(Some(mode)),
-            other => Err(
-                DaemonError::bad_request(format!("unknown network mode {other:?}"))
-                    .with_hint("use --net user (default), --net none, or --net socket_vmnet"),
-            ),
+        let m = mode.trim();
+        // `{...}` is a policy object (e.g. to set allow_lan); `@path` reads one.
+        let json = m.starts_with('{') && serde_json::from_str::<serde_json::Value>(m).is_ok();
+        let ok = matches!(m, "user" | "full" | "socket_vmnet" | "none" | "dev" | "llm")
+            || (m.starts_with("allow:") && m.len() > "allow:".len())
+            || json
+            || (m.starts_with('@') && m.len() > 1);
+        if ok {
+            return Ok(Some(m.to_string()));
         }
+        Err(
+            DaemonError::bad_request(format!("unknown network mode {m:?}")).with_hint(
+                "use --net full (default), --net none, --net dev, --net llm, \
+                 --net allow:<domains|cidrs|port:N> (or a JSON policy), \
+                 or --net socket_vmnet",
+            ),
+        )
     }
 
     // -- create / start / stop --------------------------------------------
@@ -318,6 +338,7 @@ impl Daemon {
                     req.mem_mib,
                     req.start,
                     req.net.clone(),
+                    false,
                 )
                 .await
                 .map(|(vm, _)| vm);
@@ -494,6 +515,7 @@ impl Daemon {
         mem_mib: Option<u64>,
         start: Option<bool>,
         net_override: Option<String>,
+        keep_secrets: bool,
     ) -> DResult<(VmInfo, CloneTiming)> {
         let total_start = Instant::now();
         let requested_name = match (requested_name, name_prefix) {
@@ -601,6 +623,19 @@ impl Daemon {
                     "forked-from".to_string(),
                     format!("{}/{}", snap.vm_name, snap.name),
                 );
+                // Workspace closures: a fork is never the workspace itself.
+                // Remember which workspace its secrets/repo labels came from
+                // and make the secret policy explicit (default: clear).
+                let wsp = merged
+                    .remove("flint.workspace")
+                    .or_else(|| merged.get("flint.workspace_src").cloned());
+                if let Some(ws_name) = wsp {
+                    merged.insert("flint.workspace_src".to_string(), ws_name);
+                    merged.insert(
+                        "flint.secrets".to_string(),
+                        if keep_secrets { "keep" } else { "clear" }.to_string(),
+                    );
+                }
                 merged
             },
             env: snap.env.clone(),
@@ -778,6 +813,7 @@ impl Daemon {
                     Some(VmState::Running),
                     Some(format!("ready in {} ms", ready.boot_ms)),
                 );
+                self.spawn_net_denied_watcher(&row.info);
                 self.spawn_monitor(spec, pid);
                 let timings = StartTimings {
                     spawn_ms,
@@ -866,6 +902,22 @@ impl Daemon {
     }
 
     pub async fn stop_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        if let Ok(row) = self.resolve_vm(key)
+            && self.store.get_workspace_by_vm(&row.info.id)?.is_some()
+        {
+            return Err(DaemonError::conflict(format!(
+                "{} is a workspace; stop it with `flint workspace stop {}`",
+                row.info.name, row.info.name
+            ))
+            .with_hint(format!(
+                "`flint workspace stop {}` snapshots memory+disk for a fast resume; add `--cold` for a full stop",
+                row.info.name
+            )));
+        }
+        self.stop_vm_impl(key).await
+    }
+
+    async fn stop_vm_impl(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
         let guard = self.lock_for(&id);
@@ -990,6 +1042,11 @@ impl Daemon {
             let _ = std::fs::remove_dir_all(&dir);
         }
         self.store.delete_vm(&id)?;
+        if let Some(w) = self.store.get_workspace_by_vm(&id)? {
+            self.store.delete_workspace(&w.name)?;
+            crate::workspace::remove_secrets(&self.cfg, &w.name);
+            self.workspace_activity.lock().unwrap().remove(&w.name);
+        }
         self.locks.lock().unwrap().remove(&id);
         self.emit("vm.removed", Some(&row.info), None, None);
         Ok(())
@@ -1055,7 +1112,31 @@ impl Daemon {
             }
         };
         let spec = self.spec_for(&row)?;
-        let outcome = self.backend.snapshot(&spec, &snap_name).await?;
+        // Secrets never belong in a snapshot: ask the agent to clear its map and
+        // /run/secrets first, snapshot, then put them back into the live VM.
+        // Forks re-inject from the 0600 file only with --keep-secrets.
+        let secret_map = self
+            .store
+            .get_workspace_by_vm(&id)?
+            .map(|w| crate::workspace::read_secrets(&self.cfg, &w.name))
+            .filter(|m| !m.is_empty());
+        let mut scrubbed = false;
+        if secret_map.is_some() {
+            match self.set_agent_secrets(&row, BTreeMap::new()).await {
+                Ok(()) => scrubbed = true,
+                Err(e) => {
+                    tracing::warn!(vm = %row.info.name, "could not scrub secrets before snapshot: {}", e.body.error)
+                }
+            }
+        }
+        let outcome = self.backend.snapshot(&spec, &snap_name).await;
+        if scrubbed
+            && let Some(map) = secret_map
+            && let Err(e) = self.set_agent_secrets(&row, map).await
+        {
+            tracing::warn!(vm = %row.info.name, "could not restore secrets after snapshot: {}", e.body.error);
+        }
+        let outcome = outcome?;
         let size = fsutil::dir_size(&outcome.path);
         let snap = SnapshotInfo {
             id: names::new_id(),
@@ -1092,6 +1173,15 @@ impl Daemon {
         self: &Arc<Self>,
         source: &str,
         req: ForkRequest,
+    ) -> DResult<ForkResponse> {
+        self.fork_snapshot_with_secrets(source, req, false).await
+    }
+
+    pub async fn fork_snapshot_with_secrets(
+        self: &Arc<Self>,
+        source: &str,
+        req: ForkRequest,
+        keep_secrets: bool,
     ) -> DResult<ForkResponse> {
         let count = req.count.unwrap_or(1).clamp(1, 32);
         if req.name.is_some() && count > 1 {
@@ -1168,8 +1258,18 @@ impl Daemon {
                 if i > 0 {
                     tokio::time::sleep(Duration::from_millis(4) * i).await;
                 }
-                d.create_from_snapshot(&snap, name, prefix, labels, None, None, start, None)
-                    .await
+                d.create_from_snapshot(
+                    &snap,
+                    name,
+                    prefix,
+                    labels,
+                    None,
+                    None,
+                    start,
+                    None,
+                    keep_secrets,
+                )
+                .await
             });
         }
         let results = futures_util::future::join_all(futures).await;
@@ -1301,7 +1401,7 @@ impl Daemon {
 
     // -- port forwards -----------------------------------------------------
 
-    fn start_forwarders(&self, row: &VmRow, spec: &StartSpec) -> DResult<()> {
+    fn start_forwarders(self: &Arc<Self>, row: &VmRow, spec: &StartSpec) -> DResult<()> {
         if row.info.ports.is_empty() {
             return Ok(());
         }
@@ -1323,11 +1423,38 @@ impl Daemon {
         }
         let mut threads = Vec::new();
         let stop = Arc::new(AtomicBool::new(false));
+        let is_workspace = self.store.get_workspace_by_vm(&row.info.id)?.is_some();
         for port in &row.info.ports {
-            let forwarder = Forwarder::bind(
+            // Workspace port traffic counts as activity and resumes a paused
+            // workspace before the forwarder talks to the guest.
+            let (on_open, on_close) = if is_workspace {
+                let d_open = Arc::clone(self);
+                let d_close = Arc::clone(self);
+                let vm_id = row.info.id.clone();
+                let vm_id2 = vm_id.clone();
+                let handle = tokio::runtime::Handle::current();
+                let open: flint_agent_client::ForwardHook = Arc::new(move || {
+                    let d = Arc::clone(&d_open);
+                    let id = vm_id.clone();
+                    let d2 = Arc::clone(&d);
+                    handle.block_on(async move {
+                        let _ = d2.ensure_awake_for_use(&id).await;
+                    });
+                    d.workspace_activity_begin_vm(&vm_id);
+                });
+                let close: flint_agent_client::ForwardHook = Arc::new(move || {
+                    d_close.workspace_activity_end_vm(&vm_id2);
+                });
+                (Some(open), Some(close))
+            } else {
+                (None, None)
+            };
+            let forwarder = Forwarder::bind_with_hooks(
                 std::net::SocketAddr::from(([127, 0, 0, 1], port.host)),
                 &spec.vsock_uds,
                 port.guest,
+                on_open,
+                on_close,
             )
             .map_err(|e| {
                 DaemonError::conflict(format!("cannot listen on 127.0.0.1:{}: {e}", port.host))
@@ -1367,13 +1494,150 @@ impl Daemon {
         }
     }
 
-    pub async fn restart_forwarders(&self, row: &VmRow) -> DResult<()> {
+    pub async fn restart_forwarders(self: &Arc<Self>, row: &VmRow) -> DResult<()> {
         self.stop_forwarders(&row.info.id).await;
         let spec = self.spec_for(row)?;
         self.start_forwarders(row, &spec)
     }
 
     // -- runtime plumbing --------------------------------------------------
+
+    /// Tail a running VM's VMM log for `net.denied` events emitted by the
+    /// userspace gateway and forward them on the daemon event stream.
+    fn spawn_net_denied_watcher(self: &Arc<Self>, info: &VmInfo) {
+        let me = Arc::clone(self);
+        let info = info.clone();
+        let path = std::path::PathBuf::from(&info.vmm_log);
+        tokio::spawn(async move {
+            let mut offset = 0u64;
+            let mut partial = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let running = me
+                    .store
+                    .get_vm(&info.id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.info.state == VmState::Running)
+                    .unwrap_or(false);
+                if !running {
+                    return;
+                }
+                let Ok(mut f) = std::fs::File::open(&path) else {
+                    continue;
+                };
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len < offset {
+                    offset = 0;
+                    partial.clear();
+                }
+                if len == offset {
+                    continue;
+                }
+                use std::io::{Read, Seek, SeekFrom};
+                if f.seek(SeekFrom::Start(offset)).is_err() {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_err() {
+                    continue;
+                }
+                offset += buf.len() as u64;
+                partial.push_str(&String::from_utf8_lossy(&buf));
+                while let Some(pos) = partial.find('\n') {
+                    let line: String = partial.drain(..=pos).collect();
+                    let line = line.trim();
+                    if !line.contains("\"event\":\"net.denied\"") {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let proto = v.get("proto").and_then(|x| x.as_str()).unwrap_or("?");
+                    let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("?");
+                    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("denied");
+                    let msg = match v.get("domain").and_then(|x| x.as_str()) {
+                        Some(d) => format!("{proto} {ip}:{port} ({d}) denied: {reason}"),
+                        None => format!("{proto} {ip}:{port} denied: {reason}"),
+                    };
+                    me.emit("net.denied", Some(&info), None, Some(msg));
+                }
+            }
+        });
+    }
+
+    /// The spec of a running VM, for control-socket operations that only make
+    /// sense while it runs.
+    fn running_spec(&self, key: &str) -> DResult<StartSpec> {
+        let row = self.resolve_vm(key)?;
+        if row.info.state != VmState::Running {
+            return Err(
+                DaemonError::conflict(format!("VM {} is not running", row.info.name))
+                    .with_hint(format!("start it first: `flint start {}`", row.info.name)),
+            );
+        }
+        self.spec_for(&row)
+    }
+
+    fn control_ok(reply: serde_json::Value) -> DResult<serde_json::Value> {
+        if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(reply)
+        } else {
+            let msg = reply
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("the VMM refused the request");
+            Err(DaemonError::conflict(msg.to_string()))
+        }
+    }
+
+    /// Current egress policy of a running VM (from the VMM control socket).
+    pub async fn net_policy(self: &Arc<Self>, key: &str) -> DResult<serde_json::Value> {
+        let spec = self.running_spec(key)?;
+        let reply = self
+            .backend
+            .control(&spec, &serde_json::json!({"op": "net_policy"}))
+            .await?;
+        Self::control_ok(reply)
+    }
+
+    /// Change a running VM's egress policy live. `body` is `{"spec": "..."}`
+    /// or `{"policy": {...}}` (the VMM control op's own shape is accepted too).
+    pub async fn set_net_policy(
+        self: &Arc<Self>,
+        key: &str,
+        body: serde_json::Value,
+    ) -> DResult<serde_json::Value> {
+        let spec = self.running_spec(key)?;
+        if !body.is_object() {
+            return Err(DaemonError::bad_request(
+                "expected {\"spec\": \"...\"} or {\"policy\": {...}}",
+            ));
+        }
+        let mut req = body;
+        req["op"] = serde_json::json!("net_policy");
+        let reply = self.backend.control(&spec, &req).await?;
+        Self::control_ok(reply)
+    }
+
+    /// The VM's bounded egress audit log (allowed/denied connections).
+    pub async fn net_log(
+        self: &Arc<Self>,
+        key: &str,
+        since: Option<u64>,
+        limit: usize,
+    ) -> DResult<serde_json::Value> {
+        let spec = self.running_spec(key)?;
+        let reply = self
+            .backend
+            .control(
+                &spec,
+                &serde_json::json!({"op": "net_log", "since": since, "limit": limit.clamp(1, 512)}),
+            )
+            .await?;
+        Self::control_ok(reply)
+    }
 
     pub fn spec_for(&self, row: &VmRow) -> DResult<StartSpec> {
         let info = &row.info;
@@ -1410,6 +1674,7 @@ impl Daemon {
             net: info.net.clone(),
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
             expect_agent: restore_agent.unwrap_or(true),
+            secrets: self.secret_plan_for(info),
         })
     }
 
@@ -1539,6 +1804,7 @@ impl Daemon {
                         if let Err(e) = self.start_forwarders(&row, spec) {
                             tracing::warn!(vm = %row.info.name, "could not restore port forwards: {}", e.body.error);
                         }
+                        self.spawn_net_denied_watcher(&row.info);
                         self.spawn_monitor(spec.clone(), pid);
                     }
                 } else {
@@ -1699,9 +1965,1011 @@ fn parse_vmm_procs(table: &str, data_dir: &Path) -> Vec<(u32, String)> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Workspaces
+// ---------------------------------------------------------------------------
+
+impl Daemon {
+    fn resolve_workspace(&self, name: &str) -> DResult<WorkspaceRow> {
+        self.store.get_workspace(name)?.ok_or_else(|| {
+            DaemonError::not_found(
+                format!("no workspace named {name:?}"),
+                "run `flint workspace ls` to see workspaces",
+            )
+        })
+    }
+
+    fn workspace_info_from(&self, w: &WorkspaceRow) -> DResult<WorkspaceInfo> {
+        let vm = self.store.get_vm(&w.vm_id)?.ok_or_else(|| {
+            DaemonError::not_found(
+                format!("workspace {} has no VM record", w.name),
+                "remove and recreate the workspace",
+            )
+        })?;
+        Ok(WorkspaceInfo {
+            name: w.name.clone(),
+            vm_id: w.vm_id.clone(),
+            state: vm.info.state,
+            image: vm.info.image.clone(),
+            cpus: vm.info.cpus,
+            mem_mib: vm.info.mem_mib,
+            repo_mode: w.repo_mode.clone(),
+            repo_source: w.repo_source.clone(),
+            host_repo: w.host_repo.clone(),
+            base_commit: w.base_commit.clone(),
+            workdir: w.workdir.clone(),
+            mounts: w.mounts.clone(),
+            net: w.net.clone(),
+            env: w.env.clone(),
+            secrets: w.secret_names.clone(),
+            idle_secs: w.idle_secs,
+            created_at_ms: w.created_at_ms,
+            last_used_at_ms: w.last_used_at_ms,
+            state_snapshot: w.state_snapshot.clone(),
+            warm: w.state_snapshot.is_some() && vm.info.state == VmState::Stopped,
+        })
+    }
+
+    pub fn list_workspaces(&self) -> DResult<Vec<WorkspaceInfo>> {
+        let mut out = Vec::new();
+        for w in self.store.list_workspaces()? {
+            if let Ok(info) = self.workspace_info_from(&w) {
+                out.push(info);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn inspect_workspace(&self, name: &str) -> DResult<WorkspaceInfo> {
+        let w = self.resolve_workspace(name)?;
+        self.workspace_info_from(&w)
+    }
+
+    /// Which secrets should a VM start/restore with?
+    /// - workspace itself: its stored set (None when empty, so no extra op)
+    /// - workspace fork: keep -> file contents, otherwise clear (empty set)
+    /// - plain VMs: leave whatever the guest has alone (None)
+    fn secret_plan_for(&self, info: &VmInfo) -> Option<BTreeMap<String, String>> {
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&info.id) {
+            let map = crate::workspace::read_secrets(&self.cfg, &w.name);
+            return if map.is_empty() { None } else { Some(map) };
+        }
+        if let Some(src) = info
+            .labels
+            .get("flint.workspace_src")
+            .or_else(|| info.labels.get("flint.workspace"))
+        {
+            if info
+                .labels
+                .get("flint.secrets")
+                .map(|s| s == "keep")
+                .unwrap_or(false)
+            {
+                return Some(crate::workspace::read_secrets(&self.cfg, src));
+            }
+            return Some(BTreeMap::new());
+        }
+        None
+    }
+
+    async fn set_agent_secrets(&self, row: &VmRow, map: BTreeMap<String, String>) -> DResult<()> {
+        let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
+            c.set_timeout(Some(Duration::from_secs(5)))?;
+            c.set_secrets(map)
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("secrets task: {e}")))?
+        .map_err(|e| DaemonError::internal(format!("agent secrets: {e}")))
+    }
+
+    fn workspace_touch(&self, ws_name: &str) {
+        let now = now_ms();
+        {
+            let mut g = self.workspace_activity.lock().unwrap();
+            let e = g.entry(ws_name.to_string()).or_default();
+            e.last_ms = now;
+        }
+        let _ = self.store.touch_workspace(ws_name, now);
+    }
+
+    /// Mark a workspace VM as active (used by transparent resume/exec hooks).
+    pub fn workspace_touch_vm(&self, vm_id: &str) {
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
+            self.workspace_touch(&w.name);
+        }
+    }
+
+    /// Begin an in-flight workspace operation (exec/shell/connect/port traffic).
+    pub fn workspace_activity_begin_vm(&self, vm_id: &str) {
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
+            let now = now_ms();
+            {
+                let mut g = self.workspace_activity.lock().unwrap();
+                let e = g.entry(w.name.clone()).or_default();
+                e.last_ms = now;
+                e.busy += 1;
+            }
+            let _ = self.store.touch_workspace(&w.name, now);
+        }
+    }
+
+    pub fn workspace_activity_end_vm(&self, vm_id: &str) {
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
+            let now = now_ms();
+            {
+                let mut g = self.workspace_activity.lock().unwrap();
+                let e = g.entry(w.name.clone()).or_default();
+                e.busy = e.busy.saturating_sub(1);
+                e.last_ms = now;
+            }
+            let _ = self.store.touch_workspace(&w.name, now);
+        }
+    }
+
+    /// Transparently wake a paused workspace before an exec/shell/connect/file
+    /// operation. Stopped workspaces are left for the caller's normal error
+    /// ("start it"), because restoring memory takes longer than a request retry.
+    pub async fn ensure_awake_for_use(self: &Arc<Self>, key: &str) -> DResult<()> {
+        let row = match self.resolve_vm(key) {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&row.info.id) {
+            match row.info.state {
+                VmState::Paused => {
+                    self.resume_vm(&row.info.id).await?;
+                    self.workspace_touch(&w.name);
+                }
+                VmState::Running => self.workspace_touch(&w.name),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn create_workspace(
+        self: &Arc<Self>,
+        req: WorkspaceCreateRequest,
+    ) -> DResult<WorkspaceInfo> {
+        let name = req.name.clone();
+        if !names::valid_name(&name) {
+            return Err(DaemonError::bad_request(format!(
+                "invalid workspace name {name:?}: use lowercase letters, digits, '.', '_' or '-' (max 63 chars)"
+            ))
+            .with_hint("for example `flint workspace create demo`"));
+        }
+        if self.store.get_workspace(&name)?.is_some() || self.store.get_vm_by_name(&name)?.is_some()
+        {
+            return Err(DaemonError::conflict(format!(
+                "a workspace or VM named {name:?} already exists"
+            ))
+            .with_hint("pick another name, or remove the existing one first"));
+        }
+        if let Some(cpus) = req.cpus
+            && cpus > 2
+        {
+            return Err(DaemonError::bad_request(
+                "workspaces support at most 2 vCPUs in 1.0",
+            )
+            .with_hint(
+                "warm stop and fork restore need the 1.0 2-vCPU snapshot limit; use `--cpus 2` (or a plain VM for more)",
+            ));
+        }
+        for s in req.secrets.keys() {
+            if !crate::workspace::valid_secret_name(s) {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid secret name {s:?}: use letters, digits and '_' (not starting with a digit)"
+                )));
+            }
+        }
+        for m in &req.mounts {
+            if m.host.is_empty() || !m.guest.starts_with('/') {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid mount {:?}:{:?} (expected HOST:GUEST with an absolute guest path)",
+                    m.host, m.guest
+                )));
+            }
+        }
+        let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
+        // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
+        // JSON/@file. The VM's `net` carries the policy straight through to
+        // the VMM's `--net-policy`.
+        let vm_net = self
+            .normalize_net(Some(net_policy.clone()))?
+            .unwrap_or_else(|| net_policy.clone());
+
+        // Resolve the repo before creating the VM so labels carry its identity.
+        let mut repo_mode = "none".to_string();
+        let mut repo_source = None;
+        let mut host_repo = None;
+        let mut base_commit = None;
+        if let Some(repo) = &req.repo {
+            if crate::workspace::looks_like_url(repo) {
+                repo_mode = "url".into();
+                repo_source = Some(repo.clone());
+                if let Some(hr) = &req.host_repo {
+                    let p = std::fs::canonicalize(hr).unwrap_or_else(|_| PathBuf::from(hr));
+                    if !crate::workspace::git_is_repo(&p) {
+                        return Err(DaemonError::bad_request(format!(
+                            "host repo {} is not a git repository",
+                            p.display()
+                        )));
+                    }
+                    host_repo = Some(p.display().to_string());
+                }
+            } else {
+                let root = crate::workspace::git_root(Path::new(repo)).map_err(|e| {
+                    DaemonError::bad_request(format!("cannot use repo {repo:?}: {e}"))
+                })?;
+                let head = crate::workspace::git_head(&root).map_err(|e| {
+                    DaemonError::bad_request(format!(
+                        "repo {} has no commits to base a workspace on: {e}",
+                        root.display()
+                    ))
+                })?;
+                repo_mode = "copy".into();
+                repo_source = Some(repo.clone());
+                host_repo = Some(root.display().to_string());
+                base_commit = Some(head);
+            }
+        }
+        let image = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
+        let mut labels = BTreeMap::new();
+        labels.insert("flint.workspace".to_string(), name.clone());
+        labels.insert("flint.workdir".to_string(), "/work".to_string());
+        if repo_mode != "none" {
+            labels.insert("flint.repo_mode".to_string(), repo_mode.clone());
+            if let Some(hr) = &host_repo {
+                labels.insert("flint.host_repo".to_string(), hr.clone());
+            }
+            if let Some(bc) = &base_commit {
+                labels.insert("flint.base_commit".to_string(), bc.clone());
+            }
+        }
+        let vm_req = CreateVmRequest {
+            image: Some(image.clone()),
+            name: Some(name.clone()),
+            cpus: req.cpus,
+            mem_mib: req.mem_mib,
+            env: req.env.clone(),
+            labels,
+            net: Some(vm_net),
+            start: Some(false),
+            ..Default::default()
+        };
+        let vm = self.create_vm(vm_req).await?;
+        let vm_id = vm.id.clone();
+        let mut row = self
+            .store
+            .get_vm(&vm_id)?
+            .ok_or_else(|| DaemonError::internal("workspace VM disappeared"))?;
+        row.info.workdir = Some("/work".into());
+        self.store.update_vm(&row)?;
+
+        let now = now_ms();
+        let mut w = WorkspaceRow {
+            name: name.clone(),
+            vm_id: vm_id.clone(),
+            image,
+            repo_mode,
+            repo_source,
+            host_repo,
+            base_commit,
+            workdir: "/work".into(),
+            mounts: req.mounts.clone(),
+            net: net_policy,
+            env: req.env.clone(),
+            secret_names: {
+                let mut v: Vec<String> = req.secrets.keys().cloned().collect();
+                v.sort();
+                v
+            },
+            idle_secs: req.idle_secs,
+            created_at_ms: now,
+            last_used_at_ms: now,
+            state_snapshot: None,
+        };
+        if !req.secrets.is_empty()
+            && let Err(e) = crate::workspace::write_secrets(&self.cfg, &name, &req.secrets)
+        {
+            let _ = self.remove_vm(&vm_id, true).await;
+            return Err(e);
+        }
+        if let Err(e) = self.store.insert_workspace(&w) {
+            crate::workspace::remove_secrets(&self.cfg, &name);
+            let _ = self.remove_vm(&vm_id, true).await;
+            return Err(e.into());
+        }
+        // Start + populate /work. Any failure rolls the whole workspace back.
+        let result = async {
+            self.start_vm(&vm_id).await?;
+            let uds = self.cfg.run_dir.join(&vm_id).join("vsock.sock");
+            let mode = w.repo_mode.clone();
+            let source = w.repo_source.clone().unwrap_or_default();
+            let host_repo = w.host_repo.clone();
+            let base = w.base_commit.clone();
+            let setup = tokio::task::spawn_blocking(move || {
+                crate::workspace::setup_guest_repo(
+                    &uds,
+                    &mode,
+                    &source,
+                    host_repo.as_deref().map(Path::new),
+                    base.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| DaemonError::internal(format!("workspace setup task: {e}")))?;
+            let base = setup.map_err(DaemonError::internal)?;
+            if let Some(base) = base
+                && w.base_commit.as_deref() != Some(base.as_str())
+            {
+                w.base_commit = Some(base.clone());
+                self.store.update_workspace(&w)?;
+                let mut row = self
+                    .store
+                    .get_vm(&vm_id)?
+                    .ok_or_else(|| DaemonError::internal("workspace VM disappeared"))?;
+                row.info.labels.insert("flint.base_commit".into(), base);
+                self.store.update_vm(&row)?;
+            }
+            Ok::<(), DaemonError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = self.remove_vm(&vm_id, true).await;
+            let _ = self.store.delete_workspace(&name);
+            crate::workspace::remove_secrets(&self.cfg, &name);
+            return Err(e);
+        }
+        self.workspace_touch(&name);
+        let w = self.resolve_workspace(&name)?;
+        self.workspace_info_from(&w)
+    }
+
+    pub async fn start_workspace(self: &Arc<Self>, name: &str) -> DResult<WorkspaceInfo> {
+        let w = self.resolve_workspace(name)?;
+        let row = self
+            .store
+            .get_vm(&w.vm_id)?
+            .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
+        match row.info.state {
+            VmState::Running => {}
+            VmState::Paused => {
+                self.resume_vm(&row.info.id).await?;
+            }
+            VmState::Starting | VmState::Creating => {
+                return Err(DaemonError::conflict(format!(
+                    "workspace {name} is already starting"
+                )));
+            }
+            _ => {
+                self.start_vm(&row.info.id).await?;
+            }
+        }
+        self.workspace_touch(name);
+        let w = self.resolve_workspace(name)?;
+        self.workspace_info_from(&w)
+    }
+
+    fn delete_snapshot_named(&self, vm_id: &str, name: &str) {
+        if let Ok(Some(s)) = self.store.get_snapshot_by_name(vm_id, name) {
+            let _ = self.store.delete_snapshot(&s.id);
+            let _ = std::fs::remove_dir_all(&s.path);
+        }
+    }
+
+    fn unique_internal_snapshot_name(&self, vm_id: &str, prefix: &str) -> String {
+        let base = format!("{prefix}-{}", now_ms());
+        if self
+            .store
+            .get_snapshot_by_name(vm_id, &base)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return base;
+        }
+        for i in 1..100 {
+            let cand = format!("{base}-{i}");
+            if self
+                .store
+                .get_snapshot_by_name(vm_id, &cand)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return cand;
+            }
+        }
+        format!("{base}-{}", names::new_id())
+    }
+
+    /// Stop a workspace. Default (`cold = false`) snapshots memory+disk so the
+    /// next start restores in ~20 ms with processes intact; `--cold` keeps only
+    /// the disk (materialised from a temporary snapshot) for a cold boot.
+    pub async fn stop_workspace(
+        self: &Arc<Self>,
+        name: &str,
+        cold: bool,
+    ) -> DResult<WorkspaceInfo> {
+        let w = self.resolve_workspace(name)?;
+        let row = self
+            .store
+            .get_vm(&w.vm_id)?
+            .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
+        if !row.info.state.is_active() {
+            return self.workspace_info_from(&w);
+        }
+        if row.info.state == VmState::Paused {
+            self.resume_vm(&row.info.id).await?;
+        }
+        if row.info.cpus > 2 {
+            return Err(DaemonError::conflict(format!(
+                "workspace {name} has {} vCPUs; stop/fork snapshots support at most 2 in 1.0",
+                row.info.cpus
+            )));
+        }
+        if cold {
+            // A cold resume boots the filesystem from what actually reached the
+            // disk. Flush the guest's page cache/journal first, or files created
+            // just before the stop can be missing after the cold boot.
+            let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::workspace::guest_run(&uds, vec!["sync".into()], None, None)
+            })
+            .await;
+        }
+        let old_state = w.state_snapshot.clone();
+        let prefix = if cold { "ws-cold" } else { "ws-state" };
+        let snap_name = self.unique_internal_snapshot_name(&row.info.id, prefix);
+        let snap = self
+            .snapshot_vm(&row.info.id, Some(snap_name.clone()), BTreeMap::new())
+            .await?;
+        // Stop the VMM (plain VM stop, bypassing the workspace guard).
+        self.stop_vm_impl(&row.info.id).await?;
+        let mut row = self
+            .store
+            .get_vm(&row.info.id)?
+            .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
+        if cold {
+            let snap_disk = Path::new(&snap.path).join("disk.img");
+            let disk = Path::new(&row.info.vm_dir).join("disk.img");
+            if snap_disk.exists() {
+                let _ = std::fs::remove_file(&disk);
+                crate::fsutil::clone_file(&snap_disk, &disk).map_err(|e| {
+                    DaemonError::internal(format!("could not keep workspace disk: {e}"))
+                })?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600));
+            }
+            self.store.delete_snapshot(&snap.id)?;
+            let _ = std::fs::remove_dir_all(&snap.path);
+            row.info.parent = None;
+            row.info.rootfs = disk.display().to_string();
+        } else {
+            row.info.parent = Some(snap.id.clone());
+        }
+        self.store.update_vm(&row)?;
+        if let Some(old) = old_state.clone()
+            && old != snap_name
+        {
+            self.delete_snapshot_named(&row.info.id, &old);
+        }
+        let mut w = self.resolve_workspace(name)?;
+        w.state_snapshot = if cold { None } else { Some(snap_name.clone()) };
+        self.store.update_workspace(&w)?;
+        self.workspace_touch(name);
+        self.workspace_info_from(&w)
+    }
+
+    pub async fn remove_workspace(self: &Arc<Self>, name: &str, force: bool) -> DResult<()> {
+        let w = self.resolve_workspace(name)?;
+        let snaps: Vec<String> = self
+            .store
+            .list_snapshots(Some(&w.vm_id))?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let forks: Vec<VmInfo> = self
+            .store
+            .list_vms()?
+            .into_iter()
+            .filter(|r| {
+                r.info
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| snaps.iter().any(|s| s == p))
+            })
+            .map(|r| r.info)
+            .collect();
+        if !forks.is_empty() && !force {
+            let names: Vec<&str> = forks.iter().take(3).map(|v| v.name.as_str()).collect();
+            return Err(DaemonError::conflict(format!(
+                "workspace {name} has {} fork{} ({}{})",
+                forks.len(),
+                if forks.len() == 1 { "" } else { "s" },
+                names.join(", "),
+                if forks.len() > 3 { ", …" } else { "" }
+            ))
+            .with_hint("remove the forks first, or use --force (running forks keep running but cannot restart)"));
+        }
+        if self.store.get_vm(&w.vm_id)?.is_some() {
+            self.remove_vm(&w.vm_id, true).await?;
+        } else {
+            self.store.delete_workspace(name)?;
+            crate::workspace::remove_secrets(&self.cfg, name);
+        }
+        self.workspace_activity.lock().unwrap().remove(name);
+        Ok(())
+    }
+
+    pub async fn fork_workspace(
+        self: &Arc<Self>,
+        name: &str,
+        req: WorkspaceForkRequest,
+    ) -> DResult<ForkResponse> {
+        let w = self.resolve_workspace(name)?;
+        let row = self
+            .store
+            .get_vm(&w.vm_id)?
+            .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
+        match row.info.state {
+            VmState::Running => {}
+            VmState::Paused => {
+                self.resume_vm(&row.info.id).await?;
+            }
+            _ => {
+                self.start_workspace(name).await?;
+            }
+        }
+        let row = self
+            .store
+            .get_vm(&w.vm_id)?
+            .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
+        if row.info.cpus > 2 {
+            return Err(DaemonError::conflict(format!(
+                "workspace {name} has {} vCPUs; forks support at most 2 in 1.0",
+                row.info.cpus
+            )));
+        }
+        let snap_name = self.unique_internal_snapshot_name(&row.info.id, "ws-fork");
+        let snap = self
+            .snapshot_vm(&row.info.id, Some(snap_name), BTreeMap::new())
+            .await?;
+        let fork_req = ForkRequest {
+            count: Some(req.count.unwrap_or(1)),
+            name: req.name,
+            name_prefix: req.name_prefix,
+            labels: BTreeMap::new(),
+            cpus: None,
+            mem_mib: None,
+            start: req.start,
+        };
+        let result = self
+            .fork_snapshot_with_secrets(&snap.id, fork_req, req.keep_secrets)
+            .await;
+        self.workspace_touch(name);
+        if result.is_err() {
+            // No clones were left behind; drop the throwaway snapshot too.
+            self.delete_snapshot_named(&row.info.id, &snap.name);
+        }
+        result
+    }
+
+    fn workspace_git_meta(&self, row: &VmRow) -> (Option<String>, Option<String>, String) {
+        let mut host_repo = row.info.labels.get("flint.host_repo").cloned();
+        let mut base = row.info.labels.get("flint.base_commit").cloned();
+        let mut workdir = row
+            .info
+            .labels
+            .get("flint.workdir")
+            .cloned()
+            .unwrap_or_else(|| "/work".into());
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&row.info.id) {
+            if host_repo.is_none() {
+                host_repo = w.host_repo.clone();
+            }
+            if base.is_none() {
+                base = w.base_commit.clone();
+            }
+            if !w.workdir.is_empty() {
+                workdir = w.workdir.clone();
+            }
+        }
+        (host_repo, base, workdir)
+    }
+
+    async fn wake_for_repo_op(self: &Arc<Self>, key: &str) -> DResult<VmRow> {
+        let row = self.resolve_vm(key)?;
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&row.info.id) {
+            match row.info.state {
+                VmState::Running => self.workspace_touch(&w.name),
+                VmState::Paused => {
+                    self.resume_vm(&row.info.id).await?;
+                    self.workspace_touch(&w.name);
+                }
+                _ => {
+                    self.start_workspace(&w.name).await?;
+                }
+            }
+        } else if row.info.state == VmState::Paused {
+            self.resume_vm(&row.info.id).await?;
+        }
+        let row = self.store.get_vm(&row.info.id)?.ok_or_else(|| {
+            DaemonError::not_found(format!("VM {key} disappeared"), "run `flint ls`")
+        })?;
+        if row.info.state != VmState::Running {
+            return Err(DaemonError::conflict(format!(
+                "VM {} is {}, not running",
+                row.info.name, row.info.state
+            ))
+            .with_hint(format!("start it first: `flint start {}`", row.info.name)));
+        }
+        Ok(row)
+    }
+
+    pub async fn workspace_diff(self: &Arc<Self>, key: &str) -> DResult<WorkspaceDiffResponse> {
+        let row = self.wake_for_repo_op(key).await?;
+        let (host_repo, base, workdir) = self.workspace_git_meta(&row);
+        let _ = host_repo;
+        let base = base.ok_or_else(|| {
+            DaemonError::bad_request(format!(
+                "VM {} has no git repo / base commit",
+                row.info.name
+            ))
+            .with_hint("create the workspace with `--repo PATH|URL`")
+        })?;
+        let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
+        let base2 = base.clone();
+        let workdir2 = workdir.clone();
+        let diff = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let check = crate::workspace::guest_run(
+                &uds,
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    workdir2.clone(),
+                    "rev-parse".into(),
+                    "--is-inside-work-tree".into(),
+                ],
+                None,
+                None,
+            )
+            .map_err(|e| format!("guest agent: {e}"))?;
+            if !check.success() {
+                return Err(format!(
+                    "{} is not a git checkout in the guest: {}",
+                    workdir2,
+                    String::from_utf8_lossy(&check.stderr).trim()
+                ));
+            }
+            let _ = crate::workspace::guest_run(
+                &uds,
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    workdir2.clone(),
+                    "add".into(),
+                    "-N".into(),
+                    "--".into(),
+                    ".".into(),
+                ],
+                None,
+                None,
+            );
+            let r = crate::workspace::guest_run(
+                &uds,
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    workdir2.clone(),
+                    "diff".into(),
+                    "--no-color".into(),
+                    base2,
+                    "--".into(),
+                ],
+                None,
+                None,
+            )
+            .map_err(|e| format!("guest agent: {e}"))?;
+            if !r.success() {
+                return Err(format!(
+                    "git diff failed: {}",
+                    String::from_utf8_lossy(&r.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&r.stdout).to_string())
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("diff task: {e}")))?
+        .map_err(DaemonError::internal)?;
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&row.info.id) {
+            self.workspace_touch(&w.name);
+        }
+        Ok(WorkspaceDiffResponse {
+            diff,
+            base_commit: Some(base),
+        })
+    }
+
+    pub async fn workspace_pull(
+        self: &Arc<Self>,
+        key: &str,
+        req: WorkspacePullRequest,
+    ) -> DResult<WorkspacePullResponse> {
+        let row = self.wake_for_repo_op(key).await?;
+        let (host_repo_opt, base, workdir) = self.workspace_git_meta(&row);
+        let host_repo = host_repo_opt.ok_or_else(|| {
+            DaemonError::bad_request(format!(
+                "VM {} has no host git repo to pull into",
+                row.info.name
+            ))
+            .with_hint("for a URL workspace, create it from inside a host git repo or pass host_repo in the API request")
+        })?;
+        let host_path = PathBuf::from(&host_repo);
+        if !crate::workspace::git_is_repo(&host_path) {
+            return Err(DaemonError::bad_request(format!(
+                "host repo {} is not a git repository",
+                host_path.display()
+            )));
+        }
+        let branch = req
+            .branch
+            .unwrap_or_else(|| format!("flint/{}", row.info.name));
+        let check = std::process::Command::new("git")
+            .args(["check-ref-format", "--branch", &branch])
+            .output();
+        if !matches!(check, Ok(o) if o.status.success()) || branch.starts_with('-') {
+            return Err(
+                DaemonError::bad_request(format!("invalid branch name {branch:?}"))
+                    .with_hint("use a valid git branch name, e.g. --branch result-1"),
+            );
+        }
+        if crate::workspace::branch_exists(&host_path, &branch) {
+            return Err(DaemonError::conflict(format!(
+                "branch {branch:?} already exists in {}",
+                host_path.display()
+            ))
+            .with_hint("pick another name with --branch, or delete the old branch first"));
+        }
+        let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
+        let workdir2 = workdir.clone();
+        let host_path2 = host_path.clone();
+        let branch2 = branch.clone();
+        let temp_bundle = std::env::temp_dir().join(format!(
+            "flint-pull-{}-{}.bundle",
+            std::process::id(),
+            now_ms()
+        ));
+        let temp2 = temp_bundle.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let status = crate::workspace::guest_run(
+                &uds,
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    workdir2.clone(),
+                    "status".into(),
+                    "--porcelain".into(),
+                ],
+                None,
+                None,
+            )
+            .map_err(|e| format!("guest agent: {e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "git status failed: {}",
+                    String::from_utf8_lossy(&status.stderr).trim()
+                ));
+            }
+            if !status.stdout.is_empty() {
+                for argv in [
+                    vec!["add".into(), "-A".into()],
+                    vec![
+                        "-c".into(),
+                        "user.name=flint".into(),
+                        "-c".into(),
+                        "user.email=flint@localhost".into(),
+                        "commit".into(),
+                        "-q".into(),
+                        "-m".into(),
+                        "flint workspace snapshot".into(),
+                    ],
+                ] {
+                    let mut full = vec!["git".into(), "-C".into(), workdir2.clone()];
+                    full.extend(argv);
+                    let r = crate::workspace::guest_run(&uds, full, None, None)
+                        .map_err(|e| format!("guest agent: {e}"))?;
+                    if !r.success() {
+                        return Err(format!(
+                            "guest git commit failed: {}",
+                            String::from_utf8_lossy(&r.stderr).trim()
+                        ));
+                    }
+                }
+            }
+            let head = crate::workspace::guest_run(
+                &uds,
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    workdir2.clone(),
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "HEAD".into(),
+                ],
+                None,
+                None,
+            )
+            .map_err(|e| format!("guest agent: {e}"))?;
+            if !head.success() {
+                return Err(format!(
+                    "guest has no commits: {}",
+                    String::from_utf8_lossy(&head.stderr).trim()
+                ));
+            }
+            let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+            if base.as_deref() == Some(head_sha.as_str()) {
+                return Err("no changes to pull".into());
+            }
+            let bundle_guest = format!("/tmp/flint-pull-{}.bundle", flint_api::now_ms());
+            let b = crate::workspace::guest_run(
+                &uds,
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    workdir2.clone(),
+                    "bundle".into(),
+                    "create".into(),
+                    bundle_guest.clone(),
+                    "HEAD".into(),
+                ],
+                None,
+                None,
+            )
+            .map_err(|e| format!("guest agent: {e}"))?;
+            if !b.success() {
+                return Err(format!(
+                    "git bundle failed: {}",
+                    String::from_utf8_lossy(&b.stderr).trim()
+                ));
+            }
+            let data = crate::workspace::guest_read(&uds, &bundle_guest)
+                .map_err(|e| format!("read guest bundle: {e}"))?;
+            let _ = crate::workspace::guest_run(
+                &uds,
+                vec!["rm".into(), "-f".into(), bundle_guest],
+                None,
+                None,
+            );
+            std::fs::write(&temp2, &data).map_err(|e| format!("write host bundle: {e}"))?;
+            let fetch = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&host_path2)
+                .args(["fetch", "--quiet"])
+                .arg(&temp2)
+                .arg(format!("HEAD:refs/heads/{branch2}"))
+                .output()
+                .map_err(|e| format!("git fetch: {e}"))?;
+            let _ = std::fs::remove_file(&temp2);
+            if !fetch.status.success() {
+                return Err(format!(
+                    "git fetch into host repo failed: {}",
+                    String::from_utf8_lossy(&fetch.stderr).trim()
+                ));
+            }
+            let commit = crate::workspace::run_git(
+                &host_path2,
+                &["rev-parse", &format!("refs/heads/{branch2}")],
+            )?;
+            Ok(commit)
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("pull task: {e}")))?;
+        let _ = std::fs::remove_file(&temp_bundle);
+        let commit = res.map_err(|e| {
+            if e == "no changes to pull" {
+                DaemonError::conflict(format!("no changes to pull from {}", row.info.name))
+                    .with_hint("make a change in the workspace before pulling")
+            } else {
+                DaemonError::internal(e)
+            }
+        })?;
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&row.info.id) {
+            self.workspace_touch(&w.name);
+        }
+        Ok(WorkspacePullResponse {
+            branch,
+            commit,
+            host_repo,
+        })
+    }
+
+    /// Background tick: pause workspaces idle longer than their timeout.
+    pub async fn idle_tick(self: &Arc<Self>) {
+        let wslist = match self.store.list_workspaces() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        if wslist.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let default_secs = self.cfg.idle_pause_secs;
+        for w in wslist {
+            let secs = w.idle_secs.unwrap_or(default_secs);
+            if secs == 0 {
+                continue;
+            }
+            let row = match self.store.get_vm(&w.vm_id) {
+                Ok(Some(r)) => r,
+                _ => continue,
+            };
+            if row.info.state != VmState::Running {
+                continue;
+            }
+            let (last, busy) = {
+                let g = self.workspace_activity.lock().unwrap();
+                match g.get(&w.name) {
+                    Some(a) => (a.last_ms, a.busy),
+                    None => (w.last_used_at_ms, 0),
+                }
+            };
+            if busy > 0 {
+                continue;
+            }
+            if now.saturating_sub(last) >= (secs as i64) * 1000 {
+                match self.pause_vm(&row.info.id).await {
+                    Ok(_) => tracing::info!(
+                        workspace = %w.name,
+                        idle_secs = secs,
+                        "auto-paused idle workspace"
+                    ),
+                    Err(e) => tracing::debug!(
+                        workspace = %w.name,
+                        "idle pause skipped: {}",
+                        e.body.error
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_net_accepts_policy_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        for ok in [
+            "full",
+            "user",
+            "none",
+            "dev",
+            "llm",
+            "allow:github.com",
+            "allow:10.0.2.2/32,port:443",
+            r#"{"mode":"full","allow_lan":true}"#,
+            "@/tmp/p.json",
+        ] {
+            assert_eq!(
+                d.normalize_net(Some(ok.into())).unwrap().as_deref(),
+                Some(ok),
+                "{ok}"
+            );
+        }
+        for bad in ["bogus", "allow:", "allow", "user2", "{nope}"] {
+            assert!(
+                d.normalize_net(Some(bad.into())).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
 
     fn config(dir: &Path) -> Config {
         let assets = dir.join("assets");
@@ -1720,6 +2988,49 @@ mod tests {
 
     fn daemon(dir: &Path) -> Arc<Daemon> {
         Daemon::new(config(dir)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn idle_workspaces_auto_pause_and_resume_transparently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.idle_pause_secs = 1;
+        let d = Daemon::new(cfg).unwrap();
+        let ws = d
+            .create_workspace(WorkspaceCreateRequest {
+                name: "idle".into(),
+                idle_secs: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ws.state, VmState::Running);
+
+        // An in-flight operation keeps it awake even past the timeout.
+        d.workspace_activity_begin_vm(&ws.vm_id);
+        {
+            let mut g = d.workspace_activity.lock().unwrap();
+            g.get_mut("idle").unwrap().last_ms = now_ms() - 10_000;
+        }
+        d.idle_tick().await;
+        assert_eq!(d.inspect_workspace("idle").unwrap().state, VmState::Running);
+        d.workspace_activity_end_vm(&ws.vm_id);
+
+        // Idle past the timeout: pause (in-memory, <1 ms in the VMM).
+        {
+            let mut g = d.workspace_activity.lock().unwrap();
+            g.get_mut("idle").unwrap().last_ms = now_ms() - 10_000;
+        }
+        d.idle_tick().await;
+        assert_eq!(d.inspect_workspace("idle").unwrap().state, VmState::Paused);
+
+        // Next use resumes without the caller doing anything.
+        d.ensure_awake_for_use("idle").await.unwrap();
+        assert_eq!(d.inspect_workspace("idle").unwrap().state, VmState::Running);
+        assert_eq!(
+            d.store.get_vm(&ws.vm_id).unwrap().unwrap().info.state,
+            VmState::Running
+        );
     }
 
     #[tokio::test]

@@ -260,6 +260,121 @@ pub struct ForkResponse {
     pub timings: Vec<CloneTiming>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMount {
+    pub host: String,
+    pub guest: String,
+}
+
+/// A persistent agent workspace: a named VM with a repo in `/work`, its own
+/// disk, managed secrets (never on the disk), and warm stop/resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub name: String,
+    pub vm_id: String,
+    pub state: VmState,
+    pub image: String,
+    pub cpus: u32,
+    pub mem_mib: u64,
+    /// `none`, `copy` (local path copied in) or `url` (cloned in the guest).
+    pub repo_mode: String,
+    pub repo_source: Option<String>,
+    /// Host git repo that `pull` fetches into (never touches its worktree).
+    pub host_repo: Option<String>,
+    pub base_commit: Option<String>,
+    pub workdir: String,
+    #[serde(default)]
+    pub mounts: Vec<WorkspaceMount>,
+    /// Policy: `full`, `allow:...` or `none` (enforcement lands with the net lane).
+    pub net: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Secret names only; values live in a 0600 file outside the VM disk.
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    pub idle_secs: Option<u64>,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+    /// Internal snapshot backing a warm stop (`state` is Stopped).
+    pub state_snapshot: Option<String>,
+    pub warm: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceCreateRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Host git repo path (copied into `/work`) or git URL (cloned in guest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u64>,
+    #[serde(default)]
+    pub mounts: Vec<WorkspaceMount>,
+    /// `full` (default), `allow:...` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Secret values resolved by the client; stored 0600 by the daemon.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+    /// Optional host repo to `pull` a URL workspace into (defaults to none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceStopRequest {
+    #[serde(default)]
+    pub cold: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceForkRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_prefix: Option<String>,
+    /// Re-inject the workspace's secrets into the forks (default: clear).
+    #[serde(default)]
+    pub keep_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspacePullRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiffResponse {
+    pub diff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePullResponse {
+    pub branch: String,
+    pub commit: String,
+    pub host_repo: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceList {
+    pub workspaces: Vec<WorkspaceInfo>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateVmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]

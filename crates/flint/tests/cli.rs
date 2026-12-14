@@ -89,6 +89,215 @@ fn code(o: &Output) -> i32 {
 }
 
 #[test]
+fn workspace_cli_lifecycle_and_secrets() {
+    let f = Fixture::new();
+    let out = f.flint(&[
+        "workspace",
+        "create",
+        "--secret",
+        "API_KEY=s3cret",
+        "--env",
+        "FOO=bar",
+        "--mount",
+        "/tmp/host:/work/h",
+        "--net",
+        "full",
+        "ws",
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(all.contains("ws"), "{all}");
+
+    let json = f.flint(&["--json", "workspace", "ls"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["name"], "ws");
+    assert_eq!(arr[0]["state"], "running");
+    assert_eq!(arr[0]["secrets"], serde_json::json!(["API_KEY"]));
+    assert_eq!(arr[0]["net"], "full");
+    assert!(!stdout(&json).contains("s3cret"));
+
+    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "s3cret\n");
+    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "FOO"]);
+    assert_eq!(stdout(&out), "bar\n");
+
+    // Warm stop, inspect shows stopped+warm, start resumes and secrets return.
+    let out = f.flint(&["workspace", "stop", "ws"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let insp = f.flint(&["--json", "workspace", "inspect", "ws"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&insp)).unwrap();
+    assert_eq!(v["state"], "stopped");
+    assert_eq!(v["warm"], true);
+    let out = f.flint(&["workspace", "start", "ws"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
+    assert_eq!(stdout(&out), "s3cret\n");
+
+    // Fork default clears secrets; --keep-secrets keeps them.
+    let out = f.flint(&[
+        "workspace",
+        "fork",
+        "ws",
+        "-n",
+        "2",
+        "--name-prefix",
+        "task-",
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&[
+        "workspace",
+        "fork",
+        "ws",
+        "--clone-name",
+        "kept",
+        "--keep-secrets",
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&["exec", "kept", "--", "printenv", "API_KEY"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "s3cret\n");
+
+    let out = f.flint(&["workspace", "rm", "ws"]);
+    assert_ne!(code(&out), 0, "forks exist, rm needs --force");
+    let out = f.flint(&["workspace", "rm", "ws", "--force"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let insp = f.flint(&["workspace", "inspect", "ws"]);
+    assert_ne!(code(&insp), 0);
+}
+
+#[test]
+fn mcp_stdio_server_exposes_workspace_tools() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let f = Fixture::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+        .arg("mcp")
+        .env("FLINT_DATA_DIR", f.dir.path())
+        .env("FLINT_SOCKET", &f.socket)
+        .env("FLINT_FAKE_VMM", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    fn call(
+        stdin: &mut impl Write,
+        stdout: &mut impl BufRead,
+        req: serde_json::Value,
+    ) -> serde_json::Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad response {line:?}: {e}"))
+    }
+    let init = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "flint");
+    // Notifications get no reply; send one and then tools/list.
+    writeln!(
+        &mut stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let tools = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    );
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for want in [
+        "workspace_create",
+        "workspace_exec",
+        "workspace_read_file",
+        "workspace_write_file",
+        "workspace_fork",
+        "workspace_diff",
+        "workspace_pull",
+        "workspace_rm",
+    ] {
+        assert!(names.contains(&want), "missing {want} in {names:?}");
+    }
+
+    let created = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "workspace_create", "arguments": {"name": "mcpws", "env": {"FOO": "bar"}}}
+        }),
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+
+    let wrote = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "workspace_write_file", "arguments": {"name": "mcpws", "path": "/tmp/mcp.txt", "content": "hi from mcp"}}
+        }),
+    );
+    assert_eq!(wrote["result"]["isError"], false, "{wrote}");
+    let read = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "workspace_read_file", "arguments": {"name": "mcpws", "path": "/tmp/mcp.txt"}}
+        }),
+    );
+    assert_eq!(read["result"]["content"][0]["text"], "hi from mcp");
+
+    let exec = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "workspace_exec", "arguments": {"name": "mcpws", "command": "printenv FOO"}}
+        }),
+    );
+    assert_eq!(exec["result"]["isError"], false, "{exec}");
+    assert!(
+        exec["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("bar")
+    );
+
+    let removed = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "workspace_rm", "arguments": {"name": "mcpws"}}
+        }),
+    );
+    assert_eq!(removed["result"]["isError"], false, "{removed}");
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
 fn run_executes_and_removes_the_vm() {
     let f = Fixture::new();
     let out = f.flint(&["run", "--timings", "--", "echo", "hello"]);

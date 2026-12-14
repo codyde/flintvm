@@ -4,6 +4,43 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-14
+
+**Data-loss fix: virtio-blk rejected descriptors > 1 MiB; large writes were
+lost. Everyone on 1.0.0 should upgrade.**
+
+### Added
+
+- **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
+  (also a JSON object or `@file`) filters guest egress in the userspace gateway:
+  DNS queries are checked by QNAME (denied names get an in-band `REFUSED`, allowed
+  answers' A records become allowed IPs for their TTL), denied TCP gets RST and
+  denied UDP gets ICMP administratively-prohibited, and host LAN / link-local /
+  cloud-metadata ranges are blocked even in `full` (use `--allow-lan` or an
+  explicit CIDR). Includes `dev`/`llm` presets, live updates and a bounded audit
+  log: `flint net policy NAME [SPEC]`, `flint net log NAME`, `net.denied` events,
+  `GET/POST /v1/vms/{key}/net`, `GET /v1/vms/{key}/net/log`.
+
+### Fixed
+
+- **virtio-blk data loss.** The device rejected any request descriptor larger
+  than 1 MiB with `VIRTIO_BLK_S_IOERR`, but Linux virtio-blk submits 4 MiB
+  descriptors for large reads/writes. ext4 logged `failed to convert unwritten
+  extents ... potential data loss` and large files (packages, `python3`,
+  imported images) became holes/zeros after `flint stop` + import/reboot. Fixed
+  by copying descriptor data in bounded 1 MiB chunks (reads, writes and
+  GET_ID) instead of rejecting or pre-allocating the whole descriptor.
+- **Guest sync now reaches the host.** `VIRTIO_BLK_F_FLUSH` is advertised, so
+  guest `sync`/fsync sends `VIRTIO_BLK_T_FLUSH` and the VMM `fsync`s the disk
+  (previously the handler existed but the feature was never offered). Includes
+  lane/blkflush (8dc3c7d) with attribution. The device also `sync_all`s on
+  drop.
+- **`flint stop` is graceful.** It asks the guest agent to sync and power off
+  first (falling back to the control stop/signals for dead or agent-less VMs),
+  so the guest page cache is flushed before the VMM exits. A regression step
+  in `tests/e2e-mac.sh` writes 4×16 MiB files, stops the VM, imports the disk,
+  boots it and verifies `sha256sum -c`.
+
 ## [1.0.0] - 2026-12-14
 
 First stable release. Apple silicon and macOS 15+ only, built for trusted
@@ -122,4 +159,5 @@ workloads. See the limitations at the end.
 - Docker works with a plain `dockerd` inside the guest, but flint is not a
   container runtime and does not manage images/containers for you.
 
+[1.0.1]: https://github.com/codyde/flint/releases/tag/v1.0.1
 [1.0.0]: https://github.com/codyde/flint/releases/tag/v1.0.0

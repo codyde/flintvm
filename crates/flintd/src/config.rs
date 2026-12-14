@@ -44,6 +44,8 @@ pub struct Config {
     /// Guest init command in the kernel cmdline.
     pub init: String,
     pub net: String,
+    /// Auto-pause idle workspaces after this many seconds (0 = off).
+    pub idle_pause_secs: u64,
     pub budget_mib: u64,
     pub host_mem_mib: u64,
     pub host: crate::host::HostInfo,
@@ -74,6 +76,9 @@ pub struct FileConfig {
     pub image_store: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Auto-pause idle workspaces after this many seconds; 0/absent = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_pause_secs: Option<u64>,
 }
 
 impl FileConfig {
@@ -200,6 +205,9 @@ impl Config {
             .filter(|s| !s.is_empty())
             .or(file.net.clone())
             .unwrap_or_else(|| "user".to_string());
+        let idle_pause_secs = env_u64("FLINT_IDLE_PAUSE_SECS")
+            .or(file.idle_pause_secs)
+            .unwrap_or(0);
         let image_store = env_path("FLINT_IMAGE_STORE")
             .or_else(|| file.image_store.clone().map(PathBuf::from))
             .unwrap_or_else(flint_image::default_store_dir);
@@ -229,6 +237,7 @@ impl Config {
             agent,
             init,
             net,
+            idle_pause_secs,
             budget_mib,
             host_mem_mib: host.mem_mib,
             host,
