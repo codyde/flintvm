@@ -352,9 +352,10 @@ impl Client {
         })
     }
 
-    fn request_empty<B: Serialize>(&self, method: &str, path: &str, body: &B) -> Result<()> {
-        let bytes = serde_json::to_vec(body).expect("request body serialises");
-        let (head, reader) = self.open(method, path, Some(("application/json", bytes)), &[])?;
+    /// A request with no body (handlers without a JSON extractor). Sending an
+    /// unconsumed body on a closing connection can reset the response on macOS.
+    fn request_no_body(&self, method: &str, path: &str) -> Result<()> {
+        let (head, reader) = self.open(method, path, None, &[])?;
         ResponseBody::new(&head, reader).collect(&head)?;
         Ok(())
     }
@@ -476,11 +477,7 @@ impl Client {
     }
 
     pub fn delete_image(&self, reference: &str) -> Result<()> {
-        self.request_empty(
-            "DELETE",
-            &format!("/v1/images/{}", percent(reference)),
-            &serde_json::json!({}),
-        )
+        self.request_no_body("DELETE", &format!("/v1/images/{}", percent(reference)))
     }
 
     pub fn list_snapshots(&self, vm: Option<&str>) -> Result<Vec<SnapshotInfo>> {
@@ -516,35 +513,19 @@ impl Client {
     }
 
     pub fn start_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body(
-            "POST",
-            &format!("/v1/vms/{}/start", percent(id)),
-            &serde_json::json!({}),
-        )
+        self.request("POST", &format!("/v1/vms/{}/start", percent(id)))
     }
 
     pub fn stop_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body(
-            "POST",
-            &format!("/v1/vms/{}/stop", percent(id)),
-            &serde_json::json!({}),
-        )
+        self.request("POST", &format!("/v1/vms/{}/stop", percent(id)))
     }
 
     pub fn pause_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body(
-            "POST",
-            &format!("/v1/vms/{}/pause", percent(id)),
-            &serde_json::json!({}),
-        )
+        self.request("POST", &format!("/v1/vms/{}/pause", percent(id)))
     }
 
     pub fn resume_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body(
-            "POST",
-            &format!("/v1/vms/{}/resume", percent(id)),
-            &serde_json::json!({}),
-        )
+        self.request("POST", &format!("/v1/vms/{}/resume", percent(id)))
     }
 
     pub fn remove_vm(&self, id: &str, force: bool) -> Result<()> {
@@ -553,7 +534,7 @@ impl Client {
         } else {
             format!("/v1/vms/{}", percent(id))
         };
-        self.request_empty("DELETE", &path, &serde_json::json!({}))
+        self.request_no_body("DELETE", &path)
     }
 
     pub fn snapshot_vm(
@@ -578,7 +559,7 @@ impl Client {
         } else {
             format!("/v1/snapshots/{}", percent(id))
         };
-        self.request_empty("DELETE", &path, &serde_json::json!({}))
+        self.request_no_body("DELETE", &path)
     }
 
     /// Remove orphaned snapshot records/directories.
@@ -813,7 +794,7 @@ impl Client {
 
     /// Ask the daemon to exit (used by `flint daemon stop` and tests).
     pub fn shutdown(&self) -> Result<()> {
-        self.request_empty("POST", "/v1/shutdown", &serde_json::json!({}))
+        self.request_no_body("POST", "/v1/shutdown")
     }
 
     /// Quick liveness probe.
