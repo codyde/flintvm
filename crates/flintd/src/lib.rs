@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod backend;
+pub mod build;
 pub mod config;
 pub mod control;
 pub mod error;

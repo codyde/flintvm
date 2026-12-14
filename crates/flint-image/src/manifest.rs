@@ -7,7 +7,7 @@ use crate::{
 
 /// On-disk image metadata version. Bumped when the injected guest bits change
 /// incompatibly (v2 adds /etc/flint exec defaults and the version marker).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const MEDIA_OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";

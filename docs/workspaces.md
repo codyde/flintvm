@@ -1,0 +1,317 @@
+# Agent workspaces
+
+A flint workspace is a persistent, named microVM with its own disk, a project
+checkout under `/work`, warm stop/resume and managed secrets. It is the unit an
+agent (or a person) uses to work on a repo in isolation: boot once, run the test
+suite, fork several attempts, pull the best result back as a git branch.
+
+Examples below are real output from an M1 Pro. They use a small git-capable
+Alpine image (`--image ws-git`) because the ready-made **agent image** and
+`flint build` are still landing from the Images lane; with that image, swap in
+`--image agent` (an Ubuntu image with git, Node, Python and common agent CLIs).
+Any image with `git` and `tar` works for clone mode.
+
+## Create a workspace from a repo
+
+```sh
+flint workspace create demo --image ws-git \
+    --repo /tmp/guide-repo \
+    --secret ANTHROPIC_API_KEY=s3cret --env CI=1
+```
+
+```
+✓ demo  ws-git · 2 vCPU · 512 MiB · net full · repo /tmp/guide-repo · 1 secret
+guest workdir /work · stop with `flint workspace stop demo` (warm resume)
+```
+
+`--repo PATH` copies the repo's tracked + untracked-not-ignored files and `.git`
+into `/work` (uncommitted changes included). `--repo URL` clones inside the
+guest instead. The base commit is recorded for `diff`/`pull`. A 506 MiB repo
+(250 MiB file + 256 MiB `.git`) streams into the guest in ~3.7 s; the tar is
+streamed in 64 KiB frames, not buffered in memory.
+
+`--image`, `--cpus` (1–2 in 1.0), `--mem`, `--mount`, `--net`, `--env`,
+`--secret` and `--idle` are available on create. `--net` uses the same policy
+grammar as `flint run` (`full`, `none`, `dev`, `llm`, `allow:…`, JSON or
+`@file`) and is enforced by the userspace gateway.
+
+## Clone mode vs live edit mode
+
+There are two ways to put a project in a workspace:
+
+| | Clone mode (`--repo PATH\|URL`) | Live edit (`--mount HOST:/work`) |
+|---|---|---|
+| Where `/work` lives | copy inside the VM disk | the host directory, via virtio-fs |
+| Host edits | not visible until `workspace pull` | visible immediately (and vice versa) |
+| `workspace pull` | creates a branch in the host repo | reports that the host directory is the source of truth |
+| Isolation | full: agent writes cannot touch the host | shared: the guest can modify the host directory |
+| Best for | untrusted agents, parallel attempts | fast iteration on your own tree |
+
+**Recommendation:** use clone mode for untrusted agents and for parallel
+attempts. Use live edit mode when you want to edit on the Mac while the guest
+runs tests, or when the repo is too large to copy.
+
+```sh
+# live edit: edit files on the Mac while the agent works in the VM
+flint workspace create web --image agent --mount .:/work
+# (the guest sees the same directory; changes on either side are immediate)
+
+# clone mode: isolated copy, pull the result back as a branch
+flint workspace create web --image agent --repo . 
+flint workspace pull web --branch agent-result
+```
+
+A workspace can have several shares: `--mount ./repo:/work --mount ./cache:/cache:ro`.
+Mount paths are canonicalized and persisted; they are present on create, cold
+start and warm restore. Before every start/restore/cold boot the daemon checks
+that each host path still exists and is a directory, returning a friendly error
+naming the path instead of a VMM share failure. Combining `--repo` with a mount covering `/work` is
+refused (pick one mode). Forks of a workspace with a writable mount are refused
+by default because all clones would write the same host directory; pass
+`--allow-shared-writes` to fork anyway, or use a read-only mount (`:ro`).
+
+Real capture of live edit mode (Alpine image; identical with `--image agent`):
+
+```
+$ flint workspace create web --image alpine --mount /tmp/ws-live:/work
+✓ web  docker.io/library/alpine:latest · 2 vCPU · 512 MiB · net full
+$ flint workspace exec web -- sh -c "echo from-guest > /work/from-guest.txt"
+$ cat /tmp/ws-live/from-guest.txt
+from-guest
+$ echo from-host > /tmp/ws-live/from-host.txt  # edit on the Mac
+$ flint workspace exec web -- cat /work/from-host.txt
+from-host
+$ flint workspace stop web && flint workspace start web
+✓ web  warm (snapshot ws-state-1797276336928)
+✓ web  running · started in 40 ms
+$ flint workspace exec web -- cat /work/from-guest.txt  # same share after warm restore
+from-guest
+$ flint workspace pull web
+error: VM web's /work is a live host mount from /private/tmp/ws-live; there is nothing to pull — the host directory is the source of truth
+$ flint workspace fork web --clone-name live-fork
+error: snapshot web/ws-fork-… has writable host share (/private/tmp/ws-live -> /work); forked clones would write the same host directory
+  hint: pass --allow-shared-writes to fork anyway, or snapshot with a read-only share
+$ flint workspace fork web --clone-name live-fork --allow-shared-writes
+NAME       STATE    BOOT
+live-fork  running  56 ms
+$ flint workspace exec live-fork -- cat /work/from-guest.txt
+from-guest
+```
+
+Images built before virtio-fs support embed an older `flint-agent` that ignores
+`flint.mounts`. The daemon now checks the agent's capability list in `ping`/
+`ready`: with mounts configured, a VM whose agent lacks `virtiofs-mounts` fails
+fast with:
+
+```
+the guest agent in image IMAGE does not support virtio-fs mounts
+  hint: image built by an older flint; rebuild it: `flint pull IMAGE --refresh`
+        (or re-import an updated disk)
+```
+
+OCI images built with the old schema auto-rebuild from cached layers on first
+use (the image schema is now 3); `flint pull IMAGE --refresh` forces a rebuild,
+and imported disks must be re-imported with a current agent.
+
+## Run an agent (or a test suite) with the secret visible
+
+```sh
+flint workspace exec demo -- sh -c \
+  'cd /work && test -n "$ANTHROPIC_API_KEY" && echo agent-key-visible && sh test.sh'
+```
+
+```
+agent-key-visible
+tests passed
+```
+
+Secrets are stored by flintd in a `0600` file outside the VM disk, delivered to
+the agent over vsock, exported as default env for every exec and mirrored as
+`0600` files in `/run/secrets` (tmpfs). A typical agent command is:
+
+```sh
+flint workspace exec demo -- claude -p "fix the failing test"
+flint workspace exec demo -- sh -c 'cat /run/secrets/ANTHROPIC_API_KEY >/dev/null'
+```
+
+Secrets are cleared from the agent+tpmfs before snapshots and re-injected on
+resume; forks get them only with `--keep-secrets`. Processes already running at
+snapshot time keep whatever secrets were in their own memory, and snapshots are
+plaintext at rest — protect the data dir.
+
+## Fork parallel attempts
+
+```sh
+flint workspace fork demo -n 4 --name-prefix task-
+```
+
+With a writable host mount, add `--allow-shared-writes` (all clones will see the
+same host directory); read-only mounts fork without the flag.
+
+```
+NAME              STATE    BOOT
+task-rosy-tapir   running  103 ms
+task-clever-swan  running  104 ms
+task-quiet-moth   running  105 ms
+task-jolly-quail  running  104 ms
+forked 4 VMs from workspace demo in 158 ms · secrets cleared
+```
+
+Each clone is a normal VM with its own disk and `/work`; `flint workspace exec`,
+`diff` and `pull` accept the fork names. Make a different attempt in each:
+
+```sh
+for f in task-rosy-tapir task-clever-swan task-quiet-moth task-jolly-quail; do
+  flint workspace exec "$f" -- sh -c 'cd /work && ...'
+done
+```
+
+`workspace fork` checkpoints the workspace's current state; a `ws-fork-*`
+snapshot stays until the last dependent clone is removed (then it is GC'd, and
+`flint snapshots prune` / `flint workspace gc` also clean orphans).
+
+## Inspect and pull the best attempt
+
+```sh
+flint workspace diff task-clever-swan
+```
+
+```
+diff --git a/attempt-2.txt b/attempt-2.txt
+new file mode 100644
+index 0000000..809b6d6
+--- /dev/null
++++ b/attempt-2.txt
+@@ -0,0 +1 @@
++attempt-2
+```
+
+```sh
+flint workspace pull task-clever-swan --branch attempt-2
+git -C /tmp/guide-repo show attempt-2:attempt-2.txt
+git -C /tmp/guide-repo status --porcelain
+```
+
+```
+✓ pulled task-clever-swan → branch attempt-2 (4a6d0541d1dc) in /private/tmp/guide-repo
+attempt-2
+```
+
+`pull` commits the guest tree if needed, bundles it and fetches a new branch in
+the host repo. It only writes refs — the host working tree and current branch are
+untouched (`status --porcelain` is empty above). If the workspace was created
+with `--mount .:/work`, `pull` instead reports that the host directory is
+already the source of truth.
+
+## Secrets and ports at runtime
+
+```sh
+flint workspace secrets set demo GITHUB_TOKEN=ghp_demo
+flint workspace secrets ls demo
+```
+
+```
+✓ demo secrets: ANTHROPIC_API_KEY GITHUB_TOKEN
+ANTHROPIC_API_KEY
+GITHUB_TOKEN
+```
+
+`set`, `unset` and `ls` update the 0600 file and push the full set to a running
+agent immediately (a paused workspace is resumed for the update). Listings and
+events contain names only; values are never printed.
+
+`flint workspace create … -p 8080:80` ties a host forward to the workspace. It
+is bound on create/start, closed on stop and re-bound on resume. A request to a
+forwarded port on an idle-paused workspace resumes it transparently:
+
+```sh
+flint workspace create portws --image agent --idle 1 -p 8080:80
+curl http://127.0.0.1:8080/   # first request resumes the paused workspace
+```
+
+## Stop, resume and disk accounting
+
+```sh
+flint workspace stop demo      # snapshot memory+disk; ~20–50 ms resume
+flint workspace start demo
+```
+
+```
+✓ demo  warm (snapshot ws-state-1797275368876)
+✓ demo  running · started in 26 ms
+```
+
+`--cold` stops the VMM and keeps only the disk (the guest is synced and the
+snapshot's disk is materialised first). Use it when you want a fresh boot with
+the same files. `flint workspace ls --size` shows allocated bytes (VM dir,
+snapshots and stored secrets); `flint workspace gc` deletes orphan
+`ws-fork-*` snapshots and stale secret dirs and prints the same report:
+
+```
+NAME  STATE    IMAGE   CPUS  MEM      SIZE       REPO        AGE
+demo  running  ws-git     2  512 MiB  189.7 MiB  guide-repo  0s
+
+$ flint workspace gc
+nothing to prune
+NAME  SIZE       SNAPSHOTS
+demo  189.7 MiB          2
+```
+
+Idle auto-pause is off by default; enable it per workspace with `--idle 30m`, or
+globally with `FLINT_IDLE_PAUSE_SECS=1800` / `flint daemon config set idle_pause
+30m`. The next exec, shell, connect, file op or forwarded connection resumes a
+paused workspace transparently.
+
+## Driving workspaces from an agent: `flint mcp`
+
+`flint mcp` is a stdio MCP server exposing `workspace_create`,
+`workspace_exec`, `workspace_read_file`, `workspace_write_file`,
+`workspace_fork`, `workspace_diff`, `workspace_pull` and `workspace_rm`.
+
+```sh
+claude mcp add flint -- flint mcp
+```
+
+For opencode (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "flint": { "type": "local", "command": ["flint", "mcp"], "enabled": true }
+  }
+}
+```
+
+`workspace_write_file` uses the daemon's streaming upload path, so files larger
+than the old 2 MB JSON body limit work (a 3 MB MCP write is covered by e2e).
+
+## Metadata-heavy workloads on a live mount
+
+virtio-fs is ideal for sequential I/O and warm metadata, but every metadata
+operation is a synchronous FUSE round trip to the Mac. On this M1 Pro, a serial
+shell loop creating **2,000 files** in `/work` (host wall time, median of 7 runs,
+~5 ms CLI baseline subtracted) measured:
+
+| Workspace mode | 2,000 file creates | Per file |
+|---|---|---|
+| Live mount (`--mount .:/work`, virtio-fs → APFS) | **532 ms** (484–535 ms) | ~0.26 ms |
+| Clone mode (`--repo`, guest ext4) | **27 ms** (21–27 ms) | ~0.011 ms |
+
+Measured with host load ~4 and another lane's build VM running (the per-file
+cost matches the VMM lane's quiet-window ~0.2–0.3 ms per FUSE metadata op, so
+the comparison is conservative). Large sequential
+I/O is the opposite: the VMM lane measured 1–2 GiB/s write+fsync and 5+ GiB/s
+direct read from the host page cache. If a workload creates thousands of tiny
+files (`npm install`, `cargo fetch`, build caches), clone mode — or a cache mount
+for those directories — is ~20× faster for metadata; the host directory is still
+the simplest way to edit live.
+
+## What is not wired yet
+
+- `--image agent` resolves an image reference; the Images lane's agent image
+  and `flint build` are not merged yet. Use any image with git/tar meanwhile.
+- Workspaces are limited to 2 vCPUs in 1.0 because warm stop/fork use snapshots.
+- Memory/disk snapshots are plaintext. Secret scrubbing removes agent-held
+  values and `/run/secrets` before a snapshot, but cannot scrub processes that
+  were already running with secrets in their own memory.

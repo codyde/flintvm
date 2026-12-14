@@ -91,6 +91,9 @@ fn code(o: &Output) -> i32 {
 #[test]
 fn workspace_cli_lifecycle_and_secrets() {
     let f = Fixture::new();
+    let host = f.dir.path().join("host");
+    std::fs::create_dir_all(&host).unwrap();
+    let mount = format!("{}:/work/h:ro", host.display());
     let out = f.flint(&[
         "workspace",
         "create",
@@ -99,7 +102,7 @@ fn workspace_cli_lifecycle_and_secrets() {
         "--env",
         "FOO=bar",
         "--mount",
-        "/tmp/host:/work/h",
+        mount.as_str(),
         "--net",
         "full",
         "ws",
@@ -135,6 +138,27 @@ fn workspace_cli_lifecycle_and_secrets() {
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
     assert_eq!(stdout(&out), "s3cret\n");
+
+    // Live secrets set/unset/ls: values never printed; agent updated.
+    let out = f.flint(&["workspace", "secrets", "set", "ws", "NEW=live-value"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "NEW"]);
+    assert_eq!(stdout(&out), "live-value\n");
+    let out = f.flint(&["workspace", "secrets", "ls", "ws"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("NEW"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("API_KEY"), "{}", stdout(&out));
+    assert!(
+        !stdout(&out).contains("live-value"),
+        "values leaked: {}",
+        stdout(&out)
+    );
+    let out = f.flint(&["workspace", "secrets", "unset", "ws", "NEW"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "NEW"]);
+    assert_ne!(code(&out), 0, "secret should be gone");
+    let out = f.flint(&["workspace", "secrets", "ls", "ws"]);
+    assert!(!stdout(&out).contains("NEW"), "{}", stdout(&out));
 
     // Fork default clears secrets; --keep-secrets keeps them.
     let out = f.flint(&[

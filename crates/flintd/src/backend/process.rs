@@ -120,7 +120,24 @@ async fn wait_dead(pid: u32, timeout: Duration) -> bool {
 
 /// Connect and ping, retrying every 5 ms until `deadline`.
 #[allow(unused_assignments)]
+/// Ask the agent for its capability list (`ping` reply features).
+async fn probe_agent_features(uds: &Path) -> DResult<Vec<String>> {
+    let uds = uds.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+        let mut c = AgentClient::connect_timeout(&uds, Duration::from_secs(2))?;
+        c.set_timeout(Some(Duration::from_secs(2)))?;
+        Ok(c.ping()?.features)
+    })
+    .await
+    .map_err(|e| DaemonError::internal(format!("agent features task: {e}")))?;
+    res.map_err(|e| {
+        DaemonError::internal(format!("could not query guest agent capabilities: {e}"))
+            .with_hint("the guest agent may be too old or unresponsive; check `flint logs NAME`")
+    })
+}
+
 async fn ping_until(uds: &Path, deadline: Instant) -> std::io::Result<AgentClient> {
+    #[allow(unused_assignments)]
     let mut last = None;
     loop {
         let uds = uds.to_path_buf();
@@ -276,6 +293,14 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
     a.push("--console-log".into());
     a.push(spec.console_log.clone().into_os_string());
     for arg in net_args(spec)? {
+        a.push(OsString::from(arg));
+    }
+    for (i, v) in spec.volumes.iter().enumerate() {
+        let mut arg = format!("{}={}", flint_api::volume_tag(i), v.host);
+        if v.read_only {
+            arg.push_str(":ro");
+        }
+        a.push("--share".into());
         a.push(OsString::from(arg));
     }
     if spec.restore.is_none() {
@@ -475,12 +500,18 @@ impl VmmBackend for ProcessBackend {
             })?;
             let boot_ms = started.elapsed().as_millis() as u64;
             let running_ms = running_ms.unwrap_or(boot_ms).min(boot_ms);
+            let features = if spec.volumes.is_empty() {
+                Vec::new()
+            } else {
+                probe_agent_features(&spec.vsock_uds).await?
+            };
             return Ok(Ready {
                 boot_ms,
                 agent: true,
                 pid,
                 vmm_running_ms: Some(running_ms),
                 agent_ready_ms: Some(boot_ms.saturating_sub(running_ms)),
+                features,
             });
         }
 
@@ -556,12 +587,18 @@ impl VmmBackend for ProcessBackend {
                         }
                     });
                 }
+                let features = if spec.volumes.is_empty() {
+                    Vec::new()
+                } else {
+                    probe_agent_features(&spec.vsock_uds).await?
+                };
                 Ok(Ready {
                     boot_ms: started.elapsed().as_millis() as u64,
                     agent: true,
                     pid,
                     vmm_running_ms: running_ms,
                     agent_ready_ms: Some(agent_ready_ms),
+                    features,
                 })
             }
             Err(e) => {
@@ -825,6 +862,38 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+    }
+
+    #[test]
+    fn volumes_become_share_args() {
+        let spec = StartSpec {
+            volumes: vec![
+                flint_api::Volume {
+                    host: "/tmp/rw".into(),
+                    guest: "/work".into(),
+                    read_only: false,
+                },
+                flint_api::Volume {
+                    host: "/tmp/ro".into(),
+                    guest: "/src".into(),
+                    read_only: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let got: Vec<String> = vmm_args(&spec)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            got.windows(2).any(|w| w == ["--share", "vol0=/tmp/rw"]),
+            "{got:?}"
+        );
+        assert!(
+            got.windows(2).any(|w| w == ["--share", "vol1=/tmp/ro:ro"]),
+            "{got:?}"
+        );
     }
 
     #[test]

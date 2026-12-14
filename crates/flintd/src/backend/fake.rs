@@ -180,6 +180,10 @@ impl VmmBackend for FakeBackend {
             pid,
             vmm_running_ms: Some(0),
             agent_ready_ms: Some(0),
+            features: flint_proto::AGENT_FEATURES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         })
     }
 
@@ -319,6 +323,10 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     &Event::Pong {
                         version: flint_proto::AGENT_VERSION.into(),
                         uptime_ms: started.elapsed().as_millis() as u64,
+                        features: flint_proto::AGENT_FEATURES
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
                     },
                 )
                 .is_err()
@@ -840,6 +848,7 @@ mod tests {
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
             net: Some("none".into()),
+            volumes: vec![],
             boot_timeout_ms: 5_000,
             expect_agent: true,
             secrets: None,

@@ -22,6 +22,7 @@ use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::build::BuildProgressFn;
 use crate::error::{DResult, DaemonError};
 use crate::images::ProgressFn;
 use crate::manager::Daemon;
@@ -60,6 +61,11 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/workspaces/{name}/start", post(start_workspace))
         .route("/v1/workspaces/{name}/stop", post(stop_workspace))
         .route("/v1/workspaces/{name}/fork", post(fork_workspace))
+        .route("/v1/workspaces/gc", post(gc_workspaces))
+        .route(
+            "/v1/workspaces/{name}/secrets",
+            get(get_workspace_secrets).post(update_workspace_secrets),
+        )
         .route("/v1/workspaces/{name}/diff", post(diff_workspace))
         .route("/v1/workspaces/{name}/pull", post(pull_workspace))
         .route("/v1/snapshots", get(list_snapshots))
@@ -70,6 +76,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         )
         .route("/v1/images", get(list_images))
         .route("/v1/images/pull", post(pull_image))
+        .route("/v1/images/build", post(build_image))
         .route("/v1/images/import", post(import_image))
         .route(
             "/v1/images/{reference}",
@@ -817,11 +824,48 @@ async fn download_file(
         .unwrap())
 }
 
+/// Streams the request body straight into the agent's `write_file` op in
+/// chunks, so uploads are not capped by an in-memory body extractor.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    cur: Option<Bytes>,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(cur) = &self.cur {
+                if self.pos < cur.len() {
+                    let n = (cur.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&cur[self.pos..self.pos + n]);
+                    self.pos += n;
+                    if self.pos == cur.len() {
+                        self.cur = None;
+                        self.pos = 0;
+                    }
+                    return Ok(n);
+                }
+                self.cur = None;
+                self.pos = 0;
+            }
+            match self.rx.blocking_recv() {
+                Some(b) if !b.is_empty() => {
+                    self.cur = Some(b);
+                    self.pos = 0;
+                }
+                Some(_) => continue,
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
 async fn upload_file(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Query(q): Query<FileQuery>,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> DResult<StatusCode> {
     d.ensure_awake_for_use(&key).await?;
     let row = d.resolve_vm(&key)?;
@@ -834,6 +878,21 @@ async fn upload_file(
         .as_deref()
         .and_then(|m| u32::from_str_radix(m.trim_start_matches("0o"), 8).ok())
         .unwrap_or(0o644);
+    let (_, body) = request.into_parts();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+    tokio::spawn(async move {
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(b) if !b.is_empty() => {
+                    if tx.send(b).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let path = q.path.clone();
@@ -841,7 +900,12 @@ async fn upload_file(
         let mut client = d2
             .connect_agent(&row2)
             .map_err(|e| std::io::Error::other(e.body.error))?;
-        client.write_file(&path, Some(mode), true, &body)
+        let mut reader = ChannelReader {
+            rx,
+            cur: None,
+            pos: 0,
+        };
+        client.write_file_from(&path, Some(mode), true, &mut reader)
     })
     .await
     .map_err(|e| DaemonError::internal(format!("file task: {e}")))?
@@ -918,10 +982,40 @@ async fn fork_vm(
 // workspaces
 // ---------------------------------------------------------------------------
 
-async fn list_workspaces(State(d): State<Arc<Daemon>>) -> DResult<Json<WorkspaceList>> {
+#[derive(Debug, Default, Deserialize)]
+pub struct WorkspaceListQuery {
+    /// `1`/`true` includes allocated disk bytes per workspace.
+    #[serde(default)]
+    size: Option<String>,
+}
+
+async fn list_workspaces(
+    State(d): State<Arc<Daemon>>,
+    Query(q): Query<WorkspaceListQuery>,
+) -> DResult<Json<WorkspaceList>> {
+    let size = matches!(q.size.as_deref(), Some("1" | "true" | "yes"));
     Ok(Json(WorkspaceList {
-        workspaces: d.list_workspaces()?,
+        workspaces: d.list_workspaces(size)?,
     }))
+}
+
+async fn gc_workspaces(State(d): State<Arc<Daemon>>) -> DResult<Json<WorkspaceGcResponse>> {
+    Ok(Json(d.gc_workspaces().await?))
+}
+
+async fn get_workspace_secrets(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<Json<WorkspaceSecretsResponse>> {
+    Ok(Json(d.workspace_secret_names(&name)?))
+}
+
+async fn update_workspace_secrets(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+    Json(req): Json<WorkspaceSecretsUpdate>,
+) -> DResult<Json<WorkspaceSecretsResponse>> {
+    Ok(Json(d.workspace_update_secrets(&name, req).await?))
 }
 
 async fn create_workspace(
@@ -1008,6 +1102,55 @@ async fn pull_image(
     Json(req): Json<PullImageRequest>,
 ) -> DResult<Response> {
     let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
+    if req.reference == "agent" {
+        if !stream {
+            let image = Arc::clone(&d).ensure_builtin_agent(None).await?;
+            return Ok(Json(PullImageResponse {
+                image,
+                pulled: false,
+            })
+            .into_response());
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+        let progress_tx = tx.clone();
+        let progress: BuildProgressFn = Arc::new(move |p: BuildProgress| {
+            let ip = ImageProgress {
+                phase: "build".into(),
+                layer_index: p.step,
+                layer_count: p.step_count,
+                layer_done: 0,
+                layer_total: 0,
+                overall_done: p.step as u64,
+                overall_total: p.step_count as u64,
+                message: p.message.or(p.data),
+            };
+            if let Ok(line) = serde_json::to_string(&ip) {
+                let _ = progress_tx.send(Ok(Bytes::from(format!("{line}\n"))));
+            }
+        });
+        let d2 = Arc::clone(&d);
+        tokio::spawn(async move {
+            match d2.ensure_builtin_agent(Some(progress)).await {
+                Ok(image) => {
+                    let line = serde_json::json!({"image": image, "pulled": false}).to_string();
+                    let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+                }
+                Err(e) => {
+                    let line =
+                        serde_json::json!({"error": e.body.error, "hint": e.body.hint}).to_string();
+                    let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+                }
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        return Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/x-ndjson")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from_stream(stream))
+            .unwrap());
+    }
     if !stream {
         let resp = d.images.pull(&req.reference, None).await?;
         return Ok(Json(resp).into_response());
@@ -1045,12 +1188,57 @@ async fn pull_image(
         .unwrap())
 }
 
+async fn build_image(
+    State(d): State<Arc<Daemon>>,
+    Query(q): Query<PullQuery>,
+    Json(req): Json<BuildImageRequest>,
+) -> DResult<Response> {
+    let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
+    if !stream {
+        let resp = Arc::clone(&d).build_image(req, None).await?;
+        return Ok(Json(resp).into_response());
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+    let progress_tx = tx.clone();
+    let progress: BuildProgressFn = Arc::new(move |p: BuildProgress| {
+        if let Ok(line) = serde_json::to_string(&p) {
+            let _ = progress_tx.send(Ok(Bytes::from(format!("{line}\n"))));
+        }
+    });
+    let d2 = Arc::clone(&d);
+    tokio::spawn(async move {
+        match d2.build_image(req, Some(progress)).await {
+            Ok(resp) => {
+                if let Ok(line) = serde_json::to_string(&resp) {
+                    let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+                }
+            }
+            Err(e) => {
+                let line =
+                    serde_json::json!({"error": e.body.error, "hint": e.body.hint}).to_string();
+                let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
 async fn import_image(
     State(d): State<Arc<Daemon>>,
     Json(req): Json<ImportImageRequest>,
 ) -> DResult<Response> {
     let path = std::path::PathBuf::from(&req.path);
-    let info = d.images.import(&req.name, &path, req.labels).await?;
+    let info = d
+        .images
+        .import_with_config(&req.name, &path, req.labels, req.config)
+        .await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
 }
 

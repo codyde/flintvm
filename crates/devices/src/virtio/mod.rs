@@ -2,6 +2,8 @@
 
 pub mod balloon;
 pub mod blk;
+#[cfg(target_os = "macos")]
+pub mod fs;
 pub mod gpu;
 pub mod guest_ram;
 pub mod input;

@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS vms (
     net TEXT,
     agent INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
-    cmdline_extra TEXT NOT NULL DEFAULT ''
+    cmdline_extra TEXT NOT NULL DEFAULT '',
+    volumes TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -112,6 +113,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     cmd TEXT NOT NULL DEFAULT '[]',
     labels TEXT NOT NULL DEFAULT '{}',
     agent INTEGER NOT NULL DEFAULT 0,
+    volumes TEXT NOT NULL DEFAULT '[]',
     UNIQUE(vm_id, name)
 );
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -168,6 +170,8 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN user TEXT",
             "ALTER TABLE vms ADD COLUMN net TEXT",
             "ALTER TABLE vms ADD COLUMN last_error TEXT",
+            "ALTER TABLE vms ADD COLUMN volumes TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE snapshots ADD COLUMN volumes TEXT NOT NULL DEFAULT '[]'",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -189,8 +193,8 @@ impl StateStore {
         self.conn.lock().unwrap().execute(
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
-                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
+                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
                 i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -200,6 +204,7 @@ impl StateStore {
                 serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
                 i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
                 i.agent as i64, i.last_error, row.cmdline_extra,
+                serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
             ],
         )?;
         Ok(())
@@ -211,16 +216,37 @@ impl StateStore {
             "UPDATE vms SET name=?2,image=?3,state=?4,cpus=?5,mem_mib=?6,started_at_ms=?7,
                 stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
                 ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
-                workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27 WHERE id=?1",
+                workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27,
+                volumes=?28 WHERE id=?1",
             params![
-                i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.started_at_ms,
-                i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
+                i.id,
+                i.name,
+                i.image,
+                i.state.as_str(),
+                i.cpus,
+                i.mem_mib,
+                i.started_at_ms,
+                i.stopped_at_ms,
+                i.pid,
+                i.exit_code,
+                i.boot_ms,
+                i.parent,
                 serde_json::to_string(&i.labels).unwrap_or_else(|_| "{}".into()),
                 serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
                 serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
-                i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
-                i.agent as i64, i.last_error, row.cmdline_extra,
+                i.kernel,
+                i.rootfs,
+                i.vm_dir,
+                i.console_log,
+                i.vmm_log,
+                i.workdir,
+                i.user,
+                i.net,
+                i.agent as i64,
+                i.last_error,
+                row.cmdline_extra,
+                serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
             ],
         )?;
         Ok(())
@@ -399,8 +425,8 @@ impl StateStore {
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent,volumes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
                 s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
@@ -408,7 +434,8 @@ impl StateStore {
                 s.workdir, s.user,
                 serde_json::to_string(&s.cmd).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
-                s.agent as i64
+                s.agent as i64,
+                serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into())
             ],
         )?;
         Ok(())
@@ -546,6 +573,8 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             workdir: r.get("workdir")?,
             user: r.get("user")?,
             net: r.get("net")?,
+            volumes: serde_json::from_str(&r.get::<_, String>("volumes").unwrap_or_default())
+                .unwrap_or_default(),
             agent: r.get::<_, i64>("agent")? != 0,
             last_error: r.get("last_error")?,
             timings: None,
@@ -569,6 +598,8 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         cpus: r.get::<_, i64>("cpus")?.max(0) as u32,
         image: r.get("image")?,
         net: r.get("net")?,
+        volumes: serde_json::from_str(&r.get::<_, String>("volumes").unwrap_or_default())
+            .unwrap_or_default(),
         env: json_map(r.get::<_, String>("env").unwrap_or_default()),
         workdir: r.get("workdir")?,
         user: r.get("user")?,
@@ -610,6 +641,7 @@ mod tests {
                 workdir: Some("/".into()),
                 user: None,
                 net: Some("user".into()),
+                volumes: vec![],
                 kernel: "/k".into(),
                 rootfs: "/r".into(),
                 vm_dir: "/v".into(),
@@ -659,6 +691,7 @@ mod tests {
             cpus: 2,
             image: "alpine".into(),
             net: Some("user".into()),
+            volumes: vec![],
             agent: true,
             env: [("PATH".into(), "/bin".into())].into(),
             workdir: Some("/".into()),

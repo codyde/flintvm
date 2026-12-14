@@ -79,6 +79,8 @@ pub struct Daemon {
     forwarders: Mutex<HashMap<String, Forwarders>>,
     shutdown: Notify,
     shutdown_tx: watch::Sender<bool>,
+    /// Serialises first-use builds of the bundled `agent` image.
+    pub(crate) builtin_agent_lock: tokio::sync::Mutex<()>,
 }
 
 impl Daemon {
@@ -129,6 +131,7 @@ impl Daemon {
             forwarders: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             shutdown_tx,
+            builtin_agent_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -297,6 +300,48 @@ impl Daemon {
         Ok(())
     }
 
+    /// Validate host shares and make host paths absolute/canonical.
+    fn normalize_volumes(&self, volumes: &[flint_api::Volume]) -> DResult<Vec<flint_api::Volume>> {
+        let mut out = Vec::with_capacity(volumes.len());
+        for (i, v) in volumes.iter().enumerate() {
+            if !v.guest.starts_with('/')
+                || v.guest.contains([':', ','])
+                || v.guest.split('/').any(|c| c == "..")
+                || v.guest.chars().any(char::is_whitespace)
+            {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid guest mount path {:?}",
+                    v.guest
+                ))
+                .with_hint("use an absolute path without ':', ',' or whitespace, e.g. /work"));
+            }
+            if out.iter().any(|o: &flint_api::Volume| o.guest == v.guest) {
+                return Err(DaemonError::bad_request(format!(
+                    "duplicate guest mount path {:?}",
+                    v.guest
+                )));
+            }
+            let host = std::fs::canonicalize(&v.host).map_err(|e| {
+                DaemonError::bad_request(format!("share {}: {}: {e}", v.guest, v.host))
+                    .with_hint("the host path must be an existing directory")
+            })?;
+            if !host.is_dir() {
+                return Err(DaemonError::bad_request(format!(
+                    "share {}: {} is not a directory",
+                    v.guest,
+                    host.display()
+                )));
+            }
+            let _ = i;
+            out.push(flint_api::Volume {
+                host: host.display().to_string(),
+                guest: v.guest.clone(),
+                read_only: v.read_only,
+            });
+        }
+        Ok(out)
+    }
+
     fn normalize_net(&self, requested: Option<String>) -> DResult<Option<String>> {
         let mode = requested
             .filter(|s| !s.is_empty())
@@ -342,6 +387,19 @@ impl Daemon {
         }
         let image_start = Instant::now();
         let image_ref = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
+        // `agent` is a bundled image: materialise it on first use so
+        // `flint workspace create --image agent` works even if the caller never
+        // ran `flint build` explicitly.
+        if image_ref == "agent"
+            && self.images.kind() == "oci"
+            && let Err(e) = self.images.resolve(&image_ref).await
+        {
+            if e.status == axum::http::StatusCode::NOT_FOUND {
+                Box::pin(self.ensure_builtin_agent(None)).await?;
+            } else {
+                return Err(e);
+            }
+        }
         let image = self.images.resolve(&image_ref).await?;
         let image_ms = image_start.elapsed().as_millis() as u64;
         let name = self.unique_name(req.name.clone())?;
@@ -367,6 +425,7 @@ impl Daemon {
             ));
         }
         let net = self.normalize_net(req.net.clone())?;
+        let volumes = self.normalize_volumes(&req.volumes)?;
 
         // Docker semantics: with no CMD, run the image's default command. The CLI
         // falls back to a shell only when the image has none.
@@ -407,7 +466,16 @@ impl Daemon {
         }
         let disk_clone_ms = disk_start.elapsed().as_millis() as u64;
 
-        let cmdline_extra = format!("init={} flint.hostname={name}", self.cfg.init);
+        let mut cmdline_extra = format!("init={} flint.hostname={name}", self.cfg.init);
+        if !volumes.is_empty() {
+            let specs: Vec<String> = volumes
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v.mount_spec(&flint_api::volume_tag(i)))
+                .collect();
+            cmdline_extra.push_str(" flint.mounts=");
+            cmdline_extra.push_str(&specs.join(","));
+        }
         let info = VmInfo {
             id: id.clone(),
             name,
@@ -429,6 +497,7 @@ impl Daemon {
             workdir: image.workdir.clone(),
             user: image.user.clone(),
             net,
+            volumes,
             kernel: image.kernel.display().to_string(),
             rootfs: disk.display().to_string(),
             vm_dir: dir.display().to_string(),
@@ -629,6 +698,7 @@ impl Daemon {
             workdir: snap.workdir.clone(),
             user: snap.user.clone(),
             net,
+            volumes: snap.volumes.clone(),
             kernel: snap.path.clone(),
             rootfs: snap.path.clone(),
             vm_dir: dir.display().to_string(),
@@ -700,6 +770,41 @@ impl Daemon {
         self.start_vm_timed(key).await.map(|(info, _)| info)
     }
 
+    /// Host shares must still exist at start/restore/cold-boot time; the VMM
+    /// would otherwise fail with an opaque share error.
+    fn validate_start_volumes(&self, row: &VmRow) -> DResult<()> {
+        for v in &row.info.volumes {
+            let path = std::path::Path::new(&v.host);
+            if !path.is_dir() {
+                let what = if path.exists() {
+                    "is not a directory"
+                } else {
+                    "does not exist"
+                };
+                return Err(DaemonError::unavailable(
+                    format!(
+                        "host share {} for {} is not available: {what}",
+                        v.host, v.guest
+                    ),
+                    "the host directory must exist before starting; recreate it, or remove/recreate the workspace with a valid --mount",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_agent_mount_support(features: &[String], image: &str) -> DResult<()> {
+        if features.iter().any(|f| f == "virtiofs-mounts") {
+            return Ok(());
+        }
+        Err(DaemonError::unavailable(
+            format!("the guest agent in image {image} does not support virtio-fs mounts"),
+            format!(
+                "image built by an older flint; rebuild it: `flint pull {image} --refresh` (or re-import an updated disk)"
+            ),
+        ))
+    }
+
     /// `start_vm` with a phase breakdown for `--timings` / debug logs.
     async fn start_vm_timed(self: &Arc<Self>, key: &str) -> DResult<(VmInfo, StartTimings)> {
         let row = self.resolve_vm(key)?;
@@ -726,6 +831,7 @@ impl Daemon {
             }
             _ => {}
         }
+        self.validate_start_volumes(&row)?;
         self.check_admission(row.info.mem_mib)?;
         let spec = self.spec_for(&row)?;
         if row.info.parent.is_some() && spec.restore.is_none() {
@@ -773,6 +879,23 @@ impl Daemon {
 
         match self.backend.wait_ready(&spec, pid).await {
             Ok(ready) => {
+                if !row.info.volumes.is_empty()
+                    && let Err(e) =
+                        Self::check_agent_mount_support(&ready.features, &row.info.image)
+                {
+                    let _ = self.backend.stop(&spec, pid).await;
+                    row.info.state = VmState::Error;
+                    row.info.pid = None;
+                    row.info.last_error = Some(e.body.error.clone());
+                    let _ = self.store.update_vm(&row);
+                    self.emit(
+                        "vm.error",
+                        Some(&row.info),
+                        Some(VmState::Error),
+                        Some(e.body.error.clone()),
+                    );
+                    return Err(e);
+                }
                 let finalize_start = Instant::now();
                 row.info.state = VmState::Running;
                 row.info.boot_ms = Some(ready.boot_ms);
@@ -955,6 +1078,14 @@ impl Daemon {
         row.info.state = VmState::Paused;
         self.store.update_vm(&row)?;
         self.emit("vm.state", Some(&row.info), Some(VmState::Paused), None);
+        if self.store.get_workspace_by_vm(&id)?.is_some() {
+            self.emit(
+                "workspace.paused",
+                Some(&row.info),
+                Some(VmState::Paused),
+                Some("paused (memory preserved; next use resumes)".into()),
+            );
+        }
         Ok(row.info)
     }
 
@@ -987,6 +1118,14 @@ impl Daemon {
             Some(VmState::Running),
             Some("resumed".into()),
         );
+        if self.store.get_workspace_by_vm(&id)?.is_some() {
+            self.emit(
+                "workspace.resumed",
+                Some(&row.info),
+                Some(VmState::Running),
+                Some("resumed".into()),
+            );
+        }
         Ok(row.info)
     }
 
@@ -1031,9 +1170,16 @@ impl Daemon {
             self.store.delete_workspace(&w.name)?;
             crate::workspace::remove_secrets(&self.cfg, &w.name);
             self.workspace_activity.lock().unwrap().remove(&w.name);
+            self.emit(
+                "workspace.removed",
+                Some(&row.info),
+                None,
+                Some(format!("workspace {} removed", w.name)),
+            );
         }
         self.locks.lock().unwrap().remove(&id);
         self.emit("vm.removed", Some(&row.info), None, None);
+        self.gc_orphan_fork_snapshot(row.info.parent.as_deref())?;
         Ok(())
     }
 
@@ -1137,6 +1283,7 @@ impl Daemon {
             cpus: row.info.cpus,
             image: row.info.image.clone(),
             net: row.info.net.clone(),
+            volumes: row.info.volumes.clone(),
             agent: row.info.agent,
             labels,
             env: row.info.env.clone(),
@@ -1225,6 +1372,22 @@ impl Daemon {
                 ))
                 .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
             }
+        }
+        if snap.volumes.iter().any(|v| !v.read_only) && req.allow_shared_writes != Some(true) {
+            return Err(DaemonError::conflict(format!(
+                "snapshot {}/{} has writable host share{} ({}); forked clones would write the same host director{}",
+                snap.vm_name,
+                snap.name,
+                if snap.volumes.iter().filter(|v| !v.read_only).count() == 1 { "" } else { "s" },
+                snap.volumes
+                    .iter()
+                    .filter(|v| !v.read_only)
+                    .map(|v| format!("{} -> {}", v.host, v.guest))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if snap.volumes.iter().filter(|v| !v.read_only).count() == 1 { "y" } else { "ies" }
+            ))
+            .with_hint("pass --allow-shared-writes to fork anyway, or snapshot with a read-only share"));
         }
         // Restores in parallel: the whole point of forks is that N clones take
         // about as long as one.
@@ -1379,6 +1542,12 @@ impl Daemon {
                         }
                     }
                 }
+            }
+        }
+        let (gc, _) = self.gc_ws_fork_snapshots(dry_run)?;
+        for name in gc {
+            if !pruned.contains(&name) {
+                pruned.push(name);
             }
         }
         Ok(pruned)
@@ -1657,6 +1826,7 @@ impl Daemon {
             env: info.env.clone(),
             ports: info.ports.clone(),
             net: info.net.clone(),
+            volumes: info.volumes.clone(),
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
             expect_agent: restore_agent.unwrap_or(true),
             secrets: self.secret_plan_for(info),
@@ -1703,8 +1873,11 @@ impl Daemon {
             "pause".to_string(),
             "streaming-exec".to_string(),
             "port-forwards".to_string(),
+            "images-build".to_string(),
+            "builtin-agent".to_string(),
             "net-user".to_string(),
             "agent".to_string(),
+            "virtio-fs".to_string(),
         ];
         capabilities.push(if self.backend.name() == "fake" {
             "fake-vmm".into()
@@ -1981,7 +2154,15 @@ impl Daemon {
             host_repo: w.host_repo.clone(),
             base_commit: w.base_commit.clone(),
             workdir: w.workdir.clone(),
-            mounts: w.mounts.clone(),
+            mounts: if vm.info.volumes.is_empty() {
+                w.mounts.clone()
+            } else {
+                vm.info
+                    .volumes
+                    .iter()
+                    .map(WorkspaceMount::from_volume)
+                    .collect()
+            },
             net: w.net.clone(),
             env: w.env.clone(),
             secrets: w.secret_names.clone(),
@@ -1990,13 +2171,27 @@ impl Daemon {
             last_used_at_ms: w.last_used_at_ms,
             state_snapshot: w.state_snapshot.clone(),
             warm: w.state_snapshot.is_some() && vm.info.state == VmState::Stopped,
+            ports: vm.info.ports.clone(),
+            disk_bytes: None,
         })
     }
 
-    pub fn list_workspaces(&self) -> DResult<Vec<WorkspaceInfo>> {
+    fn workspace_disk_bytes(&self, w: &WorkspaceRow) -> u64 {
+        let mut bytes =
+            crate::fsutil::dir_allocated(&self.cfg.data_dir.join("workspaces").join(&w.name));
+        if let Ok(Some(vm)) = self.store.get_vm(&w.vm_id) {
+            bytes += crate::fsutil::dir_allocated(Path::new(&vm.info.vm_dir));
+        }
+        bytes
+    }
+
+    pub fn list_workspaces(&self, size: bool) -> DResult<Vec<WorkspaceInfo>> {
         let mut out = Vec::new();
         for w in self.store.list_workspaces()? {
-            if let Ok(info) = self.workspace_info_from(&w) {
+            if let Ok(mut info) = self.workspace_info_from(&w) {
+                if size {
+                    info.disk_bytes = Some(self.workspace_disk_bytes(&w));
+                }
                 out.push(info);
             }
         }
@@ -2005,7 +2200,9 @@ impl Daemon {
 
     pub fn inspect_workspace(&self, name: &str) -> DResult<WorkspaceInfo> {
         let w = self.resolve_workspace(name)?;
-        self.workspace_info_from(&w)
+        let mut info = self.workspace_info_from(&w)?;
+        info.disk_bytes = Some(self.workspace_disk_bytes(&w));
+        Ok(info)
     }
 
     /// Which secrets should a VM start/restore with?
@@ -2147,13 +2344,17 @@ impl Daemon {
                 )));
             }
         }
-        for m in &req.mounts {
-            if m.host.is_empty() || !m.guest.starts_with('/') {
-                return Err(DaemonError::bad_request(format!(
-                    "invalid mount {:?}:{:?} (expected HOST:GUEST with an absolute guest path)",
-                    m.host, m.guest
-                )));
-            }
+        let raw_volumes: Vec<flint_api::Volume> =
+            req.mounts.iter().map(WorkspaceMount::to_volume).collect();
+        let volumes = self.normalize_volumes(&raw_volumes)?;
+        let mounts: Vec<WorkspaceMount> = volumes.iter().map(WorkspaceMount::from_volume).collect();
+        if req.repo.is_some() && volumes.iter().any(|v| v.guest == "/work" || v.guest == "/") {
+            return Err(DaemonError::bad_request(
+                "cannot combine --repo with a mount that covers /work",
+            )
+            .with_hint(
+                "choose clone mode (--repo PATH|URL) or live mode (--mount HOST:/work), not both",
+            ));
         }
         let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
         // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
@@ -2217,6 +2418,8 @@ impl Daemon {
             cpus: req.cpus,
             mem_mib: req.mem_mib,
             env: req.env.clone(),
+            ports: req.ports.clone(),
+            volumes: volumes.clone(),
             labels,
             net: Some(vm_net),
             start: Some(false),
@@ -2241,7 +2444,7 @@ impl Daemon {
             host_repo,
             base_commit,
             workdir: "/work".into(),
-            mounts: req.mounts.clone(),
+            mounts,
             net: net_policy,
             env: req.env.clone(),
             secret_names: {
@@ -2301,13 +2504,23 @@ impl Daemon {
         }
         .await;
         if let Err(e) = result {
-            let _ = self.remove_vm(&vm_id, true).await;
+            // Clean the workspace metadata first so remove_vm does not emit a
+            // spurious workspace.removed for a create that never succeeded.
             let _ = self.store.delete_workspace(&name);
             crate::workspace::remove_secrets(&self.cfg, &name);
+            let _ = self.remove_vm(&vm_id, true).await;
             return Err(e);
         }
         self.workspace_touch(&name);
         let w = self.resolve_workspace(&name)?;
+        if let Ok(Some(vm)) = self.store.get_vm(&w.vm_id) {
+            self.emit(
+                "workspace.created",
+                Some(&vm.info),
+                Some(vm.info.state),
+                Some(format!("workspace {name} created")),
+            );
+        }
         self.workspace_info_from(&w)
     }
 
@@ -2320,6 +2533,7 @@ impl Daemon {
         match row.info.state {
             VmState::Running => {}
             VmState::Paused => {
+                // resume_vm emits workspace.resumed for workspace VMs.
                 self.resume_vm(&row.info.id).await?;
             }
             VmState::Starting | VmState::Creating => {
@@ -2328,7 +2542,18 @@ impl Daemon {
                 )));
             }
             _ => {
-                self.start_vm(&row.info.id).await?;
+                let warm = w.state_snapshot.is_some();
+                let info = self.start_vm(&row.info.id).await?;
+                self.emit(
+                    "workspace.started",
+                    Some(&info),
+                    Some(info.state),
+                    Some(if warm {
+                        "started (warm restore)".to_string()
+                    } else {
+                        "started (cold boot)".to_string()
+                    }),
+                );
             }
         }
         self.workspace_touch(name);
@@ -2443,6 +2668,18 @@ impl Daemon {
         let mut w = self.resolve_workspace(name)?;
         w.state_snapshot = if cold { None } else { Some(snap_name.clone()) };
         self.store.update_workspace(&w)?;
+        if let Ok(Some(vm)) = self.store.get_vm(&row.info.id) {
+            self.emit(
+                "workspace.stopped",
+                Some(&vm.info),
+                Some(vm.info.state),
+                Some(if cold {
+                    "cold (disk kept, memory dropped)".to_string()
+                } else {
+                    format!("warm (snapshot {snap_name})")
+                }),
+            );
+        }
         self.workspace_touch(name);
         self.workspace_info_from(&w)
     }
@@ -2483,6 +2720,12 @@ impl Daemon {
         } else {
             self.store.delete_workspace(name)?;
             crate::workspace::remove_secrets(&self.cfg, name);
+            self.emit(
+                "workspace.removed",
+                None,
+                None,
+                Some(format!("workspace {name} removed")),
+            );
         }
         self.workspace_activity.lock().unwrap().remove(name);
         Ok(())
@@ -2521,6 +2764,7 @@ impl Daemon {
         let snap = self
             .snapshot_vm(&row.info.id, Some(snap_name), BTreeMap::new())
             .await?;
+        let keep_secrets = req.keep_secrets;
         let fork_req = ForkRequest {
             count: Some(req.count.unwrap_or(1)),
             name: req.name,
@@ -2529,16 +2773,183 @@ impl Daemon {
             cpus: None,
             mem_mib: None,
             start: req.start,
+            allow_shared_writes: if req.allow_shared_writes {
+                Some(true)
+            } else {
+                None
+            },
         };
         let result = self
-            .fork_snapshot_with_secrets(&snap.id, fork_req, req.keep_secrets)
+            .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)
             .await;
         self.workspace_touch(name);
-        if result.is_err() {
-            // No clones were left behind; drop the throwaway snapshot too.
-            self.delete_snapshot_named(&row.info.id, &snap.name);
+        match &result {
+            Ok(resp) => {
+                self.emit_snapshot(
+                    "workspace.forked",
+                    Some(&row.info),
+                    Some(row.info.state),
+                    Some(format!(
+                        "forked {} clone{} from workspace {name} (secrets {})",
+                        resp.vms.len(),
+                        if resp.vms.len() == 1 { "" } else { "s" },
+                        if keep_secrets { "kept" } else { "cleared" }
+                    )),
+                    Some(&snap.name),
+                );
+            }
+            Err(_) => {
+                // No clones were left behind; drop the throwaway snapshot too.
+                self.delete_snapshot_named(&row.info.id, &snap.name);
+            }
         }
         result
+    }
+
+    /// Delete a workspace-fork snapshot once no VM references it as parent.
+    fn gc_orphan_fork_snapshot(&self, snapshot_id: Option<&str>) -> DResult<()> {
+        let Some(pid) = snapshot_id else {
+            return Ok(());
+        };
+        let Some(snap) = self.store.get_snapshot(pid)? else {
+            return Ok(());
+        };
+        if !snap.name.starts_with("ws-fork-") {
+            return Ok(());
+        }
+        let still = self
+            .store
+            .list_vms()?
+            .iter()
+            .any(|v| v.info.parent.as_deref() == Some(pid));
+        if !still {
+            self.store.delete_snapshot(&snap.id)?;
+            let _ = std::fs::remove_dir_all(&snap.path);
+        }
+        Ok(())
+    }
+
+    /// GC internal `ws-fork-*` snapshots with no dependent forks.
+    /// Returns (pruned names, allocated bytes freed).
+    fn gc_ws_fork_snapshots(&self, dry_run: bool) -> DResult<(Vec<String>, u64)> {
+        let vms = self.store.list_vms()?;
+        let mut pruned = Vec::new();
+        let mut freed = 0u64;
+        for snap in self.store.list_snapshots(None)? {
+            if !snap.name.starts_with("ws-fork-") {
+                continue;
+            }
+            if vms
+                .iter()
+                .any(|v| v.info.parent.as_deref() == Some(snap.id.as_str()))
+            {
+                continue;
+            }
+            pruned.push(format!("{}/{}", snap.vm_name, snap.name));
+            if !dry_run {
+                freed += crate::fsutil::dir_allocated(Path::new(&snap.path));
+                self.store.delete_snapshot(&snap.id)?;
+                let _ = std::fs::remove_dir_all(&snap.path);
+            }
+        }
+        Ok((pruned, freed))
+    }
+
+    pub fn workspace_secret_names(&self, name: &str) -> DResult<WorkspaceSecretsResponse> {
+        let w = self.resolve_workspace(name)?;
+        Ok(WorkspaceSecretsResponse {
+            names: w.secret_names,
+        })
+    }
+
+    /// Live-update secrets: persist 0600 first, then push the full set to a
+    /// running (or paused, transparently resumed) workspace agent.
+    pub async fn workspace_update_secrets(
+        self: &Arc<Self>,
+        name: &str,
+        req: WorkspaceSecretsUpdate,
+    ) -> DResult<WorkspaceSecretsResponse> {
+        let mut w = self.resolve_workspace(name)?;
+        for k in req.set.keys().chain(req.unset.iter()) {
+            if !crate::workspace::valid_secret_name(k) {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid secret name {k:?}: use letters, digits and '_' (not starting with a digit)"
+                )));
+            }
+        }
+        let mut map = crate::workspace::read_secrets(&self.cfg, name);
+        for k in &req.unset {
+            map.remove(k);
+        }
+        for (k, v) in &req.set {
+            map.insert(k.clone(), v.clone());
+        }
+        crate::workspace::write_secrets(&self.cfg, name, &map)?;
+        let mut names: Vec<String> = map.keys().cloned().collect();
+        names.sort();
+        w.secret_names = names.clone();
+        self.store.update_workspace(&w)?;
+        if let Some(row) = self.store.get_vm(&w.vm_id)? {
+            if row.info.state == VmState::Paused {
+                self.resume_vm(&row.info.id).await?;
+            }
+            let row = self.store.get_vm(&w.vm_id)?.unwrap_or(row);
+            if row.info.state == VmState::Running {
+                self.set_agent_secrets(&row, map.clone()).await?;
+            }
+        }
+        self.workspace_touch(name);
+        Ok(WorkspaceSecretsResponse { names })
+    }
+
+    /// GC orphan `ws-fork-*` snapshots and stale secret dirs, and report disk
+    /// allocated per workspace.
+    pub async fn gc_workspaces(&self) -> DResult<WorkspaceGcResponse> {
+        let (mut pruned, mut freed) = self.gc_ws_fork_snapshots(false)?;
+        let rows = self.store.list_workspaces()?;
+        let known: HashSet<String> = rows.iter().map(|w| w.name.clone()).collect();
+        let ws_root = self.cfg.data_dir.join("workspaces");
+        if let Ok(entries) = std::fs::read_dir(&ws_root) {
+            for e in entries.flatten() {
+                if !e.path().is_dir() {
+                    continue;
+                }
+                let n = e.file_name().to_string_lossy().to_string();
+                if !known.contains(&n) {
+                    freed += crate::fsutil::dir_allocated(&e.path());
+                    let _ = std::fs::remove_dir_all(e.path());
+                    pruned.push(format!("secrets/{n}"));
+                }
+            }
+        }
+        let mut workspaces = Vec::new();
+        for w in &rows {
+            workspaces.push(WorkspaceUsage {
+                name: w.name.clone(),
+                disk_bytes: self.workspace_disk_bytes(w),
+                snapshots: self.store.list_snapshots(Some(&w.vm_id))?.len(),
+            });
+        }
+        Ok(WorkspaceGcResponse {
+            freed_bytes: freed,
+            pruned,
+            workspaces,
+        })
+    }
+
+    fn mount_covering_workdir(&self, row: &VmRow, workdir: &str) -> Option<flint_api::Volume> {
+        row.info
+            .volumes
+            .iter()
+            .find(|v| {
+                let g = v.guest.trim_end_matches('/');
+                g.is_empty()
+                    || workdir == g
+                    || workdir
+                        .strip_prefix(g)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned()
     }
 
     fn workspace_git_meta(&self, row: &VmRow) -> (Option<String>, Option<String>, String) {
@@ -2598,11 +3009,19 @@ impl Daemon {
         let (host_repo, base, workdir) = self.workspace_git_meta(&row);
         let _ = host_repo;
         let base = base.ok_or_else(|| {
-            DaemonError::bad_request(format!(
-                "VM {} has no git repo / base commit",
-                row.info.name
-            ))
-            .with_hint("create the workspace with `--repo PATH|URL`")
+            if let Some(v) = self.mount_covering_workdir(&row, &workdir) {
+                DaemonError::bad_request(format!(
+                    "VM {}'s {} is a live host mount from {}; diff it in the host repo",
+                    row.info.name, workdir, v.host
+                ))
+                .with_hint("use `git -C <host dir> diff`; `--repo` clone mode has a base commit for workspace diff/pull")
+            } else {
+                DaemonError::bad_request(format!(
+                    "VM {} has no git repo / base commit",
+                    row.info.name
+                ))
+                .with_hint("create the workspace with `--repo PATH|URL`")
+            }
         })?;
         let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
         let base2 = base.clone();
@@ -2684,6 +3103,13 @@ impl Daemon {
     ) -> DResult<WorkspacePullResponse> {
         let row = self.wake_for_repo_op(key).await?;
         let (host_repo_opt, base, workdir) = self.workspace_git_meta(&row);
+        if let Some(v) = self.mount_covering_workdir(&row, &workdir) {
+            return Err(DaemonError::conflict(format!(
+                "VM {}'s {} is a live host mount from {}; there is nothing to pull — the host directory is the source of truth",
+                row.info.name, workdir, v.host
+            ))
+            .with_hint("edit/commit directly in that host directory, or use `--repo` clone mode when you want to pull a branch back"));
+        }
         let host_repo = host_repo_opt.ok_or_else(|| {
             DaemonError::bad_request(format!(
                 "VM {} has no host git repo to pull into",
@@ -2971,6 +3397,106 @@ mod tests {
 
     fn daemon(dir: &Path) -> Arc<Daemon> {
         Daemon::new(config(dir)).unwrap()
+    }
+
+    #[test]
+    fn mount_capability_is_required_and_actionable() {
+        assert!(
+            Daemon::check_agent_mount_support(&["virtiofs-mounts".to_string()], "agent").is_ok()
+        );
+        let err = Daemon::check_agent_mount_support(&[], "old-image").unwrap_err();
+        assert!(
+            err.body.error.contains("does not support virtio-fs mounts"),
+            "{}",
+            err.body.error
+        );
+        let hint = err.body.hint.unwrap_or_default();
+        assert!(hint.contains("flint pull old-image --refresh"), "{hint}");
+        assert!(hint.contains("re-import"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn missing_host_share_fails_start_with_a_friendly_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let host = dir.path().join("share");
+        std::fs::create_dir_all(&host).unwrap();
+        d.create_workspace(WorkspaceCreateRequest {
+            name: "share".into(),
+            mounts: vec![WorkspaceMount {
+                host: host.display().to_string(),
+                guest: "/work".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        d.stop_workspace("share", false).await.unwrap();
+        std::fs::remove_dir_all(&host).unwrap();
+        let err = d.start_workspace("share").await.unwrap_err();
+        assert!(
+            err.body.error.contains(&host.display().to_string()),
+            "{}",
+            err.body.error
+        );
+        assert!(
+            err.body.error.contains("not available"),
+            "{}",
+            err.body.error
+        );
+        std::fs::create_dir_all(&host).unwrap();
+        d.start_workspace("share").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_lifecycle_events_are_on_the_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let mut rx = d.subscribe();
+        let ws = d
+            .create_workspace(WorkspaceCreateRequest {
+                name: "ev".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        d.stop_workspace("ev", false).await.unwrap();
+        d.start_workspace("ev").await.unwrap();
+        d.pause_vm(&ws.vm_id).await.unwrap();
+        d.resume_vm(&ws.vm_id).await.unwrap();
+        let fork = d
+            .fork_workspace(
+                "ev",
+                WorkspaceForkRequest {
+                    count: Some(1),
+                    name: Some("ev-fork".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork.vms.len(), 1);
+        d.remove_vm("ev-fork", true).await.unwrap();
+        d.remove_workspace("ev", true).await.unwrap();
+        let mut kinds = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            kinds.push(ev.kind);
+        }
+        for want in [
+            "workspace.created",
+            "workspace.started",
+            "workspace.stopped",
+            "workspace.paused",
+            "workspace.resumed",
+            "workspace.forked",
+            "workspace.removed",
+        ] {
+            assert!(
+                kinds.iter().any(|k| k == want),
+                "missing {want} in {kinds:?}"
+            );
+        }
     }
 
     #[tokio::test]

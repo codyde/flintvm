@@ -86,12 +86,9 @@ fn log(ctx: &Ctx, args: NetLogArgs) -> Result<i32, CliError> {
     let stored = v.get("stored").and_then(|x| x.as_u64()).unwrap_or(0);
     let dropped = v.get("dropped").and_then(|x| x.as_u64()).unwrap_or(0);
     if dropped > 0 {
-        ctx.ui.say(&format!(
-            "{}",
-            ctx.ui.dim(&format!(
-                "{stored} entries kept, {dropped} older entries dropped"
-            ))
-        ));
+        ctx.ui.say(&ctx.ui.dim(&format!(
+            "{stored} entries kept, {dropped} older entries dropped"
+        )));
     }
     Ok(0)
 }

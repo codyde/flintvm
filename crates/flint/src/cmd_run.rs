@@ -29,6 +29,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     }
     let env = crate::parse_kv(&args.env)?;
     let labels = crate::parse_kv(&args.labels)?;
+    let volumes = parse_volumes(&args.volumes)?;
 
     if args.detach && !args.cmd.is_empty() {
         return Err(CliError::new("--detach cannot run a command")
@@ -48,7 +49,12 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         net: args.net.clone(),
         kernel: None,
         rootfs: None,
+        volumes,
     };
+
+    if let Some(image) = args.image.as_deref() {
+        crate::cmd_build::ensure_agent_for_run(ctx, image)?;
+    }
 
     let t0 = Instant::now();
     let mut spinner = Some(Spinner::start("booting VM", &ctx.ui));
@@ -305,4 +311,71 @@ fn no_agent(vm: &VmInfo) -> CliError {
         "the VM is running — `flint logs {}` shows the console; the image may need pulling again",
         vm.name
     ))
+}
+
+/// Parse `-v HOST:GUEST[:ro]` into the API volume shape. Relative host paths
+/// are resolved against the caller's working directory (the daemon's cwd may
+/// be the data dir).
+fn parse_volumes(specs: &[String]) -> Result<Vec<flint_api::Volume>, CliError> {
+    let mut out = Vec::new();
+    for spec in specs {
+        let (rest, read_only) = match spec.rsplit_once(':') {
+            Some((r, "ro")) => (r, true),
+            _ => (spec.as_str(), false),
+        };
+        let (host, guest) = rest.rsplit_once(':').ok_or_else(|| {
+            CliError::new(format!("invalid --volume {spec:?}"))
+                .hint("use HOST:GUEST or HOST:GUEST:ro, e.g. -v ./repo:/work")
+        })?;
+        if host.is_empty() || guest.is_empty() {
+            return Err(CliError::new(format!("invalid --volume {spec:?}"))
+                .hint("use HOST:GUEST or HOST:GUEST:ro, e.g. -v ./repo:/work"));
+        }
+        let guest = if guest.starts_with('/') {
+            guest.to_string()
+        } else {
+            format!("/{guest}")
+        };
+        let host_path = std::path::Path::new(host);
+        let abs = if host_path.is_absolute() {
+            host_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| CliError::new(format!("current directory: {e}")))?
+                .join(host_path)
+        };
+        let abs = std::fs::canonicalize(&abs)
+            .map_err(|e| CliError::new(format!("--volume {host}: {e}")))?
+            .display()
+            .to_string();
+        out.push(flint_api::Volume {
+            host: abs,
+            guest,
+            read_only,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_volume_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().display().to_string();
+        let vols = parse_volumes(&[format!("{h}:/work"), format!("{h}:/src:ro")]).unwrap();
+        assert_eq!(vols.len(), 2);
+        assert_eq!(vols[0].guest, "/work");
+        assert!(!vols[0].read_only);
+        assert_eq!(vols[1].guest, "/src");
+        assert!(vols[1].read_only);
+        assert!(
+            vols[0]
+                .host
+                .ends_with(dir.path().file_name().unwrap().to_str().unwrap())
+        );
+        assert!(parse_volumes(&["/no/colon".to_string()]).is_err());
+    }
 }

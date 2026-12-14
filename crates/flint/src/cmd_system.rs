@@ -190,6 +190,13 @@ fn list_images(ctx: &Ctx) -> Result<i32, CliError> {
 
 pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
+    if args.refresh {
+        match ctx.client.delete_image(&args.image) {
+            Ok(()) => {}
+            Err(e) if e.status() == Some(404) => {}
+            Err(e) => return Err(CliError::from_client(e)),
+        }
+    }
     let resp = pull_into(ctx, &args.image)?;
     if ctx.json {
         return ctx.by_json(&resp);

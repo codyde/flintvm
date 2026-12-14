@@ -95,6 +95,8 @@ pub struct StartSpec {
     pub ports: Vec<flint_api::PortMapping>,
     /// "user", "socket_vmnet" or "none".
     pub net: Option<String>,
+    /// Host directory shares passed as `--share volN=HOST[:ro]`.
+    pub volumes: Vec<flint_api::Volume>,
     /// How long to wait for the guest before declaring boot failure.
     pub boot_timeout_ms: u64,
     /// Restores of an agent-image snapshot must see the agent answer; bootstrap
@@ -115,6 +117,8 @@ pub struct Ready {
     pub vmm_running_ms: Option<u64>,
     /// Running event → agent sync/readiness confirmed.
     pub agent_ready_ms: Option<u64>,
+    /// Capability names reported by the guest agent (empty for old agents).
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

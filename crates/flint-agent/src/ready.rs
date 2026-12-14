@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
-use flint_proto::{Event, AGENT_VERSION, HOST_CID, READY_PORT};
+use flint_proto::{Event, AGENT_FEATURES, AGENT_VERSION, HOST_CID, READY_PORT};
 
 use crate::init;
 
@@ -34,7 +34,8 @@ pub fn announce(reason: &'static str) {
 /// Dial the host with a few retries and send one `ready` frame, then close.
 pub fn announce_blocking(reason: &'static str) -> io::Result<()> {
     let boot_id = boot_id();
-    let frame = Event::agent_ready(AGENT_VERSION, init::uptime_ms(), boot_id);
+    let frame =
+        Event::agent_ready_with_features(AGENT_VERSION, init::uptime_ms(), boot_id, AGENT_FEATURES);
     let frame = flint_proto::encode(&frame)?;
 
     let mut last = None;
@@ -158,12 +159,17 @@ mod tests {
 
     #[test]
     fn ready_frame_body_has_the_documented_fields() {
-        let ev = Event::agent_ready("1.0.1", 42, "boot-id");
+        let ev = Event::agent_ready_with_features("1.0.1", 42, "boot-id", AGENT_FEATURES);
         let frame = flint_proto::encode(&ev).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&frame[4..]).unwrap();
         assert_eq!(v["kind"], "ready");
         assert_eq!(v["version"], "1.0.1");
         assert_eq!(v["uptime_ms"], 42);
         assert_eq!(v["boot_id"], "boot-id");
+        assert!(v["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "virtiofs-mounts"));
     }
 }

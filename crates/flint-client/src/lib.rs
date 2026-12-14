@@ -396,6 +396,72 @@ impl Client {
             .map(|l| l.images)
     }
 
+    /// Build an image from a Flintfile recipe on the daemon
+    /// (`POST /v1/images/build`).
+    pub fn build_image(&self, req: &BuildImageRequest) -> Result<BuildImageResponse> {
+        self.request_body("POST", "/v1/images/build", req)
+    }
+
+    /// Build with streamed step output/progress frames.
+    pub fn build_image_stream(
+        &self,
+        req: &BuildImageRequest,
+        mut on_progress: impl FnMut(BuildProgress),
+    ) -> Result<BuildImageResponse> {
+        let body = serde_json::to_vec(req).expect("build request serialises");
+        let (head, reader) = self.open(
+            "POST",
+            "/v1/images/build?stream=1",
+            Some(("application/json", &body)),
+            &[],
+        )?;
+        let mut body = ResponseBody::new(&head, reader);
+        if !(200..300).contains(&head.status) {
+            let mut raw = Vec::new();
+            let _ = body.read_to_end(&mut raw);
+            return Err(error_from_body(head.status, &raw));
+        }
+        let mut buf = Vec::new();
+        let mut response: Option<BuildImageResponse> = None;
+        loop {
+            buf.clear();
+            if read_line_bytes(&mut body, &mut buf)? == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| Error::Protocol(format!("bad build frame: {e}: {line}")))?;
+            if let Some(err) = value.get("error") {
+                return Err(Error::Status {
+                    status: 400,
+                    body: ApiErrorBody {
+                        error: err.as_str().unwrap_or("build failed").to_string(),
+                        code: "build_failed".into(),
+                        hint: value
+                            .get("hint")
+                            .and_then(|h| h.as_str())
+                            .map(str::to_string),
+                    },
+                });
+            }
+            if value.get("image").is_some() && value.get("phase").is_none() {
+                response = Some(
+                    serde_json::from_value(value)
+                        .map_err(|e| Error::Protocol(format!("bad build response: {e}")))?,
+                );
+            } else if value.get("phase").is_some() {
+                let p: BuildProgress = serde_json::from_value(value)
+                    .map_err(|e| Error::Protocol(format!("bad build progress frame: {e}")))?;
+                on_progress(p);
+            }
+        }
+        response.ok_or_else(|| Error::Protocol("build ended without a result".into()))
+    }
+
     pub fn pull_image(&self, reference: &str) -> Result<PullImageResponse> {
         self.request_body(
             "POST",
@@ -598,6 +664,18 @@ impl Client {
         path: &str,
         labels: std::collections::BTreeMap<String, String>,
     ) -> Result<ImageInfo> {
+        self.import_image_with_config(name, path, labels, None)
+    }
+
+    /// Register a prebuilt ext4 disk with optional image defaults
+    /// (entrypoint/cmd/env/workdir/user).
+    pub fn import_image_with_config(
+        &self,
+        name: &str,
+        path: &str,
+        labels: std::collections::BTreeMap<String, String>,
+        config: Option<ImageConfigInfo>,
+    ) -> Result<ImageInfo> {
         self.request_body(
             "POST",
             "/v1/images/import",
@@ -605,6 +683,7 @@ impl Client {
                 name: name.to_string(),
                 path: path.to_string(),
                 labels,
+                config,
             },
         )
     }
@@ -639,8 +718,37 @@ impl Client {
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        let list: WorkspaceList = self.request("GET", "/v1/workspaces")?;
+        self.list_workspaces_sized(false)
+    }
+
+    pub fn list_workspaces_sized(&self, size: bool) -> Result<Vec<WorkspaceInfo>> {
+        let path = if size {
+            "/v1/workspaces?size=1"
+        } else {
+            "/v1/workspaces"
+        };
+        let list: WorkspaceList = self.request("GET", path)?;
         Ok(list.workspaces)
+    }
+
+    pub fn gc_workspaces(&self) -> Result<WorkspaceGcResponse> {
+        self.request("POST", "/v1/workspaces/gc")
+    }
+
+    pub fn workspace_secret_names(&self, name: &str) -> Result<WorkspaceSecretsResponse> {
+        self.request("GET", &format!("/v1/workspaces/{}/secrets", percent(name)))
+    }
+
+    pub fn workspace_update_secrets(
+        &self,
+        name: &str,
+        req: &WorkspaceSecretsUpdate,
+    ) -> Result<WorkspaceSecretsResponse> {
+        self.request_body(
+            "POST",
+            &format!("/v1/workspaces/{}/secrets", percent(name)),
+            req,
+        )
     }
 
     pub fn get_workspace(&self, name: &str) -> Result<WorkspaceInfo> {

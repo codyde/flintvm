@@ -33,7 +33,8 @@ fn tool_defs() -> Value {
                     "cpus": {"type": "integer", "minimum": 1, "maximum": 2},
                     "mem": {"type": "string", "description": "Memory size, e.g. '512m' or '2g'"},
                     "mem_mib": {"type": "integer"},
-                    "mounts": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST mounts (recorded; wired when virtio-fs lands)"},
+                    "mounts": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST[:ro] virtio-fs mounts (live host directories)"},
+                    "ports": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST forwards tied to the workspace lifecycle"},
                     "net": {"type": "string", "description": "full, none, or allow:domain1,domain2"},
                     "env": {"type": "object", "additionalProperties": {"type": "string"}},
                     "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret values (or @file / env:VAR); stored 0600 by flintd, never on disk"},
@@ -91,6 +92,7 @@ fn tool_defs() -> Value {
                     "name_prefix": {"type": "string"},
                     "clone_name": {"type": "string"},
                     "keep_secrets": {"type": "boolean"},
+                    "allow_shared_writes": {"type": "boolean"},
                     "start": {"type": "boolean"}
                 },
                 "required": ["name"]
@@ -162,16 +164,32 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     secrets.insert(k.clone(), resolve_secret(raw)?);
                 }
             }
+            let ports = args
+                .get("ports")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter_map(|p| p.parse::<flint_api::PortMapping>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             let mounts = args
                 .get("mounts")
                 .and_then(|v| v.as_array())
                 .map(|a| {
                     a.iter()
                         .filter_map(|v| v.as_str())
-                        .filter_map(|m| m.split_once(':'))
-                        .map(|(h, g)| WorkspaceMount {
-                            host: h.to_string(),
-                            guest: g.to_string(),
+                        .filter_map(|m| {
+                            let (rest, read_only) = match m.strip_suffix(":ro") {
+                                Some(r) => (r, true),
+                                None => (m, false),
+                            };
+                            rest.rsplit_once(':').map(|(h, g)| WorkspaceMount {
+                                host: h.to_string(),
+                                guest: g.to_string(),
+                                read_only,
+                            })
                         })
                         .collect()
                 })
@@ -190,6 +208,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 cpus: args.get("cpus").and_then(|v| v.as_u64()).map(|v| v as u32),
                 mem_mib,
                 mounts,
+                ports,
                 net: s("net"),
                 env,
                 secrets,
@@ -271,6 +290,10 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 name_prefix: s("name_prefix"),
                 keep_secrets: args
                     .get("keep_secrets")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                allow_shared_writes: args
+                    .get("allow_shared_writes")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 start: args.get("start").and_then(|v| v.as_bool()),

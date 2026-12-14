@@ -97,6 +97,8 @@ fn workspaces_lifecycle_secrets_fork_remove() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
+    let host_dir = dir.path().join("host-mount");
+    std::fs::create_dir_all(&host_dir).unwrap();
 
     let created = c
         .create_workspace(&WorkspaceCreateRequest {
@@ -104,8 +106,14 @@ fn workspaces_lifecycle_secrets_fork_remove() {
             cpus: Some(2),
             mem_mib: Some(256),
             mounts: vec![WorkspaceMount {
-                host: "/tmp/host".into(),
+                host: host_dir.display().to_string(),
                 guest: "/work/host".into(),
+                read_only: true,
+            }],
+            ports: vec![PortMapping {
+                host: 45221,
+                guest: 80,
+                protocol: None,
             }],
             net: Some("full".into()),
             env: [("FOO".to_string(), "bar".to_string())].into(),
@@ -123,6 +131,7 @@ fn workspaces_lifecycle_secrets_fork_remove() {
     assert_eq!(created.net, "full");
     assert_eq!(created.secrets, vec!["API_KEY", "OTHER"]);
     assert_eq!(created.mounts.len(), 1);
+    assert_eq!(created.ports.len(), 1);
     assert_eq!(created.repo_mode, "none");
 
     // Secrets are never in the API payload or the state DB; they live in a
@@ -217,8 +226,55 @@ fn workspaces_lifecycle_secrets_fork_remove() {
     assert_eq!(String::from_utf8_lossy(&out), "s3cret\n");
     assert_eq!(code, 0);
 
-    // Removing a workspace with forks needs --force; then logs/secrets go too.
+    // Live secrets update: persisted 0600, pushed to the agent, names only.
+    let upd = c
+        .workspace_update_secrets(
+            "ws",
+            &WorkspaceSecretsUpdate {
+                set: [("NEW".to_string(), "live-value".to_string())].into(),
+                unset: vec!["OTHER".to_string()],
+            },
+        )
+        .unwrap();
+    assert_eq!(upd.names, vec!["API_KEY", "NEW"]);
+    let (out, _, code) = exec_capture(&c, "ws", &["printenv", "NEW"]);
+    assert_eq!(String::from_utf8_lossy(&out), "live-value\n");
+    assert_eq!(code, 0);
+    let (out, _, code) = exec_capture(&c, "ws", &["printenv", "OTHER"]);
+    assert!(out.is_empty());
+    assert_eq!(code, 1);
+    let names = c.workspace_secret_names("ws").unwrap().names;
+    assert_eq!(names, vec!["API_KEY", "NEW"]);
+    let file = std::fs::read_to_string(&secret_file).unwrap();
+    assert!(file.contains("live-value"));
+    assert!(!file.contains("\"OTHER\""));
+
+    // `ls --size` and `workspace gc` report allocated disk per workspace.
+    let sized = c.list_workspaces_sized(true).unwrap();
+    assert!(sized[0].disk_bytes.unwrap_or(0) > 0);
+    let gc = c.gc_workspaces().unwrap();
+    assert_eq!(gc.workspaces.len(), 1);
+    assert!(gc.workspaces[0].disk_bytes > 0);
+    assert!(gc.workspaces[0].snapshots >= 1);
+
+    // Removing a workspace with forks needs --force.
     assert!(c.delete_workspace("ws", false).is_err());
+    let kept_name = kept.vms[0].name.clone();
+    for f in &forks.vms {
+        c.remove_vm(&f.name, true).unwrap();
+    }
+    c.remove_vm(&kept_name, true).unwrap();
+    // Removing the last fork GCs its `ws-fork-*` snapshot; the warm state one stays.
+    let snaps = c.list_snapshots(Some("ws")).unwrap();
+    assert!(
+        snaps.iter().all(|s| !s.name.starts_with("ws-fork-")),
+        "{:?}",
+        snaps.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert!(snaps.iter().any(|s| s.name.starts_with("ws-state-")));
+    // prune is a no-op once the forks are gone, and does not touch state snapshots.
+    let pruned = c.prune_snapshots(false).unwrap();
+    assert!(pruned.iter().all(|p| !p.contains("ws-fork-")), "{pruned:?}");
     c.delete_workspace("ws", true).unwrap();
     assert!(c.get_workspace("ws").is_err());
     assert!(!secret_file.exists());
@@ -698,7 +754,15 @@ fn raw_connect_reaches_the_guest_agent() {
         .unwrap()
         .expect("pong");
     match ev {
-        flint_proto::Event::Pong { version, .. } => assert_eq!(version, flint_proto::AGENT_VERSION),
+        flint_proto::Event::Pong {
+            version, features, ..
+        } => {
+            assert_eq!(version, flint_proto::AGENT_VERSION);
+            assert!(
+                features.iter().any(|f| f == "virtiofs-mounts"),
+                "agent must advertise virtiofs-mounts: {features:?}"
+            );
+        }
         other => panic!("expected pong, got {other:?}"),
     }
     stop_daemon(&socket, handle);

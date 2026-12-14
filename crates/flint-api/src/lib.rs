@@ -190,6 +190,9 @@ pub struct VmInfo {
     /// Network mode: "user", "socket_vmnet" or None for no NIC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Host directories shared into this VM over virtio-fs.
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
     pub kernel: String,
     pub rootfs: String,
     pub vm_dir: String,
@@ -264,6 +267,26 @@ pub struct ForkResponse {
 pub struct WorkspaceMount {
     pub host: String,
     pub guest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+impl WorkspaceMount {
+    pub fn to_volume(&self) -> Volume {
+        Volume {
+            host: self.host.clone(),
+            guest: self.guest.clone(),
+            read_only: self.read_only,
+        }
+    }
+
+    pub fn from_volume(v: &Volume) -> Self {
+        WorkspaceMount {
+            host: v.host.clone(),
+            guest: v.guest.clone(),
+            read_only: v.read_only,
+        }
+    }
 }
 
 /// A persistent agent workspace: a named VM with a repo in `/work`, its own
@@ -298,6 +321,13 @@ pub struct WorkspaceInfo {
     /// Internal snapshot backing a warm stop (`state` is Stopped).
     pub state_snapshot: Option<String>,
     pub warm: bool,
+    /// Host port forwards tied to the workspace VM lifecycle.
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    /// Allocated disk for the VM dir + snapshots + stored workspace files.
+    /// Present on inspect and `ls --size` (None to keep plain `ls` cheap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -314,7 +344,11 @@ pub struct WorkspaceCreateRequest {
     pub mem_mib: Option<u64>,
     #[serde(default)]
     pub mounts: Vec<WorkspaceMount>,
-    /// `full` (default), `allow:...` or `none`.
+    /// Publish host ports, e.g. {"host": 8080, "guest": 80}.
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    /// `full` (default), `none`, `dev`, `llm`, `allow:...`, JSON or @file.
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
     #[serde(default)]
@@ -346,6 +380,9 @@ pub struct WorkspaceForkRequest {
     /// Re-inject the workspace's secrets into the forks (default: clear).
     #[serde(default)]
     pub keep_secrets: bool,
+    /// Allow forks to share writable host mounts with the source workspace.
+    #[serde(default)]
+    pub allow_shared_writes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
 }
@@ -370,9 +407,66 @@ pub struct WorkspacePullResponse {
     pub host_repo: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSecretsResponse {
+    /// Names only; values are never returned by the API.
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceSecretsUpdate {
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUsage {
+    pub name: String,
+    /// Allocated bytes (VM dir, state/fork snapshots, secrets dir).
+    pub disk_bytes: u64,
+    pub snapshots: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGcResponse {
+    pub freed_bytes: u64,
+    pub pruned: Vec<String>,
+    pub workspaces: Vec<WorkspaceUsage>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspaceList {
     pub workspaces: Vec<WorkspaceInfo>,
+}
+
+/// A host directory shared into the guest over virtio-fs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    /// Absolute host directory path.
+    pub host: String,
+    /// Absolute mount point inside the guest.
+    pub guest: String,
+    /// Mount read-only (device also rejects mutating operations).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// The mount tag the VMM/agent use for volume `i`.
+pub fn volume_tag(i: usize) -> String {
+    format!("vol{i}")
+}
+
+impl Volume {
+    /// `flint.mounts=` entry (`TAG:/guest[:ro]`).
+    pub fn mount_spec(&self, tag: &str) -> String {
+        format!(
+            "{tag}:{}{}",
+            self.guest,
+            if self.read_only { ":ro" } else { "" }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -406,6 +500,9 @@ pub struct CreateVmRequest {
     /// Network mode ("user" is the default; "none" disables the NIC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Host directories shared over virtio-fs (read-write unless marked).
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -427,6 +524,10 @@ pub struct ForkRequest {
     pub mem_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
+    /// Permit forking a snapshot with writable host shares (clones then write
+    /// the same host directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_shared_writes: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,6 +549,9 @@ pub struct SnapshotInfo {
     /// Network mode of the source VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Host shares the VM had at snapshot time (restore/fork need the same).
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
     /// The source VM had a working guest agent when snapshotted.
     #[serde(default)]
     pub agent: bool,
@@ -606,6 +710,24 @@ pub struct PullImageResponse {
     pub pulled: bool,
 }
 
+/// Image-level defaults (OCI config subset) carried by images created by
+/// `flint build` and imported disks. Additive: older clients omit it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageConfigInfo {
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportImageRequest {
     /// Name to register, usable as `flint run NAME`.
@@ -614,6 +736,65 @@ pub struct ImportImageRequest {
     pub path: String,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Optional image defaults (entrypoint/cmd/env/workdir/user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ImageConfigInfo>,
+}
+
+/// Request to build an image from a Flintfile recipe (`POST /v1/images/build`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildImageRequest {
+    /// Name to register the result under.
+    pub tag: String,
+    /// Flintfile text.
+    pub recipe: String,
+    /// Host directory that COPY sources are resolved against (absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_dir: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Skip the whole-build recipe cache.
+    #[serde(default)]
+    pub no_cache: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u64>,
+    /// Optional build-VM disk size override (bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildImageResponse {
+    pub image: ImageInfo,
+    /// True when an identical recipe build was already cached.
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub build_ms: u64,
+    #[serde(default)]
+    pub steps: usize,
+    #[serde(default)]
+    pub recipe_hash: String,
+}
+
+/// One progress/output frame from `POST /v1/images/build?stream=1`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildProgress {
+    /// "resolve", "pull", "step", "import", "done".
+    pub phase: String,
+    #[serde(default)]
+    pub step: usize,
+    #[serde(default)]
+    pub step_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// "stdout" / "stderr" for streamed step output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
