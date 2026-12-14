@@ -305,7 +305,7 @@ pub struct ForkRequest {
     pub name_prefix: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// Fork overrides must match the snapshot (v0.1).
+    /// Fork overrides must match the snapshot (1.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

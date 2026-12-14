@@ -21,5 +21,5 @@ pub use config::Config;
 pub use error::DaemonError;
 pub use manager::Daemon;
 
-/// 0.1.0
+/// The daemon version, from the workspace package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

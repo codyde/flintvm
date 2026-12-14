@@ -4,10 +4,10 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - 2026-12-14
+## [1.0.0] - 2026-12-14
 
-First release candidate. flint is **alpha**: Apple silicon and macOS 15+ only,
-built for trusted workloads. See the limitations at the end.
+First stable release. Apple silicon and macOS 15+ only, built for trusted
+workloads. See the limitations at the end.
 
 ### Added
 
@@ -48,16 +48,39 @@ built for trusted workloads. See the limitations at the end.
   Linux and the tarball on macOS.
 - **Docs**: README, getting started, architecture, snapshots/forks, FAQ, CLI and
   API reference, networking guide, security policy, contributing (DCO), code of
-  conduct, benchmark methodology, and a first-run DX review.
+  conduct, benchmark methodology and an official benchmark run, a 60-second demo
+  script, and a first-run DX review.
+- **Benchmarks**: `bench/` harness (cold boot, restore, fork fan-out, density,
+  soak, 4-vCPU soak, network) with a publishable-window gate and an HTML/feed
+  report generator.
 
-### Changed
+### Changed (since RC1)
 
+- **Fork is parallel and fast.** Fork reserves names before insert, copies
+  snapshot data in parallel, staggers clone starts, starts readiness timing
+  after the running event, and retries restore/ready tightly: `flint fork -n 8`
+  lands in ~110–130 ms via the CLI, and a failed clone makes the fork
+  all-or-nothing (no half-created VMs). Restore sync + hostname is one agent
+  operation.
+- **Faster warm starts.** Background cleanup and phase timings (`--timings`)
+  trim `flint run alpine -- echo hi` to ~200 ms p50; the first-run pull is
+  still cached after the first boot.
+- **`cp` streams directories raw.** Directory copies stream a tar over the
+  guest exec channel (no 2 MB JSON-frame limit), so trees of any size work.
+- **Robustness.** Failed VM creates remove their half-created directories; a
+  race in concurrent name reservation is fixed; fork refuses mismatched
+  vCPU/memory overrides and snapshots refuse VMs with more than 2 actual vCPUs
+  (1.0 restore limit, even though the 4-vCPU restore soak passes).
+- **Tests/CI.** macOS-hosted and self-hosted HVF test gating; the flint-image
+  config test matches `/etc/flint/version`; CI is green; `tests/e2e-mac.sh`
+  covers restore hostname and 12 end-to-end steps; the Hypervisor.framework
+  job runs only when a runner is configured.
 - Guest assets are found natively at `<exe>/../share/flint` (or `$FLINT_ASSETS`),
-  then `~/.flint/assets`; release installs no longer need symlinks.
-- Snapshots are documented and enforced for 1–2 vCPU VMs in v0.1; 4-vCPU VMs
-  are refused with a hint.
+  then `~/.flint/assets`; release installs need no symlinks.
 - `flint run IMAGE` with no command runs the image's entrypoint/command, or a
   shell when the image has none.
+- Version is 1.0.0 across `flint`, `flintd`, `flint-vmm`, the guest agent and
+  the Homebrew formula.
 
 ### Fixed
 
@@ -75,13 +98,15 @@ built for trusted workloads. See the limitations at the end.
 
 ### Security
 
-- No security boundary between guest and host is claimed in v0.1. Run trusted
+- No security boundary between guest and host is claimed in 1.0. Run trusted
   workloads only. See [SECURITY.md](SECURITY.md).
 
 ### Known limitations
 
 - Apple silicon and macOS 15+ only; ARM64 Linux guests only (no x86 emulation).
-- Snapshot/restore is limited to 1–2 vCPU VMs in v0.1.
+- The CLI refuses to snapshot or fork VMs with more than 2 vCPUs in 1.0 (the
+  4-vCPU restore soak passes 200 sequential + 4×16 concurrent restores, but
+  the CLI guard stays for this release).
 - Userspace networking is IPv4-only; port forwards are host-loopback only.
 - The daemon API is a unix socket; no TCP listener or bearer token yet.
 - Diff snapshots are implemented in the snapshot layer but not exposed by the
@@ -90,4 +115,4 @@ built for trusted workloads. See the limitations at the end.
 - Docker works with a plain `dockerd` inside the guest, but flint is not a
   container runtime and does not manage images/containers for you.
 
-[0.1.0]: https://github.com/codyde/flint/releases/tag/v0.1.0
+[1.0.0]: https://github.com/codyde/flint/releases/tag/v1.0.0
