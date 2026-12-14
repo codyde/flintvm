@@ -68,13 +68,18 @@ impl Bus {
     }
 
     /// Re-assert every device's interrupt line (see `BusDevice::reassert_irq`).
-    /// Best-effort: a device held by another thread is skipped rather than
-    /// blocking the vCPU that just restored the GIC.
+    ///
+    /// This takes each device lock (blocking) rather than skipping a busy one:
+    /// a device that raised its line just before `gic_restore` may still be
+    /// mid-operation when the leader reaches this point, and skipping it loses
+    /// that interrupt until the guest's next unrelated wakeup (the rare ~1 s
+    /// first-request outlier). Device critical sections are short and no vCPU is
+    /// running yet; the net/vsock feeders only hold these locks across a
+    /// non-blocking inject/service pass.
     pub fn reassert_irqs(&self) {
         for (_, _, dev) in &self.devices {
-            if let Ok(d) = dev.try_lock() {
-                d.reassert_irq();
-            }
+            let d = dev.lock().unwrap_or_else(|p| p.into_inner());
+            d.reassert_irq();
         }
     }
 
@@ -204,5 +209,60 @@ mod tests {
         bus.register(0x1000, 0x100, a).unwrap();
         // [0x1100, 0x1200) is adjacent, not overlapping.
         assert!(bus.register(0x1100, 0x100, b).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod reassert_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting {
+        hits: Arc<AtomicUsize>,
+    }
+    impl BusDevice for Counting {
+        fn reassert_irq(&self) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counting() -> (Arc<Mutex<Counting>>, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        (Arc::new(Mutex::new(Counting { hits: hits.clone() })), hits)
+    }
+
+    #[test]
+    fn reassert_reaches_every_registered_device() {
+        let mut bus = Bus::new();
+        let (a, ah) = counting();
+        let (b, bh) = counting();
+        let da: Arc<Mutex<dyn BusDevice>> = a.clone();
+        let db: Arc<Mutex<dyn BusDevice>> = b.clone();
+        bus.register(0x1000, 0x1000, da).unwrap();
+        bus.register(0x2000, 0x1000, db).unwrap();
+        bus.reassert_irqs();
+        assert_eq!(ah.load(Ordering::Relaxed), 1);
+        assert_eq!(bh.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn reassert_waits_for_a_busy_device_instead_of_skipping_it() {
+        let mut bus = Bus::new();
+        let (a, ah) = counting();
+        let da: Arc<Mutex<dyn BusDevice>> = a.clone();
+        bus.register(0x1000, 0x1000, da.clone()).unwrap();
+        let guard = da.lock().unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| bus.reassert_irqs());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(
+                ah.load(Ordering::Relaxed),
+                0,
+                "must block while the device is locked"
+            );
+            drop(guard);
+            t.join().unwrap();
+        });
+        assert_eq!(ah.load(Ordering::Relaxed), 1, "runs once the lock is free");
     }
 }

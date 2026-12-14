@@ -270,16 +270,22 @@ impl VirtioDevice for VsockDevice {
                 Ok::<(u32, u32), String>((g, h))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let had_connections = !keys.is_empty();
         self.muxer.seed_rst(keys);
-        // A restored transport has no live host peers: tell the guest to reset
-        // every vsock connection (the canonical Firecracker behaviour). Any
-        // events saved with the snapshot are re-queued too.
+        // Tell the guest to reset every vsock connection only when the snapshot
+        // actually had connections with host peers that no longer exist. Sending
+        // it unconditionally resets a client that reconnects in the first
+        // milliseconds after restore, which shows up as a spurious first-connect
+        // EOF (and made soaks report ~20-30 ms instead of ~19 ms p99).
+        if had_connections {
+            self.queue_transport_reset();
+        }
+        // Any events saved with the snapshot are re-queued too.
         if let Some(events) = v.get("events").and_then(|e| e.as_array()) {
             for id in events.iter().filter_map(|x| x.as_u64()) {
                 self.pending_events.push_back(id as u32);
             }
         }
-        self.queue_transport_reset();
         Ok(())
     }
 }
@@ -353,9 +359,23 @@ mod tests {
         let mut backing = vec![0u8; 0x4000];
         let (mem, mut queue) = evq_with_one_buffer(&mut backing);
         let mut dev = VsockDevice::new(PathBuf::from("/tmp/ign-evq-restore/vsock"));
-        dev.restore(&serde_json::json!({"conns": []})).unwrap();
+        dev.restore(&serde_json::json!({"conns": [[5252, 1024]]}))
+            .unwrap();
         assert!(dev.handle_notify(EVQ, &mut queue, &mem));
         assert_eq!(mem.read_u32(0x200), Some(EVENT_TRANSPORT_RESET));
+    }
+
+    #[test]
+    fn restore_without_connections_does_not_reset_new_clients() {
+        let mut backing = vec![0u8; 0x4000];
+        let (mem, mut queue) = evq_with_one_buffer(&mut backing);
+        let mut dev = VsockDevice::new(PathBuf::from("/tmp/ign-evq-noconn/vsock"));
+        dev.restore(&serde_json::json!({"conns": []})).unwrap();
+        assert!(
+            !dev.handle_notify(EVQ, &mut queue, &mem),
+            "no saved connections -> no transport reset"
+        );
+        assert_eq!(mem.read_u16(0x3002), Some(0));
     }
 
     #[test]
