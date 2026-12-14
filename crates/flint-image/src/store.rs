@@ -749,6 +749,8 @@ fn inject_flint_bits(
     agent: &Path,
     agent_dest: &Path,
 ) -> Result<()> {
+    const INJECT_MTIME: u64 = 1_700_000_000; // deterministic, not 1970
+
     // Mount points (do not disturb existing directory metadata).
     for (dir, mode) in [
         ("proc", 0o755u32),
@@ -794,7 +796,7 @@ fn inject_flint_bits(
             mode: 0o755,
             uid: 0,
             gid: 0,
-            mtime: 0,
+            mtime: INJECT_MTIME,
             xattrs: Vec::new(),
         }],
     )?;
@@ -824,7 +826,7 @@ fn inject_flint_bits(
             mode: 0o644,
             uid: 0,
             gid: 0,
-            mtime: 0,
+            mtime: INJECT_MTIME,
             xattrs: Vec::new(),
         }],
     )?;
@@ -836,7 +838,7 @@ fn inject_flint_bits(
             mode: 0o644,
             uid: 0,
             gid: 0,
-            mtime: 0,
+            mtime: INJECT_MTIME,
             xattrs: Vec::new(),
         }],
     )?;

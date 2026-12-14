@@ -485,6 +485,53 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs e2fsprogs and writes a sparse image"]
+    fn xattrs_survive_ext4_build() {
+        use crate::tarwrite::{Kind, TarEntry, TarWriter};
+        let tmp = tempfile::tempdir().unwrap();
+        let tar_path = tmp.path().join("rootfs.tar");
+        let mut writer = TarWriter::new(File::create(&tar_path).unwrap());
+        let bytes = b"hello";
+        let mut reader: &[u8] = bytes;
+        writer
+            .append(TarEntry {
+                path: "usr/bin/capbin",
+                kind: Kind::Regular,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                link: None,
+                xattrs: &[("security.capability".to_string(), vec![1, 2, 3, 4])],
+                device: None,
+                data: Some(&mut reader),
+                size: bytes.len() as u64,
+            })
+            .unwrap();
+        writer.finish().unwrap();
+
+        let tools = ToolPaths::discover().unwrap();
+        let disk = tmp.path().join("disk.ext4");
+        build_ext4(
+            &tar_path,
+            &disk,
+            &tmp.path().join("staging"),
+            &tmp.path().join("xattrs"),
+            16 * 1024 * 1024,
+            &tools,
+        )
+        .unwrap();
+        let output = Command::new(&tools.debugfs)
+            .arg("-R")
+            .arg("ea_list /usr/bin/capbin")
+            .arg(&disk)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("security.capability"), "ea_list: {text}");
+    }
+
+    #[test]
     fn debugfs_paths_are_quoted() {
         assert_eq!(quote_debugfs_path("/a b").unwrap(), "\"/a b\"");
         assert_eq!(quote_debugfs_path("/a\"b").unwrap(), "\"/a\\\"b\"");
