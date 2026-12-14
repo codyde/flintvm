@@ -45,6 +45,11 @@ pub fn parse_cmdline(cmdline: &str) -> BootConfig {
     cfg
 }
 
+/// True when the agent is the guest's init (PID 1).
+pub fn is_init() -> bool {
+    (unsafe { libc::getpid() }) == 1
+}
+
 /// Monotonic milliseconds since boot (the clock `ping` reports).
 pub fn uptime_ms() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

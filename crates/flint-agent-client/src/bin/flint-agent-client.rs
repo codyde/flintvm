@@ -42,6 +42,10 @@ commands:
   cat REMOTE                      write a guest file to stdout
   put LOCAL REMOTE [--mode OCT]   upload a file (mode defaults to 0644)
   get REMOTE LOCAL                download a file
+  forward --local PORT --guest PORT
+                                  listen on 127.0.0.1:PORT and pipe each
+                                  connection to the guest's 127.0.0.1:PORT
+  ready-listen [--expect N]       wait for readiness events on <uds>_5253
   sync                            set guest clock and reseed its RNG
   configure [--hostname H] [--ip CIDR] [--gateway IP] [--dns A,B]
   shutdown [--reboot]             power the guest off (or reboot)
@@ -119,6 +123,75 @@ fn run(args: &[String]) -> Result<i32, String> {
             let mut c = connect()?;
             let mut f = File::create(local).map_err(|e| format!("create {local}: {e}"))?;
             c.read_file_to(remote, &mut f).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        "ready-listen" => {
+            let mut expect = 1usize;
+            let mut j = 0;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--expect" => {
+                        expect = rest
+                            .get(j + 1)
+                            .ok_or("--expect needs a count")?
+                            .parse()
+                            .map_err(|_| "--expect must be a number")?;
+                        j += 2;
+                    }
+                    other => return Err(format!("unknown ready-listen flag {other}")),
+                }
+            }
+            let uds = uds.as_deref().ok_or("--uds <vsock.sock> is required")?;
+            let deadline = Duration::from_secs(timeout.unwrap_or(30));
+            let events = flint_agent_client::listen_ready(uds, expect, deadline)
+                .map_err(|e| e.to_string())?;
+            for ev in &events {
+                println!(
+                    "ready version={} uptime_ms={} boot_id={}",
+                    ev.version, ev.uptime_ms, ev.boot_id
+                );
+            }
+            println!("ready-events {}", events.len());
+            Ok(0)
+        }
+        "forward" => {
+            let mut local = 0u16;
+            let mut guest = None;
+            let mut j = 0;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--local" => {
+                        local = rest
+                            .get(j + 1)
+                            .ok_or("--local needs a port")?
+                            .parse()
+                            .map_err(|_| "--local must be a port")?;
+                        j += 2;
+                    }
+                    "--guest" => {
+                        guest = Some(
+                            rest.get(j + 1)
+                                .ok_or("--guest needs a port")?
+                                .parse()
+                                .map_err(|_| "--guest must be a port")?,
+                        );
+                        j += 2;
+                    }
+                    other => return Err(format!("unknown forward flag {other}")),
+                }
+            }
+            let guest = guest.ok_or("forward needs --guest PORT")?;
+            let uds = uds.as_deref().ok_or("--uds <vsock.sock> is required")?;
+            let fwd = flint_agent_client::Forwarder::bind(
+                std::net::SocketAddr::from(([127, 0, 0, 1], local)),
+                uds,
+                guest,
+            )
+            .map_err(|e| e.to_string())?;
+            let addr = fwd.local_addr().map_err(|e| e.to_string())?;
+            println!("listening {addr} -> guest 127.0.0.1:{guest}");
+            std::io::stdout().flush().ok();
+            fwd.run().map_err(|e| e.to_string())?;
             Ok(0)
         }
         "sync" => {

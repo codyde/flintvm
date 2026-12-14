@@ -62,7 +62,7 @@ pub fn write_file(
     // OpenOptions::mode is filtered through umask; set the exact bits after.
     let _ = f.set_permissions(PermissionsExt::from_mode(mode));
 
-    if !out.send(&Event::Ready) {
+    if !out.send(&Event::ready()) {
         return Ok(());
     }
 

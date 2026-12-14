@@ -16,6 +16,7 @@ libc = "0.2"
 
 [dev-dependencies]
 flint-agent-client = { path = "../flint-agent-client" }
+serde_json = "1"
 
 [profile.release]
 opt-level = "s"
