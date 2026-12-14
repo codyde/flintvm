@@ -8,6 +8,12 @@ use std::sync::{Arc, Mutex};
 pub trait BusDevice: Send {
     fn read(&mut self, _base: u64, _offset: u64, _data: &mut [u8]) {}
     fn write(&mut self, _base: u64, _offset: u64, _data: &[u8]) {}
+    /// Re-assert this device's interrupt line. Called after a restore applies the
+    /// saved GIC state: `hv_gic_set_state` replaces the distributor, so an SPI
+    /// raised during restore setup (a host CONNECT, a net RX frame) would
+    /// otherwise be lost and only noticed on the guest's next unrelated
+    /// interrupt — measured as a ~200 ms first-request latency after restore.
+    fn reassert_irq(&self) {}
 }
 
 /// Why a `Bus::register` was rejected.
@@ -58,6 +64,17 @@ impl Bus {
     pub fn new() -> Self {
         Self {
             devices: Vec::new(),
+        }
+    }
+
+    /// Re-assert every device's interrupt line (see `BusDevice::reassert_irq`).
+    /// Best-effort: a device held by another thread is skipped rather than
+    /// blocking the vCPU that just restored the GIC.
+    pub fn reassert_irqs(&self) {
+        for (_, _, dev) in &self.devices {
+            if let Ok(d) = dev.try_lock() {
+                d.reassert_irq();
+            }
         }
     }
 

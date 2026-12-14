@@ -17,19 +17,19 @@ Containers are great until you need a kernel of your own, a different init, a
 real IP stack, or reproducible state. Full VMs traditionally cost seconds of
 boot and gigabytes of disk. flint closes the gap:
 
-- **Cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU)** to guest init, measured
-  on the raw VMM with a 512 MiB guest.
-- **Fork 8 VMs in ~110–130 ms via `flint fork -n 8`**, sharing clean memory
-  pages copy-on-write and each getting its own disk clone.
-- **Dense:** 64 of 64 idle 512 MiB clones ran inside a 393 MiB total footprint,
-  at ~0.007% CPU each.
-- **Snapshot in 37–100 ms** (2 vCPU, 512 MiB, sparse disk).
+- **Cold boot p50 122 ms (1 vCPU) / 151 ms (2 vCPU)** to guest init, measured
+  on the raw VMM with a 512 MiB guest; snapshots take 37–100 ms.
+- **Restore → guest reply 18.9 ms p50** (19.9 ms p90, n=50), and a fork fan-out
+  of 8 / 16 / 32 clones in 37 / 72 / 115 ms at the VMM; `flint fork -n 8`
+  lands in ~110–130 ms through the CLI.
+- **Dense:** 64 of 64 idle 512 MiB clones ran with a 395.5 MiB total footprint
+  (~6.1 MiB each) and no vCPU spin.
 - **Sub-millisecond control:** exec round trip 0.66 ms p50, agent ping 0.24 ms
   p50 over vsock.
-- **~714 MiB/s guest network throughput** through the userspace NAT — no sudo,
+- **~556–714 MiB/s guest network throughput** through the userspace NAT — no sudo,
   no helper daemon.
-- **Steady under load:** 0 failures across ~1,800 VM lifecycles in the soak and
-  4-vCPU restore runs.
+- **Steady:** 0 failures across ~1,800 VM lifecycles in the soak and 4-vCPU
+  restore runs.
 - **Works with the screen locked.** Snapshots come from our own
   Hypervisor.framework VMM, so macOS never wraps the save file in a
   Secure-Enclave-locked key. CI on a headless Mac just works.
@@ -194,7 +194,7 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
   RNG after restore. The wire protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **Networking without sudo.** A userspace IPv4 NAT (slirp-style) with DHCP,
   DNS, ICMP and host→guest port forwards, owned by the VMM process. Measured
-  throughput is ~714 MiB/s. `socket_vmnet` mode is available for a real LAN
+  throughput is ~556–714 MiB/s. `socket_vmnet` mode is available for a real LAN
   address but needs its privileged daemon.
 - **Docker inside a guest.** `docker:27-dind` boots, a plain `dockerd` starts in
   the guest, containers get the guest's userspace network, and images can be
@@ -208,22 +208,33 @@ More: [docs/architecture.md](docs/architecture.md) ·
 
 ## Performance
 
-Measured on an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, with the 6.18.67-flint
-kernel and 512 MiB guests; conditions are listed per row and the harness is in
-[docs/benchmarks.md](docs/benchmarks.md). Host load moves these numbers; the
-ranges below include it.
+Measured on an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, flint kernel
+`vmlinux-flint`, 512 MiB guests, with **no other VMs and 1-minute load 1.7–5.5**
+(gated run; every section recorded its load). Full methodology, distributions
+and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
+`bench/results/2026-12-14.json`).
 
 | Metric | Measured | Conditions |
 |---|---|---|
-| Cold boot to guest init | p50 122 ms (1 vCPU) / 146 ms (2 vCPU) | raw `flint-vmm` → agent pong |
-| `flint run alpine -- echo hi` | p50 ~200 ms | CLI end to end, warm image |
-| Snapshot | 37–100 ms | 2 vCPU, 512 MiB, sparse disk |
-| Fork 8 VMs | ~110–130 ms | `flint fork -n 8`, parallel restore |
-| Exec round trip | 0.66 ms p50 | vsock, agent exec |
+| Cold boot | **122 ms** p50, 132 p90 (1 vCPU) · **151 ms** p50, 165 p90 (2 vCPU) | raw `flint-vmm` → agent pong, n=50 |
+| Restore → guest reply | **18.9 ms** p50, 19.9 p90, 22.1 p99 | snapshot → agent pong, n=50 |
+| Fork fan-out 1 / 8 / 16 / 32 | **18.5 / 37 / 72 / 115 ms** | raw VMM, all clones answered, 3 runs each |
+| Fork 8 via CLI | **~110–130 ms** | `flint fork -n 8`, parallel restore |
+| Density | **64 of 64 clones in 395.5 MiB** total (~6.1 MiB each) | 64 × 512 MiB guests at the cap |
+| Idle VM CPU | 0.25% p50, 1.4% max per clone | CPU-time delta after restore |
+| Snapshot | 37–100 ms | 2 vCPU, 512 MiB, sparse memory |
+| Soak | 500 boots + 500 restores, **0 failures, 0 leftovers** | p50 150 ms boot / 18.3 ms restore |
+| 4-vCPU soak | 200 sequential + 4×16 concurrent restores, **0 failures** | p50 18.4 ms; every clone pinged |
+| Guest network throughput | **556–714 MiB/s** | userspace NAT, 50 MiB download |
+| Guest network latency | **0.7 ms** per tiny GET | 100 sequential requests |
+| `flint run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 1.0.0 |
+| Exec round trip | 0.66 ms p50 | vsock |
 | Agent ping | 0.24 ms p50 | vsock |
-| Idle density | 64 of 64 clones, 393 MiB total footprint | 512 MiB guests; ~0.007% CPU each |
-| Guest network throughput | ~714 MiB/s | userspace NAT, no sudo |
-| Soak / restore stability | 0 failures across ~1,800 VM lifecycles | boot/restore cycles and 4-vCPU soaks |
+
+That is **0 failures across ~1,800 VM lifecycles** in the soak and 4-vCPU restore
+runs. Known outliers are listed in [docs/benchmarks.md](docs/benchmarks.md): the
+first restore after the snapshot's memory file leaves the page cache costs
+0.2–1.2 s, and about one restore in 500 shows a ~1 s first reply (open item).
 
 First-run experience on 1.0.0, measured end to end: `install.sh` **0.30 s**,
 then `flint run alpine -- uname -a` **2.44 s** including the 1.57 s image pull;
@@ -258,6 +269,9 @@ flint 1.0 is usable today, with deliberate limits:
   concurrent restores, zero failures), but the CLI guard stays for this release.
 - **Userspace networking is IPv4-only.** Port forwards bind host loopback; there
   is no bridged LAN mode without `socket_vmnet`.
+- **Restore outliers.** About one restore in 500 shows a ~1 s first reply
+  (under investigation; medians are unaffected), and the first restore after
+  the snapshot's memory file leaves the page cache takes 0.2–1.2 s.
 - **Snapshots are host-specific.** They encode CPU and device state for a
   specific VMM build. There is no host fingerprint check yet, so restoring on
   another macOS build or chip is unsupported and untested. Snapshots are not a
