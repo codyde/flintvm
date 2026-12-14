@@ -93,6 +93,22 @@ the shared M1; the table above uses three back-to-back runs of each kernel in
 the same time window. Earlier runs of the same kernels were slower overall
 (flint 284→295 ms, CI 297→325 ms) but showed the same ordering.
 
+## Bench
+
+`bench.py` is the script used for the numbers above. It drives `flint-vmm`
+over the control socket and the Firecracker-style vsock UDS, and expects a
+guest whose init listens on vsock port 1024 and answers `ping` with `pong`
+(the spike init does):
+
+```bash
+python3 bench.py cold <flint-vmm> <kernel-Image> <alpine.ext4> <workdir>
+python3 bench.py restore <flint-vmm> <workdir>/store s 10
+```
+
+`cold` prints time to `FLINT_READY`, time to the first vsock `pong`, takes a
+snapshot named `s`, then stops the VM. `restore` restores it N times, timing
+each restore to a control-socket `info` and to a vsock `pong`.
+
 ## VMGenID
 
 The kernel has `CONFIG_VMGENID=y`, but the current VMM does not put a
