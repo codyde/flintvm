@@ -284,7 +284,7 @@ impl VirtioMmio {
 
     fn notify(&mut self, queue_idx: u32) {
         let idx = queue_idx as usize;
-        let (serviced, suppressed) = {
+        let serviced = {
             let Some(q) = self.queues.get_mut(idx) else {
                 return;
             };
@@ -294,11 +294,21 @@ impl VirtioMmio {
             let Some(vq) = q.vq.as_mut() else {
                 return;
             };
-            let suppressed = vq.interrupts_suppressed(&self.mem);
-            (self.dev.handle_notify(idx, vq, &self.mem), suppressed)
+            self.dev.handle_notify(idx, vq, &self.mem)
         };
-        if serviced && !suppressed {
-            self.raise();
+        if serviced {
+            // Read the driver's suppression flag AFTER handling: the guest can
+            // clear NO_INTERRUPT concurrently from another vCPU (e.g. while
+            // this vCPU is in the MMIO exit). Checking before handling loses
+            // the completion IRQ for that race — a multi-vCPU stall.
+            let suppressed = self
+                .queues
+                .get(idx)
+                .and_then(|q| q.vq.as_ref())
+                .is_none_or(|vq| vq.interrupts_suppressed(&self.mem));
+            if !suppressed {
+                self.raise();
+            }
         }
         // A guest kick on any non-RX queue (e.g. vsock TX) can also mean the guest
         // just granted credit or freed RX buffers: try to push pending host->guest
@@ -889,6 +899,59 @@ mod tests {
         wr(&mut t, 0x038, 8); // QueueNum
         wr(&mut t, 0x044, 1); // QueueReady
         assert!(t.poll_vsock_rx());
+        assert_eq!(*irq.level.lock().unwrap(), Some(true));
+    }
+
+    #[test]
+    fn notify_checks_suppression_after_handling() {
+        // With two vCPUs the guest can clear VIRTQ_AVAIL_F_NO_INTERRUPT while
+        // this vCPU is inside handle_notify; the completion IRQ must still be
+        // raised when the flag is cleared by the time handling finishes.
+        struct ClearFlagDev;
+        impl VirtioDevice for ClearFlagDev {
+            fn device_id(&self) -> u32 {
+                99
+            }
+            fn device_features(&self, _: u32) -> u32 {
+                0
+            }
+            fn config_read(&self, _: u64, _: &mut [u8]) {}
+            fn queue_count(&self) -> usize {
+                1
+            }
+            fn handle_notify(&mut self, _: usize, _: &mut Virtqueue, mem: &GuestRam) -> bool {
+                // Simulate another vCPU clearing NO_INTERRUPT mid-notify.
+                mem.write_u16(0x4000_2000, 0);
+                true
+            }
+        }
+        #[derive(Default)]
+        struct RecIrq {
+            level: Mutex<Option<bool>>,
+        }
+        impl crate::virtio::IrqLine for RecIrq {
+            fn set_spi(&self, level: bool) {
+                *self.level.lock().unwrap() = Some(level);
+            }
+        }
+        let backing = Box::leak(vec![0u8; 0x6000].into_boxed_slice());
+        let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), 0x4000_0000);
+        let irq = Arc::new(RecIrq::default());
+        let mut t = VirtioMmio::new("flag", Box::new(ClearFlagDev), mem, irq.clone());
+        let base: u64 = 0x4000_0000;
+        let desc = base + 0x1000;
+        let avail = base + 0x2000;
+        let used = base + 0x3000;
+        wr(&mut t, 0x030, 0);
+        wr(&mut t, 0x080, desc as u32);
+        wr(&mut t, 0x090, avail as u32);
+        wr(&mut t, 0x0a0, used as u32);
+        wr(&mut t, 0x038, 8);
+        wr(&mut t, 0x044, 1);
+        // Set NO_INTERRUPT before the notify; the device clears it during handling.
+        let m = GuestRam::new(backing.as_mut_ptr(), backing.len(), base);
+        m.write_u16(avail, 1);
+        wr(&mut t, 0x050, 0);
         assert_eq!(*irq.level.lock().unwrap(), Some(true));
     }
 

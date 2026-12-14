@@ -124,5 +124,34 @@ permits it. Read-only shares fork without restriction. Direct `flint-vmm
 
 ## Benchmarks
 
-See `docs/virtio-fs.md` results in the task report or run
-`tests/e2e-virtiofs.sh --bench` on a quiet Mac (load < 8).
+`tests/e2e-virtiofs.sh --bench` runs inside a 2-vCPU, 512 MiB Alpine guest
+(6.18.67-flint kernel, guest has git) and compares a shared host directory
+(`-v HOST:/work`, macOS APFS via virtio-fs) with the guest's own ext4 root disk.
+The repo tree is the flint worktree at `HEAD` (200 tracked files). Timings are
+from the guest; `create10k` is a serial shell loop creating 10,000 2-byte files,
+`du` is `du -sk`, sequential write is 3 × 64 MiB `dd conv=fsync`, sequential
+read is 5 × 64 MiB `dd iflag=direct` (bypasses the guest page cache), and
+`git status --porcelain` is averaged over 20 runs. Host load average was 3.5–5.4
+(1-minute) during the final runs.
+
+| Workload | Shared (virtio-fs) | Guest ext4 |
+|---|---|---|
+| create 10,000 files | 2.0–3.4 s | 80–100 ms |
+| `du` of 10k files (5×) | 310–440 ms (40,000 KiB) | 50–60 ms (10,228 KiB) |
+| sequential write (64 MiB, fsync) | 1.0–2.0 GiB/s | 0.32–0.42 GiB/s |
+| sequential direct read (64 MiB) | 5.3–5.8 GiB/s | 0.54–0.69 GiB/s |
+| `git status` (200-file repo, 20× avg) | 7–8.5 ms | 0.5–1.0 ms |
+
+Interpretation: metadata operations pay one synchronous FUSE round trip per
+file (`~0.2–0.3 ms` each; the shell loop is serial), so bulk tiny-file creation
+is ~25× slower than local ext4, while `git status` (warm metadata) is a few
+milliseconds and large sequential I/O runs at 1–2 GiB/s (write+fsync) and
+5+ GiB/s (read from host page cache). The host directory's APFS 4 KiB blocks
+also make `du` report 40 MB vs 10 MB for ext4's 1 KiB blocks.
+
+During multi-vCPU benchmarking we hit an intermittent `fuse_direct_IO` stall:
+`VirtioMmio::notify` read `VIRTQ_AVAIL_F_NO_INTERRUPT` *before* servicing the
+queue, so a guest clearing the flag concurrently on the other vCPU could lose
+the completion IRQ. Suppression is now checked after `handle_notify` (with a
+regression test in `mmio.rs`); 20/20 2-vCPU direct-read rounds passed after the
+fix.

@@ -51,12 +51,11 @@ printf 'readonly-data\n' > "$RO/ro.txt"
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1 || true
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -TERM "$pid" 2>/dev/null || true
-  done
-  sleep 0.2
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -KILL "$pid" 2>/dev/null || true
+  for sig in TERM KILL; do
+    for pid in $(pgrep -f "$TMP/data/vms" 2>/dev/null); do
+      kill "-$sig" "$pid" 2>/dev/null || true
+    done
+    [ "$sig" = TERM ] && sleep 0.2
   done
   [ "${KEEP:-0}" = 1 ] || rm -rf "$TMP"
 }
@@ -152,9 +151,9 @@ VMSTORE=$(ls -d "$TMP"/data/vms/*/snapshots/base 2>/dev/null | head -1)
 [ -n "$VMSTORE" ] || fail "snapshot dir not found"
 VMSTORE=${VMSTORE%/snapshots/base}
 set +e
-ROUT=$("$VMM" --restore base --store "$VMSTORE" --name rtest \
+ROUT=$("$VMM" --restore base --store "$VMSTORE" --name rtest --net user \
   --vsock-uds "$TMP/r.sock" --control-sock "$TMP/rc.sock" --console-log "$TMP/r.log" 2>&1); RC=$?
-WOUT=$("$VMM" --restore base --store "$VMSTORE" --name rtest2 --share "vol0=$SHARE:ro" \
+WOUT=$("$VMM" --restore base --store "$VMSTORE" --name rtest2 --net user --share "vol0=$SHARE:ro" \
   --vsock-uds "$TMP/r2.sock" --control-sock "$TMP/rc2.sock" --console-log "$TMP/r2.log" 2>&1); WC=$?
 set -e
 [ "$RC" -ne 0 ] && echo "$ROUT" | grep -q "snapshot contains virtio-fs share" || fail "restore without share: $ROUT"
@@ -166,7 +165,7 @@ if [ "$BENCH" = 1 ]; then
   echo "== benchmark (guest shell loop, guest ext4 vs shared)"
   cat > "$SHARE/bench.sh" <<'BENCH'
 #!/bin/sh
-# Runs inside the guest. Prints RESULT lines.
+# Runs inside the guest. Prints RESULT lines. Host load is recorded outside.
 set -eu
 now_ms() { awk '{printf "%.0f", $1*1000}' /proc/uptime; }
 el() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.0f", b-a}'; }
@@ -178,34 +177,45 @@ mk10k() {
   while [ $i -lt 10000 ]; do echo x > "$d/f$i"; i=$((i+1)); done
   t1=$(now_ms)
   echo "create10k_ms=$(el "$t0" "$t1")"
-  t2=$(now_ms)
-  du -sk "$d" >/tmp/du.$$ 2>/dev/null || true
-  t3=$(now_ms)
-  echo "du_ms=$(el "$t2" "$t3") du_kb=$(awk '{print $1}' /tmp/du.$$)"
-  t4=$(now_ms)
-  dd if=/dev/zero of="$d/w.bin" bs=1M count=64 conv=fsync 2>/tmp/ddw.$$
-  t5=$(now_ms)
-  echo "seq_write_ms=$(el "$t4" "$t5") write_mbs=$(awk -F, '/copied/{print $NF}' /tmp/ddw.$$ | awk '{print $1}')"
-  t6=$(now_ms)
-  dd if="$d/w.bin" of=/dev/null bs=1M 2>/tmp/ddr.$$
-  t7=$(now_ms)
-  echo "seq_read_ms=$(el "$t6" "$t7") read_mbs=$(awk -F, '/copied/{print $NF}' /tmp/ddr.$$ | awk '{print $1}')"
+  t0=$(now_ms)
+  r=0
+  while [ $r -lt 5 ]; do du -sk "$d" >/tmp/du.$$ 2>/dev/null || true; r=$((r+1)); done
+  t1=$(now_ms)
+  echo "du5x_ms=$(el "$t0" "$t1") du_kb=$(awk '{print $1}' /tmp/du.$$)"
+}
+io_bench() {
+  d=$1
+  rm -f "$d/w.bin" /tmp/ddw.$$ /tmp/ddr.$$
+  r=0
+  while [ $r -lt 3 ]; do
+    timeout 30 dd if=/dev/zero of="$d/w.bin" bs=1M count=64 conv=fsync 2>>/tmp/ddw.$$
+    r=$((r+1))
+  done
+  r=0
+  while [ $r -lt 5 ]; do
+    timeout 30 dd if="$d/w.bin" of=/dev/null bs=1M iflag=direct 2>>/tmp/ddr.$$
+    r=$((r+1))
+  done
+  awk '/copied/{s+=$5;n++} END{printf "write_mibs=%.1f", 64*(n/s)}' /tmp/ddw.$$
+  awk '/copied/{s+=$5;n++} END{printf " read_direct_mibs=%.1f\n", 64*(n/s)}' /tmp/ddr.$$
   rm -f "$d/w.bin"
 }
 git_status() {
   repo=$1
   n=0
   t0=$(now_ms)
-  while [ $n -lt 5 ]; do
+  while [ $n -lt 20 ]; do
     git -C "$repo" status --porcelain >/dev/null
     n=$((n+1))
   done
   t1=$(now_ms)
-  awk -v a="$t0" -v b="$t1" 'BEGIN{printf "git_status_ms=%.0f\n", (b-a)/5}'
+  awk -v a="$t0" -v b="$t1" 'BEGIN{printf "git_status_ms=%.1f\n", (b-a)/20}'
 }
-echo "HOST_UNAME=$(uname -r)"
-echo "SHARED_CREATE=$(mk10k /work/bench10k | tr '\n' ' ')"
-echo "EXT4_CREATE=$(mk10k /root/bench10k | tr '\n' ' ')"
+echo "KERNEL=$(uname -r) REPO_FILES=$(git -C /work/repo ls-files | wc -l)"
+echo "SHARED_FILES=$(mk10k /work/bench10k | tr '\n' ' ')"
+echo "EXT4_FILES=$(mk10k /root/bench10k | tr '\n' ' ')"
+echo "SHARED_IO=$(io_bench /work/bench10k)"
+echo "EXT4_IO=$(io_bench /root/bench10k)"
 rm -rf /root/repo-ext4
 cp -a /work/repo /root/repo-ext4
 echo "SHARED_GIT=$(git_status /work/repo)"

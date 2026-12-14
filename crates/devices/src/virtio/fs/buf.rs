@@ -48,9 +48,11 @@ impl Reader {
                 .checked_add(d.len as usize)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chain overflow"))?;
         }
-        // FUSE requests are bounded by the guest kernel's max_write (~1 MiB);
-        // refuse absurd chains rather than allocating unbounded memory.
-        if total > (4 << 20) {
+        // Bounds the host allocation, not a descriptor: individual descriptors
+        // may be any size and are copied in one pass. The FUSE server rejects
+        // headers above 1 MiB + 4 KiB; 16 MiB leaves ample slack for a driver
+        // that posts a larger scatter-gather buffer chain.
+        if total > (16 << 20) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request too large",
@@ -153,12 +155,6 @@ impl Writer {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chain overflow"))?;
             bufs.push((d.addr, d.len as usize));
         }
-        if total > (4 << 20) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reply too large",
-            ));
-        }
         Ok(Writer {
             mem: mem.clone(),
             bufs,
@@ -171,6 +167,9 @@ impl Writer {
     pub fn available_bytes(&self) -> usize {
         let mut rem = 0usize;
         for (i, (_, len)) in self.bufs.iter().enumerate() {
+            if i < self.seg {
+                continue;
+            }
             let start = if i == self.seg { self.seg_off } else { 0 };
             rem += len.saturating_sub(start);
         }
@@ -275,5 +274,62 @@ impl Write for Writer {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::guest_ram::GuestRam;
+    use crate::virtio::queue::Desc;
+
+    const BASE: u64 = 0x4000_0000;
+
+    #[test]
+    fn writer_available_tracks_consumed_segments_and_split() {
+        let mut backing = vec![0u8; 0x1000];
+        let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
+        let chain = DescChain {
+            head: 0,
+            descriptors: vec![
+                Desc { addr: BASE + 0x100, len: 4, writable: true },
+                Desc { addr: BASE + 0x200, len: 4, writable: true },
+            ],
+        };
+        let mut w = Writer::new(&mem, &chain).unwrap();
+        assert_eq!(w.available_bytes(), 8);
+        let mut tail = w.split_at(4).unwrap();
+        w.write_all(b"abcd").unwrap();
+        assert_eq!(w.bytes_written(), 4);
+        assert_eq!(w.available_bytes(), 0);
+        assert_eq!(tail.available_bytes(), 4);
+        tail.write_all(b"efgh").unwrap();
+        assert_eq!(tail.bytes_written(), 4);
+        assert_eq!(tail.available_bytes(), 0);
+        let mut out = [0u8; 4];
+        mem.read_slice(BASE + 0x100, &mut out);
+        assert_eq!(&out, b"abcd");
+        mem.read_slice(BASE + 0x200, &mut out);
+        assert_eq!(&out, b"efgh");
+    }
+
+    #[test]
+    fn writer_large_descriptor_is_not_rejected() {
+        let mut backing = vec![0u8; (2 << 20) + 0x1000];
+        let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
+        let len = 2 << 20;
+        let chain = DescChain {
+            head: 0,
+            descriptors: vec![Desc { addr: BASE + 0x100, len: len as u32, writable: true }],
+        };
+        let mut w = Writer::new(&mem, &chain).unwrap();
+        assert_eq!(w.available_bytes(), len);
+        let data = vec![0x5Au8; len];
+        w.write_all(&data).unwrap();
+        assert_eq!(w.bytes_written(), len);
+        let mut out = vec![0u8; len];
+        mem.read_slice(BASE + 0x100, &mut out);
+        assert!(out.iter().all(|&b| b == 0x5A));
     }
 }

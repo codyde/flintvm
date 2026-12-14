@@ -739,13 +739,11 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let cstr = CString::new(format!(
-            "/.vol/{}/{}/{}",
-            data.dev,
-            data.ino,
-            name.to_string_lossy()
-        ))
-        .map_err(|_| einval())?;
+        // Keep the raw name bytes: Linux filenames are arbitrary bytes except
+        // NUL and '/', not necessarily UTF-8.
+        let mut raw = format!("/.vol/{}/{}/", data.dev, data.ino).into_bytes();
+        raw.extend_from_slice(name.to_bytes());
+        let cstr = CString::new(raw).map_err(|_| einval())?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
     }
