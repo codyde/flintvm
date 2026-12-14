@@ -52,9 +52,9 @@ pub fn uptime_ms() -> u64 {
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
-/// Append a line to the guest console (or /dev/kmsg if there is no console).
-pub fn console(msg: &str) {
-    let line = format!("flint-agent: {msg}\n");
+/// Append an already-formatted line to the guest console (or /dev/kmsg if
+/// there is no console).
+fn console_raw(line: &str) {
     for path in ["/dev/console", "/dev/kmsg"] {
         let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) else {
             continue;
@@ -66,9 +66,17 @@ pub fn console(msg: &str) {
     }
 }
 
+/// Append a line to the guest console, prefixed for humans reading the log.
+pub fn console(msg: &str) {
+    console_raw(&format!("flint-agent: {msg}\n"));
+}
+
+/// The readiness line from PROTOCOL.md §1, verbatim (no prefix).
 fn announce_ready() {
-    let line = format!("FLINT_AGENT_READY v={AGENT_VERSION} uptime_ms={}", uptime_ms());
-    console(&line);
+    console_raw(&format!(
+        "FLINT_AGENT_READY v={AGENT_VERSION} uptime_ms={}\n",
+        uptime_ms()
+    ));
 }
 
 fn mount(
