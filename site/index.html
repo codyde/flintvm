@@ -201,10 +201,6 @@
         color: var(--bt);
         padding: 0 18px;
       }
-      .req {
-        font-size: 14px;
-        margin-top: 12px;
-      }
       pre {
         white-space: pre-wrap;
         word-break: break-word;
@@ -230,9 +226,6 @@
         grid-template-columns: 3fr 2fr;
         align-items: center;
         margin-bottom: 44px;
-      }
-      .intro p {
-        max-width: 38ch;
       }
       article + article {
         border-top: 1px solid var(--line);
@@ -401,9 +394,6 @@
         .install button span {
           display: none;
         }
-        .req {
-          font-size: 13px;
-        }
         pre {
           padding-left: 8px;
           font-size: 12px;
@@ -538,11 +528,6 @@
         background: #ff803d;
         color: #211c17;
       }
-      .req {
-        font-weight: 500;
-        font-size: 15px;
-        margin-top: 18px;
-      }
       .machine {
         width: 100%;
         display: block;
@@ -553,72 +538,34 @@
         align-items: center;
         min-width: 0;
       }
-      .selector {
+      .fleet-count {
         display: flex;
         align-items: center;
-        gap: 18px;
-        font-size: 15px;
-        font-weight: 600;
-        margin-top: 0;
-      }
-      .switches {
-        display: flex;
-        background: #fffdf4;
-        border: 1px solid #241f1b;
-        border-radius: 3px;
-        padding: 3px;
-      }
-      .switches button {
-        padding: 0 15px;
-        min-height: 38px;
-        min-width: 50px;
-        border-radius: 26px;
-        font: 600 15px var(--sans);
-      }
-      .switches button[aria-pressed="true"] {
-        background: var(--ink);
-        color: white;
-      }
-
-      .log {
-        background: #1b1916;
-        color: #fffdf4;
-        position: relative;
-        overflow: hidden;
-      }
-
-      .log .wrap {
-        display: grid;
-        grid-template-columns: 36% 39% 19%;
-        gap: 3%;
-        align-items: center;
-        min-height: 188px;
-        padding-block: 36px;
-        position: relative;
-        z-index: 1;
-      }
-      .log h2 {
-        font-size: clamp(36px, 3.9vw, 57px);
-        color: #ff7337;
-        letter-spacing: -0.04em;
-        font-variant-numeric: tabular-nums;
-        line-height: 1.1;
-      }
-      .log p {
-        color: #fffdf4;
-        font-size: 18px;
-        line-height: 1.5;
-        margin: 0;
-      }
-      .log a {
-        justify-self: end;
-        font-weight: 600;
-      }
-      .log small {
-        display: block;
-        font-size: 14px;
-        color: #e0dacf;
+        gap: 10px;
         margin-top: 8px;
+        font: 600 14px/1.4 var(--mono);
+      }
+      .fleet-count strong {
+        background: var(--ink);
+        color: var(--bg);
+        padding: 5px 10px;
+        border-radius: 3px;
+        min-width: 9ch;
+        text-align: center;
+      }
+      .cell {
+        fill: url(#face);
+        stroke: #77736c;
+        color: #181714;
+      }
+      .cell.on {
+        fill: #ff641f;
+        stroke: #ffad78;
+        color: #fff9d8;
+      }
+      .cell.wave {
+        fill: #ffbd77;
+        stroke: #fff0be;
       }
       .wrap:has(> section) {
         max-width: 1130px;
@@ -683,8 +630,6 @@
       .gh,
       .cmd,
       .cmd button,
-      .switches,
-      .switches button,
       #speed,
       article b {
         border-radius: 3px;
@@ -695,29 +640,6 @@
       }
       .install {
         box-shadow: none;
-      }
-      .selector {
-        margin-top: 12px;
-      }
-      .switches {
-        border: 2px solid var(--ink);
-        background: transparent;
-      }
-      .switches button {
-        font-family: var(--mono);
-      }
-      .cell {
-        color: #ff631c;
-      }
-      .array[data-size="64"] .cell {
-        color: #ee581c;
-        opacity: 0.88;
-      }
-      .cell.off {
-        display: none;
-      }
-      .array:not([data-size="64"]) .cell[data-rank="0"] {
-        color: #ffd088;
       }
       #speed {
         background: #1d1c19;
@@ -730,72 +652,9 @@
       .numbers strong {
         color: #ff884c;
       }
-      .log:after {
-        content: "";
-        position: absolute;
-        inset: 0 0 0 auto;
-        width: 22%;
-        pointer-events: none;
-        background: repeating-linear-gradient(115deg, transparent 0 9px, #ff702629 9px 10px);
-        mask-image: linear-gradient(90deg, transparent, #000);
-      }
-      @media (prefers-reduced-motion: no-preference) {
-        .array[data-size="64"] .cell {
-          animation: idle 0.65s var(--delay) ease-out backwards;
-        }
-        .array[data-size="1"] .cell {
-          animation: boot 0.42s ease-out backwards;
-        }
-        .array:is([data-size="8"], [data-size="32"]) .cell:not([data-rank="0"]) {
-          animation: fork 0.54s var(--delay) cubic-bezier(0.15, 0.7, 0.2, 1) backwards;
-        }
-        @keyframes boot {
-          from {
-            transform: scale(0.05);
-            opacity: 0;
-          }
-          to {
-            transform: none;
-          }
-        }
-        @keyframes fork {
-          from {
-            transform: translate(var(--dx), var(--dy)) scale(0.35);
-            opacity: 0;
-          }
-          to {
-            transform: none;
-            opacity: 1;
-          }
-        }
-        @keyframes idle {
-          from {
-            transform: translateY(-11px);
-            opacity: 0;
-          }
-          55% {
-            opacity: 1;
-            color: #ffb573;
-          }
-          to {
-            opacity: 0.88;
-          }
-        }
-      }
-
       @media (max-width: 1050px) {
         .heroGrid h1 {
           font-size: 6.5vw;
-        }
-        .log p {
-          font-size: 16px;
-        }
-        .selector {
-          gap: 10px;
-        }
-        .switches button {
-          min-width: 44px;
-          padding: 0 10px;
         }
         .numbers {
           grid-template-columns: 1fr 1fr;
@@ -826,37 +685,9 @@
           font-size: 18px;
           margin: 16px 0 20px;
         }
-        .req {
-          font-size: 13px;
-          line-height: 1.4;
-          margin-top: 12px;
-        }
         .fleet {
           width: min(100%, 460px);
           margin: auto;
-        }
-        .selector {
-          font-size: 14px;
-        }
-        .switches button {
-          min-height: 40px;
-        }
-        .log .wrap {
-          display: block;
-          padding: 28px 0;
-        }
-        .log p {
-          margin: 12px 0;
-        }
-        .log small {
-          margin-top: 12px;
-        }
-        .log a {
-          display: inline-block;
-          padding: 6px 0;
-        }
-        .log:after {
-          width: 36%;
         }
         #speed {
           padding: 28px 20px;
@@ -881,15 +712,6 @@
       @media (max-width: 375px) {
         .logo small {
           display: none;
-        }
-        .selector {
-          gap: 6px;
-        }
-        .selector button {
-          min-width: 38px;
-        }
-        .selector {
-          font-size: 13px;
         }
       }
       @media (min-width: 901px) {
@@ -934,10 +756,6 @@
         .heroGrid {
           padding: 24px 0 38px;
         }
-        .log .wrap {
-          min-height: 158px;
-          padding-block: 28px;
-        }
         .heroGrid .install code {
           font-size: 13px;
           letter-spacing: -0.15px;
@@ -958,18 +776,11 @@
         .machine {
           max-height: 535px;
         }
-        .log .wrap {
-          min-height: 146px;
-          padding-block: 24px;
-        }
       }
       @media (max-width: 740px) {
         .numbers strong {
           font-size: clamp(20px, 5.65vw, 30px);
           white-space: nowrap;
-        }
-        .selector {
-          margin-top: 6px;
         }
       }
       .cmd + .cmd { margin-top: 10px; }
@@ -1005,7 +816,7 @@
                   <path d="M15 5V3H3V15H5" /></svg
                 ><span>Copy</span></button
               ></div
-            ><div class="req">Apple silicon · macOS 15+ · No sudo<br />v0.1.3</div></div
+            ></div
           ><div class="fleet"
             ><svg class="machine" viewBox="0 0 720 616" aria-hidden="true">
         <defs>
@@ -1034,31 +845,11 @@
           <pattern id="holes" width="7" height="7" patternUnits="userSpaceOnUse">
             <circle cx="3" cy="3" r="1.35" fill="#171714" />
           </pattern>
-          <g id="tile">
-            <path d="M-31 0V9L0 24 31 9V0" fill="#11110f" stroke="#080807" stroke-linejoin="round" stroke-width="2" />
-            <path d="M-30 1V8L0 23V15" fill="#595751" />
-            <path
-              d="M-31 0 0-15.5 31 0 0 15.5Z"
-              fill="url(#face)"
-              stroke="#77736c"
-              stroke-linejoin="round"
-              stroke-width="1.3"
-            />
-            <circle cx="-16" cy="0" r="3.1" fill="#191815" />
-          </g>
-          <g id="lit">
-            <path d="M-31 0V8L0 23 31 8V0" fill="#712407" />
-            <path d="M-31 0V8L0 23V15" fill="#c24410" />
-            <path
-              d="M-31 0 0-15.5 31 0 0 15.5Z"
-              fill="currentColor"
-              stroke="#ffa270"
-              stroke-width="1.3"
-              stroke-linejoin="round"
-            />
-            <circle cx="-16" cy="0" r="4.1" fill="#37231a" />
-            <circle cx="-16" cy="0" r="3" fill="#fff9d8" />
-            <path d="M2 9L20 0" stroke="#9c3613" stroke-width="1.5" />
+          <g id="tile" stroke-linejoin="round">
+            <path d="M-21 0V5L0 15.5 21 5V0" fill="#151412" stroke="#080807" />
+            <path d="M-21 0 0-10.5 21 0 0 10.5Z" stroke-width="1.2" />
+            <circle cx="-9" r="2.8" fill="currentColor" stroke="#302520" stroke-width="1" />
+            <path d="M1 6L13 0" stroke="#1c1714" opacity=".45" />
           </g>
           <g id="fastener">
             <ellipse rx="7" ry="4" fill="#c9c5b9" />
@@ -1188,289 +979,145 @@
           <path stroke="#ffba81" stroke-width="3.5" d="M637 303.0v13" />
           <path stroke="#ffba81" stroke-width="3.5" d="M645 299.0v13" />
         </g>
-        <g class="array" data-size="64">
-          <g transform="translate(360 56)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="60" style="--dx: 0px; --dy: 102px; --delay: 387ms" />
-          </g>
-          <g transform="translate(326 73)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="52" style="--dx: 34px; --dy: 85px; --delay: 361ms" />
-          </g>
-          <g transform="translate(394 73)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="54" style="--dx: -34px; --dy: 85px; --delay: 367ms" />
-          </g>
-          <g transform="translate(360 90)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="34" style="--dx: 0px; --dy: 68px; --delay: 292ms" />
-          </g>
-          <g transform="translate(292 90)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="44" style="--dx: 68px; --dy: 68px; --delay: 332ms" />
-          </g>
-          <g transform="translate(428 90)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="46" style="--dx: -68px; --dy: 68px; --delay: 339ms" />
-          </g>
-          <g transform="translate(326 107)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="24" style="--dx: 34px; --dy: 51px; --delay: 245ms" />
-          </g>
-          <g transform="translate(394 107)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="26" style="--dx: -34px; --dy: 51px; --delay: 255ms" />
-          </g>
-          <g transform="translate(258 107)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="32" style="--dx: 102px; --dy: 51px; --delay: 283ms" />
-          </g>
-          <g transform="translate(462 107)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="36" style="--dx: -102px; --dy: 51px; --delay: 300ms" />
-          </g>
-          <g transform="translate(360 124)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="12" style="--dx: 0px; --dy: 34px; --delay: 173ms" />
-          </g>
-          <g transform="translate(292 124)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="16" style="--dx: 68px; --dy: 34px; --delay: 200ms" />
-          </g>
-          <g transform="translate(428 124)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="18" style="--dx: -68px; --dy: 34px; --delay: 212ms" />
-          </g>
-          <g transform="translate(224 124)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="33" style="--dx: 136px; --dy: 34px; --delay: 287ms" />
-          </g>
-          <g transform="translate(496 124)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="38" style="--dx: -136px; --dy: 34px; --delay: 308ms" />
-          </g>
-          <g transform="translate(326 141)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="4" style="--dx: 34px; --dy: 17px; --delay: 100ms" />
-          </g>
-          <g transform="translate(394 141)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="6" style="--dx: -34px; --dy: 17px; --delay: 122ms" />
-          </g>
-          <g transform="translate(258 141)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="17" style="--dx: 102px; --dy: 17px; --delay: 206ms" />
-          </g>
-          <g transform="translate(462 141)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="20" style="--dx: -102px; --dy: 17px; --delay: 224ms" />
-          </g>
-          <g transform="translate(190 141)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="45" style="--dx: 170px; --dy: 17px; --delay: 335ms" />
-          </g>
-          <g transform="translate(530 141)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="48" style="--dx: -170px; --dy: 17px; --delay: 346ms" />
-          </g>
-          <g transform="translate(360 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="0" style="--dx: 0px; --dy: 0px; --delay: 0ms" />
-          </g>
-          <g transform="translate(292 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="5" style="--dx: 68px; --dy: 0px; --delay: 112ms" />
-          </g>
-          <g transform="translate(428 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="8" style="--dx: -68px; --dy: 0px; --delay: 141ms" />
-          </g>
-          <g transform="translate(224 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="25" style="--dx: 136px; --dy: 0px; --delay: 250ms" />
-          </g>
-          <g transform="translate(496 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="28" style="--dx: -136px; --dy: 0px; --delay: 265ms" />
-          </g>
-          <g transform="translate(156 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="53" style="--dx: 204px; --dy: 0px; --delay: 364ms" />
-          </g>
-          <g transform="translate(564 158)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="56" style="--dx: -204px; --dy: 0px; --delay: 374ms" />
-          </g>
-          <g transform="translate(326 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="1" style="--dx: 34px; --dy: -17px; --delay: 50ms" />
-          </g>
-          <g transform="translate(394 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="2" style="--dx: -34px; --dy: -17px; --delay: 71ms" />
-          </g>
-          <g transform="translate(258 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="13" style="--dx: 102px; --dy: -17px; --delay: 180ms" />
-          </g>
-          <g transform="translate(462 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="14" style="--dx: -102px; --dy: -17px; --delay: 187ms" />
-          </g>
-          <g transform="translate(190 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="35" style="--dx: 170px; --dy: -17px; --delay: 296ms" />
-          </g>
-          <g transform="translate(530 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="40" style="--dx: -170px; --dy: -17px; --delay: 316ms" />
-          </g>
-          <g transform="translate(122 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="61" style="--dx: 238px; --dy: -17px; --delay: 391ms" />
-          </g>
-          <g transform="translate(598 175)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="62" style="--dx: -238px; --dy: -17px; --delay: 394ms" />
-          </g>
-          <g transform="translate(360 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="3" style="--dx: 0px; --dy: -34px; --delay: 87ms" />
-          </g>
-          <g transform="translate(292 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="7" style="--dx: 68px; --dy: -34px; --delay: 132ms" />
-          </g>
-          <g transform="translate(428 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="10" style="--dx: -68px; --dy: -34px; --delay: 158ms" />
-          </g>
-          <g transform="translate(224 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="27" style="--dx: 136px; --dy: -34px; --delay: 260ms" />
-          </g>
-          <g transform="translate(496 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="30" style="--dx: -136px; --dy: -34px; --delay: 274ms" />
-          </g>
-          <g transform="translate(156 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="55" style="--dx: 204px; --dy: -34px; --delay: 371ms" />
-          </g>
-          <g transform="translate(564 192)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="58" style="--dx: -204px; --dy: -34px; --delay: 381ms" />
-          </g>
-          <g transform="translate(326 209)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="9" style="--dx: 34px; --dy: -51px; --delay: 150ms" />
-          </g>
-          <g transform="translate(394 209)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="11" style="--dx: -34px; --dy: -51px; --delay: 166ms" />
-          </g>
-          <g transform="translate(258 209)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="19" style="--dx: 102px; --dy: -51px; --delay: 218ms" />
-          </g>
-          <g transform="translate(462 209)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="22" style="--dx: -102px; --dy: -51px; --delay: 235ms" />
-          </g>
-          <g transform="translate(190 209)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="47" style="--dx: 170px; --dy: -51px; --delay: 343ms" />
-          </g>
-          <g transform="translate(530 209)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="50" style="--dx: -170px; --dy: -51px; --delay: 354ms" />
-          </g>
-          <g transform="translate(360 226)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="15" style="--dx: 0px; --dy: -68px; --delay: 194ms" />
-          </g>
-          <g transform="translate(292 226)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="21" style="--dx: 68px; --dy: -68px; --delay: 229ms" />
-          </g>
-          <g transform="translate(428 226)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="23" style="--dx: -68px; --dy: -68px; --delay: 240ms" />
-          </g>
-          <g transform="translate(224 226)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="37" style="--dx: 136px; --dy: -68px; --delay: 304ms" />
-          </g>
-          <g transform="translate(496 226)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="42" style="--dx: -136px; --dy: -68px; --delay: 324ms" />
-          </g>
-          <g transform="translate(326 243)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="29" style="--dx: 34px; --dy: -85px; --delay: 269ms" />
-          </g>
-          <g transform="translate(394 243)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="31" style="--dx: -34px; --dy: -85px; --delay: 278ms" />
-          </g>
-          <g transform="translate(258 243)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="39" style="--dx: 102px; --dy: -85px; --delay: 312ms" />
-          </g>
-          <g transform="translate(462 243)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="43" style="--dx: -102px; --dy: -85px; --delay: 328ms" />
-          </g>
-          <g transform="translate(360 260)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="41" style="--dx: 0px; --dy: -102px; --delay: 320ms" />
-          </g>
-          <g transform="translate(292 260)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="49" style="--dx: 68px; --dy: -102px; --delay: 350ms" />
-          </g>
-          <g transform="translate(428 260)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="51" style="--dx: -68px; --dy: -102px; --delay: 357ms" />
-          </g>
-          <g transform="translate(326 277)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="57" style="--dx: 34px; --dy: -119px; --delay: 377ms" />
-          </g>
-          <g transform="translate(394 277)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="59" style="--dx: -34px; --dy: -119px; --delay: 384ms" />
-          </g>
-          <g transform="translate(360 294)">
-            <use href="#tile" />
-            <use href="#lit" class="cell" data-rank="63" style="--dx: 0px; --dy: -136px; --delay: 397ms" />
-          </g>
+        <!-- 12 × 11 minus the corners. Paint back to front; rank from the center out. -->
+        <g class="array">
+          <use href="#tile" class="cell" x="325.5" y="65.75" data-rank="121" />
+          <use href="#tile" class="cell" x="371.5" y="65.75" data-rank="120" />
+          <use href="#tile" class="cell" x="302.5" y="77.25" data-rank="114" />
+          <use href="#tile" class="cell" x="348.5" y="77.25" data-rank="106" />
+          <use href="#tile" class="cell" x="394.5" y="77.25" data-rank="108" />
+          <use href="#tile" class="cell" x="279.5" y="88.75" data-rank="103" />
+          <use href="#tile" class="cell" x="325.5" y="88.75" data-rank="86" />
+          <use href="#tile" class="cell" x="371.5" y="88.75" data-rank="83" />
+          <use href="#tile" class="cell" x="417.5" y="88.75" data-rank="95" />
+          <use href="#tile" class="cell" x="256.5" y="100.25" data-rank="93" />
+          <use href="#tile" class="cell" x="302.5" y="100.25" data-rank="73" />
+          <use href="#tile" class="cell on" x="348.5" y="100.25" data-rank="61" />
+          <use href="#tile" class="cell" x="394.5" y="100.25" data-rank="65" />
+          <use href="#tile" class="cell" x="440.5" y="100.25" data-rank="82" />
+          <use href="#tile" class="cell" x="233.5" y="111.75" data-rank="91" />
+          <use href="#tile" class="cell on" x="279.5" y="111.75" data-rank="62" />
+          <use href="#tile" class="cell on" x="325.5" y="111.75" data-rank="46" />
+          <use href="#tile" class="cell on" x="371.5" y="111.75" data-rank="44" />
+          <use href="#tile" class="cell on" x="417.5" y="111.75" data-rank="55" />
+          <use href="#tile" class="cell" x="463.5" y="111.75" data-rank="76" />
+          <use href="#tile" class="cell" x="210.5" y="123.25" data-rank="96" />
+          <use href="#tile" class="cell on" x="256.5" y="123.25" data-rank="59" />
+          <use href="#tile" class="cell on" x="302.5" y="123.25" data-rank="39" />
+          <use href="#tile" class="cell on" x="348.5" y="123.25" data-rank="28" />
+          <use href="#tile" class="cell on" x="394.5" y="123.25" data-rank="32" />
+          <use href="#tile" class="cell on" x="440.5" y="123.25" data-rank="48" />
+          <use href="#tile" class="cell" x="486.5" y="123.25" data-rank="77" />
+          <use href="#tile" class="cell" x="187.5" y="134.75" data-rank="105" />
+          <use href="#tile" class="cell on" x="233.5" y="134.75" data-rank="63" />
+          <use href="#tile" class="cell on" x="279.5" y="134.75" data-rank="37" />
+          <use href="#tile" class="cell on" x="325.5" y="134.75" data-rank="20" />
+          <use href="#tile" class="cell on" x="371.5" y="134.75" data-rank="16" />
+          <use href="#tile" class="cell on" x="417.5" y="134.75" data-rank="26" />
+          <use href="#tile" class="cell on" x="463.5" y="134.75" data-rank="50" />
+          <use href="#tile" class="cell" x="509.5" y="134.75" data-rank="84" />
+          <use href="#tile" class="cell" x="164.5" y="146.25" data-rank="116" />
+          <use href="#tile" class="cell" x="210.5" y="146.25" data-rank="75" />
+          <use href="#tile" class="cell on" x="256.5" y="146.25" data-rank="40" />
+          <use href="#tile" class="cell on" x="302.5" y="146.25" data-rank="17" />
+          <use href="#tile" class="cell on" x="348.5" y="146.25" data-rank="8" />
+          <use href="#tile" class="cell on" x="394.5" y="146.25" data-rank="12" />
+          <use href="#tile" class="cell on" x="440.5" y="146.25" data-rank="27" />
+          <use href="#tile" class="cell on" x="486.5" y="146.25" data-rank="57" />
+          <use href="#tile" class="cell" x="532.5" y="146.25" data-rank="98" />
+          <use href="#tile" class="cell" x="141.5" y="157.75" data-rank="123" />
+          <use href="#tile" class="cell" x="187.5" y="157.75" data-rank="90" />
+          <use href="#tile" class="cell on" x="233.5" y="157.75" data-rank="49" />
+          <use href="#tile" class="cell on" x="279.5" y="157.75" data-rank="21" />
+          <use href="#tile" class="cell on" x="325.5" y="157.75" data-rank="6" />
+          <use href="#tile" class="cell on" x="371.5" y="157.75" data-rank="2" />
+          <use href="#tile" class="cell on" x="417.5" y="157.75" data-rank="13" />
+          <use href="#tile" class="cell on" x="463.5" y="157.75" data-rank="35" />
+          <use href="#tile" class="cell" x="509.5" y="157.75" data-rank="70" />
+          <use href="#tile" class="cell" x="555.5" y="157.75" data-rank="113" />
+          <use href="#tile" class="cell" x="164.5" y="169.25" data-rank="109" />
+          <use href="#tile" class="cell" x="210.5" y="169.25" data-rank="64" />
+          <use href="#tile" class="cell on" x="256.5" y="169.25" data-rank="31" />
+          <use href="#tile" class="cell on" x="302.5" y="169.25" data-rank="9" />
+          <use href="#tile" class="cell on" x="348.5" y="169.25" data-rank="0" />
+          <use href="#tile" class="cell on" x="394.5" y="169.25" data-rank="3" />
+          <use href="#tile" class="cell on" x="440.5" y="169.25" data-rank="19" />
+          <use href="#tile" class="cell on" x="486.5" y="169.25" data-rank="47" />
+          <use href="#tile" class="cell" x="532.5" y="169.25" data-rank="89" />
+          <use href="#tile" class="cell" x="578.5" y="169.25" data-rank="124" />
+          <use href="#tile" class="cell" x="141.5" y="180.75" data-rank="122" />
+          <use href="#tile" class="cell" x="187.5" y="180.75" data-rank="87" />
+          <use href="#tile" class="cell on" x="233.5" y="180.75" data-rank="45" />
+          <use href="#tile" class="cell on" x="279.5" y="180.75" data-rank="18" />
+          <use href="#tile" class="cell on" x="325.5" y="180.75" data-rank="4" />
+          <use href="#tile" class="cell on" x="371.5" y="180.75" data-rank="1" />
+          <use href="#tile" class="cell on" x="417.5" y="180.75" data-rank="10" />
+          <use href="#tile" class="cell on" x="463.5" y="180.75" data-rank="33" />
+          <use href="#tile" class="cell" x="509.5" y="180.75" data-rank="67" />
+          <use href="#tile" class="cell" x="555.5" y="180.75" data-rank="111" />
+          <use href="#tile" class="cell" x="164.5" y="192.25" data-rank="112" />
+          <use href="#tile" class="cell" x="210.5" y="192.25" data-rank="69" />
+          <use href="#tile" class="cell on" x="256.5" y="192.25" data-rank="36" />
+          <use href="#tile" class="cell on" x="302.5" y="192.25" data-rank="14" />
+          <use href="#tile" class="cell on" x="348.5" y="192.25" data-rank="5" />
+          <use href="#tile" class="cell on" x="394.5" y="192.25" data-rank="7" />
+          <use href="#tile" class="cell on" x="440.5" y="192.25" data-rank="24" />
+          <use href="#tile" class="cell on" x="486.5" y="192.25" data-rank="53" />
+          <use href="#tile" class="cell" x="532.5" y="192.25" data-rank="94" />
+          <use href="#tile" class="cell" x="578.5" y="192.25" data-rank="125" />
+          <use href="#tile" class="cell" x="187.5" y="203.75" data-rank="99" />
+          <use href="#tile" class="cell on" x="233.5" y="203.75" data-rank="58" />
+          <use href="#tile" class="cell on" x="279.5" y="203.75" data-rank="29" />
+          <use href="#tile" class="cell on" x="325.5" y="203.75" data-rank="15" />
+          <use href="#tile" class="cell on" x="371.5" y="203.75" data-rank="11" />
+          <use href="#tile" class="cell on" x="417.5" y="203.75" data-rank="22" />
+          <use href="#tile" class="cell on" x="463.5" y="203.75" data-rank="42" />
+          <use href="#tile" class="cell" x="509.5" y="203.75" data-rank="78" />
+          <use href="#tile" class="cell" x="555.5" y="203.75" data-rank="118" />
+          <use href="#tile" class="cell" x="210.5" y="215.25" data-rank="85" />
+          <use href="#tile" class="cell on" x="256.5" y="215.25" data-rank="52" />
+          <use href="#tile" class="cell on" x="302.5" y="215.25" data-rank="30" />
+          <use href="#tile" class="cell on" x="348.5" y="215.25" data-rank="23" />
+          <use href="#tile" class="cell on" x="394.5" y="215.25" data-rank="25" />
+          <use href="#tile" class="cell on" x="440.5" y="215.25" data-rank="41" />
+          <use href="#tile" class="cell" x="486.5" y="215.25" data-rank="68" />
+          <use href="#tile" class="cell" x="532.5" y="215.25" data-rank="107" />
+          <use href="#tile" class="cell" x="233.5" y="226.75" data-rank="80" />
+          <use href="#tile" class="cell on" x="279.5" y="226.75" data-rank="54" />
+          <use href="#tile" class="cell on" x="325.5" y="226.75" data-rank="38" />
+          <use href="#tile" class="cell on" x="371.5" y="226.75" data-rank="34" />
+          <use href="#tile" class="cell on" x="417.5" y="226.75" data-rank="43" />
+          <use href="#tile" class="cell" x="463.5" y="226.75" data-rank="66" />
+          <use href="#tile" class="cell" x="509.5" y="226.75" data-rank="101" />
+          <use href="#tile" class="cell" x="256.5" y="238.25" data-rank="81" />
+          <use href="#tile" class="cell on" x="302.5" y="238.25" data-rank="60" />
+          <use href="#tile" class="cell on" x="348.5" y="238.25" data-rank="51" />
+          <use href="#tile" class="cell on" x="394.5" y="238.25" data-rank="56" />
+          <use href="#tile" class="cell" x="440.5" y="238.25" data-rank="71" />
+          <use href="#tile" class="cell" x="486.5" y="238.25" data-rank="100" />
+          <use href="#tile" class="cell" x="279.5" y="249.75" data-rank="88" />
+          <use href="#tile" class="cell" x="325.5" y="249.75" data-rank="74" />
+          <use href="#tile" class="cell" x="371.5" y="249.75" data-rank="72" />
+          <use href="#tile" class="cell" x="417.5" y="249.75" data-rank="79" />
+          <use href="#tile" class="cell" x="463.5" y="249.75" data-rank="104" />
+          <use href="#tile" class="cell" x="302.5" y="261.25" data-rank="102" />
+          <use href="#tile" class="cell" x="348.5" y="261.25" data-rank="92" />
+          <use href="#tile" class="cell" x="394.5" y="261.25" data-rank="97" />
+          <use href="#tile" class="cell" x="440.5" y="261.25" data-rank="110" />
+          <use href="#tile" class="cell" x="325.5" y="272.75" data-rank="117" />
+          <use href="#tile" class="cell" x="371.5" y="272.75" data-rank="115" />
+          <use href="#tile" class="cell" x="417.5" y="272.75" data-rank="119" />
+          <use href="#tile" class="cell" x="348.5" y="284.25" data-rank="126" />
+          <use href="#tile" class="cell" x="394.5" y="284.25" data-rank="127" />
         </g>
-      </svg><div class="selector"
-              ><span id="pick">Fleet size</span
-              ><div role="group" aria-labelledby="pick" class="switches"
-                ><button aria-label="Show 1 VM" aria-pressed="false">1</button
-                ><button aria-label="Show 8 VMs" aria-pressed="false">8</button
-                ><button aria-label="Show 32 VMs" aria-pressed="false">32</button
-                ><button aria-label="Show 64 VMs" aria-pressed="true">64</button></div
-              ></div
-            ></div
-          ></div
-        ></div
-      ><div class="log"
-        ><div class="wrap" aria-live="polite" aria-atomic="true"
-          ><div><h2 id="metric">395.5 MiB</h2><small>Our tests on one M1 Pro · 512 MiB per guest</small></div
-          ><p id="measure"
-            >Combined physical footprint of 64 idle VM clones. This measures idle guests, not active coding agents or total Mac memory use.</p
-          ><a href="benchmarks/#density" id="view">View benchmarks →</a></div
-        ></div
-      ><div class="wrap"
-        ><section id="start"
-          ><div class="intro"
-            ><h2>Your first workspace</h2
-            ><p
-              >On v0.1.3, run <code>flint</code> without arguments for a three-command quickstart in your terminal.</p
-            ></div
+      </svg>
+            <div class="fleet-count">Illustration <strong id="count">64 VMs</strong></div>
+          </div>
+        </div>
+      </div>
+      <div class="wrap">
+        <section id="start">
+          <div class="intro"><h2>Your first workspace</h2></div
           ><div class="rows"
             ><article
               ><div
@@ -1807,33 +1454,72 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
             timer = setTimeout(() => (statusBox.textContent = ""), 2000);
           }),
       );
-      const readings = {
-        1: ["122 ms", "Cold boot to guest reply with 1 vCPU. With 2 vCPUs: 151 ms cold boot, 18.9 ms restore with a warm page cache (50-run medians). Cold-cache restore: 0.2–1.2 s."],
-        8: ["~110\u2013130 ms", "8 VMs forked from a single snapshot through the CLI, including command-line overhead."],
-        32: [
-          "115.4 ms",
-          "32 guests replied from an existing snapshot. Raw VMM, median of 3 batches to last reply. Excludes capture, workspace orchestration and coding-agent startup.",
-        ],
-        64: [
-          "395.5 MiB",
-          "Combined physical footprint of 64 idle VM clones. This measures idle guests, not active coding agents or total Mac memory use.",
-        ],
-      };
-      const cells = document.querySelectorAll(".cell");
-      const picks = document.querySelectorAll(".switches button");
-      picks.forEach((button) =>
-        button.addEventListener("click", () => {
-          const n = Number(button.textContent);
- document.querySelector(".array").dataset.size=String(n);
-          picks.forEach((other) => other.setAttribute("aria-pressed", String(button === other)));
-          cells.forEach((tile) => tile.classList.toggle("off", Number(tile.dataset.rank) >= n));
-          const [metric, description] = readings[n];
-          document.getElementById("metric").textContent = metric;
-          document.getElementById("measure").textContent = description;
-          document.getElementById("view").href =
-            "benchmarks/#" + (n === 1 ? "boot" : n === 64 ? "density" : "fork");
-        }),
-      );
+      const machine = document.querySelector(".machine");
+      const label = document.querySelector("#count");
+      const tiles = [...machine.querySelectorAll(".cell")].sort((a, b) => a.dataset.rank - b.dataset.rank);
+      const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+      const stages = [1, 8, 32, 64, 128, 64, 32, 8];
+      const hold = 1500;
+      const ripple = 850;
+      let stage = 0;
+      let visible = false;
+      let tick;
+      let elapsed = 0;
+      let started;
+
+      function draw(count, moving = false) {
+        tiles.forEach((tile, i) => {
+          tile.classList.toggle("on", i < count);
+          // The last lit ring travels outward on growth and inward on shrink.
+          tile.classList.toggle("wave", moving && i < count && i >= count - 4);
+        });
+        label.textContent = count === 1 ? "1 VM" : `${count} VMs`;
+      }
+
+      function advance() {
+        const time = elapsed + performance.now() - started;
+        const from = stages[stage];
+        const next = (stage + 1) % stages.length;
+        const delta = stages[next] - from;
+        if (time >= hold + ripple) {
+          stage = next;
+          started = performance.now();
+          elapsed = 0;
+          draw(stages[stage]);
+          tick = setTimeout(advance, hold);
+        } else if (time < hold) {
+          draw(from);
+          tick = setTimeout(advance, hold - time);
+        } else {
+          const progress = (time - hold) / ripple;
+          draw(from + Math.round(delta * progress), true);
+          tick = setTimeout(advance, 25);
+        }
+      }
+
+      function syncFleet() {
+        if (tick !== undefined) {
+          clearTimeout(tick);
+          tick = undefined;
+          elapsed += performance.now() - started;
+        }
+        if (reduced.matches) {
+          stage = 3;
+          elapsed = 0;
+          draw(64);
+        } else if (visible && !document.hidden) {
+          started = performance.now();
+          advance();
+        }
+      }
+
+      if (!reduced.matches) draw(1);
+      reduced.addEventListener("change", syncFleet);
+      document.addEventListener("visibilitychange", syncFleet);
+      new IntersectionObserver(([entry]) => {
+        visible = entry.isIntersecting;
+        syncFleet();
+      }).observe(machine);
     </script></body
   ></html
 >
