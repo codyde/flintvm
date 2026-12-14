@@ -97,8 +97,10 @@ curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh
 
 It checks your Mac, downloads the latest release tarball, verifies its sha256,
 installs into `~/.flint` (binaries in `~/.flint/bin`, guest assets in
-`~/.flint/share/flint`), keeps `flint-vmm`'s hypervisor entitlement, and prints
-the one line to add to your `PATH`. To install elsewhere:
+`~/.flint/share/flint`), and includes the ext4 tools. For zsh, bash or fish it
+announces and adds a PATH entry for new terminals. Paste its final line to
+run `flint doctor` in this one. Pass `sh -s -- --no-modify-path` to opt out.
+To install elsewhere:
 
 ```sh
 curl -fsSL .../install.sh | sh -s -- --prefix /opt/homebrew
@@ -109,6 +111,9 @@ A Homebrew formula is prepared under `packaging/homebrew/flint.rb` for the
 supported path.
 
 ### Build from source
+
+For direct Cargo builds, install e2fsprogs or run
+`bash scripts/build-e2fsprogs.sh target/share/flint` on the Mac.
 
 ```sh
 git clone https://github.com/codyde/flint
@@ -131,6 +136,8 @@ The release tarball has this layout:
 flint-<version>-darwin-arm64/
   bin/{flint,flintd,flint-vmm}
   share/flint/{vmlinux,flint-agent,Flintfile,presets.json}
+  share/flint/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE}
+  share/flint/{e2fsprogs-*.tar.xz,build-e2fsprogs.sh}
   LICENSE  NOTICE  README.md
 ```
 
@@ -139,7 +146,8 @@ flint-<version>-darwin-arm64/
 `~/.flint/assets`. That directory also ships the bundled agent `Flintfile` and
 the network policy presets (`presets.json`; both also have embedded fallbacks).
 Images are pulled from OCI registries at runtime and cached in
-`~/.flint/images`.
+`~/.flint/images`. The separate GPL-2.0 ext4 programs ship with their
+corresponding source and build script; see [NOTICE](NOTICE).
 
 ## Quickstart
 
@@ -164,11 +172,13 @@ flint snapshots ls
 flint stop web && flint rm web
 
 # Agent workspaces (persistent microVMs for coding agents)
-flint run agent                                         # builds the bundled agent image on first use
+flint pull agent                                        # optional prewarm (~2–3 min, ~3 GB once)
 flint workspace create demo --image agent --repo .      # clone mode: isolated /work copy
 flint workspace exec demo -- sh -c 'cd /work && git status'
-flint workspace fork demo -n 4 --name-prefix task-      # parallel attempts
-flint workspace diff task-… && flint workspace pull task-… --branch attempt-1
+flint workspace fork demo --clone-name trial
+flint workspace exec trial -- sh -c 'cd /work && echo hello > flint-example.txt'
+flint workspace diff trial && flint workspace pull trial --branch attempt-1
+flint rm -f trial                                       # the fork is a VM
 flint workspace stop demo && flint workspace start demo # warm snapshot / ~ms resume
 flint workspace create web --image agent --mount .:/work  # live edit via virtio-fs
 flint workspace secrets set demo ANTHROPIC_API_KEY=…    # 0600, delivered over vsock

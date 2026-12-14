@@ -6,6 +6,11 @@ kernel and rootfs.
 
 ## Quick start
 
+`flint` alone prints three starting commands. Use `flint --help` for the full
+list. `doctor` treats an idle daemon and an empty image store as normal.
+`workspace create` pulls missing images just like `run`. To prepare the
+one-time agent build (~2–3 minutes, ~3 GB on disk), run `flint pull agent`.
+
 ```sh
 flint doctor                       # check macOS, chip, signing, assets
 flint run                          # boot the default image, open a shell
@@ -249,15 +254,16 @@ flint workspace create demo --image agent --repo ./my-repo \
 flint workspace exec demo -- sh -c 'cd /work && make test'
 flint workspace stop demo                 # snapshot memory+disk; resume is ~20 ms
 flint workspace start demo                # processes, cwd, env, files intact
-flint workspace fork demo -n 4 --name-prefix task-
-flint workspace exec task-xxxx -- make test
-flint workspace diff task-xxxx
-flint workspace pull task-xxxx --branch result-1
-flint workspace rm demo --force
+flint workspace fork demo --clone-name trial
+flint workspace exec trial -- sh -c 'cd /work && echo hello > flint-example.txt'
+flint workspace diff trial
+flint workspace pull trial --branch result-1
+flint rm -f trial
+flint workspace rm demo
 ```
 
 - **Images:** `--image agent` names the agent image (built by the images lane);
-  any OCI or imported image works if it has `git`/`tar` for clone mode.
+  use an image with `git`, `tar`, `mktemp` and writable `/work` for clone mode.
 - **Repo modes:** a local path is copied into `/work` as a tar of tracked +
   untracked-not-ignored files plus `.git` (uncommitted changes included); a URL
   is cloned inside the guest. The base commit is recorded at creation.
@@ -316,7 +322,7 @@ flint workspace rm demo --force
   `allow:<domains\|cidrs\|port:N>`, a JSON policy object or `@file`.
 - **Images:** `--image agent` and `flint run agent` build the bundled
   `images/agent/Flintfile` on first use (~2–3 min, needs network) and cache it
-  as `agent`; `flint pull agent` returns it. Any image with `git` and `tar`
+  as `agent`; `flint pull agent` returns it. Any image with writable `/work`, `git`, `mktemp` and `tar`
   works for clone mode.
 
 ### MCP server
