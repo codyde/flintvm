@@ -267,6 +267,26 @@ pub struct ForkResponse {
 pub struct WorkspaceMount {
     pub host: String,
     pub guest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+impl WorkspaceMount {
+    pub fn to_volume(&self) -> Volume {
+        Volume {
+            host: self.host.clone(),
+            guest: self.guest.clone(),
+            read_only: self.read_only,
+        }
+    }
+
+    pub fn from_volume(v: &Volume) -> Self {
+        WorkspaceMount {
+            host: v.host.clone(),
+            guest: v.guest.clone(),
+            read_only: v.read_only,
+        }
+    }
 }
 
 /// A persistent agent workspace: a named VM with a repo in `/work`, its own
@@ -360,6 +380,9 @@ pub struct WorkspaceForkRequest {
     /// Re-inject the workspace's secrets into the forks (default: clear).
     #[serde(default)]
     pub keep_secrets: bool,
+    /// Allow forks to share writable host mounts with the source workspace.
+    #[serde(default)]
+    pub allow_shared_writes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
 }

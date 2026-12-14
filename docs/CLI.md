@@ -42,12 +42,12 @@ inspected.
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
 | `snapshot NAME [--name S] [--label k=v]` | snapshot a running VM with at most 2 vCPUs (1.0 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
-| `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p HOST:GUEST] [--mount HOST:GUEST] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace |
+| `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p HOST:GUEST] [--mount HOST:GUEST[:ro]] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace |
 | `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
 | `workspace exec NAME -- CMD` / `workspace shell NAME` | starts/resumes the workspace first; also works on forks |
 | `workspace stop NAME [--cold]` / `workspace start NAME` | default warm stop snapshots memory+disk (~20 ms resume, processes intact); `--cold` keeps only the disk |
-| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--no-start]` | parallel clones from the workspace's current state; secrets are cleared by default |
-| `workspace diff NAME` / `workspace pull NAME [--branch B]` | git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree) |
+| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--no-start]` | parallel clones from the workspace's current state; secrets are cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely) |
+| `workspace diff NAME` / `workspace pull NAME [--branch B]` | clone mode: git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree). With a `--mount …:/work` live workspace, `pull` reports that the host directory is already the source of truth |
 | `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
 | `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
 | `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
@@ -253,9 +253,13 @@ flint workspace rm demo --force
   traffic for N seconds is paused (VMM control pause, <1 ms). The next exec,
   shell, connect, file op or forwarded connection resumes it transparently.
   Default is off; 1800 = 30 minutes is the recommended setting.
-- **Mounts (pending VMM lane):** `--mount HOST:GUEST` is validated and recorded
-  in the workspace metadata; virtio-fs wiring is not in main yet, so mounts are
-  a no-op until that lane lands.
+- **Live mounts (`--mount HOST:GUEST[:ro]`):** wired to virtio-fs and persisted
+  with the workspace (`VmInfo.volumes`, `flint.mounts=`); mounts are present at
+  create, cold start and warm restore (the VMM requires matching shares on
+  restore). Combining `--repo` with a mount covering `/work` is refused. Forking
+  a workspace with a writable mount is refused unless `--allow-shared-writes`;
+  read-only mounts fork freely. `workspace pull` on a live workspace says the
+  host directory is the source of truth instead of creating a branch.
 - **Network:** workspaces use the same policy grammar as `flint run` and it is
   enforced by the userspace gateway: `full`, `none`, `dev`, `llm`,
   `allow:<domains\|cidrs\|port:N>`, a JSON policy object or `@file`.
@@ -284,11 +288,12 @@ or to opencode (`opencode.json`):
 }
 ```
 
-Tools: `workspace_create` (name, image, repo, cpus, mem, mounts, net, env,
-secrets, host_repo, idle_secs), `workspace_exec` (name, command or argv, cwd),
-`workspace_read_file` (name, path), `workspace_write_file` (name, path,
+Tools: `workspace_create` (name, image, repo, cpus, mem, mounts, ports, net,
+env, secrets, host_repo, idle_secs), `workspace_exec` (name, command or argv,
+cwd), `workspace_read_file` (name, path), `workspace_write_file` (name, path,
 content, mode), `workspace_fork` (name, count, name_prefix, clone_name,
-keep_secrets, start), `workspace_diff` (name), `workspace_pull` (name, branch),
+keep_secrets, allow_shared_writes, start), `workspace_diff` (name),
+`workspace_pull` (name, branch),
 `workspace_rm` (name, force). Secret values given as strings may use `@file` or
 `env:VAR` and are resolved in the MCP server process.
 

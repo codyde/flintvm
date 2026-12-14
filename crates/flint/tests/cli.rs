@@ -91,6 +91,9 @@ fn code(o: &Output) -> i32 {
 #[test]
 fn workspace_cli_lifecycle_and_secrets() {
     let f = Fixture::new();
+    let host = f.dir.path().join("host");
+    std::fs::create_dir_all(&host).unwrap();
+    let mount = format!("{}:/work/h:ro", host.display());
     let out = f.flint(&[
         "workspace",
         "create",
@@ -99,7 +102,7 @@ fn workspace_cli_lifecycle_and_secrets() {
         "--env",
         "FOO=bar",
         "--mount",
-        "/tmp/host:/work/h",
+        mount.as_str(),
         "--net",
         "full",
         "ws",
