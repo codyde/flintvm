@@ -72,6 +72,12 @@ in memory as default `exec`/`image_exec` env (request env wins) and mirrors them
 0600 files under `/run/secrets/<NAME>` (tmpfs). flintd clears them before snapshots
 and re-injects them on resume; forks get an empty set unless kept explicitly.
 
+**`secrets_status`** (no fields) → `{"kind":"secrets_status","count":N,"files":N}`: the
+number of managed secrets the agent holds and the number of entries under
+`/run/secrets`. flintd clears secrets and then requires `count == 0 && files == 0`
+before snapshotting a VM that has managed secrets (fail closed); agents advertise the
+op as the `secrets-status` feature.
+
 ## 2. VMM vsock UDS (Firecracker hybrid vsock)
 
 `flint-vmm` exposes guest vsock through a unix socket path `V`:
