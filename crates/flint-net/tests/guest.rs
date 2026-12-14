@@ -515,3 +515,92 @@ fn bulk_tcp_transfer_is_intact() {
         (N as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
     );
 }
+
+#[test]
+fn refused_connection_resets_the_guest() {
+    // A port nobody listens on: the gateway's host connect fails and the guest
+    // must see a reset instead of a black hole.
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dead_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut net = net();
+    let mut guest = Guest::new();
+    let h = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, (smol(GATEWAY_IP), dead_port), 40_060)
+            .unwrap();
+    }
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            let s = guest.sockets.get_mut::<tcp::Socket>(h);
+            s.state() == tcp::State::Closed
+        },
+        Duration::from_secs(5),
+    );
+    assert!(ok, "guest connection was never reset");
+    assert!(net.snapshot().host_connect_errors >= 1);
+}
+
+#[test]
+fn two_concurrent_connections_to_one_port() {
+    // Both SYNs target the same destination port; the parallel listeners must
+    // accept them and the relay must keep the two streams apart.
+    let srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = srv.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = srv.accept().unwrap();
+            handles.push(std::thread::spawn(move || {
+                let mut b = [0u8; 16];
+                let n = s.read(&mut b).unwrap();
+                s.write_all(&b[..n]).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    let mut net = net();
+    let mut guest = Guest::new();
+    let a = guest.add_tcp();
+    let b = guest.add_tcp();
+    for (h, port_no) in [(a, 40_070u16), (b, 40_072u16)] {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, (smol(GATEWAY_IP), port), port_no)
+            .unwrap();
+    }
+    let mut sent = [false, false];
+    let mut got = [Vec::new(), Vec::new()];
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            for (i, h) in [a, b].into_iter().enumerate() {
+                let s = guest.sockets.get_mut::<tcp::Socket>(h);
+                if s.may_send() && s.can_send() && !sent[i] {
+                    s.send_slice(if i == 0 { b"aaaa" } else { b"bbbb" }).unwrap();
+                    sent[i] = true;
+                }
+                if s.can_recv() {
+                    let mut buf = [0u8; 16];
+                    if let Ok(n) = s.recv_slice(&mut buf) {
+                        got[i].extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+            got[0] == b"aaaa" && got[1] == b"bbbb"
+        },
+        Duration::from_secs(5),
+    );
+    assert!(ok, "concurrent connections stalled: {got:?}");
+}

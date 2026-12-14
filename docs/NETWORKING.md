@@ -1,0 +1,214 @@
+# Guest networking
+
+flint guests get outbound IPv4 networking — TCP, UDP, DNS, ICMP echo — and
+host→guest port forwarding **with no sudo and no helper daemons**. Booting a VM
+with `--net` is all it takes:
+
+```
+flint run alpine -- sh -c 'wget -qO- https://example.com | head -3'
+flint run -p 8080:80 nginx        # host curl http://127.0.0.1:8080
+```
+
+Under the hood the per-VM `flint-vmm` process runs a small user-space NAT
+gateway (`crates/flint-net`) in a thread next to the virtio-net device. This is
+the same model as qemu's slirp and gvproxy/gvisor-tap-vsock: the guest sees a
+normal Ethernet NIC, and the host sees ordinary sockets owned by the VMM
+process.
+
+## Modes
+
+| `--net` | What happens |
+|---|---|
+| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flint run`.** |
+| `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. |
+| `none` | No NIC (the old default when `--net` was absent). |
+
+Why not make vmnet.framework the zero-setup path? It cannot work without
+privileges. Verified on the M1 (macOS 27.2.1):
+
+* `vmnet_start_interface()` in shared mode, normal user, no special
+  entitlement → the start callback reports `VMNET_FAILURE`.
+* The same binary ad-hoc signed with `com.apple.vm.networking` → killed by AMFI
+  (SIGKILL) because the entitlement is restricted.
+
+So vmnet needs either root (a daemon, socket_vmnet's approach) or an Apple-granted
+entitlement. Neither is compatible with "install flint and run a VM".
+
+## Address plan (slirp-compatible)
+
+| Role | Address |
+|---|---|
+| Guest | `10.0.2.15/24` |
+| Gateway (this stack) | `10.0.2.2` |
+| DNS (this stack, forwarded) | `10.0.2.3` |
+| Host loopback alias | `10.0.2.2:<port>` → host `127.0.0.1:<port>` |
+
+`10.0.2.2` also makes the host's own loopback reachable from the guest, which is
+handy for local services and for tests.
+
+## Guest configuration
+
+The VMM appends the contract from `docs/PROTOCOL.md` to the kernel cmdline:
+
+```
+flint.ip=10.0.2.15/24 flint.gw=10.0.2.2 flint.dns=10.0.2.3
+```
+
+`flint-agent` (or any init script) configures `eth0` statically from those. If
+the guest ignores the cmdline — a stock cloud image, a distro ISO — the built-in
+DHCP server answers DISCOVER/REQUEST and hands out the same address, prefix,
+router and DNS server, so `udhcpc`/`dhcpcd`/`systemd-networkd` just work.
+
+## How the gateway works
+
+```
+ guest virtio-net ── raw ethernet frames ──▶ FrameDev ──▶ smoltcp (TCP only)
+        ▲                                       │                 │
+        │                                       │                 ▼
+        └──── RX channel ◀── FrameDev ◀── ARP/ICMP/UDP replies   TcpStream / UdpSocket
+                                                                  (host sockets)
+```
+
+**ARP** is answered by smoltcp for every address the interface owns
+(`10.0.2.2`, `10.0.2.3`).
+
+**TCP is terminated, not bridged.** smoltcp runs in *AnyIP* mode: the interface
+has a default route via `10.0.2.2` — its own address — so it accepts packets
+addressed to *any* unicast IPv4 destination. A listening socket bound to an
+unspecified address therefore accepts a connection to any server on that port,
+and the socket's 4-tuple records the real destination. Replies are emitted with
+that destination as their source, so **no address or checksum rewriting happens
+at all**. The moment a connection is established, the gateway opens a host
+`TcpStream` to the real destination (or the mapped one, see below) and relays
+bytes in both directions with backpressure from the TCP windows.
+
+Listening sockets are created on demand when the guest's SYN arrives: four
+spare listeners per destination port, so a browser opening six connections to
+`:443` at once is not serialized by the guest's SYN retransmit timer.
+
+**UDP is NATed per flow.** A guest datagram to `ip:port` becomes a host
+`UdpSocket` bound to an ephemeral port and connected to the destination; replies
+are turned back into Ethernet frames that appear to come from the original
+destination. Flow keys are `(guest port, destination)` so a QUIC connection and
+a DNS lookup can coexist.
+
+**DNS** is a UDP flow to `10.0.2.3:53` in the guest that maps to the host's real
+resolver. Resolvers are discovered at startup from `scutil --dns` (macOS does
+not keep `/etc/resolv.conf` authoritative) and fall back to `/etc/resolv.conf`.
+If the first resolver does not answer within 700 ms the query is retried via the
+next one (up to three). DNS over TCP works too, because `10.0.2.3:53` maps to the
+resolver for TCP as well.
+
+**Port forwards** are host `TcpListener`s (loopback by default) that, per
+accepted connection, open a new TCP connection from the gateway address into the
+guest. `--port 8080:80` is `127.0.0.1:8080` on the host → `guest:80`;
+`--port 0.0.0.0:8080:80` binds all host interfaces (think twice: anyone who can
+reach the host port reaches the guest).
+
+**ICMP echo** to any address is answered by the gateway (synthetic, like slirp),
+so `ping` works even for destinations that do not reply to ping.
+
+**DHCP** is a minimal BOOTP server: OFFER/ACK with the fixed lease, subnet mask,
+router, DNS and lease time. No lease database, no relay agents, no INFORM.
+
+## Flags
+
+| flag | meaning |
+|---|---|
+| `--net [user\|socket_vmnet\|none]` | select the backend (bare `--net` = `user`) |
+| `--net-socket PATH` | socket_vmnet daemon socket (implies `socket_vmnet`) |
+| `--port HOST:GUEST` | repeatable forward; also `ADDR:HOST:GUEST` |
+| `--net-dns IP` | override the discovered host resolver (port 53) |
+| `--no-net-dhcp` | do not answer DHCP (static-only guests) |
+
+`--port` requires the userspace backend; socket_vmnet configures forwards on the
+daemon instead.
+
+The CLI lane maps `flint run -p 8080:80` to `--net --port 8080:80` and should
+keep `user` as the default (pass `--net socket_vmnet` only on explicit request).
+
+## Measured performance
+
+M1 Pro, macOS 27.2.1, guest Linux 6.1.155, 2 vCPU / 512 MiB, release build,
+sandbox applied, ordinary user. Reproduce with `tools/net-smoke.sh`.
+
+| Measurement | Result |
+|---|---|
+| DHCP lease via busybox `udhcpc` | `10.0.2.15/24`, router `10.0.2.2` |
+| DNS `nslookup example.com` via `10.0.2.3` | resolves |
+| `wget http://example.com` | 577 bytes, 200 |
+| `wget https://example.com` (busybox TLS) | 577 bytes, 200 |
+| 100 sequential tiny HTTP GETs via the gateway | 220–290 ms total, **2.2–2.9 ms each** |
+| 50 MiB HTTP download from host loopback | 290–390 ms, **~130–170 MB/s** |
+| `curl 127.0.0.1:18080` → guest `nc -l -p 8080` | response received |
+| `ping 10.0.2.2` / `ping 8.8.8.8` | 0.2 ms / 0.07 ms (synthetic) |
+
+Throughput is bounded by the gateway's poll loop. `poll()` emits at most one
+packet per socket per call, so the driver drains up to 64 egress packets per
+iteration; before that change the same test measured ~36 MB/s. Deepening it
+again (or using `poll_egress` in a spin until the tx buffer is empty) is the
+next lever if a workload needs more. Repeated runs vary by roughly 2x with host
+load (the testbed is shared).
+
+## Sandbox interaction
+
+The VMM applies a Seatbelt profile before guest code runs. In every mode except
+userspace networking the profile keeps `(deny network-outbound (remote ip))` and
+`(deny network-inbound (remote ip))`: the VMM itself has no network access.
+
+The userspace gateway opens host sockets **by design**, so with `--net user`
+those denies are omitted and `(allow network-outbound network-inbound
+network-bind)` is granted instead. Note the order matters in a non-obvious way:
+SBPL does *not* let a later allow override the filtered network deny — verified
+with `sandbox-exec` on macOS 27 — so the deny must be absent, not overridden.
+`FLINT_SANDBOX_DEBUG=1` prints the generated profile.
+
+Threat-model consequence: a compromised VMM in userspace-net mode can reach
+whatever the host can reach, exactly like a compromised qemu+slirp. That is
+inherent to doing NAT in the VMM process. The alternative — a separate
+`flint-net` process — was considered and deferred: it keeps the VMM sandbox
+unchanged but doubles process management, signing and cleanup for the VM's
+lifetime.
+
+## Limitations (v1)
+
+* **IPv4 only.** The guest gets no IPv6; `flint.ip` is IPv4.
+* **No IP fragmentation.** Guest fragments are dropped (Linux guests emit
+  MTU-sized segments, and jumbo UDP datagrams are rare; DNS over TCP covers big
+  answers).
+* **No multicast/broadcast forwarding.** mDNS, SSDP and LAN discovery do not
+  cross the gateway. DHCP broadcast is answered locally.
+* **No inbound connections except configured forwards.** There is no UPnP/NAT-PMP.
+* **Plain DNS to the host resolver.** If the host uses DNS-over-HTTPS only and
+  exposes no resolver socket, DNS will fail (retries are logged at debug level).
+* **State is per process.** Snapshots do not capture the gateway; restoring
+  starts a fresh stack and the guest keeps its static address. DHCP guests will
+  re-lease after the link bounces. Restore with `--net user` is wired but has not
+  been exercised end to end yet.
+* **Port forwards bind loopback by default**; use `0.0.0.0:HOST:GUEST` to expose
+  them, deliberately.
+* **Throughput** is loop-bound (~130 MB/s to a guest on the same machine). Fine
+  for development, not a data-plane replacement.
+
+## Testing
+
+```
+cargo test -p flint-net -p flint-sandbox          # anywhere (Linux included)
+tools/net-smoke.sh                                # on the M1, real VM
+```
+
+`crates/flint-net/tests/guest.rs` drives a second smoltcp stack as the guest
+over in-memory Ethernet wires and checks ARP, TCP NAT, UDP NAT, port forwarding,
+DHCP, ICMP and a multi-MiB transfer against real host sockets on 127.0.0.1.
+`tools/net-smoke.sh` is the acceptance test: it builds a throwaway Alpine rootfs
+with a shell init (DHCP, DNS, HTTP, HTTPS, latency, throughput, forward) and
+boots it with the sandbox on.
+
+## Prior art
+
+The model — terminate the guest's TCP in a user-space stack, NAT its UDP, forward
+DNS, and proxy port forwards — is libslirp's (qemu) and gvisor-tap-vsock's
+(gvproxy). flint's implementation is original Rust on top of
+[smoltcp](https://github.com/smoltcp-rs/smoltcp) (0BSD); no libslirp or gvproxy
+code is linked or vendored. The DHCP server is a small, purpose-built BOOTP
+implementation.
