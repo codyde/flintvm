@@ -231,3 +231,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - 0.1.3: secrets copy updated to the shipped fail-closed behaviour (capture refused unless the agent confirms the managed secret map and /run/secrets are empty; explicit --allow-secrets-in-snapshot override).
 - Headline: "A fleet of VMs in your Mac mini." → "A fleet of VMs in your Mac." (user request; any Apple-silicon Mac).
 - Hero lead: "Give each agent a fleet of computers. Create new ones. Fork a workspace into parallel attempts. Pull the winner back as a Git branch — your checkout never moves." (user copy; each clause maps to flint run/workspace create, workspace fork, workspace pull --branch, which fetches into the host repo without switching branches — docs/workspaces.md).
+- Hero lead trimmed (user): removed "Pull the winner back as a Git branch — your checkout never moves."
