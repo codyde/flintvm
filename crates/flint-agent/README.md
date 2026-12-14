@@ -11,7 +11,9 @@ the wire types are shared with host tooling through
 **PID 1 duties**
 
 - mounts `devtmpfs` on `/dev`, `proc`, `sysfs`, `devpts` on `/dev/pts`,
-  `tmpfs` on `/run`, `/tmp` and `/dev/shm`; creates `/dev/ptmx`, `/dev/fd`,
+  `tmpfs` on `/run`, `/tmp` and `/dev/shm`, **cgroup v2 on `/sys/fs/cgroup`**
+  and `mqueue` on `/dev/mqueue` (when the kernel has them), so `dockerd` and
+  `containerd` run unmodified; creates `/dev/ptmx`, `/dev/fd`,
   `/dev/std{in,out,err}` when the image lacks them;
 - sets the hostname from `flint.hostname=` on the kernel cmdline;
 - brings up `lo`, and configures `eth0` from
@@ -37,6 +39,20 @@ that never reads its input cannot stall the frame loop; after the main child
 exits the agent drains output for 100 ms (or EOF), stops the pumps, then sends
 `exit`, so a grandchild holding stdout cannot hold the operation open; a client
 disconnect kills the child's process group.
+
+**Image defaults.** The image builder may write three files, and `exec` uses
+them when the request omits the corresponding field:
+
+| file | contents |
+|---|---|
+| `/etc/flint/env` | one `KEY=VALUE` per line (no quoting or expansion; blank lines and `#` comments ignored; later duplicates win). Merged **under** the request's `env`: the request wins. |
+| `/etc/flint/workdir` | default `cwd` (one path, trimmed) |
+| `/etc/flint/user` | default `user` (name or numeric uid, trimmed) |
+
+Fallbacks when the files are absent: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+`HOME` from `/etc/passwd` for the resolved user (root's home if no user),
+`TERM=xterm-256color` for tty requests. Request fields always override image
+defaults.
 
 **Readiness events (new, additive):** on boot and after every successful
 `sync`, the agent dials the host on vsock port **5253** (CID 2) and sends one
