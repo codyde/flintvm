@@ -4,7 +4,33 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-14
+
+**Snapshots, forks and warm stops of VMs with secrets now fail closed unless
+secret removal is confirmed.**
+
+### Security and secrets
+
+- **Fail-closed secret scrubbing.** Before any snapshot, fork (which snapshots
+  first) or workspace warm stop, `flintd` clears the agent's managed secrets
+  and `/run/secrets`, then confirms via the additive `secrets_status` agent op
+  that both are empty. If the clear fails, the agent is unreachable,
+  `secrets_status` is unsupported, or entries remain, the operation is refused
+  with a `secrets_not_cleared` error and the live VM keeps its secrets.
+  `--allow-secrets-in-snapshot` on `flint snapshot`, `flint workspace stop` or
+  `flint workspace fork` overrides the refusal, logs a warning and emits a
+  `snapshot.warning` event; treat such snapshots as secret-bearing. The
+  scrubbing still removes only the agent's managed references — copies already
+  held by running processes (env/argv/heap/children), files written elsewhere,
+  and freed bytes in guest RAM are not zeroed, and snapshots are plaintext at
+  rest.
+  **Images built before 0.1.3 must be rebuilt to snapshot secret-bearing
+  workspaces:** run `flint pull IMAGE --refresh` for pulled images, re-run
+  `flint build` (or `flint pull agent --refresh`) for built-in/`agent` images,
+  and re-import any imported disk with a current agent; older agents do not
+  support `secrets_status`, so the operation fails closed with a hint.
+- **E2E coverage** for the fail-closed clear/confirmation path (e2e is now 33
+  steps).
 
 ### Compliance and attribution
 
@@ -304,5 +330,5 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
-
+[0.1.3]: https://github.com/codyde/flint/releases/tag/v0.1.3
 [0.1.2]: https://github.com/codyde/flint/releases/tag/v0.1.2

@@ -2,11 +2,11 @@
 # Install flint on Apple silicon macOS — no sudo, no package manager.
 #
 #   curl -fsSL https://flint.hatchway.run/install.sh | sh
-#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.1.2
+#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.1.3
 #
 # Installer for a local tarball (used by the release test):
 #
-#   FLINT_INSTALL_FROM=./dist/flint-0.1.2-darwin-arm64.tar.gz sh install.sh
+#   FLINT_INSTALL_FROM=./dist/flint-0.1.3-darwin-arm64.tar.gz sh install.sh
 #
 # Environment:
 #   FLINT_VERSION        version to install (default: the latest GitHub release)

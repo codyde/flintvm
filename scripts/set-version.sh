@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.1.2
-#   scripts/set-version.sh 0.1.2 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.1.3
+#   scripts/set-version.sh 0.1.3 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and
@@ -48,6 +48,15 @@ python3 - "$OLD" "$NEW" "$SHA" <<'PY'
 import os, re, subprocess, sys
 old, new, sha = sys.argv[1], sys.argv[2], sys.argv[3]
 
+if old == new:
+    if sha and os.path.exists("packaging/homebrew/flint.rb"):
+        t = open("packaging/homebrew/flint.rb").read()
+        t2 = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', t)
+        if t2 != t:
+            open("packaging/homebrew/flint.rb", "w").write(t2)
+            print("  updated packaging/homebrew/flint.rb")
+    sys.exit(0)
+
 def tracked():
     out = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
     return [p.decode() for p in out.split(b"\0") if p]
@@ -68,6 +77,9 @@ def write(path, text):
 for path in tracked():
     if not os.path.isfile(path):
         continue
+    # Data snapshots that may contain unrelated crate/image version numbers.
+    if path.startswith(("third_party/", "bench/results/", "feed/")):
+        continue
     try:
         text = open(path, encoding="utf-8").read()
     except (UnicodeDecodeError, IsADirectoryError):
@@ -81,11 +93,17 @@ for path in tracked():
             nxt = re.search(r"^## \[", text[m.end():], re.M)
             end = m.end() + nxt.start() if nxt else len(text)
             top = text[m.start():end].replace(old, new)
-            rest = re.sub(
-                r"(?m)^\[" + re.escape(old) + r"\]: .*$",
-                f"[{new}]: https://github.com/codyde/flint/releases/tag/v{new}",
-                text[end:],
-            )
+            link_new = f"[{new}]: https://github.com/codyde/flint/releases/tag/v{new}"
+            rest = text[end:]
+            old_link = re.compile(r"(?m)^\[" + re.escape(old) + r"\]: .*$")
+            if re.search(r"(?m)^\[" + re.escape(new) + r"\]:", rest):
+                # The new link is already present (e.g. added with the entry);
+                # drop the old release's link line only if the old version is
+                # no longer a CHANGELOG heading.
+                if f"## [{old}]" not in rest:
+                    rest = old_link.sub("", rest).replace("\n\n\n", "\n\n")
+            else:
+                rest = old_link.sub(link_new, rest)
             # keep the old link as history if that section still exists
             new_text = text[:m.start()] + top + rest
         else:

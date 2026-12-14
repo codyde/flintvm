@@ -2,7 +2,7 @@
 # Build a flint release tarball for Apple silicon macOS.
 #
 #   scripts/release.sh --kernel ~/flint/assets/vmlinux
-#   scripts/release.sh --kernel /path/to/Image --version 0.1.2
+#   scripts/release.sh --kernel /path/to/Image --version 0.1.3
 #
 # Produces dist/flint-<version>-darwin-arm64.tar.gz with:
 #
@@ -36,8 +36,8 @@ usage() {
 Options:
   --kernel PATH        arm64 Linux Image to ship (default: $FLINT_KERNEL, then
                        ~/flint/assets/vmlinux, then dist/vmlinux)
-  --version VERSION    release version, e.g. 0.1.2 (default: VERSION env, the
-                       nearest git tag, the workspace Cargo version, 0.1.2)
+  --version VERSION    release version, e.g. 0.1.3 (default: VERSION env, the
+                       nearest git tag, the workspace Cargo version, 0.1.3)
   --out DIR            output directory (default: dist)
   --jobs N             cargo build parallelism (default: cargo's choice)
   --allow-any-kernel   skip the arm64 Image magic check (not recommended)
@@ -87,7 +87,7 @@ fi
 if [ -z "$VERSION" ]; then
   VERSION="$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 fi
-VERSION="${VERSION:-0.1.2}"
+VERSION="${VERSION:-0.1.3}"
 VERSION="${VERSION#v}"
 case "$VERSION" in
   *[!0-9A-Za-z.+-]*) die "version $VERSION contains characters that are not safe in a filename" ;;
