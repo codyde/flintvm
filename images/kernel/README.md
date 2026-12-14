@@ -45,8 +45,10 @@ Output: `out/flint-kernel-6.18.67-arm64`.
 ## Config provenance
 
 The base is Firecracker's
-[`microvm-kernel-ci-aarch64-6.1.config`](https://github.com/firecracker-microvm/firecracker/blob/main/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config),
-resolved for 6.18.67 with `olddefconfig`. It already carries the microVM set we
+[`microvm-kernel-ci-aarch64-6.1.config`](https://github.com/firecracker-microvm/firecracker/blob/main/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config)
+(Apache-2.0, Copyright Amazon.com, Inc. or its affiliates; NOTICE in
+`third_party/licenses/firecracker-NOTICE.txt`), resolved for 6.18.67 with
+`olddefconfig`. It already carries the microVM set we
 need, and we verified each of these in the final config:
 
 - **Virtio:** `VIRTIO_MMIO`, `VIRTIO_PCI` (+ `PCI_HOST_GENERIC`), `VIRTIO_BLK`,

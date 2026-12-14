@@ -80,11 +80,25 @@ jobs:
             echo "::warning::CI-built kernel differs from the authoritative Mac build; this is a build check only and the release job will be skipped."
           fi
 
+      - name: Build corresponding-source bundles
+        run: |
+          chmod +x images/kernel/source-bundle.sh
+          ./images/kernel/source-bundle.sh
+          ./images/kernel/source-bundle.sh --metadata-only
+          ls -l images/kernel/out/
+
       - name: Upload the Image
         uses: actions/upload-artifact@v4
         with:
           name: flint-kernel
-          path: images/kernel/out/flint-kernel-*
+          path: images/kernel/out/flint-kernel-*-arm64
+          if-no-files-found: error
+
+      - name: Upload the kernel corresponding-source bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: flint-kernel-source
+          path: images/kernel/out/flint-kernel-*-source*.tar.xz
           if-no-files-found: error
 
   release:
@@ -111,6 +125,12 @@ jobs:
           name: flint-kernel
           path: ${{ runner.temp }}/kernel
 
+      - name: Download the kernel corresponding-source bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: flint-kernel-source
+          path: images/kernel/out
+
       - name: Build the release tarball
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -118,10 +138,14 @@ jobs:
           test -n "$KERNEL"
           ./scripts/release.sh --version "$VERSION" --kernel "$KERNEL" --jobs 4
 
-      - name: Verify the tarball checksum and signature
+      - name: Verify checksums, signature and corresponding-source artifacts
         run: |
           cd dist
-          shasum -a 256 -c ./*.tar.gz.sha256
+          shasum -a 256 -c ./*.sha256
+          for f in flint-kernel-*-source.tar.xz flint-kernel-*-source-metadata.tar.xz \
+                   e2fsprogs-*.tar.xz e2fsprogs-*.tar.xz.sha256 e2fsprogs-NOTICE RELEASE_NOTES.md; do
+            test -s "$f" || { echo "missing corresponding-source artifact: $f"; exit 1; }
+          done
           tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
           codesign --verify --strict "$RUNNER_TEMP"/flint-*-darwin-arm64/bin/flint-vmm
           codesign -d --entitlements - "$RUNNER_TEMP"/flint-*-darwin-arm64/bin/flint-vmm 2>&1 \
@@ -138,9 +162,21 @@ jobs:
           fi
           # Never replace a tarball that is already attached: releases cut on a
           # Mac with the HVF end-to-end suite are authoritative, and this job's
-          # build is then only a check of the CI path.
+          # build is then only a check of the CI path. The GPL corresponding
+          # source bundles and e2fsprogs source are ALWAYS attached next to the
+          # binaries, on every channel.
           if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -q '\.tar\.gz$'; then
-            echo "release $TAG already has a tarball; leaving it in place"
+            echo "release $TAG already has a tarball; leaving it in place and attaching corresponding sources"
+            gh release upload "$TAG" --clobber \
+              dist/flint-kernel-*-source.tar.xz dist/flint-kernel-*-source.tar.xz.sha256 \
+              dist/flint-kernel-*-source-metadata.tar.xz dist/flint-kernel-*-source-metadata.tar.xz.sha256 \
+              dist/e2fsprogs-*.tar.xz dist/e2fsprogs-*.tar.xz.sha256 \
+              dist/e2fsprogs-NOTICE dist/RELEASE_NOTES.md
           else
-            gh release upload "$TAG" dist/flint-*.tar.gz dist/flint-*.tar.gz.sha256
+            gh release upload "$TAG" \
+              dist/flint-*.tar.gz dist/flint-*.tar.gz.sha256 \
+              dist/flint-kernel-*-source.tar.xz dist/flint-kernel-*-source.tar.xz.sha256 \
+              dist/flint-kernel-*-source-metadata.tar.xz dist/flint-kernel-*-source-metadata.tar.xz.sha256 \
+              dist/e2fsprogs-*.tar.xz dist/e2fsprogs-*.tar.xz.sha256 \
+              dist/e2fsprogs-NOTICE dist/RELEASE_NOTES.md
           fi

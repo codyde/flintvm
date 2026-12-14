@@ -29,6 +29,10 @@ NAME="flint-kernel-$KERNEL_VERSION-source"
 STAGE="$OUT/$NAME"
 BUNDLE="$OUT/$NAME.tar.xz"
 
+# Portable sha256 helpers (Linux has sha256sum; macOS ships shasum).
+sha256_file() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
+sha256_check() { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+
 mkdir -p "$OUT"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -46,14 +50,19 @@ if [ "$MODE" = full ]; then
         mv "$TARBALL.part" "$TARBALL"
     fi
     echo "==> verifying tarball"
-    echo "$KERNEL_SHA256  $TARBALL" | sha256sum -c -
+    echo "$KERNEL_SHA256  $TARBALL" | sha256_check
     cp "$TARBALL" "$STAGE/"
+    # Include the kernel's GPL-2.0 license text explicitly (also inside the tarball).
+    tar -xJf "$TARBALL" -O "linux-$KERNEL_VERSION/COPYING" > "$STAGE/COPYING.linux" \
+        || { echo "source-bundle: cannot extract COPYING from $TARBALL" >&2; exit 1; }
 else
     cat >"$STAGE/UPSTREAM.txt" <<EOF
 Linux $KERNEL_VERSION corresponding source
-URL:    $KERNEL_URL
-sha256: $KERNEL_SHA256
-Build:  WORK=\$PWD OUT=out ./build.sh  (after downloading the tarball to work/)
+URL:      $KERNEL_URL
+sha256:   $KERNEL_SHA256
+License:  GPL-2.0 (COPYING inside the upstream tarball; SPDX: GPL-2.0-only)
+Build:    WORK=\$PWD OUT=out ./build.sh  (after downloading the tarball to work/)
+Config:   config-flint-aarch64 (base: Firecracker microvm-kernel-ci-aarch64-6.1.config, Apache-2.0)
 EOF
 fi
 
@@ -65,10 +74,11 @@ image asset: $KERNEL_ASSET
 image sha256: $KERNEL_IMAGE_SHA256
 mode:        $MODE
 built with:  make ARCH=arm64 LLVM=1 Image (clang/LLD 18.1.3)
-license:     GPL-2.0 (kernel), Apache-2.0 (scripts/config)
+license:     GPL-2.0 (kernel; see COPYING.linux or the tarball's COPYING), Apache-2.0 (scripts/config)
+config base: Firecracker microvm-kernel-ci-aarch64-6.1.config (Apache-2.0, Amazon.com)
 EOF
 
 tar -C "$OUT" -cJf "$BUNDLE" "$NAME"
-( cd "$OUT" && sha256sum "$(basename "$BUNDLE")" )
+echo "$(sha256_file "$BUNDLE")  $(basename "$BUNDLE")" | ( cd "$OUT" && sha256_check )
 ls -l "$BUNDLE"
 echo "==> wrote $BUNDLE"

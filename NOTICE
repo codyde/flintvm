@@ -3,36 +3,143 @@ Copyright 2026 the flint authors
 
 Licensed under the Apache License, Version 2.0; see LICENSE.
 
-This product includes software from ignition (https://github.com/vadika/ignition,
-revision 0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov, licensed under the Apache
-License, Version 2.0. The crates under crates/arch, crates/hvf, crates/devices,
-crates/vmm, crates/vmnet, crates/sandbox and crates/flint-vmm originate there and
-have been modified (renamed and extended).
+flint is a local microVM runtime and agent-workspace product. Its Hypervisor.framework
+VMM is substantially derived from ignition and libkrun; see the component notices below
+and THIRD_PARTY.md for the full component, license and source list.
 
-ignition's HVF backend (crates/hvf) is derived from libkrun
-(https://github.com/containers/libkrun), Copyright the libkrun authors, licensed
-under the Apache License, Version 2.0.
+================================================================================
+ignition
+================================================================================
 
-The virtio-fs device and its macOS passthrough FUSE server under
-crates/devices/src/virtio/fs are ported from libkrun
-(https://github.com/containers/libkrun, commit
-5b6dc943c3534649b98721cbf9ce241280d817b0), Copyright the libkrun authors and the
-Chromium OS Authors, licensed under the Apache License, Version 2.0, and modified
-for flint's synchronous virtio-mmio transport and snapshot model. The underlying
-FUSE protocol/server code originates from crosvm (Copyright 2019 The Chromium OS
-Authors, BSD-style license).
+Most of flint's VMM crate code derives from ignition
+(https://github.com/vadika/ignition, commit
+0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov,
+licensed under the Apache License, Version 2.0.
 
-Linux kernel Images built from images/kernel are Linux kernel binaries,
-licensed under GPL-2.0. They are built from the unmodified upstream tarball
-pinned in images/kernel/kernel.env with images/kernel/config-flint-aarch64;
-there are no local source patches. The build scripts and kernel config in
-images/kernel are licensed under the Apache License, Version 2.0 like flint.
-Any published kernel Image must be accompanied by the corresponding source
-(upstream tarball) and this config.
+The crates crates/arch, crates/hvf, crates/devices, crates/vmm, crates/vmnet,
+crates/sandbox and the launcher in crates/flint-vmm originate from ignition and
+have been modified and extended by the flint authors (renamed crates, CLI-facing
+config/control changes, networking, virtio-fs, guest-agent integration, snapshot
+and restore fixes, and other changes). Most of the Rust code in those directories
+is retained from ignition; the CLI, daemon, API client, image pipeline, guest
+agent, workspace layer, MCP server and user-space network stack are flint
+additions. Modified source files carry a change notice; see the headers.
 
-The macOS release includes separate mke2fs and debugfs programs from
-e2fsprogs 1.47.3, distributed under GPL version 2. See share/flint/
-e2fsprogs-NOTICE for the license and library exceptions. Corresponding
-source, including library licenses, is in e2fsprogs-1.47.3.tar.xz next to
-build-e2fsprogs.sh in the same directory. Run the script with bash and an
-output directory to rebuild. Keep these files together when redistributing.
+ignition's NOTICE is reproduced here as required:
+
+  ignition
+  Copyright 2026 Vadim Likholetov
+
+  Licensed under the Apache License, Version 2.0 (the "License"); see the LICENSE
+  file for the full text.
+
+  This project is a research microVM for macOS on Apple Silicon, built on Apple's
+  Hypervisor.framework. It is architecturally modeled on AWS Firecracker but is not
+  a port of it; it shares no Firecracker source. The HVF backend (the `hvf` crate)
+  is lifted from libkrun and reworked.
+
+  It contains, derives from, or is inspired by the following Apache-2.0 works:
+
+    - AWS Firecracker — https://github.com/firecracker-microvm/firecracker
+      Copyright Amazon.com, Inc. or its affiliates. Licensed under Apache-2.0.
+
+    - libkrun — https://github.com/containers/libkrun
+      (itself Firecracker-derived) Licensed under Apache-2.0.
+      The Hypervisor.framework backend (the `hvf` crate) is lifted from libkrun.
+
+  Portions of the source retain their original copyright and license notices.
+
+================================================================================
+libkrun and crosvm (HVF backend and virtio-fs)
+================================================================================
+
+libkrun (https://github.com/containers/libkrun), Copyright the libkrun authors,
+licensed under the Apache License, Version 2.0.
+
+- ignition's HVF backend (crates/hvf) was lifted and reworked from libkrun.
+- The virtio-fs device and its macOS passthrough FUSE server under
+  crates/devices/src/virtio/fs are ported from libkrun commit
+  5b6dc943c3534649b98721cbf9ce241280d817b0 and modified by the flint authors for
+  flint's synchronous virtio-mmio transport, sandbox and snapshot model.
+
+The underlying FUSE protocol/server code in crates/devices/src/virtio/fs
+originates from crosvm (https://github.com/google/crosvm), Copyright 2019 The
+Chromium OS Authors, licensed under the BSD-style license reproduced in
+third_party/licenses/crosvm-LICENSE.txt (BSD-3-Clause terms: copyright notice,
+conditions and disclaimer must be retained in source and binary distributions).
+That license text is also shipped in the release tarball.
+
+================================================================================
+Firecracker (guest kernel configuration and protocol model)
+================================================================================
+
+AWS Firecracker — https://github.com/firecracker-microvm/firecracker
+Copyright Amazon.com, Inc. or its affiliates. Licensed under Apache-2.0.
+Firecracker NOTICE (Copyright 2017-2020 Amazon.com, Inc. or its affiliates; portions
+Copyright 2017 The Chromium OS Authors) is reproduced in
+third_party/licenses/firecracker-NOTICE.txt.
+
+- images/kernel/config-flint-aarch64 starts from Firecracker's
+  resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config and is resolved for
+  Linux 6.18.67 with olddefconfig, with flint additions documented in
+  images/kernel/README.md.
+- The Firecracker hybrid-vsock host UDS protocol is implemented for compatibility
+  (docs/PROTOCOL.md §2); flint is not a port of Firecracker source and shares no
+  Firecracker source code.
+
+================================================================================
+rust-vmm and other Rust crates
+================================================================================
+
+flint links Rust crates from rust-vmm (https://github.com/rust-vmm), including
+vm-fdt 0.3.0 (Apache-2.0 OR BSD-3-Clause), vm-superio 0.8.2
+(Apache-2.0 OR BSD-3-Clause) and related virtio/vhost building blocks, under
+their respective permissive licenses (Apache-2.0 / MIT / BSD-3-Clause).
+
+smoltcp 0.12.0 (https://github.com/smoltcp-rs/smoltcp), licensed under 0BSD, is
+used by flint's user-space network stack (crates/flint-net).
+
+Every Rust dependency and its license expression is listed in
+third_party/dependency-licenses.tsv and audited in docs/license-audit.md.
+
+================================================================================
+Linux guest kernel (GPL-2.0)
+================================================================================
+
+Guest kernel Images built from images/kernel are Linux kernel binaries
+(6.18.67-flint), licensed under GPL-2.0 (with the Linux syscall note). They are
+built from the unmodified upstream tarball pinned in images/kernel/kernel.env
+(Linux 6.18.67, https://cdn.kernel.org/pub/linux/kernel/v6.x/) with
+images/kernel/config-flint-aarch64; there are no local source patches. The build
+scripts and kernel config in images/kernel are licensed under Apache-2.0.
+
+Every published kernel Image is accompanied by its corresponding source: the
+complete upstream tarball, the exact config, build scripts, LICENSE/COPYING
+(GPL-2.0) and a source manifest, as `flint-kernel-6.18.67-source.tar.xz` plus a
+metadata/written-offer bundle `flint-kernel-6.18.67-source-metadata.tar.xz`
+(and inside the release tarball is the Image only; the source bundles are
+attached to every release and served from the self-hosted distribution).
+
+================================================================================
+e2fsprogs (GPL-2.0)
+================================================================================
+
+The macOS release bundles separate mke2fs and debugfs programs from e2fsprogs
+1.47.3 (https://e2fsprogs.sourceforge.net/), Copyright Theodore Ts'o and
+contributors, distributed under GPL version 2 with library exceptions (see
+NOTICE inside the upstream source and share/flint/e2fsprogs-NOTICE). They are
+invoked as separate programs by the host image builder; they are not linked into
+flint's binaries.
+
+Corresponding source (e2fsprogs-1.47.3.tar.xz), the upstream NOTICE and the
+reproducible rebuild script build-e2fsprogs.sh are shipped both inside the
+release tarball under share/flint/ and as separate release assets
+(e2fsprogs-1.47.3.tar.xz, e2fsprogs-1.47.3.tar.xz.sha256, e2fsprogs-NOTICE).
+Keep these files together when redistributing.
+
+================================================================================
+Guest images
+================================================================================
+
+OCI images pulled with `flint pull` are third-party works under their own
+licenses; flint does not redistribute them.

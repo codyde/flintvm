@@ -119,6 +119,7 @@ never written into the image; they are runtime secrets.
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintd.plist` |
 | `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`) |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |
+| `licenses` | bundled/linked third-party components with licenses and corresponding-source links; `--json` |
 | `completions bash\|zsh\|fish\|elvish\|powershell` | |
 
 Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color`,

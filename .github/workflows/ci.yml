@@ -36,6 +36,17 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all --check
 
+      - name: Attribution notices and file headers
+        run: scripts/check-attribution.sh
+
+      - name: Dependency license audit (cargo-about)
+        run: |
+          if ! command -v cargo-about >/dev/null 2>&1; then
+            cargo install cargo-about --locked --version 0.9.3
+          fi
+          cargo about generate --format json -o "$RUNNER_TEMP/licenses.json"
+          test -s "$RUNNER_TEMP/licenses.json"
+
       # Clippy on the newest stable surfaces real lints in the CLI/daemon
       # (e.g. clippy::never_loop is deny-by-default). Report them, don't gate
       # on them yet; the tests below are the gate.

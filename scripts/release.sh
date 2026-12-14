@@ -167,9 +167,49 @@ install -m 0755 "$AGENT" "$STAGE/share/flint/flint-agent"
 [ -f crates/flint-net/presets.json ] || die "crates/flint-net/presets.json is missing"
 install -m 0644 images/agent/Flintfile "$STAGE/share/flint/Flintfile"
 install -m 0644 crates/flint-net/presets.json "$STAGE/share/flint/presets.json"
-install -m 0644 LICENSE NOTICE README.md "$STAGE/"
+install -m 0644 LICENSE NOTICE README.md THIRD_PARTY.md "$STAGE/"
+mkdir -p "$STAGE/third_party"
+cp -R third_party/licenses "$STAGE/third_party/"
+install -m 0644 third_party/dependency-licenses.tsv "$STAGE/third_party/"
 note "building standalone ext4 tools and including corresponding source"
 JOBS="${JOBS:-3}" bash scripts/build-e2fsprogs.sh "$STAGE/share/flint"
+
+# --- corresponding source: attribution + GPL artifacts ---------------------
+
+note "checking attribution notices and corresponding-source artifacts"
+[ -x scripts/check-attribution.sh ] || die "scripts/check-attribution.sh is missing"
+scripts/check-attribution.sh
+
+E2FS_VERSION="$(sed -n 's/^version=//p' scripts/build-e2fsprogs.sh | head -1)"
+E2FS_SHA="$(sed -n 's/^sha=//p' scripts/build-e2fsprogs.sh | head -1)"
+[ -n "$E2FS_VERSION" ] && [ -n "$E2FS_SHA" ] || die "cannot read the pinned e2fsprogs version/sha from scripts/build-e2fsprogs.sh"
+for f in "e2fsprogs-$E2FS_VERSION.tar.xz" e2fsprogs-NOTICE build-e2fsprogs.sh mke2fs.conf; do
+  [ -f "$STAGE/share/flint/$f" ] || die "corresponding-source artifact missing: share/flint/$f (refusing to release)"
+done
+echo "$E2FS_SHA  $STAGE/share/flint/e2fsprogs-$E2FS_VERSION.tar.xz" | shasum -a 256 -c - >/dev/null \
+  || die "e2fsprogs source archive does not match the pinned sha256"
+
+# Guest kernel corresponding source: full tarball+build recipe and the
+# metadata/written-offer bundle. Build them if this tree has not already.
+KERNEL_VERSION="$(sed -n 's/^KERNEL_VERSION=//p' images/kernel/kernel.env | head -1)"
+[ -n "$KERNEL_VERSION" ] || die "cannot read KERNEL_VERSION from images/kernel/kernel.env"
+KERNEL_OUT="$ROOT/images/kernel/out"
+KERNEL_SOURCE="$KERNEL_OUT/flint-kernel-$KERNEL_VERSION-source.tar.xz"
+KERNEL_META="$KERNEL_OUT/flint-kernel-$KERNEL_VERSION-source-metadata.tar.xz"
+if [ ! -f "$KERNEL_SOURCE" ] || [ ! -f "$KERNEL_META" ]; then
+  note "building kernel corresponding-source bundles (Linux $KERNEL_VERSION)"
+  ( cd images/kernel && ./source-bundle.sh && ./source-bundle.sh --metadata-only ) \
+    || die "refusing to release: kernel source bundles could not be built"
+fi
+for f in "$KERNEL_SOURCE" "$KERNEL_META"; do
+  [ -f "$f" ] || die "refusing to release without kernel corresponding-source artifact: $(basename "$f")"
+done
+tar -tJf "$KERNEL_SOURCE" | grep -q "flint-kernel-$KERNEL_VERSION-source/linux-$KERNEL_VERSION.tar.xz" \
+  || die "kernel source bundle does not contain the Linux $KERNEL_VERSION tarball"
+tar -tJf "$KERNEL_SOURCE" | grep -q "flint-kernel-$KERNEL_VERSION-source/COPYING.linux" \
+  || die "kernel source bundle does not contain COPYING.linux (GPL-2.0 text)"
+tar -tJf "$KERNEL_META" | grep -q "flint-kernel-$KERNEL_VERSION-source-metadata/UPSTREAM.txt" \
+  || die "kernel metadata bundle does not contain UPSTREAM.txt"
 
 # --- sign ------------------------------------------------------------------
 
@@ -201,20 +241,81 @@ COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$OUT" "$NAME"
   cd "$OUT"
   shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
 )
+SHA="$(cut -d' ' -f1 "$TARBALL.sha256")"
+
+# --- corresponding-source assets beside the tarball -----------------------
+
+note "staging corresponding-source assets next to the tarball"
+KERNEL_SOURCE_NAME="$(basename "$KERNEL_SOURCE")"
+KERNEL_META_NAME="$(basename "$KERNEL_META")"
+E2FS_SOURCE_NAME="e2fsprogs-$E2FS_VERSION.tar.xz"
+cp "$KERNEL_SOURCE" "$OUT/$KERNEL_SOURCE_NAME"
+cp "$KERNEL_META" "$OUT/$KERNEL_META_NAME"
+cp "$STAGE/share/flint/$E2FS_SOURCE_NAME" "$OUT/$E2FS_SOURCE_NAME"
+cp "$STAGE/share/flint/e2fsprogs-NOTICE" "$OUT/e2fsprogs-NOTICE"
+( cd "$OUT" && for f in "$KERNEL_SOURCE_NAME" "$KERNEL_META_NAME" "$E2FS_SOURCE_NAME"; do
+    shasum -a 256 "$f" > "$f.sha256"
+  done )
+( cd "$OUT" && shasum -a 256 -c "$KERNEL_SOURCE_NAME.sha256" "$KERNEL_META_NAME.sha256" "$E2FS_SOURCE_NAME.sha256" >/dev/null ) \
+  || die "corresponding-source checksum verification failed"
+for f in "$KERNEL_SOURCE_NAME" "$KERNEL_META_NAME" "$E2FS_SOURCE_NAME" "$E2FS_SOURCE_NAME.sha256" e2fsprogs-NOTICE; do
+  [ -s "$OUT/$f" ] || die "refusing to release: $OUT/$f is missing"
+done
+
+# Release notes: generate from the template when absent, otherwise require
+# that the notes link the corresponding-source artifacts.
+NOTES_TEMPLATE="$ROOT/packaging/RELEASE_NOTES.template.md"
+NOTES="$OUT/RELEASE_NOTES.md"
+if [ ! -f "$NOTES" ]; then
+  [ -f "$NOTES_TEMPLATE" ] || die "packaging/RELEASE_NOTES.template.md is missing"
+  sed -e "s/@VERSION@/$VERSION/g" \
+      -e "s/@TARBALL@/$NAME.tar.gz/g" \
+      -e "s/@SHA256@/$SHA/g" \
+      -e "s/@KERNEL_VERSION@/$KERNEL_VERSION/g" \
+      -e "s/@KERNEL_SOURCE@/$KERNEL_SOURCE_NAME/g" \
+      -e "s/@KERNEL_META@/$KERNEL_META_NAME/g" \
+      -e "s/@E2FS_VERSION@/$E2FS_VERSION/g" \
+      -e "s/@E2FS_SOURCE@/$E2FS_SOURCE_NAME/g" \
+      "$NOTES_TEMPLATE" > "$NOTES"
+  note "wrote $NOTES from packaging/RELEASE_NOTES.template.md"
+fi
+for ref in "$KERNEL_SOURCE_NAME" "$KERNEL_META_NAME" "$E2FS_SOURCE_NAME" "e2fsprogs-NOTICE"; do
+  grep -q "$ref" "$NOTES" || die "RELEASE_NOTES.md does not link the corresponding-source artifact $ref (refusing to release)"
+done
 
 # --- report ----------------------------------------------------------------
 
 SIZE="$(stat -f%z "$TARBALL")"
-SHA="$(cut -d' ' -f1 "$TARBALL.sha256")"
+KERNEL_SHA="$(cut -d' ' -f1 "$OUT/$KERNEL_SOURCE_NAME.sha256")"
+KERNEL_META_SHA="$(cut -d' ' -f1 "$OUT/$KERNEL_META_NAME.sha256")"
+E2FS_SOURCE_SHA="$(cut -d' ' -f1 "$OUT/$E2FS_SOURCE_NAME.sha256")"
 echo
 echo "flint $VERSION ($GIT_DESC)"
 echo "  tarball  $TARBALL"
 echo "  sha256   $SHA"
 echo "  size     $((SIZE / 1024)) KiB"
-echo "  kernel   $KERNEL ($((KERNEL_SIZE / 1024)) KiB)"
+echo "  kernel   $KERNEL ($((KERNEL_SIZE / 1024)) KiB); source $KERNEL_SOURCE_NAME ($KERNEL_SHA)"
+echo "  meta     $KERNEL_META_NAME ($KERNEL_META_SHA)"
+echo "  e2fsprogs source $E2FS_SOURCE_NAME ($E2FS_SOURCE_SHA)"
 echo
 echo "Contents:"
 tar -tzf "$TARBALL" | sed 's/^/  /'
 echo
-echo "Publish the matching kernel source bundle alongside the release (see images/kernel/SOURCE.md)."
-echo "  gh release upload v$VERSION \"$TARBALL\" \"$TARBALL.sha256\""
+echo "Release assets in $OUT (upload ALL of them; sources are required):"
+for f in "$NAME.tar.gz" "$NAME.tar.gz.sha256" "$KERNEL_SOURCE_NAME" "$KERNEL_SOURCE_NAME.sha256" \
+         "$KERNEL_META_NAME" "$KERNEL_META_NAME.sha256" "$E2FS_SOURCE_NAME" "$E2FS_SOURCE_NAME.sha256" \
+         e2fsprogs-NOTICE RELEASE_NOTES.md; do
+  echo "  $OUT/$f"
+done
+echo
+echo "GitHub release:"
+echo "  gh release upload v$VERSION \\"
+for f in "$TARBALL" "$TARBALL.sha256" "$OUT/$KERNEL_SOURCE_NAME" "$OUT/$KERNEL_SOURCE_NAME.sha256" \
+         "$OUT/$KERNEL_META_NAME" "$OUT/$KERNEL_META_NAME.sha256" \
+         "$OUT/$E2FS_SOURCE_NAME" "$OUT/$E2FS_SOURCE_NAME.sha256" "$OUT/e2fsprogs-NOTICE" "$NOTES"; do
+  echo "    \"$f\" \\"
+done | sed '$ s/ \\$//'
+echo
+echo "Self-hosted distribution: upload the same files plus install.sh to dist/v$VERSION/ so"
+echo "every channel carries the GPL corresponding source"
+echo "  https://flint.hatchway.run/dist/v$VERSION/"

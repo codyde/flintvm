@@ -1,3 +1,7 @@
+// Derived from ignition (https://github.com/vadika/ignition, commit
+// 0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov,
+// licensed under Apache-2.0. Modified by the flint authors, 2026-12-14:
+// renamed and extended for flint. See NOTICE and THIRD_PARTY.md.
 //! virtio-gpu (VIRTIO_ID_GPU = 16), 2D only. controlq (0) carries display/resource
 //! commands; cursorq (1) is parsed and ack'd (software cursor). One scanout, fixed
 //! mode, B8G8R8A8. RESOURCE_FLUSH presents the scanned-out resource through a

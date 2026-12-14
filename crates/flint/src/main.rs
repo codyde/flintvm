@@ -122,6 +122,8 @@ pub enum Cmd {
     Completions(CompletionsArgs),
     /// Print version information.
     Version,
+    /// Print bundled components, licenses and corresponding-source locations.
+    Licenses,
 }
 
 #[derive(Args, Debug)]
@@ -604,6 +606,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),
         Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
+        Cmd::Licenses => cmd_system::licenses(&ctx(false)?),
         Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
         Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),
         Cmd::Completions(args) => {

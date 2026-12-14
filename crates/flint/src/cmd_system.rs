@@ -9,6 +9,115 @@ use crate::daemon;
 use crate::error::CliError;
 use crate::ui::Table;
 
+/// Bundled and linked third-party components shown by `flint licenses`.
+struct Component {
+    name: &'static str,
+    license: &'static str,
+    source: &'static str,
+    note: &'static str,
+}
+
+const COMPONENTS: &[Component] = &[
+    Component {
+        name: "flint",
+        license: "Apache-2.0",
+        source: "https://flint.hatchway.run/",
+        note: "CLI, daemon, API client, image pipeline, guest agent, workspaces, MCP server",
+    },
+    Component {
+        name: "ignition (commit 0282ea0f317e6fc8992acc330af797d857422888)",
+        license: "Apache-2.0 (Copyright 2026 Vadim Likholetov)",
+        source: "https://github.com/vadika/ignition/tree/0282ea0f317e6fc8992acc330af797d857422888",
+        note: "Most VMM crate code derives from ignition (arch, hvf, devices, vmm, vmnet, sandbox, flint-vmm launcher); modified by flint",
+    },
+    Component {
+        name: "libkrun (commit 5b6dc943c3534649b98721cbf9ce241280d817b0)",
+        license: "Apache-2.0 (Copyright the libkrun authors)",
+        source: "https://github.com/containers/libkrun/tree/5b6dc943c3534649b98721cbf9ce241280d817b0",
+        note: "HVF backend (via ignition); virtio-fs device and macOS passthrough FUSE server; modified by flint",
+    },
+    Component {
+        name: "crosvm",
+        license: "BSD-3-Clause (Copyright 2019 The Chromium OS Authors)",
+        source: "https://github.com/google/crosvm",
+        note: "FUSE protocol/server code underlying the virtio-fs port; full text in third_party/licenses/crosvm-LICENSE.txt",
+    },
+    Component {
+        name: "AWS Firecracker",
+        license: "Apache-2.0 (Copyright Amazon.com, Inc. or its affiliates)",
+        source: "https://github.com/firecracker-microvm/firecracker",
+        note: "Guest kernel config base (microvm-kernel-ci-aarch64-6.1.config) and hybrid-vsock protocol compatibility",
+    },
+    Component {
+        name: "rust-vmm (vm-fdt 0.3.0, vm-superio 0.8.2 and virtio/vhost crates)",
+        license: "Apache-2.0 OR BSD-3-Clause (per crate)",
+        source: "https://github.com/rust-vmm",
+        note: "Device tree, serial console and virtio building blocks",
+    },
+    Component {
+        name: "smoltcp 0.12.0",
+        license: "0BSD",
+        source: "https://github.com/smoltcp-rs/smoltcp",
+        note: "User-space TCP/IP stack in flint-net",
+    },
+    Component {
+        name: "Linux kernel 6.18.67-flint",
+        license: "GPL-2.0 (with Linux syscall note)",
+        source: "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.67.tar.xz",
+        note: "Guest kernel Image; complete corresponding source in flint-kernel-6.18.67-source.tar.xz and -source-metadata.tar.xz shipped/attached with every release",
+    },
+    Component {
+        name: "e2fsprogs 1.47.3 (mke2fs, debugfs)",
+        license: "GPL-2.0 with library exceptions",
+        source: "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.3/",
+        note: "Separate host programs invoked by the image builder; source, NOTICE and build script ship in share/flint and as e2fsprogs-1.47.3.tar.xz",
+    },
+];
+
+/// `flint licenses`: bundled components, licenses and corresponding-source locations.
+pub fn licenses(ctx: &Ctx) -> Result<i32, CliError> {
+    if ctx.json {
+        let items: Vec<serde_json::Value> = COMPONENTS
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "license": c.license,
+                    "source": c.source,
+                    "note": c.note,
+                })
+            })
+            .collect();
+        return ctx.by_json(&serde_json::json!({
+            "flint": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "license": "Apache-2.0",
+            },
+            "components": items,
+            "rust_dependencies": "third_party/dependency-licenses.tsv (audited in docs/license-audit.md)",
+        }));
+    }
+    let ui = &ctx.ui;
+    println!("{} {}", ui.bold("flint"), env!("CARGO_PKG_VERSION"));
+    println!("flint is licensed under Apache-2.0 (see LICENSE).");
+    println!();
+    println!("{}", ui.bold("Bundled and linked components"));
+    for c in COMPONENTS {
+        println!("  {} — {}", ui.bold(c.name), c.license);
+        println!("    source: {}", c.source);
+        if !c.note.is_empty() {
+            println!("    {}", c.note);
+        }
+    }
+    println!();
+    println!(
+        "Rust dependencies: third_party/dependency-licenses.tsv (audited in docs/license-audit.md)."
+    );
+    println!("Full notices and license texts: NOTICE, THIRD_PARTY.md, third_party/licenses/.");
+    println!("Guest OCI images pulled at runtime are third-party works under their own licenses.");
+    Ok(0)
+}
+
 pub fn info(ctx: &Ctx) -> Result<i32, CliError> {
     let info = ctx.client.info().map_err(CliError::from_client)?;
     if ctx.json {

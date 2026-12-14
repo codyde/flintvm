@@ -1,3 +1,7 @@
+# flint guest kernel configuration (generated from Linux 6.18.67 with olddefconfig).
+# Derived from Firecracker's microvm-kernel-ci-aarch64-6.1.config (Apache-2.0,
+# Copyright Amazon.com, Inc. or its affiliates); local additions are documented
+# in images/kernel/README.md. See NOTICE and THIRD_PARTY.md.
 #
 # Automatically generated file; DO NOT EDIT.
 # Linux/arm64 6.18.67 Kernel Configuration

@@ -1,3 +1,8 @@
+// Derived from ignition (https://github.com/vadika/ignition, commit
+// 0282ea0f317e6fc8992acc330af797d857422888), Copyright 2026 Vadim Likholetov,
+// licensed under Apache-2.0. Modified by the flint authors, 2026-12-14:
+// renamed and extended for flint. See NOTICE and THIRD_PARTY.md.
+
 // Multi-vCPU orchestration: owns the device bus, the configured MPIDR set, and a
 // registry of running vCPU threads. The primary boots alone; secondaries are
 // spawned lazily on PSCI CPU_ON. In-kernel hv_gic handles SGIs/IPIs and per-cpu
