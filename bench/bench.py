@@ -275,6 +275,7 @@ class Bench:
         self.wait_s = getattr(args, "wait_s", 1800)
         self.force = getattr(args, "force", False)
         self.dirty = False
+        self.load_start = None
         self.vmm = Path(args.vmm).resolve()
         self.assets = Path(args.assets).resolve()
         self.work = Path(args.work).resolve()
@@ -303,6 +304,9 @@ class Bench:
             l, f = loadavg()[0], other_vmms(self.spawned)
             print(f"  [gate] --force: running at load {l:.1f}, {f} foreign VMMs (DIRTY)")
             return True
+        # Let the previous section's own load decay out of the 1-minute average
+        # before deciding whether the host is quiet.
+        time.sleep(45)
         t0 = time.monotonic()
         last = 0.0
         while True:
@@ -310,6 +314,7 @@ class Bench:
             ok = l < self.max_load and (self.max_foreign < 0 or f <= self.max_foreign)
             if ok:
                 print(f"  [gate] quiet: load {l:.2f}, {f} foreign VMMs")
+                self.load_start = l
                 return True
             if time.monotonic() - t0 > self.wait_s:
                 print(f"  [gate] host still busy after {self.wait_s}s "
@@ -512,7 +517,10 @@ class Bench:
                 doc = {}
         doc.setdefault("runs", {})
         doc["env"] = self.env()
-        doc["runs"][section] = {"at": iso_now(), "env": doc["env"], "dirty": self.dirty, **payload}
+        doc["runs"][section] = {
+            "at": iso_now(), "env": doc["env"], "dirty": self.dirty,
+            "load_start": self.load_start, **payload,
+        }
         doc["failures"] = self.failures
         text = json.dumps(doc, indent=2) + "\n"
         # Do not bake the operator's home path into a committed result file.
@@ -725,12 +733,27 @@ def bench_density(b, max_clones):
     time.sleep(3.0)
     sample_pids = [p.pid for p in clones if p.poll() is None][:16]
     pcts = cpu_pct_batch(sample_pids, window=2.0) if sample_pids else []
+    ps_avg = {}
+    rc, out = run(["ps", "-axo", "%cpu,pid,command"])
+    if rc == 0:
+        ids = {p.pid for p in clones}
+        vals = []
+        for line in out.splitlines()[1:]:
+            parts = line.split(None, 2)
+            if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) in ids:
+                try:
+                    vals.append(float(parts[0]))
+                except ValueError:
+                    pass
+        if vals:
+            ps_avg = {"n": len(vals), "max": max(vals), "mean": round(statistics.fmean(vals), 1)}
     idle_cpu = {
         "n": len(pcts),
         "p50": percentiles(pcts).get("p50"),
         "max": max(pcts) if pcts else None,
         "mean": round(statistics.fmean(pcts), 1) if pcts else None,
         "ok": bool(pcts) and max(pcts) < 5.0,
+        "ps_axo": ps_avg,
     }
     print(f"  fit {len(clones)} clones, sum footprint {total_fp:.0f} MiB, free {mem0['free_mib']} -> {mem_after['free_mib']} MiB, "
           f"idle cpu p50={idle_cpu['p50']}% max={idle_cpu['max']}%")
