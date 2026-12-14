@@ -23,6 +23,14 @@ pub fn generate_mac() -> std::io::Result<[u8; 6]> {
     Ok(b)
 }
 
+/// Deterministic locally-administered unicast MAC for clone `id`
+/// (`02:46:4c:xx:yy:zz`; "FL" after the LAA prefix). Used so a `--clone-id`
+/// selects a stable, distinct NIC identity; ids are 24-bit (flintd assigns small
+/// integers).
+pub fn mac_for_clone(id: u64) -> [u8; 6] {
+    [0x02, 0x46, 0x4c, (id >> 16) as u8, (id >> 8) as u8, id as u8]
+}
+
 pub struct SocketVmnetBackend {
     write: Mutex<UnixStream>,
     mac: [u8; 6],
@@ -32,7 +40,19 @@ impl SocketVmnetBackend {
     /// Connect to the socket_vmnet daemon. Returns the backend + the RX frame
     /// receiver (the caller wires it to the virtio-net RX feeder).
     pub fn start(socket_path: &Path) -> std::io::Result<(SocketVmnetBackend, Receiver<Vec<u8>>)> {
-        let mac = generate_mac()?;
+        Self::start_with_mac(socket_path, None)
+    }
+
+    /// Like [`start`], but uses `mac` when given (a deterministic clone identity)
+    /// and a fresh random MAC otherwise.
+    pub fn start_with_mac(
+        socket_path: &Path,
+        mac: Option<[u8; 6]>,
+    ) -> std::io::Result<(SocketVmnetBackend, Receiver<Vec<u8>>)> {
+        let mac = match mac {
+            Some(m) => m,
+            None => generate_mac()?,
+        };
         let stream = UnixStream::connect(socket_path).map_err(|e| {
             std::io::Error::other(format!(
                 "--net needs socket_vmnet at {} ({e}). Run scripts/install-socket-vmnet.sh, \
@@ -105,6 +125,33 @@ mod tests {
         // bit0 (0x01) = 0 -> unicast; bit1 (0x02) = 1 -> locally administered.
         assert_eq!(a[0] & 0x03, 0x02);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn mac_for_clone_is_stable_unicast_and_ids_differ() {
+        let a = mac_for_clone(1);
+        let b = mac_for_clone(2);
+        assert_eq!(a, mac_for_clone(1));
+        assert_ne!(a, b);
+        assert_eq!(a[0] & 0x03, 0x02, "locally administered unicast");
+        assert_eq!(&a[1..3], b"FL");
+    }
+
+    #[test]
+    fn start_with_mac_uses_the_given_mac() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sv-mac.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16];
+            let _ = s.read(&mut buf);
+        });
+        let want = mac_for_clone(7);
+        let (backend, _rx) = SocketVmnetBackend::start_with_mac(&path, Some(want)).unwrap();
+        assert_eq!(backend.mac(), want);
+        drop(backend);
+        server.join().unwrap();
     }
 
     #[test]

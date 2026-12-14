@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flint_image::registry::sha256_file;
 use flint_image::{
-    BuildOptions, Image, KernelAsset, Phase, Progress, Store, default_kernel_dir,
-    default_store_dir, fetch_kernel, human_bytes, install_from_file,
+    BuildOptions, DEFAULT_IMAGE, Image, KernelAsset, Phase, Progress, Store, default_kernel_dir,
+    default_manifest_ttl_secs, default_store_dir, fetch_kernel, human_bytes, install_from_file,
 };
 
 fn main() {
@@ -52,6 +52,8 @@ OPTIONS:
   --size SIZE          Explicit sparse disk size, e.g. 2G, 1536M
   --no-tar             Do not keep the flattened rootfs.tar
   --threads N          Parallel layer downloads (default 4)
+  --refresh            Ignore cached tag/manifest resolutions
+  --manifest-ttl SECS  Resolution cache lifetime (default 600; 0 disables)
   --kernel-dir DIR     Kernel cache (default ~/.flint/kernels, $FLINT_KERNEL_DIR)
   --from PATH          kernel fetch: install a locally built Image
   --kernel-url URL     Override the pinned kernel URL
@@ -83,6 +85,8 @@ struct Cli {
     kernel_url: Option<String>,
     kernel_sha256: Option<String>,
     dry_run: bool,
+    refresh: bool,
+    manifest_ttl: Option<u64>,
     json: bool,
 }
 
@@ -134,6 +138,15 @@ fn run() -> Result<(), String> {
                 cli.kernel_sha256 = Some(args.next().ok_or("--kernel-sha256 needs a digest")?);
             }
             "--dry-run" => cli.dry_run = true,
+            "--refresh" => cli.refresh = true,
+            "--manifest-ttl" => {
+                cli.manifest_ttl = Some(
+                    args.next()
+                        .ok_or("--manifest-ttl needs seconds")?
+                        .parse()
+                        .map_err(|_| "--manifest-ttl must be a number of seconds")?,
+                );
+            }
             "--json" => cli.json = true,
             "-V" | "--version" => {
                 println!("flint-image {}", env!("CARGO_PKG_VERSION"));
@@ -283,12 +296,18 @@ fn run() -> Result<(), String> {
             let reference = cli
                 .positional
                 .first()
-                .ok_or_else(|| format!("{command} needs an image reference"))?;
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_IMAGE);
+            if cli.positional.is_empty() && !cli.json {
+                eprintln!("using default image {DEFAULT_IMAGE}");
+            }
             let opts = BuildOptions {
                 agent: cli.agent.clone(),
                 disk_size: cli.size,
                 keep_tar: cli.keep_tar,
                 layer_threads: cli.threads.unwrap_or(4),
+                manifest_ttl_secs: cli.manifest_ttl.unwrap_or_else(default_manifest_ttl_secs),
+                refresh: cli.refresh,
                 ..BuildOptions::default()
             };
             let printer = Mutex::new(Printer::new());
@@ -345,7 +364,13 @@ fn run() -> Result<(), String> {
                 .positional
                 .first()
                 .ok_or("resolve needs an image reference")?;
-            let resolved = store.resolve(reference).map_err(|e| e.to_string())?;
+            let resolved = store
+                .resolve_with(
+                    reference,
+                    cli.manifest_ttl.unwrap_or_else(default_manifest_ttl_secs),
+                    cli.refresh,
+                )
+                .map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
                     "{}",

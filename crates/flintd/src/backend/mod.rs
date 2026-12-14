@@ -41,6 +41,8 @@ pub struct StartSpec {
     pub vmm_log: PathBuf,
     /// Snapshot name to restore, instead of a cold boot.
     pub restore: Option<String>,
+    /// Distinct id per fork; the VMM derives a unique MAC from it.
+    pub clone_id: Option<u64>,
     pub env: BTreeMap<String, String>,
     pub ports: Vec<flint_api::PortMapping>,
     /// "user", "socket_vmnet" or "none".

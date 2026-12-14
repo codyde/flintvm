@@ -53,6 +53,16 @@ authoritative restore/fork signal and `ping` the liveness check.
 `127.0.0.1:<port>` in the guest, replies `{"kind":"connected"}`, and the vsock
 connection becomes a raw bidirectional byte pipe (half-close supported).
 
+**Image config files** (written by flint-image from the OCI config; all optional):
+`/etc/flint/env` (one `KEY=VALUE` per line, no quoting; blank and `#` lines ignored;
+merged under the request `env`, request wins), `/etc/flint/workdir` (default `cwd`),
+`/etc/flint/user` (default user; OCI forms `name`, `uid`, `user:group`, `uid:gid`),
+`/etc/flint/cmd.json` (`{"entrypoint":[...],"cmd":[...]}`, unset fields `[]`).
+
+**`image_exec`** (fields `args?`, `env?`, `cwd?`, `tty?`, `rows?`, `cols?`, `user?`): runs
+entrypoint + `args` if given, else entrypoint + the image's `cmd` (Docker semantics).
+Replies exactly like `exec`. No entrypoint, cmd or args → `EINVAL`.
+
 ## 2. VMM vsock UDS (Firecracker hybrid vsock)
 
 `flint-vmm` exposes guest vsock through a unix socket path `V`:

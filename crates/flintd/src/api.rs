@@ -183,7 +183,11 @@ async fn exec_vm(
                 cols: None,
                 user: req.user.clone(),
             };
-            raw.start_exec(req.argv.clone(), opts)?;
+            if req.image_exec {
+                raw.start_image(req.argv.clone(), opts)?;
+            } else {
+                raw.start_exec(req.argv.clone(), opts)?;
+            }
             let (mut wr, mut rd) = raw.into_parts();
             // stdin is written from a helper thread so a command that exits
             // before reading it cannot turn the close frame into an error.
@@ -336,9 +340,14 @@ where
         user: req.user.clone(),
     };
     let argv = req.argv.clone();
+    let image_exec = req.image_exec;
     let agent = tokio::task::spawn_blocking(move || {
         let mut raw = crate::shell::RawAgent::connect(&uds)?;
-        raw.start_exec(argv, opts)?;
+        if image_exec {
+            raw.start_image(argv, opts)?;
+        } else {
+            raw.start_exec(argv, opts)?;
+        }
         Ok::<_, std::io::Error>(raw)
     })
     .await

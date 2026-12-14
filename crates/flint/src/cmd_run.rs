@@ -94,21 +94,24 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     }
 
     let explicit = !args.cmd.is_empty();
-    // Docker-like: no CMD means the image's default command; with no image
-    // command either, fall back to a shell.
-    let mut argv = if explicit {
+    // No CMD runs the image's entrypoint+cmd through the agent's image_exec
+    // (Docker semantics). An image with no command gets a shell.
+    let image_mode = !explicit && !vm.cmd.is_empty();
+    let mut argv = if image_mode {
+        Vec::new()
+    } else if explicit {
         args.cmd.clone()
     } else {
         vm.cmd.clone()
     };
-    if argv.is_empty() {
+    if argv.is_empty() && !image_mode {
         argv = vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())];
     }
     let tty = args.tty
         || (!explicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
 
     let result: Result<i32, CliError> = if tty {
-        attach(ctx, &vm, &argv)
+        attach(ctx, &vm, &argv, image_mode)
     } else {
         let piped = if !std::io::stdin().is_terminal() {
             let mut buf = Vec::new();
@@ -117,7 +120,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         } else {
             None
         };
-        exec_stream(ctx, &vm, &argv, piped)
+        exec_stream(ctx, &vm, &argv, piped, image_mode)
     };
 
     let exit = match result {
@@ -180,7 +183,7 @@ fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
     eprintln!("{check} {name}  {meta}  {boot}");
 }
 
-fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String]) -> Result<i32, CliError> {
+fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String], image_mode: bool) -> Result<i32, CliError> {
     if !vm.agent {
         return Err(no_agent(vm));
     }
@@ -190,6 +193,7 @@ fn attach(ctx: &Ctx, vm: &VmInfo, argv: &[String]) -> Result<i32, CliError> {
         tty: true,
         rows: Some(rows),
         cols: Some(cols),
+        image_exec: image_mode,
         ..Default::default()
     };
     let session = ctx
@@ -205,6 +209,7 @@ fn exec_stream(
     vm: &VmInfo,
     argv: &[String],
     stdin: Option<Vec<u8>>,
+    image_mode: bool,
 ) -> Result<i32, CliError> {
     if !vm.agent {
         return Err(no_agent(vm));
@@ -212,6 +217,7 @@ fn exec_stream(
     let req = ExecRequest {
         argv: argv.to_vec(),
         stdin: stdin.map(|b| flint_api::b64_encode(&b)),
+        image_exec: image_mode,
         ..Default::default()
     };
     let mut out = std::io::stdout().lock();

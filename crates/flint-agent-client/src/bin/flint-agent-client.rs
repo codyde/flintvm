@@ -33,6 +33,7 @@ usage: flint-agent-client --uds <vsock.sock> [--timeout SECS] <command> [args]
 commands:
   ping                            agent version and uptime
   exec [opts] -- CMD [ARG...]     run a command (streams output)
+  image-exec [opts] [-- ARG...]   run the image's entrypoint+cmd (or args)
       --tty                       allocate a PTY (stdout+stderr merged)
       --rows N --cols N           PTY size (default 24x80)
       --cwd DIR                   working directory
@@ -109,6 +110,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "exec" => exec_cmd(&mut connect()?, rest),
+        "image-exec" => image_exec_cmd(&mut connect()?, rest),
         "cat" => {
             let path = rest.first().ok_or("cat needs a remote path")?;
             let mut c = connect()?;
@@ -272,6 +274,24 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn exec_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
+    let (opts, argv, stdin_path) = parse_exec_flags(args)?;
+    if argv.is_empty() {
+        return Err("exec needs a command after --".into());
+    }
+    let session = c.start_exec(argv, opts).map_err(|e| e.to_string())?;
+    stream_session(session, stdin_path)
+}
+
+/// Like `exec`, but runs the image's own entrypoint/cmd (or the given args).
+fn image_exec_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
+    let (opts, argv, stdin_path) = parse_exec_flags(args)?;
+    let session = c.start_image(argv, opts).map_err(|e| e.to_string())?;
+    stream_session(session, stdin_path)
+}
+
+fn parse_exec_flags(
+    args: &[String],
+) -> Result<(ExecOptions, Vec<String>, Option<PathBuf>), String> {
     let mut opts = ExecOptions::default();
     let mut stdin_path: Option<PathBuf> = None;
     let mut i = 0;
@@ -326,14 +346,17 @@ fn exec_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
         }
     }
     let argv: Vec<String> = args[i..].to_vec();
-    if argv.is_empty() {
-        return Err("exec needs a command after --".into());
-    }
     if opts.tty {
         opts.rows.get_or_insert(24);
         opts.cols.get_or_insert(80);
     }
-    let mut session = c.start_exec(argv, opts).map_err(|e| e.to_string())?;
+    Ok((opts, argv, stdin_path))
+}
+
+fn stream_session(
+    mut session: flint_agent_client::ExecSession<'_>,
+    stdin_path: Option<PathBuf>,
+) -> Result<i32, String> {
     if let Some(path) = stdin_path {
         let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let mut buf = vec![0u8; 64 * 1024];

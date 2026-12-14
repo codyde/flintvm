@@ -768,6 +768,7 @@ mod tests {
             console_log: dir.join("console.log"),
             vmm_log: dir.join("vmm.log"),
             restore: None,
+            clone_id: None,
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
             net: Some("none".into()),

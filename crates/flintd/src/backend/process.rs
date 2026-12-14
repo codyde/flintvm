@@ -274,6 +274,9 @@ impl VmmBackend for ProcessBackend {
                 .arg(&spec.store)
                 .arg("--name")
                 .arg(&spec.name);
+            if let Some(id) = spec.clone_id {
+                cmd.arg("--clone-id").arg(id.to_string());
+            }
         } else {
             cmd.arg("--mem")
                 .arg(spec.mem_mib.to_string())

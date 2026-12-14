@@ -93,7 +93,7 @@ impl From<&Descriptor> for LayerInfo {
 }
 
 /// Result of resolving a reference: everything known before downloading blobs.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResolvedImage {
     pub reference: String,
     pub manifest_digest: String,

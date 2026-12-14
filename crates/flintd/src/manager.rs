@@ -789,6 +789,13 @@ impl Daemon {
             ))
             .with_hint(format!("start it: `flint start {}`", row.info.name)));
         }
+        if row.info.cpus > 2 {
+            return Err(DaemonError::conflict(format!(
+                "VM {} has {} vCPUs; snapshots and forks support at most 2 in v0.1",
+                row.info.name, row.info.cpus
+            ))
+            .with_hint("recreate it with `--cpus 2` (the default) to snapshot or fork"));
+        }
         let snap_name = match name {
             Some(n) => {
                 if n.is_empty() || n.len() > 63 || n.contains('/') {
@@ -1031,6 +1038,7 @@ impl Daemon {
             control_sock: PathBuf::from(&info.vm_dir).join("control.sock"),
             console_log: PathBuf::from(&info.console_log),
             vmm_log: PathBuf::from(&info.vmm_log),
+            clone_id: restore.as_ref().map(|_| clone_id_for(&info.id)),
             restore,
             env: info.env.clone(),
             ports: info.ports.clone(),
@@ -1265,6 +1273,16 @@ impl Daemon {
     }
 }
 
+/// Stable per-VM id for the VMM's `--clone-id` (unique MAC per fork).
+fn clone_id_for(id: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h & 0x00ff_ffff_ffff_ffff
+}
+
 /// `ps -axo pid=,command=` output, or empty if ps is unavailable.
 fn ps_table() -> String {
     match std::process::Command::new("ps")
@@ -1484,6 +1502,20 @@ mod tests {
         let table = "  101 /usr/local/bin/flint-vmm --store /tmp/other/vms/abc --name x\n  202 /Users/me/flint/work/cli/target/release/flint-vmm --store /Users/me/.flint/vms/deadbeef --name y /k /r\n  303 /usr/bin/sleep 10\n";
         let got = parse_vmm_procs(table, Path::new("/Users/me/.flint"));
         assert_eq!(got, vec![(202, "deadbeef".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn snapshots_refuse_more_than_two_vcpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d
+            .create_vm(CreateVmRequest { cpus: Some(4), ..Default::default() })
+            .await
+            .unwrap();
+        let err = d.snapshot_vm(&vm.name, Some("s".into()), "").await.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(err.body.error.contains("at most 2"), "{}", err.body.error);
+        assert!(err.body.hint.unwrap().contains("--cpus 2"));
     }
 
     #[tokio::test]

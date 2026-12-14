@@ -11,7 +11,9 @@ the wire types are shared with host tooling through
 **PID 1 duties**
 
 - mounts `devtmpfs` on `/dev`, `proc`, `sysfs`, `devpts` on `/dev/pts`,
-  `tmpfs` on `/run`, `/tmp` and `/dev/shm`; creates `/dev/ptmx`, `/dev/fd`,
+  `tmpfs` on `/run`, `/tmp` and `/dev/shm`, **cgroup v2 on `/sys/fs/cgroup`**
+  and `mqueue` on `/dev/mqueue` (when the kernel has them), so `dockerd` and
+  `containerd` run unmodified; creates `/dev/ptmx`, `/dev/fd`,
   `/dev/std{in,out,err}` when the image lacks them;
 - sets the hostname from `flint.hostname=` on the kernel cmdline;
 - brings up `lo`, and configures `eth0` from
@@ -29,14 +31,35 @@ the wire types are shared with host tooling through
 signal frames; exit code or signal; true stdout/stderr separation in pipe
 mode), `read_file`, `write_file` (chunked, exact modes, optional mkdirs),
 `sync` (clock_settime + `RNDADDENTROPY` with full entropy credit), `configure`,
-`shutdown`, and `tcp_connect` (turn the vsock connection into a raw pipe to
-`127.0.0.1:<port>` in the guest).
+`shutdown`, `tcp_connect` (turn the vsock connection into a raw pipe to
+`127.0.0.1:<port>` in the guest), and `image_exec` (run the image's OCI
+entrypoint + cmd, or the request's args in place of cmd; same event stream as
+`exec`).
 
 Exec liveness: stdin is written by a dedicated poll-based thread, so a child
 that never reads its input cannot stall the frame loop; after the main child
 exits the agent drains output for 100 ms (or EOF), stops the pumps, then sends
 `exit`, so a grandchild holding stdout cannot hold the operation open; a client
 disconnect kills the child's process group.
+
+**Image defaults.** The image builder may write three files, and `exec` uses
+them when the request omits the corresponding field:
+
+| file | contents |
+|---|---|
+| `/etc/flint/env` | one `KEY=VALUE` per line (no quoting or expansion; blank lines and `#` comments ignored; later duplicates win). Merged **under** the request's `env`: the request wins. |
+| `/etc/flint/workdir` | default `cwd` (one path, trimmed) |
+| `/etc/flint/user` | default `user` (OCI form: name, uid, or `user:group` / `uid:gid`, trimmed) |
+| `/etc/flint/cmd.json` | the OCI entrypoint/cmd: `{"entrypoint":[...],"cmd":[...]}`, unset fields `[]`; used by `image_exec` |
+
+`image_exec` builds its argv as entrypoint + request `args` when args are
+given, else entrypoint + the image's `cmd` (Docker semantics). Both empty and
+no args is an error; both empty with args runs just the args.
+
+Fallbacks when the files are absent: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+`HOME` from `/etc/passwd` for the resolved user (root's home if no user),
+`TERM=xterm-256color` for tty requests. Request fields always override image
+defaults.
 
 **Readiness events (new, additive):** on boot and after every successful
 `sync`, the agent dials the host on vsock port **5253** (CID 2) and sends one

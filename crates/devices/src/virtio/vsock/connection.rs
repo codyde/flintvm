@@ -9,15 +9,11 @@ use std::os::unix::net::UnixStream;
 /// Our advertised RX buffer capacity (bytes the guest may send us before waiting
 /// for a credit update). Also bounds a single host->guest read.
 pub const BUF_ALLOC: u32 = 64 * 1024;
-/// Max payload per host->guest RW packet.
-///
-/// The Linux virtio-vsock driver posts one 4 KiB page per RX descriptor and
-/// carves an skb out of it, so the writable area is `SKB_WITH_OVERHEAD(4096)`
-/// = 3776 bytes on arm64 (320 bytes of `skb_shared_info`). A packet must fit
-/// entirely in one descriptor (the driver treats each used buffer as one
-/// complete packet), otherwise the device truncates it and the byte stream
-/// desynchronises. 3000 leaves room for the 44-byte vsock header with margin.
-pub const READ_CHUNK: usize = 3000;
+/// Max payload read from the host in one go. The device splits this across as
+/// many guest RX descriptor chains as needed (each chain has ~3776 bytes on
+/// Linux/arm64), so the chunk is not tied to the descriptor size. Larger reads
+/// amortise reactor wakeups and syscalls.
+pub const READ_CHUNK: usize = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ConnState {
@@ -37,6 +33,11 @@ pub struct Connection {
     rx_cnt: Wrapping<u32>,
     fwd_cnt: Wrapping<u32>,
     txbuf: VecDeque<u8>,
+    /// The last `fwd_cnt` we advertised to the guest in any packet header. When
+    /// `fwd_cnt` advances past this (because a later flush reached the host), a
+    /// CREDIT_UPDATE must be sent or the guest can sleep forever waiting for
+    /// credit even though we consumed its bytes.
+    sent_fwd: u32,
     /// The guest sent OP_SHUTDOWN: stop accepting data, finish flushing
     /// guest->host bytes, then close (never discard buffered payload).
     peer_shutdown: bool,
@@ -55,6 +56,7 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            sent_fwd: 0,
             peer_shutdown: false,
         }
     }
@@ -73,6 +75,7 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            sent_fwd: 0,
             peer_shutdown: false,
         }
     }
@@ -95,6 +98,22 @@ impl Connection {
     }
     pub fn fwd_cnt(&self) -> u32 {
         self.fwd_cnt.0
+    }
+
+    /// Record that `fwd` was advertised to the guest in a packet header.
+    pub fn mark_fwd_sent(&mut self, fwd: u32) {
+        self.sent_fwd = fwd;
+    }
+
+    /// Some `fwd_cnt` not yet advertised: the guest may be credit-starved and
+    /// needs a CREDIT_UPDATE even though it has no packet in flight.
+    pub fn credit_due(&self) -> Option<u32> {
+        (self.fwd_cnt.0 != self.sent_fwd).then_some(self.fwd_cnt.0)
+    }
+
+    /// Guest->host bytes still waiting for the host socket to accept them.
+    pub fn has_tx_pending(&self) -> bool {
+        !self.txbuf.is_empty()
     }
     pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
@@ -298,12 +317,26 @@ mod tests {
     }
 
     #[test]
-    fn host_to_guest_packets_fit_one_guest_rx_buffer() {
-        // Linux arm64 posts SKB_WITH_OVERHEAD(4096) = 3776 writable bytes per
-        // RX descriptor and treats each used buffer as one whole packet
-        // (44-byte header + payload). Anything larger is truncated and
-        // corrupts the stream, so READ_CHUNK must leave room for the header.
-        const ARM64_SKB_DATA: usize = 3776;
-        assert!(READ_CHUNK + 44 <= ARM64_SKB_DATA, "READ_CHUNK={READ_CHUNK}");
+    fn credit_update_is_due_after_a_late_flush() {
+        let (mut conn, _app) = pair();
+        conn.mark_fwd_sent(0);
+        conn.enqueue_tx(b"hello"); // socket accepts it immediately
+        assert_eq!(conn.fwd_cnt(), 5);
+        assert_eq!(conn.credit_due(), Some(5), "new fwd_cnt must be advertised");
+        conn.mark_fwd_sent(5);
+        assert_eq!(conn.credit_due(), None);
+        assert!(!conn.has_tx_pending());
+    }
+
+    #[test]
+    fn buffered_tx_backs_up_and_reports_credit() {
+        let (dev, _app) = UnixStream::pair().unwrap();
+        dev.set_nonblocking(true).unwrap();
+        let mut conn = Connection::new(1024, 5555, dev, BUF_ALLOC, 0);
+        // The peer never reads, so a 1 MiB write cannot fit the socket buffer.
+        conn.enqueue_tx(&vec![0x5A; 1024 * 1024]);
+        assert!(conn.has_tx_pending(), "socket buffer must fill");
+        assert!(conn.fwd_cnt() > 0);
+        assert_eq!(conn.credit_due(), Some(conn.fwd_cnt()));
     }
 }

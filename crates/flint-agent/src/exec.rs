@@ -48,12 +48,22 @@ pub fn run(
     if argv.is_empty() {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let env = build_env(&opts);
-    let cred = match opts.user.as_deref() {
-        Some(user) => Some(resolve_user(user)?),
-        None => None,
+    // Image defaults: /etc/flint/env (KEY=VALUE lines), /etc/flint/workdir and
+    // /etc/flint/user, written by the image builder from the OCI config. The
+    // request always wins over them.
+    let defaults = read_image_defaults();
+    let requested_user = opts.user.clone().or_else(|| defaults.user.clone());
+    let (user_info, cred) = match requested_user.as_deref() {
+        Some(user) => {
+            let info = resolve_user(user)?;
+            let cred = (info.uid, info.gid);
+            (Some(info), Some(cred))
+        }
+        None => (resolve_uid(0).ok(), None),
     };
-    let cwd = match opts.cwd.as_deref() {
+    let env = build_env(&opts, &defaults, user_info.as_ref());
+    let cwd_value = opts.cwd.clone().or_else(|| defaults.workdir.clone());
+    let cwd = match cwd_value.as_deref() {
         Some(dir) => {
             if !std::path::Path::new(dir).is_dir() {
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
@@ -333,22 +343,33 @@ fn set_nonblocking(fd: libc::c_int) {
 // Environment, user and program resolution (all before fork)
 // ---------------------------------------------------------------------------
 
-fn build_env(opts: &ExecOptions) -> std::collections::BTreeMap<String, String> {
+fn build_env(
+    opts: &ExecOptions,
+    defaults: &ImageDefaults,
+    user: Option<&UserInfo>,
+) -> std::collections::BTreeMap<String, String> {
     let mut env = std::collections::BTreeMap::new();
+    let (name, home, shell) = user
+        .map(|u| (u.name.as_str(), u.home.as_str(), u.shell.as_str()))
+        .unwrap_or(("root", "/root", "/bin/sh"));
     env.insert(
         "PATH".into(),
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
     );
-    env.insert("HOME".into(), "/root".into());
-    env.insert("USER".into(), "root".into());
-    env.insert("LOGNAME".into(), "root".into());
-    env.insert("SHELL".into(), "/bin/sh".into());
+    env.insert("HOME".into(), home.into());
+    env.insert("USER".into(), name.into());
+    env.insert("LOGNAME".into(), name.into());
+    env.insert("SHELL".into(), shell.into());
     env.insert("LANG".into(), "C.UTF-8".into());
-    if opts.tty {
-        env.insert("TERM".into(), "xterm-256color".into());
-    }
     if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         env.insert("HOSTNAME".into(), host.trim().to_string());
+    }
+    // The image's OCI Env, then the request's overrides.
+    for (k, v) in &defaults.env {
+        env.insert(k.clone(), v.clone());
+    }
+    if opts.tty {
+        env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
     }
     for (k, v) in &opts.env {
         env.insert(k.clone(), v.clone());
@@ -371,25 +392,193 @@ fn cstrings(args: &[String]) -> io::Result<Vec<CString>> {
         .collect()
 }
 
-/// Resolve `user` (name in /etc/passwd, or a numeric uid) to (uid, gid).
-fn resolve_user(user: &str) -> io::Result<(u32, u32)> {
-    if let Ok(uid) = user.parse::<u32>() {
-        return Ok((uid, uid));
+/// A passwd entry, for the exec environment and credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserInfo {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: String,
+    shell: String,
+}
+
+fn parse_passwd_entry(line: &str) -> Option<UserInfo> {
+    let mut fields = line.split(':');
+    let name = fields.next()?.to_string();
+    let _password = fields.next()?;
+    let uid = fields.next()?.parse().ok()?;
+    let gid = fields.next()?.parse().ok()?;
+    let _gecos = fields.next()?;
+    let home = fields.next().unwrap_or("/").to_string();
+    let shell = fields.next().unwrap_or("/bin/sh").to_string();
+    Some(UserInfo { name, uid, gid, home, shell })
+}
+
+fn passwd_entries() -> Vec<UserInfo> {
+    std::fs::read_to_string("/etc/passwd")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(parse_passwd_entry)
+        .collect()
+}
+
+/// The entry for `uid`, or a synthesized one (root has /root, others /).
+fn resolve_uid(uid: u32) -> io::Result<UserInfo> {
+    if let Some(entry) = passwd_entries().into_iter().find(|e| e.uid == uid) {
+        return Ok(entry);
     }
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    for line in passwd.lines() {
+    Ok(UserInfo {
+        name: if uid == 0 { "root".into() } else { uid.to_string() },
+        uid,
+        gid: uid,
+        home: if uid == 0 { "/root".into() } else { "/".into() },
+        shell: "/bin/sh".into(),
+    })
+}
+
+/// Resolve `user` (a passwd name, a numeric uid, or `user:group` / `uid:gid`,
+/// the OCI user form).
+fn resolve_user(user: &str) -> io::Result<UserInfo> {
+    let (user_part, group_part) = match user.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (user, None),
+    };
+    let mut info = if user_part.is_empty() {
+        resolve_uid(0)?
+    } else if let Ok(uid) = user_part.parse::<u32>() {
+        resolve_uid(uid)?
+    } else {
+        passwd_entries()
+            .into_iter()
+            .find(|e| e.name == user_part)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?
+    };
+    if let Some(group) = group_part {
+        info.gid = resolve_gid(group)?;
+    }
+    Ok(info)
+}
+
+/// A numeric gid or a group name from /etc/group.
+fn resolve_gid(group: &str) -> io::Result<u32> {
+    if let Ok(gid) = group.parse::<u32>() {
+        return Ok(gid);
+    }
+    let text = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    for line in text.lines() {
         let mut fields = line.split(':');
         let name = fields.next().unwrap_or_default();
-        let _passwd = fields.next();
-        let uid = fields.next().and_then(|s| s.parse::<u32>().ok());
+        let _password = fields.next();
         let gid = fields.next().and_then(|s| s.parse::<u32>().ok());
-        if name == user {
-            if let (Some(uid), Some(gid)) = (uid, gid) {
-                return Ok((uid, gid));
+        if name == group {
+            if let Some(gid) = gid {
+                return Ok(gid);
             }
         }
     }
     Err(io::Error::from_raw_os_error(libc::ENOENT))
+}
+
+// ---------------------------------------------------------------------------
+// The image's default command (/etc/flint/cmd.json)
+// ---------------------------------------------------------------------------
+
+/// The OCI entrypoint/cmd the image builder writes to `/etc/flint/cmd.json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ImageCommand {
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+}
+
+fn parse_image_command(text: &str) -> io::Result<ImageCommand> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("cmd.json: {e}")))?;
+    let list = |key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(ImageCommand { entrypoint: list("entrypoint"), cmd: list("cmd") })
+}
+
+/// The argv for `image_exec`: entrypoint + `args` when the request passes
+/// arguments, else entrypoint + the image's cmd (Docker semantics).
+pub fn image_default_argv(args: &[String]) -> io::Result<Vec<String>> {
+    image_default_argv_at(std::path::Path::new("/etc/flint"), args)
+}
+
+fn image_default_argv_at(dir: &std::path::Path, args: &[String]) -> io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(dir.join("cmd.json"))?;
+    let command = parse_image_command(&text)?;
+    let tail = if args.is_empty() { command.cmd } else { args.to_vec() };
+    let argv: Vec<String> = command.entrypoint.into_iter().chain(tail).collect();
+    if argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the image has no entrypoint or cmd; pass a command",
+        ));
+    }
+    Ok(argv)
+}
+
+// ---------------------------------------------------------------------------
+// Image defaults (/etc/flint/{env,workdir,user})
+// ---------------------------------------------------------------------------
+
+/// Defaults the image builder writes from the OCI config.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ImageDefaults {
+    env: std::collections::BTreeMap<String, String>,
+    workdir: Option<String>,
+    user: Option<String>,
+}
+
+fn read_image_defaults() -> ImageDefaults {
+    read_image_defaults_at(std::path::Path::new("/etc/flint"))
+}
+
+fn read_image_defaults_at(dir: &std::path::Path) -> ImageDefaults {
+    let env = std::fs::read_to_string(dir.join("env"))
+        .map(|text| parse_env_file(&text))
+        .unwrap_or_default();
+    let read_trimmed = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    ImageDefaults {
+        env,
+        workdir: read_trimmed("workdir"),
+        user: read_trimmed("user"),
+    }
+}
+
+/// Parse the image env file: one `KEY=VALUE` per line. Blank lines, `#`
+/// comments and lines without `=` are ignored; the value is everything after
+/// the first `=` (no quoting or expansion). Later duplicates win.
+fn parse_env_file(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty() {
+                env.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    env
 }
 
 /// Resolve argv[0] to an absolute path using `$PATH` when it has no slash.
@@ -814,17 +1003,161 @@ mod tests {
     fn env_merges_over_defaults_and_sets_term_only_for_tty() {
         let mut opts = ExecOptions::default();
         opts.env.insert("FOO".into(), "bar".into());
-        let env = build_env(&opts);
+        let defaults = ImageDefaults::default();
+        let env = build_env(&opts, &defaults, None);
         assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
         assert!(env.contains_key("PATH"));
         assert!(!env.contains_key("TERM"));
         opts.tty = true;
-        assert_eq!(build_env(&opts).get("TERM").map(String::as_str), Some("xterm-256color"));
+        assert_eq!(
+            build_env(&opts, &defaults, None)
+                .get("TERM")
+                .map(String::as_str),
+            Some("xterm-256color")
+        );
+    }
+
+    #[test]
+    fn image_env_sits_under_the_request_and_sets_home_from_passwd() {
+        let mut defaults = ImageDefaults::default();
+        defaults
+            .env
+            .insert("PATH".into(), "/usr/local/go/bin:/usr/bin:/bin".into());
+        defaults.env.insert("GOPATH".into(), "/go".into());
+        defaults.env.insert("FOO".into(), "image".into());
+        defaults.env.insert("HOME".into(), "/home/image".into());
+        let mut opts = ExecOptions::default();
+        opts.env.insert("FOO".into(), "request".into());
+        let user = resolve_uid(0).unwrap();
+        let env = build_env(&opts, &defaults, Some(&user));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/usr/local/go/bin:/usr/bin:/bin"),
+            "image PATH overrides the fallback (go on PATH)"
+        );
+        assert_eq!(env.get("GOPATH").map(String::as_str), Some("/go"));
+        assert_eq!(
+            env.get("FOO").map(String::as_str),
+            Some("request"),
+            "request env wins over the image"
+        );
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some("/home/image"),
+            "an explicit image HOME wins over passwd"
+        );
+
+        // Without an image HOME, the user's passwd home is the fallback.
+        let defaults = ImageDefaults::default();
+        let env = build_env(&opts, &defaults, Some(&user));
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some(user.home.as_str())
+        );
+        assert_eq!(env.get("USER").map(String::as_str), Some(user.name.as_str()));
+    }
+
+    #[test]
+    fn image_env_file_parsing() {
+        let text = "# generated by flint-image\n                    PATH=/usr/local/go/bin:/usr/bin\n                    GOPATH=/go\n                    \n                    WITH_EQUALS=a=b\n                    SPACED= two spaces \n                    no-equals-ignored\n                    =novaluekey\n                    CRLF=value\r\n                    PATH=/second/wins\n";
+        let env = parse_env_file(text);
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/second/wins"));
+        assert_eq!(env.get("GOPATH").map(String::as_str), Some("/go"));
+        assert_eq!(env.get("WITH_EQUALS").map(String::as_str), Some("a=b"));
+        assert_eq!(env.get("SPACED").map(String::as_str), Some(" two spaces "));
+        assert_eq!(env.get("CRLF").map(String::as_str), Some("value"));
+        assert!(!env.contains_key("no-equals-ignored"));
+        assert!(!env.contains_key(""));
+    }
+
+    #[test]
+    fn image_defaults_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-agent-defaults-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("env"), "PATH=/custom/bin\nFOO=bar\n").unwrap();
+        std::fs::write(dir.join("workdir"), "/workspace\n").unwrap();
+        std::fs::write(dir.join("user"), "1000\n").unwrap();
+        let d = read_image_defaults_at(&dir);
+        assert_eq!(d.env.get("PATH").map(String::as_str), Some("/custom/bin"));
+        assert_eq!(d.env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(d.workdir.as_deref(), Some("/workspace"));
+        assert_eq!(d.user.as_deref(), Some("1000"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_image_defaults_at(&dir), ImageDefaults::default());
+    }
+
+    #[test]
+    fn image_default_command_follows_docker_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-agent-cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cmd.json"),
+            "{\"entrypoint\":[\"/bin/sh\",\"-c\"],\"cmd\":[\"echo hi\"],\"other\":1}\n",
+        )
+        .unwrap();
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            image_default_argv_at(&dir, &none).unwrap(),
+            ["/bin/sh", "-c", "echo hi"]
+        );
+        assert_eq!(
+            image_default_argv_at(&dir, &["echo bye".to_string()]).unwrap(),
+            ["/bin/sh", "-c", "echo bye"],
+            "request args replace the image cmd"
+        );
+        // Only an entrypoint: no args means entrypoint alone.
+        std::fs::write(
+            dir.join("cmd.json"),
+            "{\"entrypoint\":[\"/bin/sh\"],\"cmd\":[]}",
+        )
+        .unwrap();
+        assert_eq!(image_default_argv_at(&dir, &none).unwrap(), ["/bin/sh"]);
+        // Nothing at all is an error unless the request passes argv.
+        std::fs::write(dir.join("cmd.json"), "{\"entrypoint\":[],\"cmd\":[]}").unwrap();
+        assert!(image_default_argv_at(&dir, &none).is_err());
+        assert_eq!(
+            image_default_argv_at(&dir, &["/bin/true".to_string()]).unwrap(),
+            ["/bin/true"]
+        );
+        // Missing and malformed files are clean errors.
+        let _ = std::fs::remove_file(dir.join("cmd.json"));
+        assert_eq!(
+            image_default_argv_at(&dir, &none).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        std::fs::write(dir.join("cmd.json"), "not json").unwrap();
+        assert!(image_default_argv_at(&dir, &none).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_user_with_group() {
+        let root = resolve_user("root:root").unwrap();
+        assert_eq!(root.name, "root");
+        assert_eq!(root.gid, 0);
+        let explicit = resolve_user("1000:65534").unwrap();
+        assert_eq!((explicit.uid, explicit.gid), (1000, 65534));
+        let numeric = resolve_user("0:0").unwrap();
+        assert_eq!((numeric.uid, numeric.gid, numeric.name.as_str()), (0, 0, "root"));
     }
 
     #[test]
     fn numeric_user_is_uid_and_gid() {
-        assert_eq!(resolve_user("0").unwrap(), (0, 0));
+        let root = resolve_user("0").unwrap();
+        assert_eq!((root.uid, root.gid), (0, 0));
+        assert_eq!(root.name, "root");
+        // A numeric uid without a passwd entry is synthesized.
+        let ghost = resolve_user("54321").unwrap();
+        assert_eq!((ghost.uid, ghost.gid), (54321, 54321));
+        assert_eq!(ghost.home, "/");
         assert!(resolve_user("no-such-user-xyz").is_err());
     }
 

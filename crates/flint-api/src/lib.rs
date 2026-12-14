@@ -313,6 +313,10 @@ pub struct ExecRequest {
     /// Optional stdin delivered before EOF (base64). Omit for an empty stdin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin: Option<String>,
+    /// Use the agent's `image_exec` op (entrypoint + args, or entrypoint +
+    /// image cmd when `argv` is empty) instead of a plain argv exec.
+    #[serde(default)]
+    pub image_exec: bool,
 }
 
 /// One line of the streaming exec response (`application/x-ndjson`):

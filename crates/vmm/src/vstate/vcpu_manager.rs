@@ -239,6 +239,9 @@ impl VcpuManager {
         for id in ids {
             let _ = flint_hvf::vcpu_request_exit(id);
         }
+        // A parked (post-WFI) vCPU may not notice the cancel until its host-side
+        // park timeout; wake it so rendezvous latency stays ~1 ms.
+        crate::waker::wake_all();
     }
 
     /// Request a snapshot. Freezes CPU_ON, latches the participant set, sizes the
@@ -598,8 +601,8 @@ impl VcpuManager {
                     controller.write_metrics();
                     return Ok(());
                 }
-                VcpuExit::WaitForEventTimeout(d) => thread::sleep(d.min(MAX_PARK)),
-                VcpuExit::WaitForEvent => thread::sleep(MAX_PARK),
+                VcpuExit::WaitForEventTimeout(d) => crate::waker::park(d.min(MAX_PARK)),
+                VcpuExit::WaitForEvent => crate::waker::park(MAX_PARK),
                 VcpuExit::WaitForEventExpired | VcpuExit::VtimerActivated => {}
                 other => log::debug!("fuzz: unhandled vCPU exit: {other:?}"),
             }
@@ -646,6 +649,7 @@ impl VcpuManager {
         for id in self.vcpuids.lock().unwrap().iter() {
             let _ = flint_hvf::vcpu_request_exit(*id);
         }
+        crate::waker::wake_all();
     }
 
     /// If a snapshot/checkpoint/reset request is pending, join the rendezvous on
@@ -781,6 +785,7 @@ impl VcpuManager {
         // never reach the barrier, deadlocking every peer already parked there.
         // Latching on the request flag here — not on the (lossy) Canceled exit —
         // guarantees every vCPU diverts to the rendezvous within one run().
+        let mut irq_generation = crate::waker::generation();
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 return Ok(());
@@ -788,6 +793,10 @@ impl VcpuManager {
             if self.try_rendezvous(mpidr, &mut vcpu) {
                 continue;
             }
+            // Capture the wake generation immediately before entering the guest:
+            // an interrupt raised while it runs (or just after it exits) must not
+            // make us sleep for the whole park timeout below.
+            irq_generation = crate::waker::generation();
             match vcpu.run(vcpus.clone())? {
                 VcpuExit::MmioWrite(addr, data) => self.bus.write(addr, data),
                 VcpuExit::MmioRead(addr, data) => self.bus.read(addr, data),
@@ -832,8 +841,12 @@ impl VcpuManager {
                     // double-handle the request the top check already owns.
                     continue;
                 }
-                VcpuExit::WaitForEventTimeout(d) => thread::sleep(d.min(MAX_PARK)),
-                VcpuExit::WaitForEvent => thread::sleep(MAX_PARK),
+                VcpuExit::WaitForEventTimeout(d) => {
+                    irq_generation = crate::waker::park_since(irq_generation, d.min(MAX_PARK));
+                }
+                VcpuExit::WaitForEvent => {
+                    irq_generation = crate::waker::park_since(irq_generation, MAX_PARK);
+                }
                 VcpuExit::WaitForEventExpired | VcpuExit::VtimerActivated => {}
                 other => log::debug!("unhandled vCPU exit: {other:?}"),
             }

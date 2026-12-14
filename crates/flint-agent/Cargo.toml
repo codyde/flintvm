@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 flint-proto = { path = "../flint-proto" }
 libc = "0.2"
+serde_json = "1"
 
 [dev-dependencies]
 flint-agent-client = { path = "../flint-agent-client" }

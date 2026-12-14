@@ -46,6 +46,17 @@ impl RawAgent {
     /// Send an exec request and consume the `started` reply.
     pub fn start_exec(&mut self, argv: Vec<String>, opts: ExecOptions) -> std::io::Result<u32> {
         write_message(&mut self.wr, &Request::exec(argv, opts))?;
+        self.read_started()
+    }
+
+    /// Send an `image_exec` request (Docker semantics: entrypoint + args, or
+    /// entrypoint + image cmd when `args` is empty).
+    pub fn start_image(&mut self, args: Vec<String>, opts: ExecOptions) -> std::io::Result<u32> {
+        write_message(&mut self.wr, &Request::image_exec(args, opts))?;
+        self.read_started()
+    }
+
+    fn read_started(&mut self) -> std::io::Result<u32> {
         match read_message::<_, Event>(&mut self.rd).map_err(std::io::Error::other)? {
             Some(Event::Started { pid }) => Ok(pid),
             Some(Event::Error { message, code }) => Err(std::io::Error::other(format!(
