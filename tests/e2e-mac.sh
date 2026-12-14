@@ -230,6 +230,20 @@ else
   fail "images import"
 fi
 
+# 10b. import a bootable disk, boot it, and reach the network ----------------
+begin "imported disk + network"
+rootfs=$("$FLINT" images --json 2>/dev/null | python3 -c '
+import json,sys
+print(next(i["rootfs"] for i in json.load(sys.stdin) if i["reference"].endswith("alpine:latest")))
+')
+if "$FLINT" images import e2e-bootable "$rootfs" >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-net e2e-bootable >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-net -- sh -c 'wget -qO- -T 8 http://example.com' 2>/dev/null | grep -qi "Example Domain"; then
+  pass "imported disk boots and reaches example.com"
+else
+  fail "imported disk + network"
+fi
+
 # 11. clean up -------------------------------------------------------------
 begin "rm all"
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')

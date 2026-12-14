@@ -235,8 +235,39 @@ pub fn resolv_conf(dns: &[String]) -> String {
 }
 
 pub fn write_resolv_conf(dns: &[String]) -> io::Result<()> {
-    std::fs::create_dir_all("/etc")?;
-    std::fs::write("/etc/resolv.conf", resolv_conf(dns))
+    write_resolv_conf_at(std::path::Path::new("/etc/resolv.conf"), dns)
+}
+
+/// Write `path`, replacing a dangling symlink with a regular file.
+///
+/// systemd images ship `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`.
+/// flint mounts a fresh tmpfs on `/run`, and the systemd resolver is not running,
+/// so the target has no parent directory and `write` returns ENOENT — even though
+/// eth0 is already configured. Retrying that as "NIC missing" cost 3 s and hid
+/// the real state; replacing the dangling link is what containers do too.
+fn write_resolv_conf_at(path: &std::path::Path, dns: &[String]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data = resolv_conf(dns);
+    match std::fs::write(path, &data) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::IsADirectory
+            ) =>
+        {
+            if std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                std::fs::remove_file(path)?;
+            }
+            std::fs::write(path, data)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +477,31 @@ mod tests {
         assert_eq!(netmask(8), Ipv4Addr::new(255, 0, 0, 0));
         assert_eq!(netmask(32), Ipv4Addr::new(255, 255, 255, 255));
         assert_eq!(netmask(0), Ipv4Addr::new(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn resolv_conf_replaces_a_dangling_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-agent-resolv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("missing/stub-resolv.conf", &link).unwrap();
+        write_resolv_conf_at(&link, &["1.1.1.1".into()]).unwrap();
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&link).unwrap(),
+            "# written by flint-agent\nnameserver 1.1.1.1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
