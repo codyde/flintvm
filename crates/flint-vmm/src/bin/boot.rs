@@ -373,6 +373,7 @@ struct ControlInfo {
     restored_from: Option<String>,
     store: PathBuf,
     write_name: String,
+    clone_id: Option<u64>,
 }
 
 /// Everything the control dispatcher may touch: the vCPU manager plus the
@@ -458,6 +459,7 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                         "mem_mib": ctx.info.mem_mib,
                         "pid": std::process::id(),
                         "restored_from": ctx.info.restored_from,
+                        "clone_id": ctx.info.clone_id,
                     })),
                     stop: false,
                 }
@@ -709,6 +711,8 @@ struct DeviceContext {
     vsock_uds: Option<PathBuf>,
     net: bool,                  // boot-only; never set on restore
     net_socket: Option<PathBuf>,
+    /// Stable clone identity; selects a deterministic virtio-net MAC.
+    clone_id: Option<u64>,
     // outputs
     /// Console destination, taken once by the serial builder.
     console: Option<ConsoleOut>,
@@ -818,7 +822,8 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
         let mem = ctx.guest_ram();
         let path = ctx.net_socket.clone().unwrap_or_else(default_socket_path);
         // start() already returns an io::Error carrying the socket_vmnet install hint.
-        let (backend, rx) = flint_vmnet::SocketVmnetBackend::start(&path)?;
+        let mac = ctx.clone_id.map(flint_vmnet::mac_for_clone);
+        let (backend, rx) = flint_vmnet::SocketVmnetBackend::start_with_mac(&path, mac)?;
         let net_dev = VirtioNet::new(backend);
         if let Some(h) = place(mgr, &mode, "virtio-net", layout::MMIO_WINDOW,
             move |irq| VirtioMmio::new("virtio-net", Box::new(net_dev), mem, irq))? {
@@ -941,14 +946,29 @@ fn install_snapshot_handler(manager: &mut Arc<VcpuManager>, w: SnapshotWiring) {
     }));
 }
 
+/// How `cmdline` / `--cmdline` combines with flint's default kernel command line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CmdlineMode {
+    /// Append extra args to flint's default cmdline (historical behaviour).
+    #[default]
+    Append,
+    /// Use the supplied string verbatim, dropping flint's defaults.
+    Replace,
+}
+
 /// `--config <file.json>` shape (PLAN.md "flint-vmm config"). Every field is
 /// optional so a file can be partial and CLI flags fill the rest; the CLI always
-/// wins over the file.
+/// wins over the file. Relative paths inside the file are resolved against the
+/// config file's directory.
 #[derive(Default, Deserialize)]
 struct FileConfig {
     kernel: Option<PathBuf>,
-    /// Extra kernel args, appended to flint's default cmdline (like `--append`).
+    /// Kernel args: appended to flint's default cmdline, or the whole cmdline
+    /// when `cmdline_mode` is `"replace"`.
     cmdline: Option<String>,
+    #[serde(default)]
+    cmdline_mode: CmdlineMode,
     rootfs: Option<PathBuf>,
     vcpus: Option<u64>,
     mem_mib: Option<u64>,
@@ -959,17 +979,122 @@ struct FileConfig {
     net: Option<bool>,
     net_socket: Option<PathBuf>,
     store: Option<PathBuf>,
+    /// Stable per-clone identity; sets a deterministic virtio-net MAC.
+    clone_id: Option<u64>,
+}
+
+/// Resolve `p` against `base` when relative (config paths are relative to the
+/// config file's directory).
+fn resolve_against(base: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+/// Absolute form of `p`, resolving relative paths against `base`, then
+/// canonicalizing the deepest existing ancestor so sandbox rules see the real
+/// path (macOS: `/tmp` -> `/private/tmp`). The leaf itself may not exist yet.
+fn absolutize_from(base: &Path, p: &Path) -> io::Result<PathBuf> {
+    let abs = resolve_against(base, p);
+    if let Ok(c) = fs::canonicalize(&abs) {
+        return Ok(c);
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for name in missing.iter().rev() {
+                out.push(name);
+            }
+            return Ok(out);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                missing.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("cannot make {} absolute", p.display()),
+                ));
+            }
+        }
+    }
+}
+
+/// Make a path absolute or exit with a one-line error naming the flag and path.
+fn path_or_exit(flag: &str, p: &Path, base: &Path) -> PathBuf {
+    absolutize_from(base, p).unwrap_or_else(|e| {
+        eprintln!("{flag} {}: {e}", p.display());
+        process::exit(2);
+    })
+}
+
+/// Like [`path_or_exit`], but the file must already exist (kernel, rootfs).
+fn require_file_or_exit(flag: &str, p: &Path, base: &Path) -> PathBuf {
+    let abs = path_or_exit(flag, p, base);
+    if !abs.is_file() {
+        eprintln!("{flag} {}: not found", p.display());
+        process::exit(2);
+    }
+    abs
+}
+
+/// Create the parent directory if needed, then return the absolute path (for
+/// socket/log outputs whose leaf is created later).
+fn prepare_parent(flag: &str, p: &Path, base: &Path) -> PathBuf {
+    let abs = resolve_against(base, p);
+    if let Some(parent) = abs.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!("{flag} {}: cannot create {}: {e}", p.display(), parent.display());
+        process::exit(2);
+    }
+    path_or_exit(flag, p, base)
+}
+
+/// Create the directory itself if needed, then return the absolute path.
+fn prepare_dir(flag: &str, p: &Path, base: &Path) -> PathBuf {
+    let abs = resolve_against(base, p);
+    if let Err(e) = fs::create_dir_all(&abs) {
+        eprintln!("{flag} {}: cannot create: {e}", p.display());
+        process::exit(2);
+    }
+    path_or_exit(flag, p, base)
 }
 
 fn load_file_config(path: &Path) -> FileConfig {
-    let bytes = fs::read(path).unwrap_or_else(|e| {
-        eprintln!("--config read {}: {e}", path.display());
+    let abs = fs::canonicalize(path).unwrap_or_else(|e| {
+        eprintln!("--config {}: {e}", path.display());
         process::exit(2);
     });
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    let bytes = fs::read(&abs).unwrap_or_else(|e| {
+        eprintln!("--config {}: {e}", path.display());
+        process::exit(2);
+    });
+    let mut cfg: FileConfig = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         eprintln!("--config parse {}: {e}", path.display());
         process::exit(2);
-    })
+    });
+    let base = abs.parent().unwrap_or(Path::new("/"));
+    let fix = |p: &mut Option<PathBuf>| {
+        if let Some(v) = p {
+            *v = resolve_against(base, v);
+        }
+    };
+    fix(&mut cfg.kernel);
+    fix(&mut cfg.rootfs);
+    fix(&mut cfg.vsock_uds);
+    fix(&mut cfg.control);
+    fix(&mut cfg.console_log);
+    fix(&mut cfg.net_socket);
+    fix(&mut cfg.store);
+    cfg
 }
 
 /// One machine-readable line on stderr (flintd parses these; diagnostics remain
@@ -998,6 +1123,37 @@ fn spawn_running_event(
     });
 }
 
+/// Set by the SIGTERM/SIGINT handler (the only async-signal-safe action).
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn signal_stop_handler(_sig: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Release);
+}
+
+/// SIGTERM/SIGINT take the same clean path as control `stop`: the handler only
+/// flips an atomic; this watcher thread then broadcasts the vCPU exit and sets the
+/// shutdown flag, so the run loop returns, the instance dir is removed, and the
+/// exit event is emitted.
+fn install_signal_watch(
+    manager: &Arc<flint_vmm::vstate::vcpu_manager::VcpuManager>,
+    stop_requested: &Arc<AtomicBool>,
+) {
+    // SAFETY: the handler performs only an atomic store (async-signal-safe).
+    unsafe {
+        libc::signal(libc::SIGTERM, signal_stop_handler as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, signal_stop_handler as *const () as libc::sighandler_t);
+    }
+    let mgr = manager.clone();
+    let stop = stop_requested.clone();
+    std::thread::spawn(move || {
+        while !SIGNAL_STOP.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::Release);
+        mgr.request_stop();
+    });
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let process_start = std::time::Instant::now();
@@ -1022,6 +1178,8 @@ fn main() {
     let mut console_log: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut append: Option<String> = None;
+    let mut cmdline: Option<String> = None;
+    let mut clone_id: Option<u64> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -1087,6 +1245,17 @@ fn main() {
             "--append" => {
                 append = Some(it.next().expect("--append needs a string").to_string());
             }
+            "--cmdline" => {
+                cmdline = Some(it.next().expect("--cmdline needs a string").to_string());
+            }
+            "--clone-id" => {
+                let n = it
+                    .next()
+                    .expect("--clone-id needs a number")
+                    .parse::<u64>()
+                    .expect("--clone-id value must be a number");
+                clone_id = Some(n);
+            }
             other if other.starts_with('-') => {
                 eprintln!("unknown flag: {other}");
                 process::exit(2);
@@ -1095,7 +1264,18 @@ fn main() {
         }
     }
 
-    // Config file first, then explicit CLI flags, then hard defaults.
+    if cmdline.is_some() && append.is_some() {
+        eprintln!("use either --cmdline (replace the cmdline) or --append (append to it), not both");
+        process::exit(2);
+    }
+    let cwd = env::current_dir().unwrap_or_else(|e| {
+        eprintln!("cannot determine current directory: {e}");
+        process::exit(2);
+    });
+
+    // Config file first, then explicit CLI flags, then hard defaults. Every path
+    // is made absolute before it reaches the sandbox (Seatbelt needs real paths)
+    // and output parents are created so relative flags like `--store st` work.
     let cfg = config_path.as_deref().map(load_file_config).unwrap_or_default();
     let smp = smp.or(cfg.vcpus).unwrap_or(1);
     assert!((1..=MAX_VCPUS).contains(&smp), "--smp/vcpus must be 1..={MAX_VCPUS}");
@@ -1103,15 +1283,48 @@ fn main() {
     assert!((1..=65536).contains(&mem_mib), "--mem/mem_mib must be 1..=65536 MiB");
     let ram_size: u64 = mem_mib << 20; // MiB -> bytes
     let net = net || cfg.net.unwrap_or(false);
-    let net_socket = net_socket.or(cfg.net_socket);
-    let vsock_uds = vsock_uds.or(cfg.vsock_uds);
-    let control_sock = control_sock.or(cfg.control);
-    let console_log = console_log.or(cfg.console_log);
-    let store = store.or(cfg.store).unwrap_or_else(|| PathBuf::from("./vmstore"));
-    let append = append.or(cfg.cmdline);
+    let clone_id = clone_id.or(cfg.clone_id);
+    let cmdline_mode = if cmdline.is_some() {
+        CmdlineMode::Replace
+    } else if append.is_some() {
+        CmdlineMode::Append
+    } else {
+        cfg.cmdline_mode
+    };
+    let cmdline_text = cmdline.or(append).or(cfg.cmdline);
+    if cmdline_mode == CmdlineMode::Replace && cmdline_text.as_deref().unwrap_or("").is_empty() {
+        eprintln!("cmdline_mode=replace needs a non-empty cmdline (--cmdline or config \"cmdline\")");
+        process::exit(2);
+    }
+    let cmdline = final_cmdline(cmdline_mode, cmdline_text.as_deref());
+    let store = prepare_dir(
+        "--store",
+        &store.or(cfg.store).unwrap_or_else(|| PathBuf::from("./vmstore")),
+        &cwd,
+    );
+    let console_log = console_log
+        .or(cfg.console_log)
+        .map(|p| prepare_parent("--console-log", &p, &cwd));
+    let vsock_uds = vsock_uds
+        .or(cfg.vsock_uds)
+        .map(|p| prepare_parent("--vsock-uds", &p, &cwd));
+    let control_sock = control_sock
+        .or(cfg.control)
+        .map(|p| prepare_parent("--control-sock", &p, &cwd));
+    let net_socket = net_socket
+        .or(cfg.net_socket)
+        .map(|p| path_or_exit("--net-socket", &p, &cwd));
     let restore_name = restore_name.or(cfg.restore_from);
-    let kernel_path = positionals.get(0).map(PathBuf::from).or(cfg.kernel);
-    let disk_path = positionals.get(1).map(PathBuf::from).or(cfg.rootfs);
+    let kernel_path = positionals
+        .get(0)
+        .map(PathBuf::from)
+        .or(cfg.kernel)
+        .map(|p| require_file_or_exit("kernel", &p, &cwd));
+    let disk_path = positionals
+        .get(1)
+        .map(PathBuf::from)
+        .or(cfg.rootfs)
+        .map(|p| require_file_or_exit("rootfs", &p, &cwd));
 
     // Restore path: skip normal boot entirely. `restore_from` in the config and
     // `--restore` are the same thing; the CLI wins.
@@ -1128,6 +1341,7 @@ fn main() {
             net_socket,
             control_sock,
             console_log,
+            clone_id,
             process_start,
         }) {
             Ok(reason) => {
@@ -1229,6 +1443,7 @@ fn main() {
         vsock_uds: vsock_uds.clone(),
         net,
         net_socket: net_socket.clone(),
+        clone_id,
         console: Some(console_out),
         serial: None, balloon_target: None, balloon: None, vsock_mmio: None, net_mmio: None,
         rx_stop: None,
@@ -1265,7 +1480,7 @@ fn main() {
         mem_base: layout::RAM_BASE,
         mem_size: ram_size,
         cpu_mpidrs: (0..smp).map(mpidr_for).collect(),
-        cmdline: build_cmdline(append.as_deref()),
+        cmdline: cmdline.clone(),
         devices: mgr.fdt_devices(),
         gic: gic.fdt_info(),
         initrd: None,
@@ -1301,7 +1516,7 @@ fn main() {
         "gic    : dist=[{:#x}, {:#x}] redist=[{:#x}, {:#x}]",
         g.dist_base, g.dist_size, g.redist_base, g.redist_size
     );
-    eprintln!("cmdline: {}", build_cmdline(append.as_deref()));
+    eprintln!("cmdline: {cmdline}");
     eprintln!("--- guest console (stdout) ---");
     io::stderr().flush().ok();
 
@@ -1371,10 +1586,12 @@ fn main() {
                 restored_from: None,
                 store: store.clone(),
                 write_name: write_name.clone(),
+                clone_id,
             },
             stop_requested: stop_requested.clone(),
         }));
     }
+    install_signal_watch(&manager, &stop_requested);
     eprintln!("--- console attached (quit: Ctrl-A x, snapshot: Ctrl-A s, balloon: Ctrl-A b, checkpoint: Ctrl-A c, reset: Ctrl-A r), {smp} vCPU(s) ---");
     eprintln!("--- snapshots will be saved as '{write_name}' under {} ---", store.display());
 
@@ -1423,6 +1640,15 @@ fn build_cmdline(append: Option<&str>) -> String {
     match append {
         Some(extra) if !extra.is_empty() => format!("{base} {extra}"),
         _ => base,
+    }
+}
+
+/// The cmdline placed in the FDT. `Replace` uses the supplied text verbatim
+/// (the caller owns console=/root=); `Append` keeps flint's defaults and appends.
+fn final_cmdline(mode: CmdlineMode, text: Option<&str>) -> String {
+    match mode {
+        CmdlineMode::Append => build_cmdline(text),
+        CmdlineMode::Replace => text.unwrap_or("").to_string(),
     }
 }
 
@@ -1527,6 +1753,7 @@ struct RestoreArgs<'a> {
     net_socket: Option<PathBuf>,
     control_sock: Option<PathBuf>,
     console_log: Option<PathBuf>,
+    clone_id: Option<u64>,
     /// Process start (for the readiness/exit event `ms` fields).
     process_start: std::time::Instant,
 }
@@ -1558,6 +1785,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     let net_socket = a.net_socket.clone();
     let control_sock = a.control_sock.clone();
     let console_log = a.console_log.clone();
+    let clone_id = a.clone_id;
     let process_start = a.process_start;
     // Host-side restore clock: chain resolution + mmap + diff overlay + GIC/device/vCPU
     // state restore, up to handing the guest to the run loop. The boot-timer device
@@ -1737,6 +1965,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
         vsock_uds: vsock_uds.clone(),
         net: false, // snapshots never contain net; setup_devices will re-wire if record exists
         net_socket: net_socket.clone(),
+        clone_id,
         console: Some(console_out),
         serial: None, balloon_target: None, balloon: None, vsock_mmio: None, net_mmio: None,
         rx_stop: None,
@@ -1851,10 +2080,12 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
                 restored_from: Some(restore_name.to_owned()),
                 store: store.to_path_buf(),
                 write_name: write_name.clone(),
+                clone_id,
             },
             stop_requested: stop_requested.clone(),
         }));
     }
+    install_signal_watch(&manager, &stop_requested);
     let q_stdin = restore_start.elapsed();
     eprintln!("--- restore console attached (quit: Ctrl-A x, balloon: Ctrl-A b, checkpoint: Ctrl-A c, reset: Ctrl-A r) ---");
 
@@ -2068,6 +2299,7 @@ mod control_tests {
                 restored_from: None,
                 store: PathBuf::from("/tmp/flint-ctl-test"),
                 write_name: "w".into(),
+                clone_id: None,
             },
             stop_requested: Arc::new(AtomicBool::new(false)),
         }
@@ -2131,7 +2363,7 @@ mod control_tests {
         let cfg: FileConfig = serde_json::from_str(
             r#"{"kernel":"/k","cmdline":"init=/sbin/flint-init","rootfs":"/r",
                 "vcpus":2,"mem_mib":256,"vsock_uds":"/tmp/v","control":"/tmp/c",
-                "console_log":"/tmp/l","restore_from":"snap1","net":true}"#,
+                "console_log":"/tmp/l","restore_from":"snap1","net":true,"clone_id":5}"#,
         )
         .unwrap();
         assert_eq!(cfg.kernel.as_deref(), Some(Path::new("/k")));
@@ -2140,5 +2372,71 @@ mod control_tests {
         assert_eq!(cfg.restore_from.as_deref(), Some("snap1"));
         assert_eq!(cfg.control.as_deref(), Some(Path::new("/tmp/c")));
         assert_eq!(cfg.net, Some(true));
+        assert_eq!(cfg.clone_id, Some(5));
+        assert_eq!(cfg.cmdline_mode, CmdlineMode::Append, "default mode");
+    }
+
+    #[test]
+    fn config_cmdline_mode_replaces() {
+        let cfg: FileConfig =
+            serde_json::from_str(r#"{"cmdline":"console=ttyS0 init=/x","cmdline_mode":"replace"}"#)
+                .unwrap();
+        assert_eq!(cfg.cmdline_mode, CmdlineMode::Replace);
+        assert_eq!(
+            final_cmdline(cfg.cmdline_mode, cfg.cmdline.as_deref()),
+            "console=ttyS0 init=/x"
+        );
+    }
+
+    #[test]
+    fn final_cmdline_append_vs_replace() {
+        let appended = final_cmdline(CmdlineMode::Append, Some("init=/sbin/flint-init"));
+        assert!(appended.starts_with(&layout::default_cmdline()));
+        assert!(appended.ends_with(" init=/sbin/flint-init"));
+        assert_eq!(
+            final_cmdline(CmdlineMode::Replace, Some("console=ttyS0")),
+            "console=ttyS0"
+        );
+    }
+
+    #[test]
+    fn relative_paths_are_made_absolute_against_a_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let canonical_base = fs::canonicalize(base).unwrap();
+        assert_eq!(
+            absolutize_from(base, Path::new("st")).unwrap(),
+            canonical_base.join("st")
+        );
+        // An existing leaf is canonicalized too (symlink-resolved).
+        let f = base.join("x.txt");
+        fs::write(&f, b"x").unwrap();
+        assert_eq!(
+            absolutize_from(base, Path::new("x.txt")).unwrap(),
+            fs::canonicalize(&f).unwrap()
+        );
+        // An absolute path ignores the base.
+        assert_eq!(
+            absolutize_from(Path::new("/nope"), Path::new("/tmp")).unwrap(),
+            fs::canonicalize("/tmp").unwrap()
+        );
+    }
+
+    #[test]
+    fn prepare_parent_creates_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let got = prepare_parent("--console-log", Path::new("logs/a/con.log"), base);
+        assert_eq!(got, fs::canonicalize(base).unwrap().join("logs/a/con.log"));
+        assert!(base.join("logs/a").is_dir());
+    }
+
+    #[test]
+    fn relative_store_dir_is_created_and_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let got = prepare_dir("--store", Path::new("st"), base);
+        assert_eq!(got, fs::canonicalize(base).unwrap().join("st"));
+        assert!(got.is_dir());
     }
 }

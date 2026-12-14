@@ -499,6 +499,16 @@ impl HvfVcpu<'_> {
         self.vcpuid
     }
 
+    /// Current guest PC (debug/sampling aid).
+    pub fn pc(&self) -> Result<u64, Error> {
+        self.read_reg(hv_reg_t_HV_REG_PC)
+    }
+
+    /// Guest virtual-timer control register (debug/sampling aid).
+    pub fn read_cnvt_ctl(&self) -> Result<u64, Error> {
+        self.read_sys_reg(hv_sys_reg_t_HV_SYS_REG_CNTV_CTL_EL0)
+    }
+
     /// The current program counter (debug/sampling aid).
     fn read_reg(&self, reg: u32) -> Result<u64, Error> {
         let val: u64 = 0;

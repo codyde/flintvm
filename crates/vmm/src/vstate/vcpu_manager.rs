@@ -435,11 +435,12 @@ impl VcpuManager {
         self.join_all()
     }
 
-    /// One restored vCPU thread. Two barriers bracket the GIC restore so it runs
-    /// exactly once, after every redistributor exists and before any per-vCPU
-    /// register restore (which writes per-cpu ICC state). A creation or GIC
-    /// failure sets `shutdown`; every thread still reaches both barriers, so no
-    /// peer deadlocks, and they all bail after the second barrier.
+    /// One restored vCPU thread. Three barriers bracket the restore so it happens
+    /// in a safe order: every redistributor exists (1), every vCPU's registers +
+    /// per-cpu ICC state are written (2), the shared GIC state is applied once by
+    /// the primary (3), and only then may any vCPU run guest code. A creation,
+    /// register or GIC failure sets `shutdown`; every thread still reaches every
+    /// barrier, so no peer deadlocks, and the failing thread surfaces the error.
     fn run_restored_one(
         self: &Arc<Self>,
         cp: VcpuCheckpoint,
@@ -448,14 +449,48 @@ impl VcpuManager {
         vtimer_offset: u64,
     ) -> Result<(), flint_hvf::Error> {
         let vcpu = HvfVcpu::new(cp.mpidr);
-        match &vcpu {
-            Ok(v) => self.vcpuids.lock().unwrap().push(v.id()),
-            Err(_) => self.shutdown.store(true, Ordering::Release),
+        let created = match &vcpu {
+            Ok(v) => {
+                self.vcpuids.lock().unwrap().push(v.id());
+                true
+            }
+            Err(_) => {
+                self.shutdown.store(true, Ordering::Release);
+                false
+            }
+        };
+
+        // Barrier 1: every redistributor now exists (or a creation failed).
+        barrier.wait();
+
+        // Restore this vCPU's registers and ICC state on its own thread.
+        let mut restore_err: Option<flint_hvf::Error> = None;
+        if created
+            && !self.shutdown.load(Ordering::Acquire)
+            && let Ok(v) = &vcpu
+        {
+            match v.restore_state(&cp.state, vtimer_offset) {
+                Ok(()) => {
+                    // Force the vtimer UNMASKED after restore, overriding the
+                    // checkpoint's mask. A vCPU captured just as HVF reported
+                    // VTIMER_ACTIVATED (common on idle secondary cores) would
+                    // otherwise resume masked and busy-loop. The interactive reset
+                    // path applies the same rule.
+                    let _ = flint_hvf::vcpu_set_vtimer_mask(v.id(), false);
+                }
+                Err(e) => {
+                    self.shutdown.store(true, Ordering::Release);
+                    restore_err = Some(e);
+                }
+            }
         }
 
-        // Barrier 1: every redistributor now exists (or someone failed).
-        let mut gic_err = None;
-        if barrier.wait().is_leader()
+        // Barrier 2: every vCPU's redistributor/ICC state has been written.
+        barrier.wait();
+
+        // The primary applies the shared GIC state last, with all vCPUs present.
+        let mut gic_err: Option<flint_hvf::Error> = None;
+        if cp.mpidr == mpidr_for(0)
             && !self.shutdown.load(Ordering::Acquire)
             && let Some(blob) = gic_blob.as_ref()
             && let Err(e) = flint_hvf::gic::gic_restore(blob)
@@ -463,20 +498,21 @@ impl VcpuManager {
             self.shutdown.store(true, Ordering::Release);
             gic_err = Some(e);
         }
-        // Barrier 2: GIC restore (if any) is complete before any register restore.
+
+        // Barrier 3: GIC restore complete before any vCPU runs guest code.
         barrier.wait();
 
         if self.shutdown.load(Ordering::Acquire) {
-            // Some thread failed creation or the GIC restore. Surface our own
-            // error; otherwise bail cleanly so the failing thread's error wins.
             return match vcpu {
                 Err(e) => Err(e),
-                Ok(_) => gic_err.map_or(Ok(()), Err),
+                Ok(_) => match restore_err.or(gic_err) {
+                    Some(e) => Err(e),
+                    None => Ok(()), // another thread is surfacing the real error
+                },
             };
         }
 
         let vcpu = vcpu.expect("not shutdown implies every vcpu was created");
-        vcpu.restore_state(&cp.state, vtimer_offset)?;
         self.run_loop(cp.mpidr, vcpu)
     }
 
@@ -781,6 +817,7 @@ impl VcpuManager {
         // never reach the barrier, deadlocking every peer already parked there.
         // Latching on the request flag here — not on the (lossy) Canceled exit —
         // guarantees every vCPU diverts to the rendezvous within one run().
+        let mut last_spin_log = std::time::Instant::now();
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 return Ok(());
@@ -834,7 +871,15 @@ impl VcpuManager {
                 }
                 VcpuExit::WaitForEventTimeout(d) => thread::sleep(d.min(MAX_PARK)),
                 VcpuExit::WaitForEvent => thread::sleep(MAX_PARK),
-                VcpuExit::WaitForEventExpired | VcpuExit::VtimerActivated => {}
+                VcpuExit::WaitForEventExpired => {
+                    if last_spin_log.elapsed() > Duration::from_secs(1) {
+                        last_spin_log = std::time::Instant::now();
+                        let pc = vcpu.pc().unwrap_or(0);
+                        let ctl = vcpu.read_cnvt_ctl().unwrap_or(0);
+                        eprintln!("[spin] vcpu {mpidr:#x} pc={pc:#x} cntv_ctl={ctl:#x}");
+                    }
+                }
+                VcpuExit::VtimerActivated => {}
                 other => log::debug!("unhandled vCPU exit: {other:?}"),
             }
         }
