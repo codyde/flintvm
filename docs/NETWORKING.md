@@ -138,8 +138,8 @@ sandbox applied, ordinary user. Reproduce with `tools/net-smoke.sh`.
 | DNS `nslookup example.com` via `10.0.2.3` | resolves |
 | `wget http://example.com` | 577 bytes, 200 |
 | `wget https://example.com` (busybox TLS) | 577 bytes, 200 |
-| 100 sequential tiny HTTP GETs via the gateway | 220–290 ms total, **2.2–2.9 ms each** |
-| 50 MiB HTTP download from host loopback | 280–390 ms, **~130–180 MB/s** |
+| 100 sequential tiny HTTP GETs via the gateway | 80–290 ms total, **0.8–2.9 ms each** |
+| 50 MiB HTTP download from host loopback | 130–390 ms, **~130–390 MB/s** |
 | `curl 127.0.0.1:18080` → guest `nc -l -p 8080` | response received |
 | `ping 10.0.2.2` / `ping 8.8.8.8` | 0.2 ms / 0.07 ms (synthetic) |
 
@@ -147,8 +147,9 @@ Throughput is bounded by the gateway's poll loop. `poll()` emits at most one
 packet per socket per call, so the driver drains up to 64 egress packets per
 iteration; before that change the same test measured ~36 MB/s. Deepening it
 again (or using `poll_egress` in a spin until the tx buffer is empty) is the
-next lever if a workload needs more. Repeated runs vary by roughly 2x with host
-load (the testbed is shared).
+next lever if a workload needs more. Repeated runs vary by up to 3x with host
+load (the testbed is shared with other lanes): the ranges above are real
+measurements of the same script.
 
 ## Sandbox interaction
 
