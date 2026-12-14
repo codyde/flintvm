@@ -379,6 +379,7 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             net: r.get("net")?,
             agent: r.get::<_, i64>("agent")? != 0,
             last_error: r.get("last_error")?,
+            timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
     })
@@ -447,6 +448,7 @@ mod tests {
                 vmm_log: "/v.log".into(),
                 agent: false,
                 last_error: None,
+                timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),
         }

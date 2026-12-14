@@ -210,11 +210,43 @@ fn no_agent_error(info: &VmInfo) -> DaemonError {
     )
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ExecQuery {
+    /// `raw` sends the request JSON in `X-Flint-Exec` and stdin in the body.
+    #[serde(default)]
+    stdin: Option<String>,
+}
+
 async fn exec_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(mut req): Json<ExecRequest>,
+    Query(q): Query<ExecQuery>,
+    request: axum::extract::Request,
 ) -> DResult<Response> {
+    let (parts, body) = request.into_parts();
+    let (mut req, stdin_stream) = if q.stdin.as_deref() == Some("raw") {
+        let meta = parts
+            .headers
+            .get("x-flint-exec")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                DaemonError::bad_request("exec?stdin=raw needs an X-Flint-Exec header")
+            })?;
+        let json = b64_decode(meta).map_err(|_| {
+            DaemonError::bad_request("X-Flint-Exec must be base64-encoded exec JSON")
+        })?;
+        let exec: ExecRequest = serde_json::from_slice(&json)
+            .map_err(|e| DaemonError::bad_request(format!("bad exec request: {e}")))?;
+        (exec, Some(body))
+    } else {
+        // Same ceiling as the default JSON extractor this replaced.
+        let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024)
+            .await
+            .map_err(|e| DaemonError::bad_request(format!("bad exec body: {e}")))?;
+        let exec: ExecRequest = serde_json::from_slice(&bytes)
+            .map_err(|e| DaemonError::bad_request(format!("bad exec request: {e}")))?;
+        (exec, None)
+    };
     let row = d.resolve_vm(&key)?;
     d.require_running(&row)?;
     if !row.info.agent {
@@ -234,15 +266,40 @@ async fn exec_vm(
         req.user = row.info.user.clone();
     }
 
+    // stdin is either small base64 in the request or the raw HTTP body.
+    let stdin_bytes = req.stdin.clone().and_then(|s| b64_decode(&s).ok());
+    let stdin_rx = stdin_stream.map(|body| {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        tokio::spawn(async move {
+            let mut stream = body.into_data_stream();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(b) if !b.is_empty() => {
+                        if tx.send(b).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        rx
+    });
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
+    // `flint run` asks the daemon to clean up so the CLI can return the exit
+    // code without waiting for VMM shutdown and disk removal.
+    let cleanup = req.cleanup;
+    let cleanup_daemon = Arc::clone(&d);
+    let cleanup_name = row.info.name.clone();
     tokio::task::spawn_blocking(move || {
         let send = |ev: ExecEvent| {
             let line = encode_exec_event(&ev);
             let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
         };
-        let result = (|| -> std::io::Result<()> {
+        let result = (|| -> std::io::Result<Option<ExecEvent>> {
             let spec = d2
                 .spec_for(&row2)
                 .map_err(|e| std::io::Error::other(e.body.error))?;
@@ -263,12 +320,19 @@ async fn exec_vm(
             let (mut wr, mut rd) = raw.into_parts();
             // stdin is written from a helper thread so a command that exits
             // before reading it cannot turn the close frame into an error.
-            let stdin = req.stdin.clone().and_then(|s| b64_decode(&s).ok());
+            let stdin_rx = stdin_rx;
+            let stdin_bytes = stdin_bytes.clone();
             let writer = std::thread::Builder::new()
                 .name("exec-stdin".into())
                 .spawn(move || {
                     use flint_proto::write_message;
-                    if let Some(bytes) = stdin {
+                    if let Some(mut rx) = stdin_rx {
+                        while let Some(chunk) = rx.blocking_recv() {
+                            if write_message(&mut wr, &Request::stdin(&chunk)).is_err() {
+                                return;
+                            }
+                        }
+                    } else if let Some(bytes) = stdin_bytes {
                         for chunk in bytes.chunks(32 * 1024) {
                             if write_message(&mut wr, &Request::stdin(chunk)).is_err() {
                                 return;
@@ -292,7 +356,7 @@ async fn exec_vm(
                     }
                     Ok(Some(AgentEvent::Exit { code, signal })) => {
                         send(ExecEvent::Exit { code, signal });
-                        break;
+                        return Ok(Some(ExecEvent::Exit { code, signal }));
                     }
                     Ok(Some(AgentEvent::Error { message, code })) => {
                         send(ExecEvent::Error(format!("{message} ({code})")));
@@ -309,10 +373,22 @@ async fn exec_vm(
             if let Some(w) = writer {
                 let _ = w.join();
             }
-            Ok(())
+            Ok(None)
         })();
-        if let Err(e) = result {
-            send(ExecEvent::Error(e.to_string()));
+        let exited_cleanly = match result {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                send(ExecEvent::Error(e.to_string()));
+                false
+            }
+        };
+        if cleanup && exited_cleanly {
+            tokio::spawn(async move {
+                if let Err(e) = cleanup_daemon.remove_vm(&cleanup_name, true).await {
+                    tracing::warn!(vm = %cleanup_name, "background cleanup failed: {e}");
+                }
+            });
         }
     });
 
@@ -375,12 +451,16 @@ async fn shell_vm(
 
     let d2 = Arc::clone(&d);
     let name = row.info.name.clone();
+    let cleanup = exec_req.cleanup;
     tokio::spawn(async move {
         match on_upgrade.await {
             Ok(upgraded) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
-                if let Err(e) = run_shell(d2, row, exec_req, io).await {
+                let ended = run_shell(d2, row, exec_req, io).await;
+                if let Err(e) = ended {
                     tracing::debug!(vm = %name, "shell ended: {e}");
+                } else if cleanup && let Err(e) = d.remove_vm(&name, true).await {
+                    tracing::warn!(vm = %name, "background cleanup failed: {e}");
                 }
             }
             Err(e) => tracing::debug!(vm = %name, "upgrade failed: {e}"),
@@ -768,9 +848,8 @@ async fn fork_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Json(req): Json<ForkRequest>,
-) -> DResult<Json<VmList>> {
-    let vms = d.fork_snapshot(&key, req).await?;
-    Ok(Json(VmList { vms }))
+) -> DResult<Json<ForkResponse>> {
+    Ok(Json(d.fork_snapshot(&key, req).await?))
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,35 @@ use crate::images::{ImageStore, LocalImageStore, OciImageStore};
 use crate::store::{StateStore, VmRow};
 use crate::{fsutil, names};
 
+/// Removes a half-created VM directory if the create fails before the row is
+/// inserted (an error after insert is handled by `remove_vm`).
+struct DirGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Releases a reserved name when the create scope ends (success or error).
+/// After insert the store itself prevents duplicates, so holding the
+/// reservation for the rest of the function is harmless.
+struct NameGuard<'a> {
+    daemon: &'a Daemon,
+    name: String,
+}
+
+impl Drop for NameGuard<'_> {
+    fn drop(&mut self) {
+        self.daemon.release_name(&self.name);
+    }
+}
+
 /// Port forwards owned by one VM.
 struct Forwarders {
     stop: Arc<AtomicBool>,
@@ -35,6 +64,9 @@ pub struct Daemon {
     pub started: Instant,
     seq: AtomicU64,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Names handed to a create but not inserted yet. Concurrent forks check
+    /// and insert separately; without this two clones can pick one name.
+    reserved_names: Mutex<HashSet<String>>,
     forwarders: Mutex<HashMap<String, Forwarders>>,
     shutdown: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -83,6 +115,7 @@ impl Daemon {
             started: Instant::now(),
             seq: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
+            reserved_names: Mutex::new(HashSet::new()),
             forwarders: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             shutdown_tx,
@@ -191,6 +224,7 @@ impl Daemon {
     }
 
     fn unique_name(&self, requested: Option<String>) -> DResult<String> {
+        let mut reserved = self.reserved_names.lock().unwrap();
         if let Some(name) = requested {
             if !names::valid_name(&name) {
                 return Err(DaemonError::bad_request(format!(
@@ -198,22 +232,28 @@ impl Daemon {
                 ))
                 .with_hint("for example `--name web-1`"));
             }
-            if self.store.get_vm_by_name(&name)?.is_some() {
+            if self.store.get_vm_by_name(&name)?.is_some() || reserved.contains(&name) {
                 return Err(
                     DaemonError::conflict(format!("a VM named {name:?} already exists")).with_hint(
                         format!("choose another name or remove it: `flint rm {name}`"),
                     ),
                 );
             }
+            reserved.insert(name.clone());
             return Ok(name);
         }
         for _ in 0..64 {
             let candidate = names::generate();
-            if self.store.get_vm_by_name(&candidate)?.is_none() {
+            if self.store.get_vm_by_name(&candidate)?.is_none() && !reserved.contains(&candidate) {
+                reserved.insert(candidate.clone());
                 return Ok(candidate);
             }
         }
         Err(DaemonError::internal("could not generate a unique VM name"))
+    }
+
+    fn release_name(&self, name: &str) {
+        self.reserved_names.lock().unwrap().remove(name);
     }
 
     fn unique_id(&self) -> String {
@@ -276,11 +316,18 @@ impl Daemon {
                     req.start,
                     req.net.clone(),
                 )
-                .await;
+                .await
+                .map(|(vm, _)| vm);
         }
+        let image_start = Instant::now();
         let image_ref = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
         let image = self.images.resolve(&image_ref).await?;
+        let image_ms = image_start.elapsed().as_millis() as u64;
         let name = self.unique_name(req.name.clone())?;
+        let _name_guard = NameGuard {
+            daemon: self,
+            name: name.clone(),
+        };
         let cpus = req
             .cpus
             .unwrap_or(DEFAULT_CPUS)
@@ -313,10 +360,15 @@ impl Daemon {
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
         std::fs::create_dir_all(dir.join("snapshots"))?;
+        let mut dir_guard = DirGuard {
+            path: dir.clone(),
+            keep: false,
+        };
         let console_log = dir.join("console.log");
         let vmm_log = dir.join("vmm.log");
         std::fs::File::create(&console_log)?;
         std::fs::File::create(&vmm_log)?;
+        let disk_start = Instant::now();
         let disk = dir.join("disk.img");
         fsutil::clone_file(&image.disk, &disk).map_err(|e| {
             DaemonError::internal(format!(
@@ -332,6 +384,7 @@ impl Daemon {
             std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| DaemonError::internal(format!("chmod {}: {e}", disk.display())))?;
         }
+        let disk_clone_ms = disk_start.elapsed().as_millis() as u64;
 
         let cmdline_extra = format!("init={} flint.hostname={name}", self.cfg.init);
         let info = VmInfo {
@@ -362,17 +415,41 @@ impl Daemon {
             vmm_log: vmm_log.display().to_string(),
             agent: false,
             last_error: None,
+            timings: None,
         };
         let row = VmRow {
             info,
             cmdline_extra,
         };
+        let db_start = Instant::now();
         self.store.insert_vm(&row)?;
+        dir_guard.keep = true;
         self.emit("vm.created", Some(&row.info), Some(row.info.state), None);
+        let db_insert_ms = db_start.elapsed().as_millis() as u64;
 
         if req.start.unwrap_or(true) {
-            match self.start_vm(&id).await {
-                Ok(vm) => Ok(vm),
+            match self.start_vm_timed(&id).await {
+                Ok((mut vm, st)) => {
+                    let timings = VmTimings {
+                        image_ms,
+                        disk_clone_ms,
+                        db_insert_ms,
+                        spawn_ms: st.spawn_ms,
+                        vmm_running_ms: st.vmm_running_ms,
+                        agent_ready_ms: st.agent_ready_ms,
+                        finalize_ms: st.finalize_ms,
+                        boot_ms: st.boot_ms,
+                    };
+                    tracing::debug!(
+                        vm = %vm.name,
+                        image_ms, disk_clone_ms, db_insert_ms, spawn_ms = st.spawn_ms,
+                        vmm_running_ms = st.vmm_running_ms, agent_ready_ms = st.agent_ready_ms,
+                        finalize_ms = st.finalize_ms, boot_ms = st.boot_ms,
+                        "run create phases"
+                    );
+                    vm.timings = Some(timings);
+                    Ok(vm)
+                }
                 Err(e) => {
                     if matches!(
                         e.status,
@@ -402,7 +479,8 @@ impl Daemon {
         mem_mib: Option<u64>,
         start: Option<bool>,
         net_override: Option<String>,
-    ) -> DResult<VmInfo> {
+    ) -> DResult<(VmInfo, CloneTiming)> {
+        let total_start = Instant::now();
         let requested_name = match (requested_name, name_prefix) {
             (Some(name), _) => Some(name),
             (None, Some(prefix)) => {
@@ -420,6 +498,10 @@ impl Daemon {
             (None, None) => None,
         };
         let name = self.unique_name(requested_name)?;
+        let _name_guard = NameGuard {
+            daemon: self,
+            name: name.clone(),
+        };
         let cpus = cpus
             .unwrap_or(snap.cpus)
             .clamp(1, self.cfg.host.cpus.max(1));
@@ -435,9 +517,15 @@ impl Daemon {
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
         std::fs::create_dir_all(dir.join("snapshots"))?;
+        let mut dir_guard = DirGuard {
+            path: dir.clone(),
+            keep: false,
+        };
 
         // Copy the snapshot and every ancestor into this VM's store: restore
-        // resolves a chain of full + diff layers inside one store.
+        // resolves a chain of full + diff layers inside one store. This is a
+        // blocking file operation, so clones forked together copy in parallel on
+        // the blocking pool instead of serialising on the async thread.
         let mut chain: Vec<SnapshotInfo> = vec![snap.clone()];
         let mut cursor = snap.clone();
         while let Some(parent_name) = cursor.parent.clone() {
@@ -454,20 +542,28 @@ impl Daemon {
             chain.push(parent.clone());
             cursor = parent;
         }
-        for layer in chain.iter().rev() {
-            let src = PathBuf::from(&layer.path);
-            let dst = dir.join("snapshots").join(&layer.name);
-            fsutil::clone_dir(&src, &dst).map_err(|e| {
-                DaemonError::internal(format!(
-                    "could not copy snapshot layer {}: {e}",
-                    src.display()
-                ))
-            })?;
-        }
+        let chain_start = Instant::now();
+        let copy_dir = dir.clone();
+        tokio::task::spawn_blocking(move || -> DResult<()> {
+            for layer in chain.iter().rev() {
+                let src = PathBuf::from(&layer.path);
+                let dst = copy_dir.join("snapshots").join(&layer.name);
+                fsutil::clone_dir(&src, &dst).map_err(|e| {
+                    DaemonError::internal(format!(
+                        "could not copy snapshot layer {}: {e}",
+                        src.display()
+                    ))
+                })?;
+            }
+            std::fs::File::create(copy_dir.join("console.log"))?;
+            std::fs::File::create(copy_dir.join("vmm.log"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("fork copy task failed: {e}")))??;
+        let chain_copy_ms = chain_start.elapsed().as_millis() as u64;
         let console_log = dir.join("console.log");
         let vmm_log = dir.join("vmm.log");
-        std::fs::File::create(&console_log)?;
-        std::fs::File::create(&vmm_log)?;
 
         let info = VmInfo {
             id: id.clone(),
@@ -505,13 +601,16 @@ impl Daemon {
             vmm_log: vmm_log.display().to_string(),
             agent: snap.agent,
             last_error: None,
+            timings: None,
         };
         // Restores take their command line from the snapshot, not from us.
         let row = VmRow {
             info,
             cmdline_extra: String::new(),
         };
+        let db_start = Instant::now();
         self.store.insert_vm(&row)?;
+        dir_guard.keep = true;
         self.emit_snapshot(
             "vm.forked",
             Some(&row.info),
@@ -519,22 +618,55 @@ impl Daemon {
             Some(format!("forked from snapshot {}", snap.name)),
             Some(&snap.name),
         );
-        if start.unwrap_or(true) {
-            match self.start_vm(&id).await {
-                Ok(vm) => Ok(vm),
+        let db_insert_ms = db_start.elapsed().as_millis() as u64;
+
+        let mut timing = CloneTiming {
+            name: row.info.name.clone(),
+            vm_id: id.clone(),
+            chain_copy_ms,
+            db_insert_ms,
+            ..Default::default()
+        };
+        let vm = if start.unwrap_or(true) {
+            match self.start_vm_timed(&id).await {
+                Ok((vm, st)) => {
+                    timing.spawn_ms = st.spawn_ms;
+                    timing.vmm_running_ms = st.vmm_running_ms;
+                    timing.agent_sync_ms = st.agent_ready_ms;
+                    timing.finalize_ms = st.finalize_ms;
+                    vm
+                }
                 Err(e) => {
                     // A failed restore never produced a usable VM; keep the error
                     // text (with the VMM tail) but don't litter `flint ls`.
                     let _ = self.remove_vm(&id, true).await;
-                    Err(e)
+                    return Err(e);
                 }
             }
         } else {
-            Ok(row.info)
-        }
+            row.info.clone()
+        };
+        timing.total_ms = total_start.elapsed().as_millis() as u64;
+        tracing::debug!(
+            vm = %timing.name,
+            total_ms = timing.total_ms,
+            chain_copy_ms = timing.chain_copy_ms,
+            db_insert_ms = timing.db_insert_ms,
+            spawn_ms = timing.spawn_ms,
+            vmm_running_ms = timing.vmm_running_ms,
+            agent_sync_ms = timing.agent_sync_ms,
+            finalize_ms = timing.finalize_ms,
+            "fork clone phases"
+        );
+        Ok((vm, timing))
     }
 
     pub async fn start_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        self.start_vm_timed(key).await.map(|(info, _)| info)
+    }
+
+    /// `start_vm` with a phase breakdown for `--timings` / debug logs.
+    async fn start_vm_timed(self: &Arc<Self>, key: &str) -> DResult<(VmInfo, StartTimings)> {
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
         let guard = self.lock_for(&id);
@@ -544,7 +676,7 @@ impl Daemon {
             .get_vm(&id)?
             .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
         match row.info.state {
-            VmState::Running => return Ok(row.info),
+            VmState::Running => return Ok((row.info, StartTimings::default())),
             VmState::Paused => {
                 return Err(
                     DaemonError::conflict(format!("VM {} is paused", row.info.name))
@@ -584,6 +716,7 @@ impl Daemon {
             None,
         );
 
+        let spawn_start = Instant::now();
         let pid = match self.backend.start(&spec).await {
             Ok(pid) => pid,
             Err(e) => {
@@ -601,9 +734,11 @@ impl Daemon {
         };
         row.info.pid = Some(pid);
         self.store.update_vm(&row)?;
+        let spawn_ms = spawn_start.elapsed().as_millis() as u64;
 
         match self.backend.wait_ready(&spec, pid).await {
             Ok(ready) => {
+                let finalize_start = Instant::now();
                 row.info.state = VmState::Running;
                 row.info.boot_ms = Some(ready.boot_ms);
                 row.info.agent = ready.agent;
@@ -629,7 +764,23 @@ impl Daemon {
                     Some(format!("ready in {} ms", ready.boot_ms)),
                 );
                 self.spawn_monitor(spec, pid);
-                Ok(row.info)
+                let timings = StartTimings {
+                    spawn_ms,
+                    vmm_running_ms: ready.vmm_running_ms.unwrap_or(0),
+                    agent_ready_ms: ready.agent_ready_ms.unwrap_or(0),
+                    finalize_ms: finalize_start.elapsed().as_millis() as u64,
+                    boot_ms: ready.boot_ms,
+                };
+                tracing::debug!(
+                    vm = %row.info.name,
+                    spawn_ms = timings.spawn_ms,
+                    vmm_running_ms = timings.vmm_running_ms,
+                    agent_ready_ms = timings.agent_ready_ms,
+                    finalize_ms = timings.finalize_ms,
+                    boot_ms = timings.boot_ms,
+                    "vm started"
+                );
+                Ok((row.info, timings))
             }
             Err(e) => {
                 let _ = self.backend.stop(&spec, pid).await;
@@ -855,7 +1006,7 @@ impl Daemon {
         }
         if row.info.cpus > 2 {
             return Err(DaemonError::conflict(format!(
-                "VM {} has {} vCPUs; snapshots and forks support at most 2 in v0.1",
+                "VM {} has {} vCPUs; snapshots and forks support at most 2 in 1.0",
                 row.info.name, row.info.cpus
             ))
             .with_hint("recreate it with `--cpus 2` (the default) to snapshot or fork"));
@@ -926,7 +1077,7 @@ impl Daemon {
         self: &Arc<Self>,
         source: &str,
         req: ForkRequest,
-    ) -> DResult<Vec<VmInfo>> {
+    ) -> DResult<ForkResponse> {
         let count = req.count.unwrap_or(1).clamp(1, 32);
         if req.name.is_some() && count > 1 {
             return Err(DaemonError::bad_request(
@@ -959,7 +1110,7 @@ impl Daemon {
             }
             Err(e) => return Err(e),
         };
-        // Resources are fixed by the snapshot in v0.1; accept the flags only
+        // Resources are fixed by the snapshot in 1.0; accept the flags only
         // when they match so scripts can be explicit without silently differing.
         if let Some(cpus) = req.cpus
             && cpus != snap.cpus
@@ -970,7 +1121,7 @@ impl Daemon {
                     snap.cpus,
                     if snap.cpus == 1 { "" } else { "s" }
                 ))
-                .with_hint("fork resources are fixed by the snapshot in v0.1; snapshot a VM with the size you want"));
+                .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
             }
         }
         if let Some(mem) = req.mem_mib
@@ -982,13 +1133,13 @@ impl Daemon {
                     format_mib(snap.mem_mib),
                     format_mib(mem)
                 ))
-                .with_hint("fork resources are fixed by the snapshot in v0.1; snapshot a VM with the size you want"));
+                .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
             }
         }
         // Restores in parallel: the whole point of forks is that N clones take
         // about as long as one.
         let mut futures = Vec::new();
-        for _ in 0..count {
+        for i in 0..count {
             let d = Arc::clone(self);
             let snap = snap.clone();
             let name = req.name.clone();
@@ -996,16 +1147,26 @@ impl Daemon {
             let labels = req.labels.clone();
             let start = req.start;
             futures.push(async move {
+                // Stagger starts by a few ms: restoring and syncing eight
+                // guests at once oversubscribes a laptop and inflates every
+                // clone's affinity round trip.
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(4) * i).await;
+                }
                 d.create_from_snapshot(&snap, name, prefix, labels, None, None, start, None)
                     .await
             });
         }
         let results = futures_util::future::join_all(futures).await;
         let mut out = Vec::new();
+        let mut timings = Vec::new();
         let mut first_error = None;
         for r in results {
             match r {
-                Ok(vm) => out.push(vm),
+                Ok((vm, timing)) => {
+                    out.push(vm);
+                    timings.push(timing);
+                }
                 Err(e) => {
                     if first_error.is_none() {
                         first_error = Some(e);
@@ -1013,10 +1174,18 @@ impl Daemon {
                 }
             }
         }
-        if out.is_empty() {
-            return Err(first_error.unwrap_or_else(|| DaemonError::internal("fork failed")));
+        if let Some(err) = first_error {
+            // All-or-nothing: a fork that produced fewer clones than asked for
+            // is surprising to script against, so undo the ones that worked.
+            for vm in &out {
+                let _ = self.remove_vm(&vm.id, true).await;
+            }
+            return Err(err);
         }
-        Ok(out)
+        if out.is_empty() {
+            return Err(DaemonError::internal("fork failed"));
+        }
+        Ok(ForkResponse { vms: out, timings })
     }
 
     pub async fn delete_snapshot(&self, key: &str, force: bool) -> DResult<()> {
@@ -1537,6 +1706,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_names_are_reserved_before_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        // Two creates that pick names before either inserts must not collide.
+        let a = d.unique_name(None).unwrap();
+        let b = d.unique_name(None).unwrap();
+        assert_ne!(a, b);
+        let c = d.unique_name(Some("web".into())).unwrap();
+        assert_eq!(c, "web");
+        assert!(d.unique_name(Some("web".into())).is_err());
+        d.release_name(&c);
+        assert_eq!(d.unique_name(Some("web".into())).unwrap(), "web");
+        d.release_name(&a);
+        d.release_name(&b);
+    }
+
+    #[tokio::test]
     async fn vm_disk_is_a_writable_private_clone() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1613,7 +1799,8 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .vms;
         assert_eq!(forks.len(), 4);
         assert!(forks.iter().all(|f| f.state == VmState::Running));
         assert!(
@@ -1699,6 +1886,12 @@ mod tests {
             })
             .await
             .unwrap();
+        // create clamps requested vCPUs to the host's core count, and small CI
+        // runners have 2-4 cores. Force the stored value so this test exercises
+        // the snapshot guard rather than the host's CPU count.
+        let mut row = d.resolve_vm(&vm.name).unwrap();
+        row.info.cpus = 3;
+        d.store.update_vm(&row).unwrap();
         let err = d
             .snapshot_vm(&vm.name, Some("s".into()), BTreeMap::new())
             .await
@@ -1760,6 +1953,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .vms
             .remove(0);
         d.delete_snapshot("base", true).await.unwrap();
         d.remove_vm(&fork.name, true).await.unwrap();

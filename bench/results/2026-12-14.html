@@ -1,0 +1,326 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>flint benchmarks — Apple silicon</title><style>
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 28px 32px 48px; background: #f4f6f9; color: #1d2433;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+.wrap { max-width: 1240px; margin: 0 auto; }
+h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.02em; }
+h2 { font-size: 19px; margin: 34px 0 10px; letter-spacing: -0.01em; }
+h2 .tag { font-size: 12px; font-weight: 500; color: #66718a; margin-left: 8px; }
+.sub { color: #66718a; margin: 0 0 18px; }
+.card { background: #fff; border: 1px solid #e3e8ef; border-radius: 12px; padding: 16px 18px;
+  margin: 12px 0; box-shadow: 0 1px 2px rgba(16,24,40,.04); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: right; padding: 6px 8px; border-bottom: 1px solid #eef1f5; }
+th:first-child, td:first-child { text-align: left; }
+th { color: #66718a; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+tr:last-child td { border-bottom: 0; }
+.kv { display: flex; flex-wrap: wrap; gap: 10px 26px; font-size: 13px; color: #3a465c; }
+.kv b { color: #1d2433; }
+.pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+  background: #eef2ff; color: #3451c6; }
+.ok { background: #e8f8f1; color: #0c7a57; }
+.bad { background: #fdecec; color: #b42318; }
+.warn { background: #fff6e5; color: #96590a; }
+.note { color: #66718a; font-size: 12.5px; margin: 8px 0 0; }
+.big { font-size: 30px; font-weight: 700; letter-spacing: -0.02em; }
+.big span { font-size: 14px; font-weight: 500; color: #66718a; margin-left: 4px; }
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.kpi { background: #fff; border: 1px solid #e3e8ef; border-radius: 12px; padding: 14px 16px; }
+.kpi .l { color: #66718a; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+@media print { body { background: #fff; padding: 0; } .card, .kpi { box-shadow: none; } }
+</style></head>
+<body><div class="wrap">
+<h1>flint benchmarks — Apple silicon</h1>
+<p class="sub">flint microVM performance — measured on Apple silicon with the real
+guest agent; every boot/restore is a full Hypervisor.framework VM driven through
+flint-vmm. Shared testbed: load and competing VMs are recorded for each run.</p>
+<div class="card"><div class="kv"><span>chip <b>Apple M1 Pro</b></span><span>macOS <b>27.2.1</b></span><span>host <b>8 cpu / 16.0 GiB</b></span><span>load (1/5/15) <b>2.97 / 2.98 / 2.99</b></span><span>other flint-vmm <b>0</b></span><span>pressure <b>1</b></span><span>free <b>104.6 MiB</b></span><span>VMM <b>41c9749e657de985</b></span><span>run at <b>2026-12-14T14:56:15Z</b></span></div></div>
+
+<h2>Cold boot <span class="tag">process start → first agent pong</span></h2><div class="kpis"><div class="kpi"><div class="l">1 vCPU · p50</div><div class="big">122.1<span>ms</span></div><div class="note">p90 131.7 ms · n=50 · failures 0</div></div><div class="kpi"><div class="l">2 vCPU · p50</div><div class="big">151.0<span>ms</span></div><div class="note">p90 165.0 ms · n=50 · failures 0</div></div></div><div class="card"><svg width="1160" height="250" viewBox="0 0 1160 250"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="1 vCPU cold boot (n=50)">
+  <rect width="1160" height="250" fill="#ffffff"/>
+  <line x1="56" y1="200.0" x2="1126" y2="200.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="56" y1="158.5" x2="1126" y2="158.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="162.5" font-size="11" fill="#8a94a6" text-anchor="end">10</text>
+<line x1="56" y1="117.0" x2="1126" y2="117.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="121.0" font-size="11" fill="#8a94a6" text-anchor="end">20</text>
+<line x1="56" y1="75.5" x2="1126" y2="75.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="79.5" font-size="11" fill="#8a94a6" text-anchor="end">30</text>
+<line x1="56" y1="34.0" x2="1126" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">40</text>
+<text x="48" y="24" font-size="10" fill="#8a94a6" text-anchor="end">count</text>
+<rect x="57.0" y="34.0" width="74.4" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="133.4" y="162.7" width="74.4" height="37.4" rx="2" fill="#4f7cff"/>
+<rect x="209.9" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="286.3" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="362.7" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="439.1" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="515.6" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="592.0" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="668.4" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="744.9" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="821.3" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="897.7" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="974.1" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="1050.6" y="195.8" width="74.4" height="4.2" rx="2" fill="#4f7cff"/>
+<text x="56" y="218" font-size="11" fill="#8a94a6">110.1 ms</text>
+<text x="1126" y="218" font-size="11" fill="#8a94a6" text-anchor="end">319.6 ms</text>
+<text x="56" y="20" font-size="13" font-weight="600" fill="#1d2433">1 vCPU cold boot (n=50)</text>
+</svg><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>50</td><td>110.1</td><td><b>122.1</b></td>
+<td>131.7</td><td>231.3</td><td>319.6</td>
+<td>125.5</td><td>28.7</td></tr></table><p class="note">guest reported uptime {'n': 50, 'min': 60, 'p50': 70.5, 'p90': 81.0, 'p99': 90.51, 'max': 91, 'mean': 71.02, 'stdev': 8.09} ms at first pong; load 2.47 at start.</p></div><div class="card"><svg width="1160" height="250" viewBox="0 0 1160 250"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="2 vCPU cold boot (n=50)">
+  <rect width="1160" height="250" fill="#ffffff"/>
+  <line x1="56" y1="200.0" x2="1126" y2="200.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="56" y1="158.5" x2="1126" y2="158.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="162.5" font-size="11" fill="#8a94a6" text-anchor="end">3</text>
+<line x1="56" y1="117.0" x2="1126" y2="117.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="121.0" font-size="11" fill="#8a94a6" text-anchor="end">6</text>
+<line x1="56" y1="75.5" x2="1126" y2="75.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="79.5" font-size="11" fill="#8a94a6" text-anchor="end">9</text>
+<line x1="56" y1="34.0" x2="1126" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">12</text>
+<text x="48" y="24" font-size="10" fill="#8a94a6" text-anchor="end">count</text>
+<rect x="57.0" y="144.7" width="74.4" height="55.3" rx="2" fill="#4f7cff"/>
+<rect x="133.4" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="209.9" y="158.5" width="74.4" height="41.5" rx="2" fill="#4f7cff"/>
+<rect x="286.3" y="34.0" width="74.4" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="362.7" y="130.8" width="74.4" height="69.2" rx="2" fill="#4f7cff"/>
+<rect x="439.1" y="144.7" width="74.4" height="55.3" rx="2" fill="#4f7cff"/>
+<rect x="515.6" y="34.0" width="74.4" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="592.0" y="172.3" width="74.4" height="27.7" rx="2" fill="#4f7cff"/>
+<rect x="668.4" y="172.3" width="74.4" height="27.7" rx="2" fill="#4f7cff"/>
+<rect x="744.9" y="172.3" width="74.4" height="27.7" rx="2" fill="#4f7cff"/>
+<rect x="821.3" y="186.2" width="74.4" height="13.8" rx="2" fill="#4f7cff"/>
+<rect x="897.7" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="974.1" y="186.2" width="74.4" height="13.8" rx="2" fill="#4f7cff"/>
+<rect x="1050.6" y="172.3" width="74.4" height="27.7" rx="2" fill="#4f7cff"/>
+<text x="56" y="218" font-size="11" fill="#8a94a6">134.7 ms</text>
+<text x="1126" y="218" font-size="11" fill="#8a94a6" text-anchor="end">179.4 ms</text>
+<text x="56" y="20" font-size="13" font-weight="600" fill="#1d2433">2 vCPU cold boot (n=50)</text>
+</svg><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>50</td><td>134.7</td><td><b>151.0</b></td>
+<td>165.0</td><td>178.0</td><td>179.4</td>
+<td>151.9</td><td>9.7</td></tr></table><p class="note">guest reported uptime {'n': 50, 'min': 90, 'p50': 102.5, 'p90': 111.9, 'p99': 126.1, 'max': 131, 'mean': 105.68, 'stdev': 8.1} ms at first pong; load 3.04 at start.</p></div><h2>Restore <span class="tag">snapshot once, then sequential restores → first pong</span></h2>
+<div class="card"><svg width="1160" height="250" viewBox="0 0 1160 250"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="restore (n=50, failures 0)">
+  <rect width="1160" height="250" fill="#ffffff"/>
+  <line x1="56" y1="200.0" x2="1126" y2="200.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="56" y1="158.5" x2="1126" y2="158.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="162.5" font-size="11" fill="#8a94a6" text-anchor="end">4</text>
+<line x1="56" y1="117.0" x2="1126" y2="117.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="121.0" font-size="11" fill="#8a94a6" text-anchor="end">7</text>
+<line x1="56" y1="75.5" x2="1126" y2="75.5" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="79.5" font-size="11" fill="#8a94a6" text-anchor="end">10</text>
+<line x1="56" y1="34.0" x2="1126" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="48" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">14</text>
+<text x="48" y="24" font-size="10" fill="#8a94a6" text-anchor="end">count</text>
+<rect x="57.0" y="34.0" width="74.4" height="166.0" rx="2" fill="#4f7cff"/>
+<rect x="133.4" y="93.3" width="74.4" height="106.7" rx="2" fill="#4f7cff"/>
+<rect x="209.9" y="105.1" width="74.4" height="94.9" rx="2" fill="#4f7cff"/>
+<rect x="286.3" y="81.4" width="74.4" height="118.6" rx="2" fill="#4f7cff"/>
+<rect x="362.7" y="152.6" width="74.4" height="47.4" rx="2" fill="#4f7cff"/>
+<rect x="439.1" y="164.4" width="74.4" height="35.6" rx="2" fill="#4f7cff"/>
+<rect x="515.6" y="188.1" width="74.4" height="11.9" rx="2" fill="#4f7cff"/>
+<rect x="592.0" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="668.4" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="744.9" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="821.3" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="897.7" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="974.1" y="200.0" width="74.4" height="0.0" rx="2" fill="#4f7cff"/>
+<rect x="1050.6" y="188.1" width="74.4" height="11.9" rx="2" fill="#4f7cff"/>
+<text x="56" y="218" font-size="11" fill="#8a94a6">17.9 ms</text>
+<text x="1126" y="218" font-size="11" fill="#8a94a6" text-anchor="end">23.7 ms</text>
+<text x="56" y="20" font-size="13" font-weight="600" fill="#1d2433">restore (n=50, failures 0)</text>
+</svg>
+<table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>50</td><td>17.9</td><td><b>18.9</b></td>
+<td>19.9</td><td>22.1</td><td>23.7</td>
+<td>19.0</td><td>0.9</td></tr></table>
+<p class="note">per-clone phys_footprint p50 6.1 MiB,
+max 6.5 MiB; free memory after 491.3 MiB.</p>
+</div><h2>Fork fan-out <span class="tag">N concurrent restores of one snapshot, 3 runs each</span></h2>
+<div class="grid2">
+<div class="card"><svg width="1160" height="260" viewBox="0 0 1160 260"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="wall time until all clones replied (median)">
+  <rect width="1160" height="260" fill="#ffffff"/>
+  <line x1="60" y1="210.0" x2="1120" y2="210.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="214.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="60" y1="166.0" x2="1120" y2="166.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="170.0" font-size="11" fill="#8a94a6" text-anchor="end">32</text>
+<line x1="60" y1="122.0" x2="1120" y2="122.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="126.0" font-size="11" fill="#8a94a6" text-anchor="end">63</text>
+<line x1="60" y1="78.0" x2="1120" y2="78.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="82.0" font-size="11" fill="#8a94a6" text-anchor="end">95</text>
+<line x1="60" y1="34.0" x2="1120" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">127</text>
+<rect x="91.8" y="184.4" width="113.1" height="25.6" rx="3" fill="#12a37a"/>
+<text x="148.3" y="178.4" font-size="11" fill="#1d2433" text-anchor="middle">18.5</text>
+<text x="148.3" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=1</text>
+<rect x="268.5" y="181.9" width="113.1" height="28.1" rx="3" fill="#12a37a"/>
+<text x="325.0" y="175.9" font-size="11" fill="#1d2433" text-anchor="middle">20.3</text>
+<text x="325.0" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=2</text>
+<rect x="445.1" y="176.4" width="113.1" height="33.6" rx="3" fill="#12a37a"/>
+<text x="501.7" y="170.4" font-size="11" fill="#1d2433" text-anchor="middle">24.2</text>
+<text x="501.7" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=4</text>
+<rect x="621.8" y="158.6" width="113.1" height="51.4" rx="3" fill="#12a37a"/>
+<text x="678.3" y="152.6" font-size="11" fill="#1d2433" text-anchor="middle">37.1</text>
+<text x="678.3" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=8</text>
+<rect x="798.5" y="110.9" width="113.1" height="99.1" rx="3" fill="#12a37a"/>
+<text x="855.0" y="104.9" font-size="11" fill="#1d2433" text-anchor="middle">71.5</text>
+<text x="855.0" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=16</text>
+<rect x="975.1" y="50.0" width="113.1" height="160.0" rx="3" fill="#12a37a"/>
+<text x="1031.7" y="44.0" font-size="11" fill="#1d2433" text-anchor="middle">115.4</text>
+<text x="1031.7" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=32</text>
+<text x="60" y="20" font-size="13" font-weight="600" fill="#1d2433">wall time until all clones replied (median) (ms)</text>
+</svg></div>
+<div class="card"><svg width="1160" height="260" viewBox="0 0 1160 260"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="per-clone phys_footprint (p50)">
+  <rect width="1160" height="260" fill="#ffffff"/>
+  <line x1="60" y1="210.0" x2="1120" y2="210.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="214.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="60" y1="166.0" x2="1120" y2="166.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="170.0" font-size="11" fill="#8a94a6" text-anchor="end">2</text>
+<line x1="60" y1="122.0" x2="1120" y2="122.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="126.0" font-size="11" fill="#8a94a6" text-anchor="end">4</text>
+<line x1="60" y1="78.0" x2="1120" y2="78.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="82.0" font-size="11" fill="#8a94a6" text-anchor="end">5</text>
+<line x1="60" y1="34.0" x2="1120" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">7</text>
+<rect x="91.8" y="59.8" width="113.1" height="150.2" rx="3" fill="#8a5cf6"/>
+<text x="148.3" y="53.8" font-size="11" fill="#1d2433" text-anchor="middle">6.1</text>
+<text x="148.3" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=1</text>
+<rect x="268.5" y="59.8" width="113.1" height="150.2" rx="3" fill="#8a5cf6"/>
+<text x="325.0" y="53.8" font-size="11" fill="#1d2433" text-anchor="middle">6.1</text>
+<text x="325.0" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=2</text>
+<rect x="445.1" y="59.8" width="113.1" height="150.2" rx="3" fill="#8a5cf6"/>
+<text x="501.7" y="53.8" font-size="11" fill="#1d2433" text-anchor="middle">6.1</text>
+<text x="501.7" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=4</text>
+<rect x="621.8" y="53.7" width="113.1" height="156.3" rx="3" fill="#8a5cf6"/>
+<text x="678.3" y="47.7" font-size="11" fill="#1d2433" text-anchor="middle">6.3</text>
+<text x="678.3" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=8</text>
+<rect x="798.5" y="50.0" width="113.1" height="160.0" rx="3" fill="#8a5cf6"/>
+<text x="855.0" y="44.0" font-size="11" fill="#1d2433" text-anchor="middle">6.5</text>
+<text x="855.0" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=16</text>
+<rect x="975.1" y="50.0" width="113.1" height="160.0" rx="3" fill="#8a5cf6"/>
+<text x="1031.7" y="44.0" font-size="11" fill="#1d2433" text-anchor="middle">6.5</text>
+<text x="1031.7" y="228.0" font-size="11" fill="#66718a" text-anchor="middle">N=32</text>
+<text x="60" y="20" font-size="13" font-weight="600" fill="#1d2433">per-clone phys_footprint (p50) (MiB)</text>
+</svg></div>
+</div>
+<div class="card"><table>
+<tr><th>N</th><th>runs</th><th>failed</th><th>wall median (ms)</th><th>per-run walls (ms)</th><th>footprint p50 (MiB)</th><th>footprint max (MiB)</th></tr>
+<tr><td>1</td><td>3</td><td>0</td><td><b>18.5</b></td><td class='runs'>23.0, 18.4, 18.5</td><td>6.1</td><td>6.1</td></tr><tr><td>2</td><td>3</td><td>0</td><td><b>20.3</b></td><td class='runs'>19.2, 20.3, 20.3</td><td>6.1</td><td>6.2</td></tr><tr><td>4</td><td>3</td><td>0</td><td><b>24.2</b></td><td class='runs'>24.2, 24.5, 23.8</td><td>6.1</td><td>6.5</td></tr><tr><td>8</td><td>3</td><td>0</td><td><b>37.1</b></td><td class='runs'>37.1, 35.9, 37.1</td><td>6.3</td><td>6.6</td></tr><tr><td>16</td><td>3</td><td>0</td><td><b>71.5</b></td><td class='runs'>62.9, 83.1, 71.5</td><td>6.5</td><td>6.6</td></tr><tr><td>32</td><td>3</td><td>0</td><td><b>115.4</b></td><td class='runs'>115.4, 110.2, 115.5</td><td>6.5</td><td>6.7</td></tr></table>
+<p class="note">Wall time is measured from the first spawn to the last pong, per run; the median is shown.
+Footprints sampled after every clone replied, before teardown. 0 failures at every size.
+Load at run: 3.93, 0 other VMMs.</p></div><h2>Density <span class="tag">idle restored 512 MiB clones</span></h2>
+<div class="card"><svg width="1160" height="280" viewBox="0 0 1160 280"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="clones fit: 64 / 64 (ok)">
+  <rect width="1160" height="280" fill="#ffffff"/>
+  <text x="60" y="20" font-size="13" font-weight="600" fill="#1d2433">clones fit: 64 / 64 (ok) (MiB)</text>
+<line x1="60" y1="224.0" x2="1110" y2="224.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="228.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="60" y1="176.5" x2="1110" y2="176.5" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="180.5" font-size="11" fill="#8a94a6" text-anchor="end">140</text>
+<line x1="60" y1="129.0" x2="1110" y2="129.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="133.0" font-size="11" fill="#8a94a6" text-anchor="end">279</text>
+<line x1="60" y1="81.5" x2="1110" y2="81.5" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="85.5" font-size="11" fill="#8a94a6" text-anchor="end">419</text>
+<line x1="60" y1="34.0" x2="1110" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">559</text>
+<line x1="60" y1="224" x2="1110" y2="224" stroke="#c9d1dd"/>
+<path d="M76.4,221.9 L92.8,219.9 L109.2,217.8 L125.6,215.7 L142.0,213.7 L158.4,211.6 L174.8,209.5 L191.2,207.4 L207.7,205.4 L224.1,203.3 L240.5,201.2 L256.9,199.1 L273.3,197.1 L289.7,195.0 L306.1,192.9 L322.5,190.9 L338.9,188.8 L355.3,186.8 L371.7,184.5 L388.1,182.5 L404.5,180.4 L420.9,178.4 L437.3,176.1 L453.8,174.1 L470.2,172.0 L486.6,169.9 L503.0,167.8 L519.4,165.8 L535.8,163.7 L552.2,161.6 L568.6,159.5 L585.0,157.3 L601.4,155.3 L617.8,153.2 L634.2,151.1 L650.6,149.0 L667.0,146.9 L683.4,144.8 L699.8,142.6 L716.2,140.4 L732.7,138.3 L749.1,136.2 L765.5,134.0 L781.9,131.9 L798.3,129.8 L814.7,127.7 L831.1,125.5 L847.5,123.4 L863.9,121.3 L880.3,119.2 L896.7,117.0 L913.1,114.8 L929.5,112.7 L945.9,110.7 L962.3,108.5 L978.8,106.3 L995.2,104.3 L1011.6,102.1 L1028.0,100.0 L1044.4,97.7 L1060.8,95.7 L1077.2,93.6 L1093.6,91.5 L1110.0,89.5" fill="none" stroke="#4f7cff" stroke-width="1.6"/>
+<rect x="952" y="37" width="158" height="15" fill="#ffffff" opacity="0.85"/>
+<line x1="960" y1="44" x2="978" y2="44" stroke="#4f7cff" stroke-width="2.5"/>
+<text x="984" y="48" font-size="11" fill="#4f7cff">sum of clone footprints</text>
+<path d="M76.4,48.1 L92.8,50.7 L109.2,53.5 L125.6,56.3 L142.0,62.6 L158.4,63.4 L174.8,65.8 L191.2,70.3 L207.7,78.8 L224.1,87.3 L240.5,99.5 L256.9,105.7 L273.3,109.3 L289.7,112.4 L306.1,116.0 L322.5,119.7 L338.9,123.4 L355.3,127.2 L371.7,130.9 L388.1,134.1 L404.5,138.4 L420.9,144.3 L437.3,148.9 L453.8,151.3 L470.2,155.0 L486.6,158.7 L503.0,162.4 L519.4,166.1 L535.8,169.9 L552.2,173.6 L568.6,177.3 L585.0,181.1 L601.4,184.9 L617.8,188.9 L634.2,192.8 L650.6,197.5 L667.0,198.0 L683.4,200.5 L699.8,200.5 L716.2,201.1 L732.7,201.2 L749.1,201.4 L765.5,200.5 L781.9,199.2 L798.3,200.4 L814.7,202.3 L831.1,202.3 L847.5,202.9 L863.9,201.3 L880.3,202.5 L896.7,201.9 L913.1,201.9 L929.5,199.0 L945.9,201.2 L962.3,202.1 L978.8,191.9 L995.2,194.9 L1011.6,198.9 L1028.0,201.3 L1044.4,202.3 L1060.8,200.4 L1077.2,201.7 L1093.6,201.3 L1110.0,199.2" fill="none" stroke="#12a37a" stroke-width="1.6"/>
+<rect x="952" y="53" width="158" height="15" fill="#ffffff" opacity="0.85"/>
+<line x1="960" y1="60" x2="978" y2="60" stroke="#12a37a" stroke-width="2.5"/>
+<text x="984" y="64" font-size="11" fill="#12a37a">host free memory</text>
+<text x="60" y="244" font-size="11" fill="#8a94a6">0 clones</text>
+<text x="1110" y="244" font-size="11" fill="#8a94a6" text-anchor="end">64 clones</text>
+<text x="52" y="244" font-size="11" fill="#8a94a6" text-anchor="end"></text>
+</svg>
+<p class="note">first failure / stop reason: none (reached the cap).
+Sum of phys_footprint 395.5 MiB across 64 clones;
+free memory 522.4 → 62.7 MiB.
+Each clone is a MAP_PRIVATE restore, so untouched pages stay shared. Free-memory deltas are
+noisy on a shared host; the footprint sum is the stable measure. Idle CPU: p50 0.2%, max 1.4% (ok). Load at run:
+3.54, 0 other VMMs.</p></div><h2>Soak <span class="tag">500 + 500 cycles, leak check <span class="pill ok">clean</span></span></h2>
+<div class="card"><svg width="1160" height="280" viewBox="0 0 1160 280"
+     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="cycle time across the soak">
+  <rect width="1160" height="280" fill="#ffffff"/>
+  <text x="60" y="20" font-size="13" font-weight="600" fill="#1d2433">cycle time across the soak (ms)</text>
+<line x1="60" y1="224.0" x2="1110" y2="224.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="228.0" font-size="11" fill="#8a94a6" text-anchor="end">0</text>
+<line x1="60" y1="176.5" x2="1110" y2="176.5" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="180.5" font-size="11" fill="#8a94a6" text-anchor="end">274</text>
+<line x1="60" y1="129.0" x2="1110" y2="129.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="133.0" font-size="11" fill="#8a94a6" text-anchor="end">548</text>
+<line x1="60" y1="81.5" x2="1110" y2="81.5" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="85.5" font-size="11" fill="#8a94a6" text-anchor="end">823</text>
+<line x1="60" y1="34.0" x2="1110" y2="34.0" stroke="#eceff3" stroke-width="1"/>
+<text x="52" y="38.0" font-size="11" fill="#8a94a6" text-anchor="end">1097</text>
+<line x1="60" y1="224" x2="1110" y2="224" stroke="#c9d1dd"/>
+<path d="M60.0,198.2 L62.1,199.0 L64.2,197.3 L66.3,198.0 L68.4,199.7 L70.5,197.0 L72.6,196.6 L74.7,198.7 L76.8,200.5 L78.9,200.7 L81.0,199.8 L83.1,196.0 L85.3,197.2 L87.4,198.9 L89.5,197.3 L91.6,199.0 L93.7,197.2 L95.8,198.8 L97.9,198.5 L100.0,198.3 L102.1,196.6 L104.2,197.1 L106.3,198.9 L108.4,198.8 L110.5,200.6 L112.6,198.4 L114.7,199.0 L116.8,198.6 L118.9,198.8 L121.0,197.2 L123.1,199.1 L125.2,197.1 L127.3,197.2 L129.4,198.9 L131.5,198.7 L133.6,197.0 L135.8,195.2 L137.9,198.2 L140.0,196.5 L142.1,197.7 L144.2,195.3 L146.3,196.8 L148.4,198.4 L150.5,200.5 L152.6,198.7 L154.7,197.1 L156.8,200.7 L158.9,199.1 L161.0,198.7 L163.1,197.3 L165.2,197.2 L167.3,195.5 L169.4,197.1 L171.5,197.1 L173.6,198.9 L175.7,198.7 L177.8,197.2 L179.9,197.3 L182.0,198.7 L184.1,196.3 L186.3,198.3 L188.4,199.0 L190.5,195.3 L192.6,198.8 L194.7,196.9 L196.8,197.4 L198.9,197.2 L201.0,198.7 L203.1,197.1 L205.2,199.0 L207.3,197.0 L209.4,193.8 L211.5,198.3 L213.6,198.7 L215.7,197.1 L217.8,199.0 L219.9,200.7 L222.0,198.9 L224.1,195.5 L226.2,197.2 L228.3,198.9 L230.4,198.6 L232.5,198.5 L234.6,198.9 L236.8,199.0 L238.9,197.5 L241.0,198.1 L243.1,199.0 L245.2,199.0 L247.3,196.7 L249.4,194.6 L251.5,198.1 L253.6,196.2 L255.7,194.8 L257.8,198.9 L259.9,195.1 L262.0,197.7 L264.1,196.8 L266.2,196.0 L268.3,196.6 L270.4,198.6 L272.5,198.4 L274.6,198.7 L276.7,198.6 L278.8,198.6 L280.9,197.9 L283.0,198.0 L285.2,195.0 L287.3,196.3 L289.4,196.9 L291.5,197.0 L293.6,198.7 L295.7,197.0 L297.8,197.1 L299.9,195.1 L302.0,198.7 L304.1,196.8 L306.2,198.7 L308.3,197.0 L310.4,198.7 L312.5,200.5 L314.6,198.8 L316.7,198.9 L318.8,197.0 L320.9,197.2 L323.0,197.2 L325.1,197.8 L327.2,197.0 L329.3,198.6 L331.4,197.0 L333.5,197.1 L335.7,198.8 L337.8,198.7 L339.9,196.9 L342.0,198.3 L344.1,198.9 L346.2,198.7 L348.3,198.3 L350.4,197.2 L352.5,198.8 L354.6,198.6 L356.7,198.5 L358.8,200.4 L360.9,197.1 L363.0,198.6 L365.1,197.0 L367.2,198.7 L369.3,197.0 L371.4,197.1 L373.5,197.0 L375.6,196.5 L377.7,194.8 L379.8,197.0 L381.9,198.8 L384.0,195.4 L386.2,198.4 L388.3,197.0 L390.4,198.6 L392.5,198.8 L394.6,199.8 L396.7,198.7 L398.8,197.1 L400.9,197.2 L403.0,196.7 L405.1,196.5 L407.2,197.1 L409.3,198.7 L411.4,198.4 L413.5,198.8 L415.6,198.9 L417.7,197.0 L419.8,200.2 L421.9,197.1 L424.0,198.4 L426.1,196.4 L428.2,195.6 L430.3,197.9 L432.4,198.6 L434.5,198.8 L436.7,194.9 L438.8,200.3 L440.9,198.7 L443.0,197.2 L445.1,198.1 L447.2,195.0 L449.3,195.8 L451.4,194.4 L453.5,198.3 L455.6,198.2 L457.7,197.8 L459.8,198.7 L461.9,200.3 L464.0,197.9 L466.1,196.0 L468.2,195.6 L470.3,197.9 L472.4,198.4 L474.5,197.0 L476.6,197.1 L478.7,198.1 L480.8,198.7 L482.9,198.9 L485.1,196.5 L487.2,198.7 L489.3,194.6 L491.4,196.9 L493.5,198.5 L495.6,198.7 L497.7,198.9 L499.8,196.8 L501.9,198.7 L504.0,198.7 L506.1,198.6 L508.2,198.9 L510.3,197.0 L512.4,196.7 L514.5,197.5 L516.6,196.6 L518.7,198.8 L520.8,197.0 L522.9,198.5 L525.0,192.9 L527.1,195.0 L529.2,198.7 L531.3,197.1 L533.4,197.1 L535.6,196.8 L537.7,196.9 L539.8,198.3 L541.9,197.0 L544.0,198.9 L546.1,199.0 L548.2,197.1 L550.3,198.7 L552.4,198.9 L554.5,198.6 L556.6,198.9 L558.7,200.8 L560.8,196.8 L562.9,198.9 L565.0,194.9 L567.1,197.7 L569.2,195.8 L571.3,196.5 L573.4,199.0 L575.5,198.7 L577.6,196.9 L579.7,199.0 L581.8,198.9 L583.9,198.4 L586.1,198.9 L588.2,197.1 L590.3,197.3 L592.4,196.8 L594.5,198.7 L596.6,198.7 L598.7,197.2 L600.8,199.0 L602.9,198.2 L605.0,199.1 L607.1,198.0 L609.2,196.1 L611.3,196.9 L613.4,198.0 L615.5,197.3 L617.6,198.9 L619.7,197.2 L621.8,198.7 L623.9,200.8 L626.0,198.9 L628.1,196.2 L630.2,198.3 L632.3,194.6 L634.4,198.5 L636.6,196.7 L638.7,194.6 L640.8,198.4 L642.9,189.9 L645.0,196.5 L647.1,198.7 L649.2,198.1 L651.3,193.4 L653.4,196.3 L655.5,198.5 L657.6,198.6 L659.7,196.7 L661.8,197.1 L663.9,198.4 L666.0,195.1 L668.1,196.3 L670.2,198.5 L672.3,196.7 L674.4,194.7 L676.5,196.2 L678.6,198.0 L680.7,197.9 L682.8,198.8 L684.9,198.2 L687.1,198.8 L689.2,195.3 L691.3,199.5 L693.4,198.5 L695.5,197.6 L697.6,200.1 L699.7,198.7 L701.8,198.2 L703.9,198.2 L706.0,197.1 L708.1,197.9 L710.2,197.6 L712.3,191.4 L714.4,193.7 L716.5,196.9 L718.6,199.0 L720.7,198.1 L722.8,198.2 L724.9,198.0 L727.0,196.3 L729.1,197.0 L731.2,198.4 L733.3,196.8 L735.5,197.8 L737.6,196.8 L739.7,198.7 L741.8,194.6 L743.9,195.4 L746.0,193.3 L748.1,196.8 L750.2,197.5 L752.3,196.2 L754.4,197.7 L756.5,196.6 L758.6,196.6 L760.7,196.4 L762.8,194.9 L764.9,198.0 L767.0,196.9 L769.1,192.4 L771.2,197.2 L773.3,194.7 L775.4,198.1 L777.5,196.6 L779.6,198.0 L781.7,193.0 L783.8,199.8 L786.0,192.5 L788.1,195.8 L790.2,197.6 L792.3,197.5 L794.4,198.3 L796.5,197.2 L798.6,197.5 L800.7,196.8 L802.8,196.0 L804.9,195.6 L807.0,197.4 L809.1,198.5 L811.2,198.1 L813.3,197.6 L815.4,197.4 L817.5,195.6 L819.6,194.5 L821.7,196.7 L823.8,198.1 L825.9,200.3 L828.0,198.2 L830.1,194.8 L832.2,196.3 L834.3,196.2 L836.5,198.5 L838.6,197.8 L840.7,197.7 L842.8,196.1 L844.9,198.1 L847.0,196.0 L849.1,191.9 L851.2,197.4 L853.3,197.8 L855.4,197.1 L857.5,198.8 L859.6,197.0 L861.7,195.9 L863.8,197.6 L865.9,198.9 L868.0,197.2 L870.1,198.5 L872.2,198.7 L874.3,195.3 L876.4,198.7 L878.5,198.4 L880.6,198.0 L882.7,198.0 L884.8,198.7 L887.0,198.6 L889.1,197.2 L891.2,198.8 L893.3,200.5 L895.4,198.4 L897.5,199.2 L899.6,196.2 L901.7,198.9 L903.8,197.9 L905.9,198.1 L908.0,198.6 L910.1,197.5 L912.2,197.1 L914.3,198.7 L916.4,198.4 L918.5,196.9 L920.6,195.7 L922.7,197.8 L924.8,198.6 L926.9,198.6 L929.0,198.4 L931.1,199.0 L933.2,198.7 L935.4,197.0 L937.5,199.9 L939.6,197.1 L941.7,198.9 L943.8,198.6 L945.9,197.0 L948.0,200.4 L950.1,200.7 L952.2,198.1 L954.3,198.6 L956.4,197.0 L958.5,195.2 L960.6,200.3 L962.7,198.2 L964.8,196.9 L966.9,197.1 L969.0,197.1 L971.1,198.6 L973.2,198.7 L975.3,198.9 L977.4,198.4 L979.5,198.6 L981.6,198.5 L983.7,198.9 L985.9,198.7 L988.0,198.2 L990.1,198.9 L992.2,198.2 L994.3,198.2 L996.4,200.4 L998.5,198.3 L1000.6,198.6 L1002.7,197.9 L1004.8,198.6 L1006.9,198.6 L1009.0,196.9 L1011.1,197.1 L1013.2,198.6 L1015.3,198.1 L1017.4,198.9 L1019.5,198.7 L1021.6,197.1 L1023.7,196.3 L1025.8,196.1 L1027.9,198.7 L1030.0,198.5 L1032.1,197.1 L1034.2,198.8 L1036.4,197.0 L1038.5,198.8 L1040.6,196.7 L1042.7,198.5 L1044.8,198.1 L1046.9,196.0 L1049.0,197.1 L1051.1,198.6 L1053.2,198.9 L1055.3,197.1 L1057.4,193.3 L1059.5,197.2 L1061.6,196.2 L1063.7,198.7 L1065.8,198.6 L1067.9,197.2 L1070.0,197.0 L1072.1,198.7 L1074.2,200.8 L1076.3,200.5 L1078.4,200.0 L1080.5,197.1 L1082.6,198.8 L1084.7,195.4 L1086.9,196.8 L1089.0,199.8 L1091.1,197.1 L1093.2,198.8 L1095.3,197.0 L1097.4,196.8 L1099.5,197.9 L1101.6,196.6 L1103.7,196.7 L1105.8,198.7 L1107.9,198.6 L1110.0,198.1" fill="none" stroke="#4f7cff" stroke-width="1.6"/>
+<rect x="952" y="37" width="158" height="15" fill="#ffffff" opacity="0.85"/>
+<line x1="960" y1="44" x2="978" y2="44" stroke="#4f7cff" stroke-width="2.5"/>
+<text x="984" y="48" font-size="11" fill="#4f7cff">boot</text>
+<path d="M60.0,48.1 L62.1,215.1 L64.2,219.1 L66.3,220.4 L68.4,220.8 L70.5,220.9 L72.6,220.8 L74.7,220.8 L76.8,220.8 L78.9,220.8 L81.0,220.8 L83.1,220.8 L85.3,220.9 L87.4,220.9 L89.5,220.9 L91.6,220.9 L93.7,220.8 L95.8,220.7 L97.9,220.7 L100.0,220.7 L102.1,220.7 L104.2,220.6 L106.3,220.7 L108.4,220.7 L110.5,220.5 L112.6,220.6 L114.7,220.6 L116.8,220.6 L118.9,220.7 L121.0,220.8 L123.1,220.9 L125.2,220.9 L127.3,220.8 L129.4,220.8 L131.5,220.9 L133.6,220.8 L135.8,220.8 L137.9,220.7 L140.0,220.9 L142.1,220.9 L144.2,220.9 L146.3,220.9 L148.4,220.9 L150.5,221.0 L152.6,220.9 L154.7,221.0 L156.8,220.9 L158.9,220.8 L161.0,221.0 L163.1,220.9 L165.2,220.7 L167.3,220.9 L169.4,220.9 L171.5,221.0 L173.6,220.9 L175.7,220.9 L177.8,221.0 L179.9,221.0 L182.0,220.9 L184.1,220.9 L186.3,220.9 L188.4,220.9 L190.5,221.0 L192.6,220.8 L194.7,220.9 L196.8,220.9 L198.9,220.7 L201.0,220.8 L203.1,220.8 L205.2,220.8 L207.3,220.8 L209.4,220.8 L211.5,220.9 L213.6,220.9 L215.7,220.8 L217.8,220.8 L219.9,220.7 L222.0,220.7 L224.1,220.7 L226.2,220.7 L228.3,220.7 L230.4,220.6 L232.5,220.8 L234.6,220.5 L236.8,220.7 L238.9,220.8 L241.0,220.8 L243.1,220.8 L245.2,220.8 L247.3,220.8 L249.4,220.9 L251.5,220.8 L253.6,220.8 L255.7,220.8 L257.8,220.8 L259.9,220.8 L262.0,220.7 L264.1,220.8 L266.2,220.8 L268.3,220.8 L270.4,220.4 L272.5,220.8 L274.6,220.9 L276.7,220.9 L278.8,220.8 L280.9,220.8 L283.0,220.8 L285.2,220.8 L287.3,220.9 L289.4,220.8 L291.5,220.8 L293.6,220.8 L295.7,220.6 L297.8,220.8 L299.9,220.8 L302.0,220.8 L304.1,220.9 L306.2,220.8 L308.3,220.8 L310.4,220.8 L312.5,220.6 L314.6,220.7 L316.7,220.7 L318.8,220.8 L320.9,220.6 L323.0,220.8 L325.1,220.8 L327.2,220.8 L329.3,220.8 L331.4,220.9 L333.5,220.8 L335.7,220.8 L337.8,220.8 L339.9,220.8 L342.0,220.9 L344.1,220.8 L346.2,220.8 L348.3,220.8 L350.4,220.8 L352.5,220.8 L354.6,220.8 L356.7,220.8 L358.8,220.8 L360.9,220.8 L363.0,220.8 L365.1,220.6 L367.2,220.5 L369.3,220.7 L371.4,220.6 L373.5,220.7 L375.6,220.7 L377.7,220.8 L379.8,220.9 L381.9,220.8 L384.0,220.9 L386.2,220.9 L388.3,220.9 L390.4,220.9 L392.5,220.9 L394.6,220.7 L396.7,220.7 L398.8,220.8 L400.9,220.8 L403.0,220.8 L405.1,220.8 L407.2,220.9 L409.3,220.9 L411.4,221.0 L413.5,220.9 L415.6,220.9 L417.7,220.9 L419.8,220.8 L421.9,220.8 L424.0,221.0 L426.1,221.0 L428.2,220.9 L430.3,220.8 L432.4,220.8 L434.5,220.9 L436.7,220.8 L438.8,220.8 L440.9,220.8 L443.0,220.9 L445.1,220.9 L447.2,220.8 L449.3,220.9 L451.4,220.9 L453.5,220.8 L455.6,220.8 L457.7,220.7 L459.8,220.8 L461.9,220.9 L464.0,220.9 L466.1,220.9 L468.2,220.8 L470.3,220.8 L472.4,220.8 L474.5,220.9 L476.6,220.9 L478.7,221.0 L480.8,220.9 L482.9,220.9 L485.1,220.9 L487.2,220.9 L489.3,220.8 L491.4,220.8 L493.5,220.8 L495.6,220.9 L497.7,220.5 L499.8,220.5 L501.9,220.9 L504.0,220.9 L506.1,220.9 L508.2,220.7 L510.3,220.9 L512.4,220.9 L514.5,220.9 L516.6,220.9 L518.7,220.8 L520.8,220.8 L522.9,220.9 L525.0,220.9 L527.1,220.9 L529.2,220.6 L531.3,220.7 L533.4,220.9 L535.6,220.9 L537.7,221.0 L539.8,220.9 L541.9,220.8 L544.0,220.9 L546.1,220.8 L548.2,220.7 L550.3,220.9 L552.4,220.9 L554.5,220.8 L556.6,220.9 L558.7,220.8 L560.8,220.8 L562.9,220.9 L565.0,220.9 L567.1,220.8 L569.2,220.9 L571.3,220.9 L573.4,220.9 L575.5,220.9 L577.6,220.9 L579.7,220.9 L581.8,220.9 L583.9,220.5 L586.1,220.8 L588.2,220.8 L590.3,220.8 L592.4,220.9 L594.5,220.8 L596.6,220.7 L598.7,220.9 L600.8,220.6 L602.9,220.8 L605.0,220.5 L607.1,220.9 L609.2,220.9 L611.3,220.8 L613.4,220.8 L615.5,220.9 L617.6,220.9 L619.7,220.8 L621.8,220.8 L623.9,220.9 L626.0,220.8 L628.1,220.8 L630.2,220.9 L632.3,220.9 L634.4,220.9 L636.6,220.9 L638.7,220.9 L640.8,220.9 L642.9,220.8 L645.0,220.9 L647.1,220.8 L649.2,220.8 L651.3,220.8 L653.4,220.9 L655.5,220.9 L657.6,220.9 L659.7,220.7 L661.8,220.8 L663.9,220.9 L666.0,220.8 L668.1,220.9 L670.2,220.9 L672.3,220.9 L674.4,220.9 L676.5,220.9 L678.6,220.9 L680.7,220.7 L682.8,220.8 L684.9,220.8 L687.1,220.9 L689.2,220.9 L691.3,220.9 L693.4,220.9 L695.5,220.9 L697.6,220.9 L699.7,220.8 L701.8,220.7 L703.9,220.8 L706.0,220.7 L708.1,220.9 L710.2,220.7 L712.3,220.7 L714.4,220.5 L716.5,220.7 L718.6,220.8 L720.7,220.8 L722.8,220.9 L724.9,221.0 L727.0,221.0 L729.1,220.7 L731.2,220.9 L733.3,220.9 L735.5,221.0 L737.6,220.9 L739.7,220.6 L741.8,220.8 L743.9,220.5 L746.0,220.8 L748.1,220.9 L750.2,221.0 L752.3,220.8 L754.4,220.8 L756.5,220.8 L758.6,220.6 L760.7,220.5 L762.8,220.6 L764.9,220.7 L767.0,220.6 L769.1,220.2 L771.2,220.8 L773.3,220.6 L775.4,220.8 L777.5,220.8 L779.6,220.9 L781.7,221.0 L783.8,220.9 L786.0,220.8 L788.1,220.9 L790.2,220.9 L792.3,220.9 L794.4,220.9 L796.5,220.9 L798.6,220.8 L800.7,220.9 L802.8,220.9 L804.9,220.9 L807.0,220.9 L809.1,220.8 L811.2,220.8 L813.3,220.7 L815.4,220.7 L817.5,220.7 L819.6,220.6 L821.7,220.6 L823.8,220.7 L825.9,220.7 L828.0,220.8 L830.1,220.8 L832.2,220.8 L834.3,220.9 L836.5,220.9 L838.6,220.9 L840.7,220.8 L842.8,220.8 L844.9,220.5 L847.0,220.7 L849.1,220.6 L851.2,218.1 L853.3,220.6 L855.4,220.7 L857.5,220.7 L859.6,220.8 L861.7,220.9 L863.8,220.7 L865.9,220.7 L868.0,220.8 L870.1,220.8 L872.2,220.9 L874.3,220.6 L876.4,220.6 L878.5,220.7 L880.6,220.6 L882.7,220.7 L884.8,220.9 L887.0,220.6 L889.1,220.7 L891.2,220.8 L893.3,220.8 L895.4,220.9 L897.5,220.9 L899.6,220.9 L901.7,220.6 L903.8,220.7 L905.9,220.8 L908.0,220.7 L910.1,220.8 L912.2,220.8 L914.3,220.8 L916.4,220.9 L918.5,220.9 L920.6,220.9 L922.7,220.8 L924.8,220.9 L926.9,220.9 L929.0,220.8 L931.1,220.8 L933.2,220.9 L935.4,220.9 L937.5,220.9 L939.6,220.9 L941.7,220.7 L943.8,220.8 L945.9,220.7 L948.0,220.6 L950.1,220.6 L952.2,220.7 L954.3,220.7 L956.4,220.7 L958.5,220.8 L960.6,220.8 L962.7,220.9 L964.8,220.8 L966.9,220.8 L969.0,220.9 L971.1,220.8 L973.2,220.7 L975.3,220.7 L977.4,220.8 L979.5,220.8 L981.6,220.8 L983.7,220.9 L985.9,220.8 L988.0,220.9 L990.1,220.7 L992.2,220.8 L994.3,220.7 L996.4,220.8 L998.5,220.8 L1000.6,220.8 L1002.7,220.8 L1004.8,220.8 L1006.9,220.9 L1009.0,220.8 L1011.1,220.8 L1013.2,220.9 L1015.3,220.8 L1017.4,220.8 L1019.5,220.9 L1021.6,220.9 L1023.7,220.9 L1025.8,220.9 L1027.9,220.8 L1030.0,220.9 L1032.1,220.7 L1034.2,220.8 L1036.4,220.8 L1038.5,220.8 L1040.6,220.8 L1042.7,220.8 L1044.8,220.8 L1046.9,220.9 L1049.0,220.8 L1051.1,220.8 L1053.2,220.8 L1055.3,220.8 L1057.4,220.9 L1059.5,220.8 L1061.6,220.9 L1063.7,220.8 L1065.8,220.9 L1067.9,220.8 L1070.0,220.9 L1072.1,220.9 L1074.2,220.6 L1076.3,220.8 L1078.4,220.8 L1080.5,220.8 L1082.6,220.8 L1084.7,220.9 L1086.9,220.8 L1089.0,220.9 L1091.1,220.8 L1093.2,220.9 L1095.3,220.8 L1097.4,220.8 L1099.5,220.8 L1101.6,220.8 L1103.7,220.8 L1105.8,220.9 L1107.9,220.9 L1110.0,220.8" fill="none" stroke="#12a37a" stroke-width="1.6"/>
+<rect x="952" y="53" width="158" height="15" fill="#ffffff" opacity="0.85"/>
+<line x1="960" y1="60" x2="978" y2="60" stroke="#12a37a" stroke-width="2.5"/>
+<text x="984" y="64" font-size="11" fill="#12a37a">restore</text>
+<text x="60" y="244" font-size="11" fill="#8a94a6">0 cycle</text>
+<text x="1110" y="244" font-size="11" fill="#8a94a6" text-anchor="end">499 cycle</text>
+<text x="52" y="244" font-size="11" fill="#8a94a6" text-anchor="end"></text>
+</svg>
+<div class="grid2" style="margin-top:8px">
+<div><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>500</td><td>133.8</td><td><b>150.1</b></td>
+<td>162.9</td><td>179.3</td><td>196.8</td>
+<td>152.1</td><td>8.7</td></tr></table><p class="note">boot cycles: 500, failures 0, wall 77.0 s</p></div>
+<div><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>500</td><td>17.3</td><td><b>18.3</b></td>
+<td>19.3</td><td>21.0</td><td>1015.6</td>
+<td>20.5</td><td>44.6</td></tr></table><p class="note">restore cycles: 500, failures 0, wall 19.3 s</p></div>
+</div>
+<p class="note">leftovers after the soak: 0 live VMMs,
+6 socket files (the reused paths), 0 instance dirs.
+Boot cycles stop through the control socket; restore cycles are SIGTERMed and, on this VMM,
+also take the clean exit path — the final graceful-stop probe
+removed its instance dir
+(rc 0). Physical disk change across the cycles:
+7272 MiB.
+Restore cycles killed: 500. Load during the soak: 2.97.
+Free memory 113.7 → 93.1 (after cycles) →
+105.3 MiB (after cleanup); available (free+inactive)
+3760.8 MiB; memory free 48%.</p>
+</div><h2>4-vCPU soak <span class="tag">200 sequential + 4×16 concurrent restores <span class="pill ok">all pinged</span></span></h2>
+<div class="card"><table><tr><th>n</th><th>min</th><th>p50</th><th>p90</th><th>p99</th><th>max</th><th>mean</th><th>stdev</th></tr>
+<tr><td>200</td><td>17.6</td><td><b>18.4</b></td>
+<td>19.4</td><td>22.6</td><td>27.6</td>
+<td>18.6</td><td>1.0</td></tr></table>
+<p class="note">sequential 4-vCPU restores: n=200, failures 0, wall 7.2 s. Idle CPU across 64 sampled clones: p50 0.5%, max 3.4% (ok - no WFI spin). Load at run: 4.24.</p>
+<table style="margin-top:8px"><tr><th>round</th><th>replied</th><th>failed</th><th>wall (ms)</th><th>idle CPU max (%)</th></tr>
+<tr><td>0</td><td>16/16</td><td>0</td><td><b>21.2</b></td><td>3.3</td></tr><tr><td>1</td><td>16/16</td><td>0</td><td><b>18.7</b></td><td>2.8</td></tr><tr><td>2</td><td>16/16</td><td>0</td><td><b>21.8</b></td><td>3.4</td></tr><tr><td>3</td><td>16/16</td><td>0</td><td><b>26.2</b></td><td>3.3</td></tr></table></div><h2>Guest networking <span class="tag">tools/net-smoke.sh on the same host <span class="pill ok">ok</span></span></h2>
+<div class="card"><table>
+<tr><th>metric</th><th>value</th></tr>
+<tr><td>DHCP lease</td><td>10.0.2.15</td></tr>
+<tr><td>DNS</td><td>resolved</td></tr>
+<tr><td>HTTP / HTTPS body</td><td>577 B / 577 B</td></tr>
+<tr><td>tiny GET latency (mean)</td><td>0.70 ms</td></tr>
+<tr><td>50 MiB download</td><td>555.6 MiB/s</td></tr>
+<tr><td>host → guest forward</td><td>ok</td></tr>
+</table>
+<p class="note">load 3.85 during the run; 0 other flint-vmm processes.</p></div>
+
+<p class="note" style="margin-top:28px">Generated by bench/report.py from 2026-12-14T14:56:15Z.
+Charts are inline SVG; this file has no external dependencies.</p>
+</div></body></html>

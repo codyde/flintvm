@@ -322,7 +322,13 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
         Request::Sync {
             unix_time_ns,
             entropy,
+            hostname,
         } => {
+            // A combined restore op: set the hostname, clock and entropy in one
+            // connection (saves a vsock round trip on fork).
+            if let Some(h) = hostname.as_deref() {
+                do_configure(Some(h), None)?;
+            }
             do_sync(unix_time_ns, &entropy)?;
             out.send(&Event::Synced);
             Ok(())

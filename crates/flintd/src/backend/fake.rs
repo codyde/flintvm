@@ -72,7 +72,7 @@ impl VmmBackend for FakeBackend {
         std::fs::write(
             &spec.console_log,
             format!(
-                "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=0.1.0 uptime_ms={}\n",
+                "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=1.0.0 uptime_ms={}\n",
                 spec.image,
                 spec.cpus,
                 spec.mem_mib,
@@ -158,6 +158,8 @@ impl VmmBackend for FakeBackend {
             boot_ms: self.boot_ms,
             agent: true,
             pid,
+            vmm_running_ms: Some(0),
+            agent_ready_ms: Some(0),
         })
     }
 

@@ -438,12 +438,21 @@ impl AgentClient {
 
     /// Set the guest clock and reseed its RNG.
     pub fn sync(&mut self) -> io::Result<()> {
+        self.sync_with_hostname(None)
+    }
+
+    /// `sync`, optionally also setting the guest hostname in the same op.
+    pub fn sync_with_hostname(&mut self, hostname: Option<String>) -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| io::Error::other(e.to_string()))?;
         let mut entropy = [0u8; 64];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
-        self.send(&Request::sync(now.as_nanos() as i64, &entropy))?;
+        self.send(&Request::sync_with_hostname(
+            now.as_nanos() as i64,
+            &entropy,
+            hostname,
+        ))?;
         match self.recv()? {
             Event::Synced => Ok(()),
             other => Err(unexpected("synced", &other)),
@@ -552,7 +561,7 @@ mod tests {
             write_message(
                 &mut s,
                 &Event::Pong {
-                    version: "0.1.0".into(),
+                    version: "1.0.0".into(),
                     uptime_ms: 7,
                 },
             )
@@ -572,7 +581,7 @@ mod tests {
         assert_eq!(
             c.ping().unwrap(),
             Pong {
-                version: "0.1.0".into(),
+                version: "1.0.0".into(),
                 uptime_ms: 7
             }
         );
@@ -913,7 +922,7 @@ impl ReadyListener {
                             ),
                         ));
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }

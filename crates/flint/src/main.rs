@@ -150,6 +150,9 @@ pub struct RunArgs {
     /// Boot in the background and print the VM name.
     #[arg(short = 'd', long)]
     pub detach: bool,
+    /// Print a phase breakdown (image, disk, boot, exec, cleanup).
+    #[arg(long)]
+    pub timings: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -313,6 +316,9 @@ pub struct ForkArgs {
     /// Create but do not boot the clones.
     #[arg(long)]
     pub no_start: bool,
+    /// Print a per-clone phase breakdown.
+    #[arg(long)]
+    pub timings: bool,
 }
 
 #[derive(Args, Debug)]

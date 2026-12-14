@@ -16,11 +16,11 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 
 | op | fields | agent replies |
 |---|---|---|
-| `ping` | – | `{"kind":"pong","version":"0.1.0","uptime_ms":N}` |
+| `ping` | – | `{"kind":"pong","version":"1.0.0","uptime_ms":N}` |
 | `exec` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `tty?: bool`, `rows?: n`, `cols?: n`, `user?: str` | `{"kind":"started","pid":N}`, then any number of `{"kind":"stdout","data":b64}` / `{"kind":"stderr","data":b64}` (no stderr when `tty`), then `{"kind":"exit","code":N}` or `{"kind":"exit","signal":N}` |
 | `read_file` | `path` | `{"kind":"file","mode":N,"size":N}`, then `{"kind":"chunk","data":b64}` frames, then `{"kind":"eof"}` |
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
-| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes) | `{"kind":"synced"}` — sets the guest clock and mixes entropy into the RNG (used after snapshot restore and fork) |
+| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str` | `{"kind":"synced"}` — sets the guest clock and mixes entropy into the RNG; `hostname` additionally sets it in the same op (one round trip after snapshot restore and fork) |
 | `configure` | `hostname?: str`, `net?: {ip, gateway, dns: [str]}` (CIDR `ip`) | `{"kind":"configured"}` |
 | `shutdown` | `reboot?: bool` | `{"kind":"ok"}` then powers off |
 
@@ -31,7 +31,7 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 **Errors:** any failure is `{"kind":"error","message":"...","code":"ENOENT"|"EACCES"|"EINVAL"|"EIO"|"UNSUPPORTED"}`
 and the agent closes the connection.
 
-**Readiness:** after init, the agent writes `FLINT_AGENT_READY v=0.1.0 uptime_ms=N`
+**Readiness:** after init, the agent writes `FLINT_AGENT_READY v=1.0.0 uptime_ms=N`
 to `/dev/console` (or `/dev/kmsg` if no console). The host should not rely on this
 line: the authoritative check is a successful `ping`.
 
@@ -44,10 +44,11 @@ zombies; on SIGTERM / `shutdown`, sync and power off.
 **Readiness events (guest → host, vsock port 5253).** After init (once the agent's
 listener is bound) and again after every successful `sync`, the agent connects to
 host CID 2, port **5253**, sends exactly one frame and closes:
-`{"kind":"ready","version":"0.1.0","uptime_ms":N,"boot_id":"<uuid>"}`.
+`{"kind":"ready","version":"1.0.0","uptime_ms":N,"boot_id":"<uuid>"}`.
 Best effort: up to 5 retries with 100–800 ms backoff; never blocks init. With
 `flint-vmm --vsock-uds V` the host listens on `V_5253`. `sync` stays the
-authoritative restore/fork signal and `ping` the liveness check.
+authoritative restore/fork signal and `ping` the liveness check. After a restore
+the host sends one `sync` with `hostname` instead of a separate `configure`.
 
 **Port forwarding.** `tcp_connect` with `port: n`: the agent connects to
 `127.0.0.1:<port>` in the guest, replies `{"kind":"connected"}`, and the vsock

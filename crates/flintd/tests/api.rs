@@ -152,7 +152,8 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .vms;
     assert_eq!(forks.len(), 2);
     for f in &forks {
         assert_eq!(f.state, VmState::Running);
@@ -173,7 +174,8 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .vms;
     assert_eq!(more.len(), 1);
 
     // Pause/resume/stop/start.
@@ -487,6 +489,8 @@ fn labels_filter_snapshots_and_fork_metadata() {
             },
         )
         .unwrap();
+    assert_eq!(forks.timings.len(), 2);
+    let forks = forks.vms;
     assert_eq!(forks.len(), 2);
     for f in &forks {
         assert!(f.name.starts_with("job-"), "{}", f.name);
