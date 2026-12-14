@@ -33,7 +33,12 @@ pub struct VirtioNet<B: NetBackend> {
 impl<B: NetBackend> VirtioNet<B> {
     pub fn new(backend: B) -> Self {
         let mac = backend.mac();
-        Self { backend, mac, dropped_rx: 0, link_up: true }
+        Self {
+            backend,
+            mac,
+            dropped_rx: 0,
+            link_up: true,
+        }
     }
 
     pub fn dropped_rx(&self) -> u64 {
@@ -71,14 +76,22 @@ impl<B: NetBackend> VirtioDevice for VirtioNet<B> {
         DEVICE_ID_NET
     }
     fn device_features(&self, sel: u32) -> u32 {
-        if sel == 0 { (1 << VIRTIO_NET_F_MAC) | (1 << VIRTIO_NET_F_STATUS) } else { 0 }
+        if sel == 0 {
+            (1 << VIRTIO_NET_F_MAC) | (1 << VIRTIO_NET_F_STATUS)
+        } else {
+            0
+        }
     }
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         // virtio-net config: bytes 0..6 = MAC, 6..8 = status. The Linux driver
         // reads the MAC byte-by-byte, so serve any width from this 8-byte image.
         let mut cfg = [0u8; 8];
         cfg[..6].copy_from_slice(&self.mac);
-        let status: u16 = if self.link_up { VIRTIO_NET_S_LINK_UP } else { 0 };
+        let status: u16 = if self.link_up {
+            VIRTIO_NET_S_LINK_UP
+        } else {
+            0
+        };
         cfg[6..8].copy_from_slice(&status.to_le_bytes());
         let off = offset as usize;
         for (i, b) in data.iter_mut().enumerate() {
@@ -166,7 +179,10 @@ mod tests {
         let net = VirtioNet::new(FakeBackend::default());
         assert_eq!(net.device_id(), 1);
         assert_eq!(net.queue_count(), 2);
-        assert_eq!(net.device_features(0) & (1 << VIRTIO_NET_F_MAC), 1 << VIRTIO_NET_F_MAC);
+        assert_eq!(
+            net.device_features(0) & (1 << VIRTIO_NET_F_MAC),
+            1 << VIRTIO_NET_F_MAC
+        );
         // The full MAC is served, including byte-by-byte reads (as Linux does).
         let mut mac = [0u8; 6];
         net.config_read(0, &mut mac);
@@ -199,7 +215,10 @@ mod tests {
         let mut net = VirtioNet::new(backend.clone());
         let mut vq = Virtqueue::new(8, desc, avail, used);
         assert!(net.handle_notify(1, &mut vq, &m)); // TX = queue 1
-        assert_eq!(backend.0.lock().unwrap().as_slice(), &[vec![0xde, 0xad, 0xbe, 0xef]]);
+        assert_eq!(
+            backend.0.lock().unwrap().as_slice(),
+            &[vec![0xde, 0xad, 0xbe, 0xef]]
+        );
         assert_eq!(m.read_u16(used + 2), Some(1));
     }
 

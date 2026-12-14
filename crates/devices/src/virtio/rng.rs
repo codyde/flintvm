@@ -18,7 +18,12 @@ const VIRTIO_ID_RNG: u32 = 4;
 fn fill_random(buf: &mut [u8]) {
     for chunk in buf.chunks_mut(256) {
         let ret = unsafe { libc::getentropy(chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
-        assert_eq!(ret, 0, "getentropy failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            ret,
+            0,
+            "getentropy failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
@@ -144,7 +149,10 @@ mod tests {
         assert_eq!(m.read_u32(USED + 8), Some(0));
         let mut out = [0u8; 64];
         assert!(m.read_slice(DATA, &mut out));
-        assert!(out.iter().all(|&b| b == 0xAA), "non-writable desc must not be filled");
+        assert!(
+            out.iter().all(|&b| b == 0xAA),
+            "non-writable desc must not be filled"
+        );
     }
 
     #[test]

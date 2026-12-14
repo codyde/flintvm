@@ -64,7 +64,10 @@ impl<W: Write + Send> Serial<W> {
     /// A serial with no interrupt line (output only; smoke tests).
     pub fn new(out: W) -> Self {
         let irq: Arc<dyn IrqLine> = Arc::new(crate::virtio::NoopIrq);
-        Self { inner: vm_superio::Serial::new(SerialIrq::Noop, out), irq }
+        Self {
+            inner: vm_superio::Serial::new(SerialIrq::Noop, out),
+            irq,
+        }
     }
 
     /// A serial whose interrupt pulses the given GIC line — required for the
@@ -134,7 +137,10 @@ impl<W: Write + Send> BusDevice for Serial<W> {
         if let (Ok(off), 1) = (u8::try_from(offset), data.len()) {
             data[0] = self.inner.read(off);
         } else {
-            log::warn!("serial: ignored read (offset={offset:#x}, len={})", data.len());
+            log::warn!(
+                "serial: ignored read (offset={offset:#x}, len={})",
+                data.len()
+            );
         }
     }
 
@@ -144,7 +150,10 @@ impl<W: Write + Send> BusDevice for Serial<W> {
                 log::warn!("serial: write error at offset {off:#x}: {e}");
             }
         } else {
-            log::warn!("serial: ignored write (offset={offset:#x}, len={})", data.len());
+            log::warn!(
+                "serial: ignored write (offset={offset:#x}, len={})",
+                data.len()
+            );
         }
     }
 }
@@ -152,14 +161,21 @@ impl<W: Write + Send> BusDevice for Serial<W> {
 use crate::device::{DeviceMgrError, FdtKind, MmioDevice};
 
 impl<W: Write + Send + Default> MmioDevice for Serial<W> {
-    fn fdt_kind(&self) -> FdtKind { FdtKind::Ns16550a }
-    fn snapshot_id(&self) -> &str { "serial" }
+    fn fdt_kind(&self) -> FdtKind {
+        FdtKind::Ns16550a
+    }
+    fn snapshot_id(&self) -> &str {
+        "serial"
+    }
     fn save(&self) -> serde_json::Value {
         serde_json::to_value(self.save_state()).expect("SerialSnapshot serializes")
     }
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), DeviceMgrError> {
-        let snap: SerialSnapshot = serde_json::from_value(v.clone())
-            .map_err(|e| DeviceMgrError::StateInvalid { id: "serial".into(), reason: e.to_string() })?;
+        let snap: SerialSnapshot =
+            serde_json::from_value(v.clone()).map_err(|e| DeviceMgrError::StateInvalid {
+                id: "serial".into(),
+                reason: e.to_string(),
+            })?;
         // vm_superio applies serial state only at construction, so rebuild in place
         // from the stored irq + a fresh writer (W: Default).
         *self = Serial::from_snapshot(W::default(), self.irq.clone(), &snap);
@@ -170,8 +186,8 @@ impl<W: Write + Send + Default> MmioDevice for Serial<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use crate::virtio::NoopIrq;
+    use std::sync::{Arc, Mutex};
 
     /// `Write` sink capturing into a shared buffer for assertions.
     #[derive(Clone)]
@@ -212,7 +228,11 @@ mod tests {
         // LSR is register offset 5; data-ready is bit 0x01.
         let mut lsr = [0u8; 1];
         serial.read(0, 5, &mut lsr);
-        assert_ne!(lsr[0] & 0x01, 0, "data-ready bit should be set after enqueue");
+        assert_ne!(
+            lsr[0] & 0x01,
+            0,
+            "data-ready bit should be set after enqueue"
+        );
 
         // RBR is register offset 0; bytes come out in order.
         let mut b = [0u8; 1];
@@ -221,14 +241,21 @@ mod tests {
         serial.read(0, 0, &mut b);
         assert_eq!(b[0], b'i');
 
-        assert!(buf.lock().unwrap().is_empty(), "enqueue must not write to the TX sink");
+        assert!(
+            buf.lock().unwrap().is_empty(),
+            "enqueue must not write to the TX sink"
+        );
     }
 
     #[derive(Clone, Default)]
     struct SinkWriter;
     impl Write for SinkWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { Ok(buf.len()) }
-        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

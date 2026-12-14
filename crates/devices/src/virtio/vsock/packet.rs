@@ -75,8 +75,16 @@ mod tests {
     #[test]
     fn header_roundtrips_all_fields() {
         let h = VsockHeader {
-            src_cid: 2, dst_cid: 3, src_port: 1024, dst_port: 5555, len: 16,
-            type_: VSOCK_TYPE_STREAM, op: OP_RW, flags: 0, buf_alloc: 65536, fwd_cnt: 42,
+            src_cid: 2,
+            dst_cid: 3,
+            src_port: 1024,
+            dst_port: 5555,
+            len: 16,
+            type_: VSOCK_TYPE_STREAM,
+            op: OP_RW,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 42,
         };
         let back = VsockHeader::from_bytes(&h.to_bytes()).unwrap();
         assert_eq!(back, h);

@@ -298,7 +298,7 @@ def section_density(doc):
 Sum of phys_footprint {nice(r.get('sum_footprint_mib'))} MiB across {r.get('clones')} clones;
 free memory {r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} MiB.
 Each clone is a MAP_PRIVATE restore, so untouched pages stay shared. Free-memory deltas are
-noisy on a shared host; the footprint sum is the stable measure. Load at run:
+noisy on a shared host; the footprint sum is the stable measure. Idle CPU: p50 {nice(r.get('idle_cpu_pct', {}).get('p50'))}%, max {nice(r.get('idle_cpu_pct', {}).get('max'))}% ({ 'ok' if r.get('idle_cpu_pct', {}).get('ok') else 'HIGH' }). Load at run:
 {nice(r.get('loadavg', [0])[0], 2)}, {r.get('other_vmms')} other VMMs.</p></div>"""
 
 
@@ -323,21 +323,39 @@ def section_soak(doc):
 <div>{stat_table(rest.get('stats'))}<p class="note">restore cycles: {rest.get('n')}, failures {rest.get('failures')}, wall {rest.get('wall_s')} s</p></div>
 </div>
 <p class="note">leftovers after the soak: {len(lo.get('alive_vmms', []))} live VMMs,
-{lo.get('socket_files')} socket files, {len(lo.get('instance_dirs', []))} instance dirs
-({lo.get('instance_mib')} MiB by du; APFS clone extents are shared, so the real cost is the
-df delta). Restore cycles are SIGTERMed, which skips instance-dir cleanup;
-boot cycles stop through the control socket. A final graceful-stop probe
+{lo.get('socket_files')} socket files (the reused paths), {len(lo.get('instance_dirs', []))} instance dirs.
+Boot cycles stop through the control socket; restore cycles are SIGTERMed and, on this VMM,
+also take the clean exit path — the final graceful-stop probe
 {'removed its instance dir' if lo.get('graceful_stop_cleans_instance_dir') else 'did NOT remove its instance dir'}
-(rc {lo.get('graceful_stop_rc')}). Physical disk change across the cycles: {nice((r.get('df_free_kb', {}).get('before') or 0) - (r.get('df_free_kb', {}).get('after') or 0), 0)}
-MiB free lost ({nice((r.get('df_free_kb', {}).get('before') or 0) - (r.get('df_free_kb', {}).get('after_cleanup') or 0), 0)} MiB
-before cleanup). Removed {lo.get('removed_after_measurement')} dirs and the socket files after
-measuring. Restore cycles killed: {rest.get('killed')}. Load during the soak:
-{nice(r.get('loadavg', [0])[0], 2)}. Free memory
-{r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} (after cycles) →
+(rc {lo.get('graceful_stop_rc')}). Physical disk change across the cycles:
+{nice((r.get('df_free_kb', {}).get('before') or 0) - (r.get('df_free_kb', {}).get('after') or 0), 0)} MiB.
+Restore cycles killed: {rest.get('killed')}. Load during the soak: {nice(r.get('loadavg', [0])[0], 2)}.
+Free memory {r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} (after cycles) →
 {r.get('mem_final', {}).get('free_mib')} MiB (after cleanup); available (free+inactive)
-{r.get('mem_final', {}).get('available_mib')} MiB; memory free
-{r.get('free_pct')}%; swapouts {r.get('mem_final', {}).get('swapouts')}.</p>
+{r.get('mem_final', {}).get('available_mib')} MiB; memory free {r.get('free_pct')}%.</p>
 </div>"""
+
+
+def section_soak4(doc):
+    r = doc.get("runs", {}).get("soak4")
+    if not r or "sequential" not in r:
+        return ""
+    seq = r["sequential"]
+    idle = r.get("idle_cpu_pct", {})
+    ok = r.get("all_pinged")
+    badge = '<span class="pill ok">all pinged</span>' if ok else '<span class="pill bad">missed pings</span>'
+    rows = "".join(
+        f"<tr><td>{x['round']}</td><td>{x['replied']}/{x['n']}</td><td>{x['failed']}</td>"
+        f"<td><b>{nice(x.get('wall_ms'))}</b></td><td>{nice(x.get('idle_cpu_pct', {}).get('max'))}</td></tr>"
+        for x in r.get("rounds", [])
+    )
+    rounds = len(r.get("rounds", []))
+    cpu_state = "ok - no WFI spin" if idle.get("ok") else "HIGH - a vCPU is spinning"
+    return f"""<h2>4-vCPU soak <span class="tag">200 sequential + {rounds}\u00d716 concurrent restores {badge}</span></h2>
+<div class="card">{stat_table(seq.get('stats'))}
+<p class="note">sequential 4-vCPU restores: n={seq.get('n')}, failures {seq.get('failures')}, wall {seq.get('wall_s')} s. Idle CPU across {idle.get('n')} sampled clones: p50 {nice(idle.get('p50'))}%, max {nice(idle.get('max'))}% ({cpu_state}). Load at run: {nice(r.get('loadavg', [0])[0], 2)}.</p>
+<table style="margin-top:8px"><tr><th>round</th><th>replied</th><th>failed</th><th>wall (ms)</th><th>idle CPU max (%)</th></tr>
+{rows}</table></div>"""
 
 
 def section_net(doc):
@@ -383,9 +401,18 @@ def page(doc, title, only=None, compact=False):
         parts.append(section_density(doc))
     if only is None or "soak" in only:
         parts.append(section_soak(doc))
+    if only is None or "soak4" in only:
+        parts.append(section_soak4(doc))
     if only is None or "net" in only:
         parts.append(section_net(doc))
     body = "".join(p for p in parts if p)
+    dirty_html = ""
+    if any(v.get("dirty") for v in runs.values()):
+        dirty_html = (
+            '<div class="card" style="border-color:#f5c2c0;background:#fff7f7">'
+            '<b>DIRTY RUN.</b> At least one section was collected with <code>--force</code> '
+            'while the host was busy. Do not publish these numbers without a quiet re-run.</div>'
+        )
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{esc(title)}</title><style>{CSS}</style></head>
 <body><div class="wrap">
@@ -394,6 +421,7 @@ def page(doc, title, only=None, compact=False):
 guest agent; every boot/restore is a full Hypervisor.framework VM driven through
 flint-vmm. Shared testbed: load and competing VMs are recorded for each run.</p>
 <div class="card">{env_kv(env)}</div>
+{dirty_html}
 {body}
 {failures_html(doc)}
 <p class="note" style="margin-top:28px">Generated by bench/report.py from {esc(env.get('date') or '')}.
@@ -418,7 +446,7 @@ def main():
     (stem.parent / "card-boot.html").write_text(
         page(doc, "flint cold boot & restore", only={"cold", "restore", "net"}, compact=True))
     (stem.parent / "card-scale.html").write_text(
-        page(doc, "flint fork, density & soak", only={"fork", "density", "soak"}, compact=True))
+        page(doc, "flint fork, density & soak", only={"fork", "density", "soak", "soak4"}, compact=True))
     print(f"wrote {stem.with_suffix('.html')}")
     print(f"wrote {stem.parent / 'card-boot.html'}")
     print(f"wrote {stem.parent / 'card-scale.html'}")

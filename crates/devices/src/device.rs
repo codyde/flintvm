@@ -28,7 +28,10 @@ impl std::fmt::Display for DeviceMgrError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeviceMgrError::WindowExhausted { need, remaining } => {
-                write!(f, "MMIO window exhausted: need {need:#x}, {remaining:#x} left")
+                write!(
+                    f,
+                    "MMIO window exhausted: need {need:#x}, {remaining:#x} left"
+                )
             }
             DeviceMgrError::SpiExhausted => write!(f, "SPI range exhausted"),
             DeviceMgrError::BusOverlap(e) => write!(f, "bus overlap: {e}"),
@@ -73,9 +76,15 @@ mod tests {
     }
     impl BusDevice for Mock {}
     impl MmioDevice for Mock {
-        fn fdt_kind(&self) -> FdtKind { FdtKind::VirtioMmio }
-        fn snapshot_id(&self) -> &str { &self.id }
-        fn save(&self) -> serde_json::Value { self.last.clone() }
+        fn fdt_kind(&self) -> FdtKind {
+            FdtKind::VirtioMmio
+        }
+        fn snapshot_id(&self) -> &str {
+            &self.id
+        }
+        fn save(&self) -> serde_json::Value {
+            self.last.clone()
+        }
         fn restore(&mut self, v: &serde_json::Value) -> Result<(), DeviceMgrError> {
             self.last = v.clone();
             Ok(())
@@ -84,8 +93,10 @@ mod tests {
 
     #[test]
     fn mmio_device_upcasts_to_bus_device() {
-        let dev: Arc<Mutex<dyn MmioDevice>> =
-            Arc::new(Mutex::new(Mock { id: "m".into(), last: serde_json::Value::Null }));
+        let dev: Arc<Mutex<dyn MmioDevice>> = Arc::new(Mutex::new(Mock {
+            id: "m".into(),
+            last: serde_json::Value::Null,
+        }));
         // Trait upcast (stable since Rust 1.86): MmioDevice -> BusDevice.
         let bus: Arc<Mutex<dyn BusDevice>> = dev.clone();
         bus.lock().unwrap().write(0, 0, &[1]); // default no-op, must not panic
@@ -95,12 +106,18 @@ mod tests {
     #[test]
     fn fdt_kind_serde_roundtrips() {
         let j = serde_json::to_value(FdtKind::Ns16550a).unwrap();
-        assert_eq!(serde_json::from_value::<FdtKind>(j).unwrap(), FdtKind::Ns16550a);
+        assert_eq!(
+            serde_json::from_value::<FdtKind>(j).unwrap(),
+            FdtKind::Ns16550a
+        );
     }
 
     #[test]
     fn save_restore_roundtrips_on_mock() {
-        let mut m = Mock { id: "m".into(), last: serde_json::json!({"a": 1}) };
+        let mut m = Mock {
+            id: "m".into(),
+            last: serde_json::json!({"a": 1}),
+        };
         let saved = m.save();
         m.restore(&serde_json::json!({"a": 2})).unwrap();
         assert_eq!(m.save(), serde_json::json!({"a": 2}));
