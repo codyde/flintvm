@@ -345,11 +345,11 @@ impl VmmBackend for ProcessBackend {
         if let Some(restore) = &spec.restore {
             // A restore resumes without re-running init. Wait briefly for the
             // VMM to report `running` (it takes ~20 ms); connecting before the
-            // vsock device is live can leave a CONNECT waiting for the guest
-            // and cost a full attempt timeout. Then a single agent op (`sync`
-            // with hostname) proves readiness and reseeds clock/RNG.
+            // vsock device is live leaves the CONNECT waiting for the guest and
+            // costs ~100 ms per attempt. Then a single agent op (`sync` with
+            // hostname) proves readiness and reseeds clock/RNG.
             let mut running_ms = None;
-            let event_cap = started + Duration::from_millis(50);
+            let event_cap = started + Duration::from_millis(40);
             while Instant::now() < event_cap {
                 if watch.has_event("running") {
                     running_ms = Some(started.elapsed().as_millis() as u64);
@@ -420,7 +420,10 @@ impl VmmBackend for ProcessBackend {
                                 DaemonError::internal(format!("agent sync task: {e}"))
                             })
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                        // Liveness is a backstop; the sync task itself reports
+                        // a dead VMM. Polling `waitpid` every millisecond for
+                        // every clone in a big fork adds avoidable contention.
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {
                             if !self.is_alive(spec, pid).await {
                                 return Err(dead_error(self, format!("while restoring {restore}")));
                             }

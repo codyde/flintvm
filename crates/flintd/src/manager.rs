@@ -20,6 +20,20 @@ use crate::images::{ImageStore, LocalImageStore, OciImageStore};
 use crate::store::{StateStore, VmRow};
 use crate::{fsutil, names};
 
+/// Releases a reserved name when the create scope ends (success or error).
+/// After insert the store itself prevents duplicates, so holding the
+/// reservation for the rest of the function is harmless.
+struct NameGuard<'a> {
+    daemon: &'a Daemon,
+    name: String,
+}
+
+impl Drop for NameGuard<'_> {
+    fn drop(&mut self) {
+        self.daemon.release_name(&self.name);
+    }
+}
+
 /// Port forwards owned by one VM.
 struct Forwarders {
     stop: Arc<AtomicBool>,
@@ -35,6 +49,9 @@ pub struct Daemon {
     pub started: Instant,
     seq: AtomicU64,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Names handed to a create but not inserted yet. Concurrent forks check
+    /// and insert separately; without this two clones can pick one name.
+    reserved_names: Mutex<HashSet<String>>,
     forwarders: Mutex<HashMap<String, Forwarders>>,
     shutdown: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -83,6 +100,7 @@ impl Daemon {
             started: Instant::now(),
             seq: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
+            reserved_names: Mutex::new(HashSet::new()),
             forwarders: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             shutdown_tx,
@@ -191,6 +209,7 @@ impl Daemon {
     }
 
     fn unique_name(&self, requested: Option<String>) -> DResult<String> {
+        let mut reserved = self.reserved_names.lock().unwrap();
         if let Some(name) = requested {
             if !names::valid_name(&name) {
                 return Err(DaemonError::bad_request(format!(
@@ -198,22 +217,28 @@ impl Daemon {
                 ))
                 .with_hint("for example `--name web-1`"));
             }
-            if self.store.get_vm_by_name(&name)?.is_some() {
+            if self.store.get_vm_by_name(&name)?.is_some() || reserved.contains(&name) {
                 return Err(
                     DaemonError::conflict(format!("a VM named {name:?} already exists")).with_hint(
                         format!("choose another name or remove it: `flint rm {name}`"),
                     ),
                 );
             }
+            reserved.insert(name.clone());
             return Ok(name);
         }
         for _ in 0..64 {
             let candidate = names::generate();
-            if self.store.get_vm_by_name(&candidate)?.is_none() {
+            if self.store.get_vm_by_name(&candidate)?.is_none() && !reserved.contains(&candidate) {
+                reserved.insert(candidate.clone());
                 return Ok(candidate);
             }
         }
         Err(DaemonError::internal("could not generate a unique VM name"))
+    }
+
+    fn release_name(&self, name: &str) {
+        self.reserved_names.lock().unwrap().remove(name);
     }
 
     fn unique_id(&self) -> String {
@@ -284,6 +309,10 @@ impl Daemon {
         let image = self.images.resolve(&image_ref).await?;
         let image_ms = image_start.elapsed().as_millis() as u64;
         let name = self.unique_name(req.name.clone())?;
+        let _name_guard = NameGuard {
+            daemon: self,
+            name: name.clone(),
+        };
         let cpus = req
             .cpus
             .unwrap_or(DEFAULT_CPUS)
@@ -449,6 +478,10 @@ impl Daemon {
             (None, None) => None,
         };
         let name = self.unique_name(requested_name)?;
+        let _name_guard = NameGuard {
+            daemon: self,
+            name: name.clone(),
+        };
         let cpus = cpus
             .unwrap_or(snap.cpus)
             .clamp(1, self.cfg.host.cpus.max(1));
@@ -1081,7 +1114,7 @@ impl Daemon {
         // Restores in parallel: the whole point of forks is that N clones take
         // about as long as one.
         let mut futures = Vec::new();
-        for _ in 0..count {
+        for i in 0..count {
             let d = Arc::clone(self);
             let snap = snap.clone();
             let name = req.name.clone();
@@ -1089,6 +1122,12 @@ impl Daemon {
             let labels = req.labels.clone();
             let start = req.start;
             futures.push(async move {
+                // Stagger starts by a few ms: restoring and syncing eight
+                // guests at once oversubscribes a laptop and inflates every
+                // clone's affinity round trip.
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(4) * i).await;
+                }
                 d.create_from_snapshot(&snap, name, prefix, labels, None, None, start, None)
                     .await
             });
@@ -1639,6 +1678,23 @@ mod tests {
 
     fn daemon(dir: &Path) -> Arc<Daemon> {
         Daemon::new(config(dir)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_names_are_reserved_before_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        // Two creates that pick names before either inserts must not collide.
+        let a = d.unique_name(None).unwrap();
+        let b = d.unique_name(None).unwrap();
+        assert_ne!(a, b);
+        let c = d.unique_name(Some("web".into())).unwrap();
+        assert_eq!(c, "web");
+        assert!(d.unique_name(Some("web".into())).is_err());
+        d.release_name(&c);
+        assert_eq!(d.unique_name(Some("web".into())).unwrap(), "web");
+        d.release_name(&a);
+        d.release_name(&b);
     }
 
     #[tokio::test]
