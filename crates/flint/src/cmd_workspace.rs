@@ -112,8 +112,8 @@ pub struct WorkspaceCreateArgs {
     /// Memory, e.g. 512m or 2g.
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub mem: Option<String>,
-    /// Mount HOST:GUEST (recorded; virtio-fs wiring lands with the VMM lane).
-    #[arg(long = "mount", value_name = "HOST:GUEST")]
+    /// Mount a host directory HOST:GUEST[:ro] (virtio-fs; live edits).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
     pub mounts: Vec<String>,
     /// Publish a port, host:guest (repeatable). Tied to the workspace lifecycle.
     #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
@@ -169,6 +169,9 @@ pub struct WorkspaceForkArgs {
     /// Also give each fork the workspace's secrets (default: clear them).
     #[arg(long)]
     pub keep_secrets: bool,
+    /// Allow forks to share writable host mounts with the source workspace.
+    #[arg(long)]
+    pub allow_shared_writes: bool,
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
@@ -229,17 +232,22 @@ fn parse_ports(items: &[String]) -> Result<Vec<PortMapping>, CliError> {
 fn parse_mounts(items: &[String]) -> Result<Vec<WorkspaceMount>, CliError> {
     let mut out = Vec::new();
     for m in items {
-        let Some((host, guest)) = m.split_once(':') else {
+        let (rest, read_only) = match m.strip_suffix(":ro") {
+            Some(r) => (r, true),
+            None => (m.as_str(), false),
+        };
+        let Some((host, guest)) = rest.rsplit_once(':') else {
             return Err(CliError::new(format!("bad --mount {m:?}"))
-                .hint("use HOST:GUEST, e.g. --mount ./src:/work/src"));
+                .hint("use HOST:GUEST[:ro], e.g. --mount ./src:/work/src"));
         };
         if host.is_empty() || !guest.starts_with('/') {
             return Err(CliError::new(format!("bad --mount {m:?}"))
-                .hint("the guest path must be absolute, e.g. ./src:/work/src"));
+                .hint("use HOST:GUEST[:ro] with an absolute guest path, e.g. ./src:/work/src"));
         }
         out.push(WorkspaceMount {
             host: host.to_string(),
             guest: guest.to_string(),
+            read_only,
         });
     }
     Ok(out)
@@ -417,12 +425,16 @@ fn inspect(ctx: &Ctx, args: WorkspaceName) -> Result<i32, CliError> {
         let m: Vec<String> = w
             .mounts
             .iter()
-            .map(|m| format!("{}:{}", m.host, m.guest))
+            .map(|m| {
+                format!(
+                    "{}:{}{}",
+                    m.host,
+                    m.guest,
+                    if m.read_only { ":ro" } else { "" }
+                )
+            })
             .collect();
-        lines.push((
-            "mounts".into(),
-            format!("{} (pending virtio-fs)", m.join(", ")),
-        ));
+        lines.push(("mounts".into(), m.join(", ")));
     }
     if !w.ports.is_empty() {
         let p: Vec<String> = w.ports.iter().map(|p| p.to_string()).collect();
@@ -523,6 +535,7 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         name: args.clone_name.clone(),
         name_prefix: args.name_prefix.clone(),
         keep_secrets: args.keep_secrets,
+        allow_shared_writes: args.allow_shared_writes,
         start: Some(!args.no_start),
     };
     let resp = ctx

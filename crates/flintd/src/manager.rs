@@ -2083,7 +2083,15 @@ impl Daemon {
             host_repo: w.host_repo.clone(),
             base_commit: w.base_commit.clone(),
             workdir: w.workdir.clone(),
-            mounts: w.mounts.clone(),
+            mounts: if vm.info.volumes.is_empty() {
+                w.mounts.clone()
+            } else {
+                vm.info
+                    .volumes
+                    .iter()
+                    .map(WorkspaceMount::from_volume)
+                    .collect()
+            },
             net: w.net.clone(),
             env: w.env.clone(),
             secrets: w.secret_names.clone(),
@@ -2265,13 +2273,17 @@ impl Daemon {
                 )));
             }
         }
-        for m in &req.mounts {
-            if m.host.is_empty() || !m.guest.starts_with('/') {
-                return Err(DaemonError::bad_request(format!(
-                    "invalid mount {:?}:{:?} (expected HOST:GUEST with an absolute guest path)",
-                    m.host, m.guest
-                )));
-            }
+        let raw_volumes: Vec<flint_api::Volume> =
+            req.mounts.iter().map(WorkspaceMount::to_volume).collect();
+        let volumes = self.normalize_volumes(&raw_volumes)?;
+        let mounts: Vec<WorkspaceMount> = volumes.iter().map(WorkspaceMount::from_volume).collect();
+        if req.repo.is_some() && volumes.iter().any(|v| v.guest == "/work" || v.guest == "/") {
+            return Err(DaemonError::bad_request(
+                "cannot combine --repo with a mount that covers /work",
+            )
+            .with_hint(
+                "choose clone mode (--repo PATH|URL) or live mode (--mount HOST:/work), not both",
+            ));
         }
         let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
         // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
@@ -2336,6 +2348,7 @@ impl Daemon {
             mem_mib: req.mem_mib,
             env: req.env.clone(),
             ports: req.ports.clone(),
+            volumes: volumes.clone(),
             labels,
             net: Some(vm_net),
             start: Some(false),
@@ -2360,7 +2373,7 @@ impl Daemon {
             host_repo,
             base_commit,
             workdir: "/work".into(),
-            mounts: req.mounts.clone(),
+            mounts,
             net: net_policy,
             env: req.env.clone(),
             secret_names: {
@@ -2689,9 +2702,11 @@ impl Daemon {
             cpus: None,
             mem_mib: None,
             start: req.start,
-            // Workspace forks never share a writable host directory with
-            // their source (the default refusal applies).
-            allow_shared_writes: None,
+            allow_shared_writes: if req.allow_shared_writes {
+                Some(true)
+            } else {
+                None
+            },
         };
         let result = self
             .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)
@@ -2851,6 +2866,21 @@ impl Daemon {
         })
     }
 
+    fn mount_covering_workdir(&self, row: &VmRow, workdir: &str) -> Option<flint_api::Volume> {
+        row.info
+            .volumes
+            .iter()
+            .find(|v| {
+                let g = v.guest.trim_end_matches('/');
+                g.is_empty()
+                    || workdir == g
+                    || workdir
+                        .strip_prefix(g)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned()
+    }
+
     fn workspace_git_meta(&self, row: &VmRow) -> (Option<String>, Option<String>, String) {
         let mut host_repo = row.info.labels.get("flint.host_repo").cloned();
         let mut base = row.info.labels.get("flint.base_commit").cloned();
@@ -2908,11 +2938,19 @@ impl Daemon {
         let (host_repo, base, workdir) = self.workspace_git_meta(&row);
         let _ = host_repo;
         let base = base.ok_or_else(|| {
-            DaemonError::bad_request(format!(
-                "VM {} has no git repo / base commit",
-                row.info.name
-            ))
-            .with_hint("create the workspace with `--repo PATH|URL`")
+            if let Some(v) = self.mount_covering_workdir(&row, &workdir) {
+                DaemonError::bad_request(format!(
+                    "VM {}'s {} is a live host mount from {}; diff it in the host repo",
+                    row.info.name, workdir, v.host
+                ))
+                .with_hint("use `git -C <host dir> diff`; `--repo` clone mode has a base commit for workspace diff/pull")
+            } else {
+                DaemonError::bad_request(format!(
+                    "VM {} has no git repo / base commit",
+                    row.info.name
+                ))
+                .with_hint("create the workspace with `--repo PATH|URL`")
+            }
         })?;
         let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
         let base2 = base.clone();
@@ -2994,6 +3032,13 @@ impl Daemon {
     ) -> DResult<WorkspacePullResponse> {
         let row = self.wake_for_repo_op(key).await?;
         let (host_repo_opt, base, workdir) = self.workspace_git_meta(&row);
+        if let Some(v) = self.mount_covering_workdir(&row, &workdir) {
+            return Err(DaemonError::conflict(format!(
+                "VM {}'s {} is a live host mount from {}; there is nothing to pull — the host directory is the source of truth",
+                row.info.name, workdir, v.host
+            ))
+            .with_hint("edit/commit directly in that host directory, or use `--repo` clone mode when you want to pull a branch back"));
+        }
         let host_repo = host_repo_opt.ok_or_else(|| {
             DaemonError::bad_request(format!(
                 "VM {} has no host git repo to pull into",

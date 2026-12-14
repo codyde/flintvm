@@ -245,10 +245,7 @@ pub fn apply_mounts(mounts: &[MountSpec]) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => {
-                    console(&format!(
-                        "mount virtiofs {} on {}: {e}",
-                        m.tag, m.target
-                    ));
+                    console(&format!("mount virtiofs {} on {}: {e}", m.tag, m.target));
                     break;
                 }
             }
@@ -612,15 +609,25 @@ mod tests {
 
     #[test]
     fn parses_mounts() {
-        let cfg = parse_cmdline(
-            "console=ttyS0 flint.mounts=work:/work,src:/src:ro,ro2:/ro:ro",
-        );
+        let cfg = parse_cmdline("console=ttyS0 flint.mounts=work:/work,src:/src:ro,ro2:/ro:ro");
         assert_eq!(
             cfg.mounts,
             vec![
-                MountSpec { tag: "work".into(), target: "/work".into(), read_only: false },
-                MountSpec { tag: "src".into(), target: "/src".into(), read_only: true },
-                MountSpec { tag: "ro2".into(), target: "/ro".into(), read_only: true },
+                MountSpec {
+                    tag: "work".into(),
+                    target: "/work".into(),
+                    read_only: false
+                },
+                MountSpec {
+                    tag: "src".into(),
+                    target: "/src".into(),
+                    read_only: true
+                },
+                MountSpec {
+                    tag: "ro2".into(),
+                    target: "/ro".into(),
+                    read_only: true
+                },
             ]
         );
     }

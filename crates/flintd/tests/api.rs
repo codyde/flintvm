@@ -97,6 +97,8 @@ fn workspaces_lifecycle_secrets_fork_remove() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
+    let host_dir = dir.path().join("host-mount");
+    std::fs::create_dir_all(&host_dir).unwrap();
 
     let created = c
         .create_workspace(&WorkspaceCreateRequest {
@@ -104,8 +106,9 @@ fn workspaces_lifecycle_secrets_fork_remove() {
             cpus: Some(2),
             mem_mib: Some(256),
             mounts: vec![WorkspaceMount {
-                host: "/tmp/host".into(),
+                host: host_dir.display().to_string(),
                 guest: "/work/host".into(),
+                read_only: true,
             }],
             ports: vec![PortMapping {
                 host: 45221,

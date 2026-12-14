@@ -307,7 +307,7 @@ BIG_SHA=$(shasum -a 256 "$TMP/repo/big-src.bin" | awk '{print $1}')
 export E2E_SECRET=s3cret
 begin "workspace create (repo + secrets)"
 if out=$("$FLINT" workspace create e2ews --image e2e-gitimg --repo "$TMP/repo" \
-      --secret API_KEY=env:E2E_SECRET --env FOO=bar --mount "$TMP/host:/work/h" \
+      --secret API_KEY=env:E2E_SECRET --env FOO=bar --mount "$TMP/host:/work/h:ro" \
       --net allow:example.com 2>&1) &&
    "$FLINT" --json workspace inspect e2ews 2>/dev/null | python3 -c '
 import json,sys
@@ -419,6 +419,35 @@ else
   fail "workspace cold stop/start" "file=$cold_file secret=$cold_secret big=$big_ok"
 fi
 
+begin "workspace live mount + fork guard"
+LIVE="$TMP/live"
+rm -rf "$LIVE"; mkdir -p "$LIVE"
+live_ok=0
+if "$FLINT" workspace create livews --image e2e-gitimg --mount "$LIVE:/work" >/dev/null 2>&1 &&
+   "$FLINT" workspace exec livews -- sh -c 'echo from-guest > /work/from-guest.txt' >/dev/null 2>&1 &&
+   [ "$(cat "$LIVE/from-guest.txt" 2>/dev/null)" = "from-guest" ] &&
+   echo "from-host" > "$LIVE/from-host.txt" &&
+   [ "$("$FLINT" workspace exec livews -- cat /work/from-host.txt 2>/dev/null)" = "from-host" ]; then
+  # Warm stop/restore must keep the same share.
+  "$FLINT" workspace stop livews >/dev/null 2>&1 &&
+    "$FLINT" workspace start livews >/dev/null 2>&1
+  kept=$("$FLINT" workspace exec livews -- cat /work/from-host.txt 2>/dev/null)
+  "$FLINT" workspace exec livews -- sh -c 'echo after-resume > /work/after-resume.txt' >/dev/null 2>&1
+  if [ "$kept" = "from-host" ] && [ "$(cat "$LIVE/after-resume.txt" 2>/dev/null)" = "after-resume" ]; then
+    live_ok=1
+  fi
+fi
+pull_live=$("$FLINT" workspace pull livews 2>&1); pull_rc=$?
+"$FLINT" workspace fork livews --clone-name live-refused >/dev/null 2>&1; refused_rc=$?
+"$FLINT" workspace fork livews --clone-name live-fork --allow-shared-writes >/dev/null 2>&1; allowed_rc=$?
+fork_read=$("$FLINT" workspace exec live-fork -- cat /work/from-guest.txt 2>/dev/null)
+if [ "$live_ok" = "1" ] && [ "$pull_rc" -ne 0 ] && echo "$pull_live" | grep -q "live host mount" &&
+   [ "$refused_rc" -ne 0 ] && [ "$allowed_rc" -eq 0 ] && [ "$fork_read" = "from-guest" ]; then
+  pass "live mount host<->guest, warm restore, pull guard, fork --allow-shared-writes"
+else
+  fail "workspace live mount" "live=$live_ok pull_rc=$pull_rc refused=$refused_rc allowed=$allowed_rc read=$fork_read"
+fi
+
 begin "workspace idle auto-pause"
 if "$FLINT" workspace create idlews --image e2e-gitimg --idle 1 >/dev/null 2>&1 &&
    "$FLINT" workspace exec idlews -- true >/dev/null 2>&1; then
@@ -519,6 +548,7 @@ begin "rm all"
 "$FLINT" workspace rm e2ews --force >/dev/null 2>&1
 "$FLINT" workspace rm idlews --force >/dev/null 2>&1
 "$FLINT" workspace rm portws --force >/dev/null 2>&1
+"$FLINT" workspace rm livews --force >/dev/null 2>&1
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')
 if "$FLINT" rm -f $names >/dev/null 2>&1 &&
    [ "$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = "0" ]; then

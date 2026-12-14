@@ -31,10 +31,75 @@ guest instead. The base commit is recorded for `diff`/`pull`. A 506 MiB repo
 streamed in 64 KiB frames, not buffered in memory.
 
 `--image`, `--cpus` (1–2 in 1.0), `--mem`, `--mount`, `--net`, `--env`,
-`--secret` and `--idle` are available on create. `--mount` is recorded but not
-wired until the VMM lane's virtio-fs lands; `--net` uses the same policy grammar
-as `flint run` (`full`, `none`, `dev`, `llm`, `allow:…`, JSON or `@file`) and is
-enforced by the userspace gateway.
+`--secret` and `--idle` are available on create. `--net` uses the same policy
+grammar as `flint run` (`full`, `none`, `dev`, `llm`, `allow:…`, JSON or
+`@file`) and is enforced by the userspace gateway.
+
+## Clone mode vs live edit mode
+
+There are two ways to put a project in a workspace:
+
+| | Clone mode (`--repo PATH\|URL`) | Live edit (`--mount HOST:/work`) |
+|---|---|---|
+| Where `/work` lives | copy inside the VM disk | the host directory, via virtio-fs |
+| Host edits | not visible until `workspace pull` | visible immediately (and vice versa) |
+| `workspace pull` | creates a branch in the host repo | reports that the host directory is the source of truth |
+| Isolation | full: agent writes cannot touch the host | shared: the guest can modify the host directory |
+| Best for | untrusted agents, parallel attempts | fast iteration on your own tree |
+
+**Recommendation:** use clone mode for untrusted agents and for parallel
+attempts. Use live edit mode when you want to edit on the Mac while the guest
+runs tests, or when the repo is too large to copy.
+
+```sh
+# live edit: edit files on the Mac while the agent works in the VM
+flint workspace create web --image agent --mount .:/work
+# (the guest sees the same directory; changes on either side are immediate)
+
+# clone mode: isolated copy, pull the result back as a branch
+flint workspace create web --image agent --repo . 
+flint workspace pull web --branch agent-result
+```
+
+A workspace can have several shares: `--mount ./repo:/work --mount ./cache:/cache:ro`.
+Mount paths are canonicalized and persisted; they are present on create, cold
+start and warm restore. Combining `--repo` with a mount covering `/work` is
+refused (pick one mode). Forks of a workspace with a writable mount are refused
+by default because all clones would write the same host directory; pass
+`--allow-shared-writes` to fork anyway, or use a read-only mount (`:ro`).
+
+Real capture of live edit mode (Alpine image; identical with `--image agent`):
+
+```
+$ flint workspace create web --image alpine --mount /tmp/ws-live:/work
+✓ web  docker.io/library/alpine:latest · 2 vCPU · 512 MiB · net full
+$ flint workspace exec web -- sh -c "echo from-guest > /work/from-guest.txt"
+$ cat /tmp/ws-live/from-guest.txt
+from-guest
+$ echo from-host > /tmp/ws-live/from-host.txt  # edit on the Mac
+$ flint workspace exec web -- cat /work/from-host.txt
+from-host
+$ flint workspace stop web && flint workspace start web
+✓ web  warm (snapshot ws-state-1797276336928)
+✓ web  running · started in 40 ms
+$ flint workspace exec web -- cat /work/from-guest.txt  # same share after warm restore
+from-guest
+$ flint workspace pull web
+error: VM web's /work is a live host mount from /private/tmp/ws-live; there is nothing to pull — the host directory is the source of truth
+$ flint workspace fork web --clone-name live-fork
+error: snapshot web/ws-fork-… has writable host share (/private/tmp/ws-live -> /work); forked clones would write the same host directory
+  hint: pass --allow-shared-writes to fork anyway, or snapshot with a read-only share
+$ flint workspace fork web --clone-name live-fork --allow-shared-writes
+NAME       STATE    BOOT
+live-fork  running  56 ms
+$ flint workspace exec live-fork -- cat /work/from-guest.txt
+from-guest
+```
+
+Note: images built before virtio-fs support embed an older `flint-agent` and
+ignore `flint.mounts`; rebuild the image (`flint images rm IMAGE && flint pull
+IMAGE`, or rebuild an imported disk with a current agent) so the guest mounts
+its shares.
 
 ## Run an agent (or a test suite) with the secret visible
 
@@ -67,6 +132,9 @@ plaintext at rest — protect the data dir.
 ```sh
 flint workspace fork demo -n 4 --name-prefix task-
 ```
+
+With a writable host mount, add `--allow-shared-writes` (all clones will see the
+same host directory); read-only mounts fork without the flag.
 
 ```
 NAME              STATE    BOOT
@@ -119,7 +187,9 @@ attempt-2
 
 `pull` commits the guest tree if needed, bundles it and fetches a new branch in
 the host repo. It only writes refs — the host working tree and current branch are
-untouched (`status --porcelain` is empty above).
+untouched (`status --porcelain` is empty above). If the workspace was created
+with `--mount .:/work`, `pull` instead reports that the host directory is
+already the source of truth.
 
 ## Secrets and ports at runtime
 
@@ -204,10 +274,29 @@ For opencode (`opencode.json`):
 `workspace_write_file` uses the daemon's streaming upload path, so files larger
 than the old 2 MB JSON body limit work (a 3 MB MCP write is covered by e2e).
 
+## Metadata-heavy workloads on a live mount
+
+virtio-fs is ideal for sequential I/O and warm metadata, but every metadata
+operation is a synchronous FUSE round trip to the Mac. On this M1 Pro, a serial
+shell loop creating **2,000 files** in `/work` (host wall time, median of 7 runs,
+~5 ms CLI baseline subtracted) measured:
+
+| Workspace mode | 2,000 file creates | Per file |
+|---|---|---|
+| Live mount (`--mount .:/work`, virtio-fs → APFS) | **532 ms** (484–535 ms) | ~0.26 ms |
+| Clone mode (`--repo`, guest ext4) | **27 ms** (21–27 ms) | ~0.011 ms |
+
+Measured with host load ~4 and another lane's build VM running (the per-file
+cost matches the VMM lane's quiet-window ~0.2–0.3 ms per FUSE metadata op, so
+the comparison is conservative). Large sequential
+I/O is the opposite: the VMM lane measured 1–2 GiB/s write+fsync and 5+ GiB/s
+direct read from the host page cache. If a workload creates thousands of tiny
+files (`npm install`, `cargo fetch`, build caches), clone mode — or a cache mount
+for those directories — is ~20× faster for metadata; the host directory is still
+the simplest way to edit live.
+
 ## What is not wired yet
 
-- `--mount HOST:GUEST` is validated and stored but virtio-fs host sharing is not
-  in main yet; it will wire into the VMM lane's `-v`/`flint.mounts=` support.
 - `--image agent` resolves an image reference; the Images lane's agent image
   and `flint build` are not merged yet. Use any image with git/tar meanwhile.
 - Workspaces are limited to 2 vCPUs in 1.0 because warm stop/fork use snapshots.
