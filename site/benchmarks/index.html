@@ -1230,6 +1230,9 @@
           font-size: 12vw;
         }
       }
+      @media (min-width: 901px) {
+        footer .credits { flex: 1; }
+      }
       footer .license {
         margin-right: 0;
         order: 0;
@@ -1743,7 +1746,7 @@
       </svg><div class="wrap"
           ><h1>Benchmarks</h1
           ><p class="lead"
-            >From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026.</p
+            >From cold boot to 64 idle guests. The flint team measured these results on one Apple M1 Pro on 14 December 2026.</p
           ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart data ↓</a><a href="#method">Methodology ↓</a></div
         ></div
       ><div class="wrap"
@@ -1752,12 +1755,12 @@
             ><strong>Apple M1 Pro · 8 cores · 16 GiB</strong
             ><p
               >macOS 27.2.1 with Hypervisor.framework. Linux 6.18.67-flint, Alpine ext4, 512 MiB and 2 vCPUs
-              per guest unless noted.</p
+              per guest unless noted. flint extends Vadim Likholetov’s ignition VMM, whose Hypervisor.framework backend derives from libkrun.</p
             ></div
           ><p
             >The harness starts each test group below a one-minute load average of 8 with no other flint VMMs
             running. These are VMM measurements, excluding CLI overhead. The median is p50; p90 and p99
-            describe the slower tail. Separate tests are marked below. This suite predates v0.1.2.</p
+            describe the slower tail. Separate tests are marked below. These are project measurements from before v0.1.2, not an independent benchmark.</p
           ></div
         ><div class="contents"
           ><a href="#boot">Boot</a><a href="#restore">Restore</a><a href="#fork">Fork</a
@@ -1769,7 +1772,8 @@
             ><h2>Cold boot</h2
             ><p
               >Each dot represents one boot, from starting the VMM to the first guest agent reply over vsock.
-              The 1-vCPU guest has the lower median, but also the slowest individual boot at 319.65 ms.</p
+              Median cold boot was 122 ms with 1 vCPU and 151 ms with 2 vCPUs, both with 512 MiB.
+              The slowest individual boot was 319.65 ms with 1 vCPU.</p
             ><p class="source"
               >n = 50 per configuration<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · cold-1cpu, cold-2cpu<br />Start load: 2.25 / 1.74</p
@@ -1808,9 +1812,10 @@
           ><div class="story"
             ><h2>Snapshot restore</h2
             ><p
-              >One warmed guest, one snapshot, 50 sequential restores. The median time to first reply was
-              <strong>18.85 ms</strong>. In separate runs after cache eviction, the first restore took
-              about 0.2–1.2 seconds.</p
+              >With 2 vCPUs and 512 MiB, the median time to a guest-agent reply was <strong>18.9 ms</strong>
+              with the snapshot in the Mac’s page cache, versus 151 ms for a cold boot.
+              With a cold page cache, the first restore took <strong>0.2–1.2 s</strong> in separate tests.
+              The chart shows 50 warm restores from one snapshot.</p
             ><p class="source"
               >n = 50 ·
               <a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a> ·
@@ -1868,9 +1873,10 @@
           ><div class="story"
             ><h2>Fork fan-out</h2
             ><p
-              >How long until every clone answers? Starting 32 restores together took
-              <strong>115.4 ms</strong> at the median. This measures the raw VMM, from first spawn to last
-              reply, without the CLI. Separately, the CLI forked eight VMs in ~110–130 ms on a quiet M1 Pro.
+              >All 32 guests restored from an existing snapshot and replied in <strong>115.4 ms</strong>
+              at the median across three batches. This raw VMM timing runs from the first process launch
+              to the last guest-agent reply. It excludes snapshot capture, workspace orchestration and
+              coding-agent startup. Separately, the CLI forked eight VMs in ~110–130 ms on a quiet M1 Pro.
               The CLI test did not report a sample count or exact load.
               </p
             ><p class="source"
@@ -1936,9 +1942,9 @@
           ><div class="story"
             ><h2>64 idle guests</h2
             ><p
-              >Each clone has 512 MiB of guest RAM. Copy-on-write keeps untouched pages shared. The sum of
-              physical footprints reached <strong>395.5 MiB</strong> at the test cap. Memory pressure stayed
-              normal.</p
+              >The physical footprints of 64 idle clones totaled <strong>395.5 MiB</strong>. Each had
+              512 MiB of guest RAM, with unchanged pages shared until written. This isn’t total host
+              memory use or a measure of active coding agents under load. Memory pressure stayed normal.</p
             ><p class="source"
               >One sequence · n = 64<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · density<br />Start load: 3.66</p
@@ -2088,12 +2094,12 @@
                 ></div></details></figure></div></section
         ><section class="chapter" id="four"
           ><div class="story"
-            ><h2>Four vCPUs</h2
+            ><h2>Four vCPUs: VMM test</h2
             ><p
               >The harness also restored a 4-vCPU snapshot 200 times in sequence, then ran four groups of 16.
               All 264 guests replied. Each parallel round was timed after all 16 processes had started.
-              The highest per-clone idle CPU reading over two seconds was 3.4%. This was a VMM test;
-              the CLI supports snapshots with up to two vCPUs.</p
+              The highest per-clone idle CPU reading over two seconds was 3.4%. In flint 0.1, workspace
+              snapshots, forks and warm stops support at most 2 vCPUs.</p
             ><p class="source"
               >200 sequential + 64 parallel<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · soak4<br />Start load: 5.47</p
@@ -2150,7 +2156,8 @@
             ><h2>Guest networking</h2
             ><p
               >The gated run downloaded 50 MiB at <strong>555.6 MiB/s</strong>. A hundred small HTTP GETs took
-              70 ms, or 0.7 ms each. The separate policy tests compare an allowlist against full egress.
+              70 ms, or 0.7 ms each. Separate tests compared an allowlist with the default
+              <code>full</code> policy, which allows public internet access but blocks LAN and cloud metadata addresses.
               Neither mode led consistently.</p
             ><p class="source"
               ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
@@ -2288,7 +2295,7 @@
       ><footer
         ><a href="#top" class="logo"
           ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flint</a
-        ><span>With thanks to Firecracker, libkrun and ignition.</span
+        ><span class="credits">flint extends Vadim Likholetov’s ignition VMM, whose HVF backend derives from libkrun.<br />Firecracker kernel configuration · rust-vmm · smoltcp · Linux and e2fsprogs tools (GPL-2.0)</span
         ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
       ></div
     ><div id="status" role="status"></div
