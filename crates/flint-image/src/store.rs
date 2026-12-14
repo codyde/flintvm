@@ -429,7 +429,11 @@ impl Store {
             layer_total: 0,
             overall_done: total,
             overall_total: total,
-            message: Some(format!("{count} layers verified")),
+            message: Some(if count == 1 {
+                "1 layer verified".to_string()
+            } else {
+                format!("{count} layers verified")
+            }),
         });
         Ok(())
     }

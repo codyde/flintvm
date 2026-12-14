@@ -515,7 +515,10 @@ impl Printer {
                     "[{}] {}{}",
                     progress.phase,
                     describe(progress),
-                    if progress.layer_count > 0 && progress.phase == Phase::Downloading {
+                    if progress.layer_count > 0
+                        && progress.phase == Phase::Downloading
+                        && progress.message.is_none()
+                    {
                         format!(
                             "  (layer {}/{})",
                             (progress.layer_index + 1).min(progress.layer_count),
