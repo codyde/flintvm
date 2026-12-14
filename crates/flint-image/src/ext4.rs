@@ -74,6 +74,12 @@ impl ToolPaths {
                 Error::Other("mke2fs not found. Reinstall flint or set FLINT_MKE2FS".into())
             })?;
 
+        if !is_executable(&mke2fs) {
+            return Err(Error::Other(format!(
+                "{} is missing or not executable",
+                mke2fs.display()
+            )));
+        }
         let debugfs = std::env::var_os("FLINT_DEBUGFS")
             .map(PathBuf::from)
             .or_else(|| {
@@ -88,13 +94,11 @@ impl ToolPaths {
                 ))
             })?;
 
-        for tool in [&mke2fs, &debugfs] {
-            if !is_executable(tool) {
-                return Err(Error::Other(format!(
-                    "{} is missing or not executable",
-                    tool.display()
-                )));
-            }
+        if !is_executable(&debugfs) {
+            return Err(Error::Other(format!(
+                "{} is missing or not executable",
+                debugfs.display()
+            )));
         }
         Ok(ToolPaths { mke2fs, debugfs })
     }

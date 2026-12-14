@@ -210,7 +210,7 @@ pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
             "already available"
         };
         ctx.ui.say(&format!(
-            "{} {}  {} · {} · {}",
+            "{} {}  {} · {} logical · {}",
             ctx.ui.green("✓"),
             ctx.ui.bold(&resp.image.reference),
             ctx.ui.dim(what),
