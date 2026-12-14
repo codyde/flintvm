@@ -282,6 +282,13 @@ impl Daemon {
             ))
             .with_hint("check free disk space with `flint doctor`")
         })?;
+        // Base images are 0444; APFS clones inherit that mode. The guest needs a
+        // writable disk.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| DaemonError::internal(format!("chmod {}: {e}", disk.display())))?;
+        }
 
         let init = std::env::var("FLINT_INIT").unwrap_or_else(|_| "/sbin/flint-agent".into());
         let cmdline_extra = format!("init={init} flint.hostname={name}");

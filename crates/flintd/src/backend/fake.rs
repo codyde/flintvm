@@ -114,6 +114,10 @@ impl VmmBackend for FakeBackend {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // macOS accepted sockets inherit O_NONBLOCK from the
+                            // nonblocking listener; the agent protocol needs
+                            // blocking reads.
+                            let _ = stream.set_nonblocking(false);
                             let ctx = ctx.clone();
                             std::thread::spawn(move || serve_agent(stream, ctx));
                         }
@@ -221,6 +225,20 @@ impl VmmBackend for FakeBackend {
 // Fake guest agent (real frames over the unix socket)
 // ---------------------------------------------------------------------------
 
+/// Consume frames the client may still be writing before the socket closes.
+///
+/// Closing a unix socket with unread data makes macOS send a reset, which can
+/// discard the final frames we just wrote. Drain briefly first.
+fn drain(rd: &mut BufReader<UnixStream>) {
+    let _ = rd.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    loop {
+        match read_message::<_, Request>(rd) {
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+}
+
 fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
     let mut rd = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
@@ -265,7 +283,7 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 }
                 if tty {
                     shell_session(&mut wr, &mut rd, &ctx, &env);
-                    continue;
+                    return;
                 }
                 let argv = if let Some(cwd) = cwd {
                     let _ = cwd;
@@ -290,7 +308,8 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                         let _ = write_message(&mut wr, &Event::stdout(&data));
                     }
                     let _ = write_message(&mut wr, &Event::Exit { code: Some(0), signal: None });
-                    continue;
+                    drain(&mut rd);
+                    return;
                 }
                 if argv.first().is_some_and(|a| a == "flint-fake-stream") {
                     let _ = write_message(&mut wr, &Event::stdout(b"one\n"));
@@ -298,7 +317,8 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     let _ = write_message(&mut wr, &Event::stdout(b"two\n"));
                     let _ = write_message(&mut wr, &Event::stderr(b"warn: fake stderr\n"));
                     let _ = write_message(&mut wr, &Event::Exit { code: Some(3), signal: None });
-                    continue;
+                    drain(&mut rd);
+                    return;
                 }
                 let (out, err, code) = run_argv(&argv, &ctx, &env);
                 if !out.is_empty() {
@@ -308,6 +328,8 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     let _ = write_message(&mut wr, &Event::stderr(err.as_bytes()));
                 }
                 let _ = write_message(&mut wr, &Event::Exit { code: Some(code), signal: None });
+                drain(&mut rd);
+                return;
             }
             Request::ReadFile { path } => {
                 match read_fs(&ctx, &path) {
@@ -320,6 +342,8 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                             let _ = write_message(&mut wr, &Event::chunk(chunk));
                         }
                         let _ = write_message(&mut wr, &Event::Eof);
+                        drain(&mut rd);
+                        return;
                     }
                     Err(code) => {
                         let _ = write_message(
@@ -362,6 +386,8 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 match std::fs::write(&p, &data) {
                     Ok(()) => {
                         let _ = write_message(&mut wr, &Event::Written { size: data.len() as u64 });
+                        drain(&mut rd);
+                        return;
                     }
                     Err(e) => {
                         let _ = write_message(

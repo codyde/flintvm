@@ -159,9 +159,10 @@ async fn exec_vm(
             let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
         };
         let result = (|| -> std::io::Result<()> {
-            let mut client = d2
-                .connect_agent(&row2)
+            let spec = d2
+                .spec_for(&row2)
                 .map_err(|e| std::io::Error::other(e.body.error))?;
+            let mut raw = crate::shell::RawAgent::connect(&spec.vsock_uds)?;
             let opts = ExecOptions {
                 env: req.env.clone(),
                 cwd: req.cwd.clone(),
@@ -170,33 +171,57 @@ async fn exec_vm(
                 cols: None,
                 user: req.user.clone(),
             };
-            let mut session = client.start_exec(req.argv.clone(), opts)?;
-            if let Some(stdin) = &req.stdin {
-                if let Ok(bytes) = b64_decode(stdin) {
-                    session.write_stdin(&bytes)?;
-                }
-            }
-            session.close_stdin()?;
+            raw.start_exec(req.argv.clone(), opts)?;
+            let (mut wr, mut rd) = raw.into_parts();
+            // stdin is written from a helper thread so a command that exits
+            // before reading it cannot turn the close frame into an error.
+            let stdin = req.stdin.clone().and_then(|s| b64_decode(&s).ok());
+            let writer = std::thread::Builder::new()
+                .name("exec-stdin".into())
+                .spawn(move || {
+                    use flint_proto::write_message;
+                    if let Some(bytes) = stdin {
+                        for chunk in bytes.chunks(32 * 1024) {
+                            if write_message(&mut wr, &Request::stdin(chunk)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    let _ = write_message(&mut wr, &Request::StdinClose);
+                })
+                .ok();
             loop {
-                match session.next_event()? {
-                    None => return Ok(()),
-                    Some(AgentEvent::Stdout { data }) => {
+                match flint_proto::read_message::<_, AgentEvent>(&mut rd) {
+                    Ok(Some(AgentEvent::Stdout { data })) => {
                         if let Ok(bytes) = b64_decode(&data) {
                             send(ExecEvent::Stdout(bytes));
                         }
                     }
-                    Some(AgentEvent::Stderr { data }) => {
+                    Ok(Some(AgentEvent::Stderr { data })) => {
                         if let Ok(bytes) = b64_decode(&data) {
                             send(ExecEvent::Stderr(bytes));
                         }
                     }
-                    Some(AgentEvent::Exit { code, signal }) => {
+                    Ok(Some(AgentEvent::Exit { code, signal })) => {
                         send(ExecEvent::Exit { code, signal });
-                        return Ok(());
+                        break;
                     }
-                    Some(_) => {}
+                    Ok(Some(AgentEvent::Error { message, code })) => {
+                        send(ExecEvent::Error(format!("{message} ({code})")));
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        send(ExecEvent::Error(e.to_string()));
+                        break;
+                    }
                 }
             }
+            if let Some(w) = writer {
+                let _ = w.join();
+            }
+            Ok(())
         })();
         if let Err(e) = result {
             send(ExecEvent::Error(e.to_string()));

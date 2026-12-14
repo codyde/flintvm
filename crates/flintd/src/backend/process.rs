@@ -277,10 +277,14 @@ impl VmmBackend for ProcessBackend {
                 "flint-vmm exited before the guest was ready{}",
                 code.map(|c| format!(" (exit {c})")).unwrap_or_default()
             ))
-            .with_hint(if detail.is_empty() && tail.trim().is_empty() {
-                "check `flint doctor`; the VMM printed nothing".to_string()
-            } else if tail.trim().is_empty() {
-                detail
+            .with_hint(if tail.trim().is_empty() {
+                if detail.is_empty() {
+                    "check `flint doctor`; the VMM printed nothing".to_string()
+                } else {
+                    detail
+                }
+            } else if detail.is_empty() {
+                format!("last VMM output:\n{}", tail.trim_end())
             } else {
                 format!("{detail}\nlast VMM output:\n{}", tail.trim_end())
             })
@@ -313,35 +317,42 @@ impl VmmBackend for ProcessBackend {
             if !running_event && !self.is_alive(spec, pid).await {
                 return Err(dead_error(self, format!("while restoring {restore}")));
             }
-            let mut agent = ping_until(&spec.vsock_uds, deadline)
-                .await
-                .map_err(|e| {
-                    DaemonError::internal(format!("restored VM's agent did not answer: {e}"))
-                        .with_hint(format!(
-                            "the VM is running; inspect `flint logs {}`",
-                            spec.name
-                        ))
-                })?;
-            // Fresh clock + entropy so clones never share RNG state, and a
-            // distinct hostname per fork.
+            // One operation per connection (PROTOCOL §1). Configure and sync
+            // prove the agent is alive, so this needs no separate ping.
+            let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
+            let sync_deadline = Instant::now() + timeout;
             let sync = tokio::task::spawn_blocking(move || {
-                agent.configure(Some(name), None)?;
-                agent.sync()
+                let mut last: Option<std::io::Error> = None;
+                loop {
+                    let attempt = (|| -> std::io::Result<()> {
+                        let mut c = AgentClient::connect(&uds)?;
+                        c.set_timeout(Some(Duration::from_millis(500)))?;
+                        c.configure(Some(name.clone()), None)?;
+                        let mut c = AgentClient::connect(&uds)?;
+                        c.set_timeout(Some(Duration::from_millis(500)))?;
+                        c.sync()
+                    })();
+                    match attempt {
+                        Ok(()) => return Ok::<(), std::io::Error>(()),
+                        Err(e) => last = Some(e),
+                    }
+                    if Instant::now() >= sync_deadline {
+                        return Err(last.unwrap_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "agent sync timed out")
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             });
-            tokio::time::timeout(Duration::from_secs(5), sync)
+            tokio::time::timeout(timeout + Duration::from_secs(1), sync)
                 .await
                 .map_err(|_| DaemonError::internal("agent sync timed out after restore"))?
-                .map_err(|e| DaemonError::internal(format!("agent sync failed: {e}")))?
-                .map_err(|e| DaemonError::internal(format!("agent sync failed: {e}")))?;
-            // The agent announces readiness after sync; use it if it arrives.
-            if let Some(listener) = self.take_ready(&spec.vm_id) {
-                tokio::task::spawn_blocking(move || {
-                    let _ = listener.wait(1, Duration::from_secs(2));
-                })
-                .await
-                .ok();
-            }
+                .map_err(|e| DaemonError::internal(format!("agent sync task: {e}")))?
+                .map_err(|e| {
+                    DaemonError::internal(format!("agent sync failed after restore: {e}"))
+                        .with_hint(format!("inspect `flint logs {}`", spec.name))
+                })?;
             return Ok(Ready {
                 boot_ms: started.elapsed().as_millis() as u64,
                 agent: true,
@@ -349,62 +360,80 @@ impl VmmBackend for ProcessBackend {
             });
         }
 
-        // Cold boot: prefer the guest's readiness push, but the ping is the
-        // authority. Fall back to polling the agent if the push is slow.
+        // Cold boot: wait until the vCPUs are actually executing, then race the
+        // guest's readiness push against a ping. Either proves the agent is up;
+        // the push usually wins and avoids a vsock round trip.
         let listener = self.take_ready(&spec.vm_id);
-        let mut ready_pushed = false;
-        if let Some(listener) = listener {
-            let wait_until = deadline.min(Instant::now() + Duration::from_millis(4_000));
-            while Instant::now() < wait_until {
-                if !self.is_alive(spec, pid).await {
-                    return Err(dead_error(self, String::new()));
-                }
+        let run_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+        while !has_event(&spec.vmm_log, "running") && Instant::now() < run_deadline {
+            if !self.is_alive(spec, pid).await {
+                return Err(dead_error(self, String::new()));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let push_uds = spec.vsock_uds.clone();
+        let push = async move {
+            let Some(listener) = listener else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            loop {
                 let l = std::sync::Arc::clone(&listener);
-                let chunk = tokio::task::spawn_blocking(move || l.wait(1, Duration::from_millis(120)))
+                match tokio::task::spawn_blocking(move || l.wait(1, Duration::from_millis(100)))
                     .await
-                    .unwrap_or(Err(std::io::Error::other("ready wait task failed")));
-                if chunk.is_ok() {
-                    ready_pushed = true;
-                    break;
+                {
+                    Ok(Ok(_)) => return,
+                    _ => {}
                 }
             }
-        }
-        let _ = ready_pushed;
-        let confirm_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-        match ping_until(&spec.vsock_uds, confirm_deadline).await {
-            Ok(_) => Ok(Ready {
-                boot_ms: started.elapsed().as_millis() as u64,
-                agent: true,
-                pid,
-            }),
+        };
+        let ping = ping_until(&spec.vsock_uds, deadline);
+        tokio::pin!(push);
+        tokio::pin!(ping);
+        let ready = tokio::select! {
+            _ = &mut push => Ok(true),
+            r = &mut ping => r.map(|_| true),
+        };
+        match ready {
+            Ok(_) => {
+                let uds = push_uds;
+                let name = spec.name.clone();
+                tokio::spawn(async move {
+                    let check = tokio::task::spawn_blocking(move || {
+                        let mut c = AgentClient::connect(&uds)?;
+                        c.set_timeout(Some(Duration::from_secs(2)))?;
+                        c.ping()
+                    })
+                    .await;
+                    if !matches!(check, Ok(Ok(_))) {
+                        tracing::warn!(vm = %name, "guest reported ready but a follow-up ping failed");
+                    }
+                });
+                Ok(Ready {
+                    boot_ms: started.elapsed().as_millis() as u64,
+                    agent: true,
+                    pid,
+                })
+            }
             Err(e) => {
                 if !self.is_alive(spec, pid).await {
                     return Err(dead_error(self, String::new()));
                 }
-                // One last chance until the overall deadline (loaded hosts).
-                match ping_until(&spec.vsock_uds, deadline).await {
-                    Ok(_) => Ok(Ready {
-                        boot_ms: started.elapsed().as_millis() as u64,
-                        agent: true,
-                        pid,
-                    }),
-                    Err(e2) => {
-                        let tail = log_tail_text(&spec.vmm_log, 4096);
-                        Err(DaemonError::internal(format!(
-                            "guest did not become ready within {} ms: {e2}",
-                            timeout.as_millis()
-                        ))
-                        .with_hint(format!(
-                            "the VM is still running; inspect it with `flint logs {}`{}",
-                            spec.name,
-                            if tail.trim().is_empty() {
-                                format!(" ({e})")
-                            } else {
-                                format!(" — last VMM output:\n{}", tail.trim_end())
-                            }
-                        )))
+                let tail = log_tail_text(&spec.vmm_log, 4096);
+                Err(DaemonError::internal(format!(
+                    "guest did not become ready within {} ms: {e}",
+                    timeout.as_millis()
+                ))
+                .with_hint(format!(
+                    "the VM is still running; inspect it with `flint logs {}`{}",
+                    spec.name,
+                    if tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — last VMM output:\n{}", tail.trim_end())
                     }
-                }
+                )))
             }
         }
     }
