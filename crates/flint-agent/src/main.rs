@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use flint_proto::{
     b64_decode, codes, error_code, read_message, write_message, Event, ExecOptions, FrameError,
-    NetConfig, Request, AGENT_PORT, AGENT_VERSION,
+    NetConfig, Request, AGENT_FEATURES, AGENT_PORT, AGENT_VERSION,
 };
 
 /// Frame writer shared by the connection thread and its output pumps.
@@ -266,6 +266,7 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             out.send(&Event::Pong {
                 version: AGENT_VERSION.to_string(),
                 uptime_ms: init::uptime_ms(),
+                features: AGENT_FEATURES.iter().map(|s| s.to_string()).collect(),
             });
             Ok(())
         }

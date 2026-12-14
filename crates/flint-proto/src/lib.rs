@@ -30,6 +30,16 @@ pub const HOST_CID: u32 = 2;
 /// Version reported by `ping`.
 pub const AGENT_VERSION: &str = "1.0.1";
 
+/// Features a current guest agent reports in `ping` and `ready` frames.
+/// Older images omit the field, so the daemon treats them as unsupported.
+pub const AGENT_FEATURES: &[&str] = &[
+    "virtiofs-mounts",
+    "secrets",
+    "image_exec",
+    "files",
+    "tcp_connect",
+];
+
 /// Largest allowed frame body, in bytes (1 MiB).
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -409,7 +419,12 @@ impl Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
     /// Reply to `ping`.
-    Pong { version: String, uptime_ms: u64 },
+    Pong {
+        version: String,
+        uptime_ms: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+    },
     /// Reply to `exec` once the child exists.
     Started { pid: u32 },
     /// Child stdout (or the PTY master in tty mode).
@@ -438,6 +453,9 @@ pub enum Event {
         uptime_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot_id: Option<String>,
+        /// Capability names, e.g. `["virtiofs-mounts","secrets"]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     /// Reply to the write_file `eof` frame.
     Written { size: u64 },
@@ -502,6 +520,7 @@ impl Event {
             version: None,
             uptime_ms: None,
             boot_id: None,
+            features: Vec::new(),
         }
     }
 
@@ -515,6 +534,22 @@ impl Event {
             version: Some(version.into()),
             uptime_ms: Some(uptime_ms),
             boot_id: Some(boot_id.into()),
+            features: Vec::new(),
+        }
+    }
+
+    /// Readiness announcement including the agent capability list.
+    pub fn agent_ready_with_features(
+        version: impl Into<String>,
+        uptime_ms: u64,
+        boot_id: impl Into<String>,
+        features: &[&str],
+    ) -> Self {
+        Event::Ready {
+            version: Some(version.into()),
+            uptime_ms: Some(uptime_ms),
+            boot_id: Some(boot_id.into()),
+            features: features.iter().map(|s| s.to_string()).collect(),
         }
     }
 
@@ -710,7 +745,8 @@ mod tests {
             json(
                 &serde_json::to_string(&Event::Pong {
                     version: AGENT_VERSION.into(),
-                    uptime_ms: 42
+                    uptime_ms: 42,
+                    features: Vec::new(),
                 })
                 .unwrap()
             ),

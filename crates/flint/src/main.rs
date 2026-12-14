@@ -381,6 +381,9 @@ pub struct PullArgs {
     /// Image reference, e.g. alpine.
     #[arg(value_name = "IMAGE")]
     pub image: String,
+    /// Rebuild the image even if a cached build exists (e.g. to pick up a new agent).
+    #[arg(long)]
+    pub refresh: bool,
 }
 
 #[derive(Args, Debug)]
