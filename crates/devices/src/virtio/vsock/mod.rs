@@ -77,6 +77,17 @@ impl VsockDevice {
             }
             let pkt = self.muxer.pop_rx().unwrap();
             let len = Self::write_rx(&chain, mem, &pkt);
+            // A packet must fit the chain's writable buffers: the guest driver
+            // treats each used buffer as one complete packet, so a short write
+            // would silently desynchronise the stream. READ_CHUNK guarantees it
+            // for 4 KiB driver buffers; shout if a guest ever posts less.
+            if (len as usize) < pkt.data.len() + 44 {
+                log::warn!(
+                    "vsock: dropped {} trailing bytes of a {}-byte packet (chain too small)",
+                    pkt.data.len() + 44 - len as usize,
+                    pkt.data.len() + 44
+                );
+            }
             vq.push_used(mem, chain.head, len);
             delivered = true;
         }

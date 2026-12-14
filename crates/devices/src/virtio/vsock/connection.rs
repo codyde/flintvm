@@ -9,8 +9,12 @@ use std::os::unix::net::UnixStream;
 /// Our advertised RX buffer capacity (bytes the guest may send us before waiting
 /// for a credit update). Also bounds a single host->guest read.
 pub const BUF_ALLOC: u32 = 64 * 1024;
-/// Max payload per host->guest RW packet (fits a typical guest RX descriptor).
-pub const READ_CHUNK: usize = 4096;
+/// Max payload per host->guest RW packet. The Linux virtio-vsock driver posts
+/// one 4 KiB buffer per RX descriptor, and a packet must fit entirely in the
+/// buffers of a single descriptor chain (the driver treats each used buffer as
+/// one complete packet). 4096 - 44-byte vsock header keeps every packet within
+/// one 4 KiB buffer; a larger READ_CHUNK silently truncates at the guest.
+pub const READ_CHUNK: usize = 4096 - 44;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ConnState {
@@ -249,5 +253,14 @@ mod tests {
         let mut buf = [0u8; 8];
         app.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"OK 1100\n");
+    }
+
+    #[test]
+    fn host_to_guest_packets_fit_one_4k_driver_buffer() {
+        // Linux's virtio-vsock driver hands out one 4 KiB buffer per descriptor
+        // and treats each used buffer as one whole packet (44-byte header +
+        // payload). Anything larger is silently truncated and corrupts the
+        // stream, so READ_CHUNK must leave room for the header.
+        assert!(READ_CHUNK + 44 <= 4096, "READ_CHUNK={READ_CHUNK}");
     }
 }
