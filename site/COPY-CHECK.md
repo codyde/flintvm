@@ -30,12 +30,33 @@ at 32 guests. Counts above 64 have no number attached anywhere on the page.
 | Step (≈20.4 s loop) | vm_count | Visual | Command shown | Source |
 |---|---|---|---|---|
 | run | 0 → 1 | centre tile flickers on (boot) | `flint run -d --name app --net llm agent` | `docs/CLI.md` `run` flags (`-d`, `--name`, `--net`); `flint run agent` builds the bundled image |
-| snapshot | 1 | white flash, dashed outline, `◇ warm` flag | `flint snapshot app --name warm` | `docs/CLI.md` `snapshot NAME [--name S]`; `docs/demo.md` |
+| snapshot | 1 | white flash, dashed outline, `◇ snapshot warm` flag (this step only) | `flint snapshot app --name warm` | `docs/CLI.md` `snapshot NAME [--name S]`; `docs/demo.md` |
 | fork | 1 → 8 | lines from the `warm` tile, ripple | `flint fork warm -n 7` | `docs/CLI.md` `fork SOURCE [-n N]`; `docs/demo.md` `flint fork clean -n 8` |
 | create | 8 → 16 | 8 scattered tiles flicker on, no parent lines | `flint workspace create blog --idle 1800 ×8` | `docs/CLI.md` `workspace create NAME … [--idle SECS]` |
 | fork ×3 | 16 → 32 → 64 → 128 | faster ripples, all lines from `warm` | `flint fork warm -n 16 / 32 / 64` | as above; 7+16+32+64 = 119 forks |
 | idle-pause | 128 | the 8 workspaces go dark with an orange outline | `flint ls --filter paused` | `docs/CLI.md` `ls --filter paused`; idle handling pauses **workspaces** (`--idle`, `FLINT_IDLE_PAUSE_SECS`), so only the workspace tiles pause. Forks don’t. |
 | rm | 128 → 9 → 1 → 0 | reverse ripple, edges in | `flint rm -f quiet-gecko brave-ibex …`, `flint workspace rm blog ×8`, `flint rm -f app` | `docs/CLI.md` `rm [-f]`, `workspace rm NAME` |
+
+Operation flags (revision, same day): the old `◇ warm` flag that stayed on the source tile
+is gone. Each step now flags the tiles it is acting on, only during that step, and fades
+on exit. The flags use the same glyph and colour as the `op:` label: `◆ run`, `◇ snapshot
+warm`, `+ create`, `⑂ fork`, `‖ paused`, `✕ rm`.
+
+| Step | Flagged tiles |
+|---|---|
+| run / snapshot | the `app` tile, while it boots or is captured (dashed capture outline and flash during snapshot only) |
+| create | up to 5 of the 8 new workspaces, spread around the lid, from each one’s boot to the end of the step |
+| fork | up to 4–5 tiles on the leading edge of each wave, spread by angle, until the next step. During the fork steps a label-free dot marks `warm` as the origin of the parent lines |
+| idle-pause | up to 5 of the 8 workspaces as each pauses. Forks are never flagged paused |
+| rm | removal flags ride the reverse ripple through four rings, inward; then each workspace as it is removed; then `app` |
+
+There are at most 6 flags at once (fixed node pool). A flag waits if its label would
+overlap one already showing. Opacity is driven by the loop clock, so flags freeze with the
+loop (hover, focus, off-screen, hidden tab). Reduced motion hides the flags; the still
+frame keeps the `warm` origin dot. Checked in Chromium over CDP, in real time on desktop
+1440 and mobile 390. Every visible flag’s tile was in the matching state (create → booting,
+paused → paused, rm → being removed). Hover, keyboard and tap cards still hold the loop.
+There were no console errors.
 
 Status cards (hover, focus or tap a lit tile; the loop holds while one is open):
 
