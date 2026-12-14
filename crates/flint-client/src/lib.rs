@@ -578,6 +578,10 @@ impl Client {
         self.request_body("POST", "/v1/vms", req)
     }
 
+    pub fn update_vm(&self, id: &str, req: &UpdateVmRequest) -> Result<VmInfo> {
+        self.request_body("PATCH", &format!("/v1/vms/{}", percent(id)), req)
+    }
+
     pub fn start_vm(&self, id: &str) -> Result<VmInfo> {
         self.request("POST", &format!("/v1/vms/{}/start", percent(id)))
     }

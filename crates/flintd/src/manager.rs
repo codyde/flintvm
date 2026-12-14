@@ -777,6 +777,64 @@ impl Daemon {
         Ok((vm, timing))
     }
 
+    pub async fn update_vm(&self, key: &str, req: UpdateVmRequest) -> DResult<VmInfo> {
+        let id = self.resolve_vm(key)?.info.id;
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+        let vm = &mut row.info;
+        if vm.has_workspace_origin() || self.store.get_workspace_by_vm(&id)?.is_some() {
+            return Err(DaemonError::conflict("cannot update a workspace VM"));
+        }
+        if vm.state != VmState::Stopped {
+            return Err(DaemonError::conflict("stop the VM before updating it"));
+        }
+        if req.cpus.is_none() && req.mem_mib.is_none() && req.labels.is_empty() {
+            return Err(DaemonError::bad_request("provide cpus, mem_mib or labels"));
+        }
+        if vm.parent.is_some()
+            && (req.cpus.is_some_and(|n| n != vm.cpus)
+                || req.mem_mib.is_some_and(|n| n != vm.mem_mib))
+        {
+            return Err(DaemonError::conflict("cannot resize a snapshot-backed VM"));
+        }
+        if let Some(n) = req.cpus {
+            let max = self.cfg.host.cpus.clamp(1, 8);
+            if !(1..=max).contains(&n) {
+                return Err(DaemonError::bad_request(format!(
+                    "cpus must be between 1 and {max}"
+                )));
+            }
+            vm.cpus = n;
+        }
+        if let Some(n) = req.mem_mib {
+            if !(64..=65536).contains(&n) {
+                return Err(DaemonError::bad_request(
+                    "memory must be between 64 MiB and 64 GiB",
+                ));
+            }
+            vm.mem_mib = n;
+        }
+        for (k, v) in req.labels {
+            if k.is_empty() || k.starts_with("flint.") {
+                return Err(DaemonError::bad_request(
+                    "empty and flint.* labels are reserved",
+                ));
+            }
+            if let Some(v) = v {
+                vm.labels.insert(k, v);
+            } else {
+                vm.labels.remove(&k);
+            }
+        }
+        self.store.update_vm(&row)?;
+        self.emit("vm.updated", Some(&row.info), None, None);
+        Ok(row.info)
+    }
+
     pub async fn start_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
         self.start_vm_timed(key).await.map(|(info, _)| info)
     }
@@ -2360,9 +2418,7 @@ impl Daemon {
                 managed: true,
             });
         }
-        let workspace_fork = info.labels.contains_key("flint.workspace_src")
-            || info.labels.contains_key("flint.workspace");
-        if workspace_fork {
+        if info.has_workspace_origin() {
             let keep = info
                 .labels
                 .get("flint.secrets")
@@ -3893,6 +3949,14 @@ mod tests {
                 .all(|f| f.parent.as_deref() == Some(snap.id.as_str()))
         );
         assert!(forks.iter().all(|f| f.ports.is_empty()));
+        let fork = d.stop_vm(&forks[0].id).await.unwrap();
+        let resize = UpdateVmRequest {
+            mem_mib: Some(fork.mem_mib + 64),
+            ..Default::default()
+        };
+        let err = d.update_vm(&fork.id, resize).await.unwrap_err();
+        assert!(err.body.error.contains("snapshot-backed"));
+        assert_eq!(d.resolve_vm(&fork.id).unwrap().info.mem_mib, fork.mem_mib);
 
         d.stop_vm(&vm.name).await.unwrap();
         assert_eq!(d.resolve_vm(&vm.name).unwrap().info.state, VmState::Stopped);

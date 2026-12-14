@@ -193,7 +193,8 @@ fn workspace_cli_lifecycle_and_secrets() {
 }
 
 #[test]
-fn mcp_stdio_server_exposes_workspace_tools() {
+fn mcp_stdio_server_manages_vms_separately_from_workspaces() {
+    use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let f = Fixture::new();
@@ -251,6 +252,16 @@ fn mcp_stdio_server_exposes_workspace_tools() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     for want in [
+        "vm_create",
+        "vm_list",
+        "vm_inspect",
+        "vm_start",
+        "vm_pause",
+        "vm_resume",
+        "vm_stop",
+        "vm_update",
+        "vm_exec",
+        "vm_rm",
         "workspace_create",
         "workspace_exec",
         "workspace_read_file",
@@ -307,6 +318,86 @@ fn mcp_stdio_server_exposes_workspace_tools() {
             .unwrap()
             .contains("bar")
     );
+
+    // Exercise the real stdio transport, client, daemon, and persistent store.
+    let mut vm = |name: &str, args: Value, fails: bool| {
+        let response = call(
+            &mut stdin,
+            &mut stdout,
+            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        let result = &response["result"];
+        assert_eq!(result["isError"], fails, "{name}: {response}");
+        let data = &result["structuredContent"];
+        if !fails {
+            assert_eq!(
+                serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap())
+                    .unwrap(),
+                *data
+            );
+        }
+        data.clone()
+    };
+    let ws = f.client().get_workspace("mcpws").unwrap();
+    vm("vm_rm", json!({"name":ws.vm_id,"force":true}), true);
+    vm("vm_exec", json!({"name":"mcpws","command":"true"}), true);
+    assert_eq!(vm("vm_list", json!({}), false)["vms"], json!([]));
+    vm(
+        "vm_create",
+        json!({"labels":{"flint.workspace":"spoof"}}),
+        true,
+    );
+    vm("vm_create", json!({"kernel":"/tmp/x"}), true);
+    vm("vm_create", json!({"ports":["invalid"]}), true);
+    let created = vm(
+        "vm_create",
+        json!({"name":"demo","start":false,"mem":"256M","labels":{"old":"x"},"env":{"KEY":"hidden"}}),
+        false,
+    );
+    assert_eq!(created["state"], "stopped");
+    assert!(created.get("env").is_none() && created.get("vm_dir").is_none());
+    let target = json!({"name":created["id"]});
+    vm(
+        "vm_update",
+        json!({"name":"demo","mem_mib":512,"labels":{"flint.workspace":"oops"}}),
+        true,
+    );
+    assert_eq!(vm("vm_inspect", target.clone(), false)["mem_mib"], 256);
+    let updated = vm(
+        "vm_update",
+        json!({"name":"demo","cpus":1,"mem":"512M","labels":{"old":null,"team":"a"}}),
+        false,
+    );
+    assert_eq!(updated["labels"], json!({"team":"a"}));
+    assert_eq!(
+        vm("vm_list", json!({"labels":{"team":"a"}}), false)["vms"],
+        json!([updated])
+    );
+    assert_eq!(
+        vm("vm_list", json!({"labels":{"team":"b"}}), false)["vms"],
+        json!([])
+    );
+    let started = vm("vm_start", target.clone(), false);
+    assert_eq!(started["mem_mib"], 512);
+    assert_eq!(started["cpus"], 1);
+    vm("vm_update", json!({"name":"demo","mem":"1G"}), true);
+    vm("vm_rm", target.clone(), true);
+    let output = vm(
+        "vm_exec",
+        json!({"name":"demo","argv":["echo","hello"]}),
+        false,
+    );
+    assert_eq!(output["exit_code"], 0);
+    assert_eq!(output["stdout"], "hello\n");
+    for (tool, state) in [
+        ("vm_pause", "paused"),
+        ("vm_resume", "running"),
+        ("vm_stop", "stopped"),
+    ] {
+        assert_eq!(vm(tool, target.clone(), false)["state"], state);
+    }
+    assert_eq!(vm("vm_rm", target.clone(), false)["removed"], true);
+    vm("vm_inspect", target, true);
 
     let removed = call(
         &mut stdin,

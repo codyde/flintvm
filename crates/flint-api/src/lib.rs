@@ -513,6 +513,23 @@ pub struct CreateVmRequest {
     pub volumes: Vec<Volume>,
 }
 
+/// Partial update for a stopped VM. Labels merge by key; null removes a key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateVmRequest {
+    pub cpus: Option<u32>,
+    pub mem_mib: Option<u64>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, Option<String>>,
+}
+
+impl VmInfo {
+    pub fn has_workspace_origin(&self) -> bool {
+        self.labels.contains_key("flint.workspace")
+            || self.labels.contains_key("flint.workspace_src")
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -33,7 +33,10 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/info", get(info))
         .route("/v1/vms", get(list_vms).post(create_vm))
-        .route("/v1/vms/{key}", get(get_vm).delete(delete_vm))
+        .route(
+            "/v1/vms/{key}",
+            get(get_vm).patch(update_vm).delete(delete_vm),
+        )
         .route("/v1/vms/{key}/start", post(start_vm))
         .route("/v1/vms/{key}/stop", post(stop_vm))
         .route("/v1/vms/{key}/pause", post(pause_vm))
@@ -132,6 +135,14 @@ async fn create_vm(
 ) -> DResult<Response> {
     let info = d.create_vm(req).await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+async fn update_vm(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    Json(req): Json<UpdateVmRequest>,
+) -> DResult<Json<VmInfo>> {
+    Ok(Json(d.update_vm(&key, req).await?))
 }
 
 async fn get_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<Json<VmInfo>> {
