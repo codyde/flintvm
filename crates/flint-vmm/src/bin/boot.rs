@@ -1558,7 +1558,7 @@ fn main() {
     }
 
     let Some(kernel_path) = kernel_path else {
-        eprintln!("usage: {} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]", args[0]);
+        eprintln!("usage: {} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]", args[0]);
         eprintln!("   or: {} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]", args[0]);
         process::exit(2);
     };
