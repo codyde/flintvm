@@ -855,7 +855,7 @@ mod tests {
             assert!(Cidr::parse(bad).is_err(), "{bad} should fail");
         }
         // Non-canonical network bits are masked.
-        let m = Cidr::parse("10.1.2.3/8").unwrap();
+        let m = Cidr::parse("10.1.3.3/8").unwrap();
         assert_eq!(m.to_string(), "10.0.0.0/8");
     }
 

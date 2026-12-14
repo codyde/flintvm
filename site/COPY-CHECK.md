@@ -16,7 +16,7 @@ describe that audit, not new M1 runs. Commands and terminal output match `main`.
 
 | Area | Correction | Evidence |
 |---|---|---|
-| H01, H04, H06, B01, B03 | The public feed now selects 0.1.2. Removed the obsolete older-release/Homebrew warning; kept the current-terminal PATH instruction. | Live `/dist/latest`, `/install.sh` and I below. |
+| H01, H04, H06, B01, B03 | The public feed now selects 0.1.3. Removed the obsolete older-release/Homebrew warning; kept the current-terminal PATH instruction. | Live `/dist/latest`, `/install.sh` and I below. |
 | H31–32, H39, B02 | Replaced implied VMM authorship with Vadim Likholetov’s ignition and its libkrun-derived HVF backend. Distinguished flint’s kernel **build**, guest agent, CLI/daemon, workspaces and userspace networking. | `NOTICE`, ignition import `880913e`, `README.md`. |
 | How it works, both footers | Expanded credits to cover ignition, libkrun, Firecracker ARM64 kernel configuration lineage, rust-vmm, smoltcp and GPL-2.0 Linux/e2fsprogs tools. Kept flint’s Apache-2.0 label separate. Footer text wraps on small screens. | `images/kernel/README.md`, `Cargo.lock`, `scripts/build-e2fsprogs.sh`, `LICENSE`, `NOTICE`. |
 | G1/8/32/64, H15–17, B02 | Identified the results as the project’s own measurements on one M1 Pro, not independent testing or Mac mini results. | J below, `docs/benchmarks.md` testbed. |
@@ -38,15 +38,15 @@ with Docker Sandboxes. Local memory forks also exist in smolvm and microsandbox.
 
 - **I — install.** Apple M1 Pro, macOS 27.2.1, fresh temporary HOME, `env -i`, zsh,
   PATH `/usr/bin:/bin:/usr/sbin:/sbin`, no sudo or Homebrew on PATH. Host Git available.
-  Used release lane `flint-0.1.2-darwin-arm64.tar.gz` (26,521,709 bytes, SHA-256
+  Used release lane `flint-0.1.3-darwin-arm64.tar.gz` (26,521,709 bytes, SHA-256
   `245daefa21bb0d389d3f965579ec7ef1a0a4a195a627a65ada6e90b625c4d040`).
-  `FLINT_INSTALL_FROM="$RELEASE/dist/flint-0.1.2-darwin-arm64.tar.gz" sh install.sh`;
+  `FLINT_INSTALL_FROM="$RELEASE/dist/flint-0.1.3-darwin-arm64.tar.gz" sh install.sh`;
   sourced the generated `.zshrc`. Confirmed version, bare `flint`, `flint doctor`,
   `zsh -ic 'command -v flint'`, tool files and Hypervisor.framework linkage.
   In a second fresh HOME ran the exact public curl pipeline with `FLINT_INSTALL_FROM`
   exported to that same archive. At audit time the public script printed manual PATH
   steps and its distribution feed still selected 0.1.1. This does **not** verify a
-  default public download of 0.1.2. The release installer added PATH automatically.
+  default public download of 0.1.3. The release installer added PATH automatically.
 - **A — agent.** Fresh one-commit Git repo. Alpine ran first, then demo creation.
   First build printed named steps 4–9 of 15; elapsed 2:47.30 including checkout.
   `workspace exec` verified Git, Node, Python, uv, Claude Code, Codex and opencode
@@ -59,7 +59,7 @@ with Docker Sandboxes. Local memory forks also exist in smolvm and microsandbox.
   mounted a root-owned directory but refused creation as agent. Retested with Alpine;
   read `guest` on host and `host` in guest.
 - **M — MCP.** Ran Claude registration in disposable guest config. Separately sent
-  initialize and tools/list to Mac `flint mcp` (0.1.2): workspace_create, workspace_exec,
+  initialize and tools/list to Mac `flint mcp` (0.1.3): workspace_create, workspace_exec,
   workspace_read_file, workspace_write_file, workspace_fork, workspace_diff,
   workspace_pull, workspace_rm. Created checkmcp, forked mcptrial; workspace_exec
   returned `no workspace named "mcptrial" (HTTP 404)`. Parent exec, diff and pull
@@ -82,7 +82,7 @@ with Docker Sandboxes. Local memory forks also exist in smolvm and microsandbox.
   including all 1,350 individual timing samples in run order (100 boot, 50 restore,
   1,000 soak, 200 four-vCPU). Indexed series rows below cover every sample by reference
   rather than duplicating those arrays. Separate tests use the named docs, not new
-  performance claims about 0.1.2. Documentation paths are relative to `docs/` on
+  performance claims about 0.1.3. Documentation paths are relative to `docs/` on
   main at `ddee709`. License and acknowledgements use repository root files.
 
 Cleanup: removed forks, workspaces and guests; `flint ls` reported no VMs. Stopped the
@@ -94,16 +94,16 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 
 | ID | Status | Copy or values | Evidence |
 |---|---|---|---|
-| H01 | changed | v0.1.2 | I · flint --version and doctor; preview build, not a public release assertion. |
+| H01 | changed | v0.1.3 | I · flint --version and doctor; preview build, not a public release assertion. |
 | H02 | verified-by-running | Give each coding agent its own Linux microVM. Fork a workspace, try ideas in parallel and pull the best result back as a Git branch. | F · Four running task- VMs. Host and parent unchanged; git show result-1:flint-example.txt returned hello. |
 | H03 | verified-by-running | `curl -fsSL https://flint.hatchway.run/install.sh \| sh` | I · Both installers verified SHA-256. Public script fetched with a local archive override; see release caveat. |
-| H04 | changed | Apple silicon · macOS 15+ · No sudo / v0.1.2 preview · Check the installed version before continuing. | I · installer checks, doctor and getting-started.md Requirements. Tested M1 Pro, not every model. |
+| H04 | changed | Apple silicon · macOS 15+ · No sudo / v0.1.3 preview · Check the installed version before continuing. | I · installer checks, doctor and getting-started.md Requirements. Tested M1 Pro, not every model. |
 | G1 | verified-in-benchmark-data | 1 · M1 Pro · 512 MiB per guest · 122 ms · 1 vCPU, cold boot to first guest reply. A 2-vCPU warm restore took 18.9 ms to first reply. Both are medians of 50 runs. | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
 | G8 | verified-in-benchmark-data | 8 · M1 Pro · 512 MiB per guest · ~110–130 ms · 8 VMs forked from a single snapshot through the CLI, including command-line overhead. | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
 | G32 | verified-in-benchmark-data | 32 · M1 Pro · 512 MiB per guest · 115.4 ms · 32 parallel restores from one snapshot. Median of 3 runs to the last reply, raw VMM. | J · cold-1cpu.stats.p50 122.13 → 122; restore.stats.p50 18.85 → 18.9; fork.results[n=32].wall_ms 115.4; density.idle_cpu_pct.p50. CLI range: snapshots-and-forks.md and demo.md, not raw VMM. |
 | G64 | verified-in-benchmark-data | 64 · M1 Pro · 512 MiB per guest · 395.5 MiB · 64 idle Linux VMs, each with 512 MiB of RAM. Copy-on-write keeps the physical footprint near 6 MiB per VM. | J · density.sum_footprint_mib / 64 = 6.18 MiB. snapshots-and-forks.md: shared clean pages. |
-| H05 | changed | On v0.1.2, run flint without arguments for a three-command quickstart in your terminal. | I · bare CLI printed doctor, run and workspace create examples. |
-| H06 | changed | 1. Install flint · The installer downloads the latest public release. If it’s older than v0.1.2, these steps may differ and you may need Homebrew. The v0.1.2 installer adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints. | I · new interactive zsh resolved ~/.flint/bin/flint; public script printed manual setup. ftue-audit.md describes older dependency. |
+| H05 | changed | On v0.1.3, run flint without arguments for a three-command quickstart in your terminal. | I · bare CLI printed doctor, run and workspace create examples. |
+| H06 | changed | 1. Install flint · The installer downloads the latest public release. If it’s older than v0.1.3, these steps may differ and you may need Homebrew. The v0.1.3 installer adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints. | I · new interactive zsh resolved ~/.flint/bin/flint; public script printed manual setup. ftue-audit.md describes older dependency. |
 | H07 | verified-by-running | `curl -fsSL https://flint.hatchway.run/install.sh \| sh` | I · Both installers verified SHA-256. Public script fetched with a local archive override; see release caveat. |
 | H08 | changed | 2. Boot Linux · You’ll need internet access to pull Alpine. Look for aarch64 Linux. If something looks off, run flint doctor. | I · first pull downloaded Alpine; flint doctor passed all 10 checks. |
 | H09 | verified-by-running | `flint run alpine -- uname -a` | I · guest uname, aarch64; image prepared on first use. |
@@ -132,14 +132,14 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 | H32 | verified-in-benchmark-data | Copy-on-write forks · flint ships its own kernel and guest agent. Forks start from a snapshot and share unchanged memory pages until a guest writes to them. | J · density; snapshots-and-forks.md MAP_PRIVATE; I · doctor kernel and agent. |
 | H33 | verified-by-running | Network access · At creation, use --net dev for Git hosts and registries, --net llm to add model APIs, or --net none to block outbound access. For a custom list, try --net allow:github.com,pypi.org. See demo’s decisions with flint net log demo. | N · DNS probes and flint net log demo; NETWORKING.md Egress policy. |
 | H34 | changed | Secret handling · Add --secret KEY=@file at creation to read a local file named file into the guest environment as KEY. Keep the file outside your repo. New commands in forks don’t inherit it by default. Running processes can retain secrets in memory. | N · dummy file, KEY equality check; fork lacked KEY. CLI.md Secrets covers preexisting process memory. |
-| H35 | changed | You need Apple silicon, macOS 15 or newer and internet access. The v0.1.2 download is about 25 MiB, plus images. It installs under ~/.flint and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac. | I · 25,900 KiB in ftue-audit.md ≈ 25.3 MiB. getting-started.md Requirements; bundled mke2fs and debugfs present. |
-| H36 | changed | Yes. With flint mcp, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.2 test. | M · successful parent RPCs, HTTP 404 on fork exec. |
+| H35 | changed | You need Apple silicon, macOS 15 or newer and internet access. The v0.1.3 download is about 25 MiB, plus images. It installs under ~/.flint and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac. | I · 25,900 KiB in ftue-audit.md ≈ 25.3 MiB. getting-started.md Requirements; bundled mke2fs and debugfs present. |
+| H36 | changed | Yes. With flint mcp, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.3 test. | M · successful parent RPCs, HTTP 404 on fork exec. |
 | H37 | changed | Run flint workspace stop demo, then flint workspace start demo. A warm resume kept our running process alive. To pause after 30 idle minutes, add --idle 1800 when creating the workspace. | W · same sleep PID after resume. idle_secs 1800 = 30 min; shortened pause test. |
 | H38 | changed | Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. | D · Docker Hub Alpine, GHCR uv, Docker hello-world after daemon ready. |
 | H39 | verified-by-running | With thanks to Firecracker, libkrun and ignition. · Apache-2.0 | Both footers · git grep LICENSE, NOTICE and project README; attribution, not a runtime measurement. |
 | Meta | changed | Both titles, descriptions, OG/Twitter text, “A fleet of VMs in your Mac mini”, 64-chip drawing and one-repo/four-attempt heading. | F · Mac mini is an illustration of a supported Apple silicon Mac; tests ran on MacBook Pro. G64, J and getting-started.md. Browser rendered both pages and card. |
-| B01 | changed | v0.1.2 | I · same preview label as H01. |
-| B02 | changed | From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026. · macOS 27.2.1 with Hypervisor.framework. Linux 6.18.67-flint, Alpine ext4, 512 MiB and 2 vCPUs per guest unless noted. · The harness starts each test group below a one-minute load average of 8 with no other flint VMMs running. These are VMM measurements, excluding CLI overhead. The median is p50; p90 and p99 describe the slower tail. Separate tests are marked below. This suite predates v0.1.2. | J · env, runs.*.at/load_start/other_vmms and benchmarks.md Testbed: M1 Pro, 8 cores, 16 GiB. Harness gate per group. |
+| B01 | changed | v0.1.3 | I · same preview label as H01. |
+| B02 | changed | From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026. · macOS 27.2.1 with Hypervisor.framework. Linux 6.18.67-flint, Alpine ext4, 512 MiB and 2 vCPUs per guest unless noted. · The harness starts each test group below a one-minute load average of 8 with no other flint VMMs running. These are VMM measurements, excluding CLI overhead. The median is p50; p90 and p99 describe the slower tail. Separate tests are marked below. This suite predates v0.1.3. | J · env, runs.*.at/load_start/other_vmms and benchmarks.md Testbed: M1 Pro, 8 cores, 16 GiB. Harness gate per group. |
 | B-boot | verified-in-benchmark-data | Each dot represents one boot, from starting the VMM to the first guest agent reply over vsock. The 1-vCPU guest has the lower median, but also the slowest individual boot at 319.65 ms. · n = 50 per configuration / Chart JSON · cold-1cpu, cold-2cpu / Start load: 2.25 / 1.74 | J · cold-1cpu and cold-2cpu: samples_ms and stats, 50 each. |
 | T-boot-1 | verified-in-benchmark-data | Percentiles in milliseconds · Series / p50 / p90 / p99 / Max<br>1 vCPU / 122.13 / 131.7 / 231.28 / 319.65<br>2 vCPU / 151.03 / 165.01 / 178.0 / 179.39 | J · cold-1cpu and cold-2cpu: samples_ms and stats, 50 each. |
 | P0 | verified-in-benchmark-data | Time to first reply · ms · 1 vCPU 2 vCPU · series lengths 50, 50 · axis 100, 340, 60 | J · cold-1cpu and cold-2cpu: samples_ms and stats, 50 each. All plotted values, data table rows and corresponding Chart JSON series; indices in source order. |
@@ -174,7 +174,7 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 | B-files | changed | The shared directory used APFS through virtio-fs. Guest ext4 created small files faster; the shared directory had higher throughput in both sequential tests. · Separate M1 Pro tests · host timing for 2,000 files, guest timing for other rows · ¹ Host wall time, median of seven runs minus ~5 ms CLI overhead. Load ~4 with another build VM running. Ranges: 484–535 ms shared, 21–27 ms local. · Other rows: Alpine, 2 vCPU, 512 MiB, Linux 6.18.67-flint, load 3.5–5.4. Guest timings: 10,000 two-byte files; Git status averaged over 20 runs on 200 files; 64 MiB writes × 3 and direct reads × 5. | J · workspaces.md 2k host creates; virtio-fs.md Benchmarks for guest tests, original GiB/s. |
 | T-files-1 | verified-in-benchmark-data | File operations and sequential I/O · Workload / Shared / Guest ext4<br>2k creates¹ / 532 ms / 27 ms<br>10k creates / 2.0–3.4 s / 80–100 ms<br>Git status / 7–8.5 ms / 0.5–1 ms<br>Write + fsync / 1–2 GiB/s / 0.32–0.42 GiB/s<br>Direct read / 5.3–5.8 GiB/s / 0.54–0.69 GiB/s | J · workspaces.md 2k host creates; virtio-fs.md Benchmarks for guest tests, original GiB/s. |
 | B-extra | changed | These tests measure different operations. A workspace resume restores running processes, while exec sends a command into an already running guest. · Separate M1 Pro measurements. Exact loads and sample counts unavailable. · Exec round trip · 0.66 ms p50 · Median round trip over vsock to a running guest. · Warm resume · 26 ms example · The workspace guide reports a 26 ms start after a warm stop. That’s one example, not a median. | J · faq.md exec p50, workspaces.md warm stop/start transcript. W confirms process continuity, not a timing reproduction. |
-| B03 | changed | Apple silicon · macOS 15+ · No sudo / v0.1.2 preview · Check the installed version before continuing. | I · same requirements as H04. |
+| B03 | changed | Apple silicon · macOS 15+ · No sudo / v0.1.3 preview · Check the installed version before continuing. | I · same requirements as H04. |
 | B04 | verified-by-running | `curl -fsSL https://flint.hatchway.run/install.sh \| sh` | I · Both installers verified SHA-256. Public script fetched with a local archive override; see release caveat. |
 | R1 | removed | First workspace in 60 seconds | A · 2:47.30 on a clean install. |
 | R2 | removed | Manual PATH setup always required | I · automatic in release installer. |

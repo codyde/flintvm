@@ -13,8 +13,8 @@
 class Flint < Formula
   desc "Linux microVMs on Apple silicon, fast enough to feel local"
   homepage "https://flint.hatchway.run/"
-  url "https://flint.hatchway.run/dist/v0.1.2/flint-0.1.2-darwin-arm64.tar.gz"
-  sha256 "245daefa21bb0d389d3f965579ec7ef1a0a4a195a627a65ada6e90b625c4d040"
+  url "https://flint.hatchway.run/dist/v0.1.3/flint-0.1.3-darwin-arm64.tar.gz"
+  sha256 "e95faf11f94afc05684529b0239e8398675f0194d7f75f08e622035659029167"
   license "Apache-2.0"
 
   depends_on arch: :arm64

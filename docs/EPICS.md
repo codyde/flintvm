@@ -9,7 +9,7 @@ Epic 1 is the primary goal of the project. Epic 2 reuses its pieces.
 
 flint-only; no hatchway required.
 
-**Already true (0.1.2):** ~120 ms boots, ~19 ms restores, copy-on-write forks,
+**Already true (0.1.3):** ~120 ms boots, ~19 ms restores, copy-on-write forks,
 OCI images, exec/shell/cp, port forwards, userspace networking without sudo,
 Docker inside guests, labels, snapshots, events.
 
