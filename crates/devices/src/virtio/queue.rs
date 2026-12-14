@@ -51,7 +51,6 @@ pub struct Virtqueue {
     last_avail_idx: u16,
     used_idx: u16,
 }
-
 impl Virtqueue {
     pub fn new(size: u16, desc_addr: u64, driver_addr: u64, device_addr: u64) -> Self {
         Self { size, desc_addr, driver_addr, device_addr, last_avail_idx: 0, used_idx: 0 }
@@ -68,6 +67,11 @@ impl Virtqueue {
         if self.last_avail_idx == avail_idx {
             return None;
         }
+        // The guest publishes descriptors/ring entries before it stores avail.idx
+        // (virtio 1.0 §2.6.13, a release). Pair that with an acquire fence before
+        // reading the head index and the descriptor table, so neither the CPU nor
+        // the compiler can observe them out of order.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         let slot = self.last_avail_idx % self.size;
         let head = mem.read_u16(self.driver_addr + 4 + u64::from(slot) * 2)?;
         // Consume the avail entry even if it turns out malformed, so a bad index
@@ -85,10 +89,14 @@ impl Virtqueue {
                 break; // malformed next index; end the chain here
             }
             let d = self.desc_addr + u64::from(idx) * DESC_SIZE;
-            let addr = mem.read_u64(d)?;
-            let len = mem.read_u32(d + 8)?;
-            let flags = mem.read_u16(d + 12)?;
-            let next = mem.read_u16(d + 14)?;
+            // A descriptor that cannot be read ends the chain but still returns
+            // the head to the caller, which pushes it back to the used ring.
+            let (Some(addr), Some(len), Some(flags)) =
+                (mem.read_u64(d), mem.read_u32(d + 8), mem.read_u16(d + 12))
+            else {
+                break;
+            };
+            let next = mem.read_u16(d + 14).unwrap_or(0);
             descriptors.push(Desc { addr, len, writable: flags & VIRTQ_DESC_F_WRITE != 0 });
             // Note: VIRTQ_DESC_F_INDIRECT (bit 2) is not supported — an indirect
             // descriptor is treated as a direct buffer. The block driver does not
@@ -124,6 +132,9 @@ impl Virtqueue {
         mem.write_u32(elem, u32::from(head));
         mem.write_u32(elem + 4, len);
         self.used_idx = self.used_idx.wrapping_add(1);
+        // Order the element stores before the used.idx publish (the guest pairs
+        // this with an acquire load of used.idx).
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         mem.write_u16(self.device_addr + 2, self.used_idx);
     }
 }

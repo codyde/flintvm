@@ -23,12 +23,15 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flint_proto::{
-    AGENT_PORT, Event, ExecOptions, NetConfig, Request, b64_decode, read_message, write_message,
+    AGENT_PORT, Event, ExecOptions, NetConfig, READY_PORT, Request, b64_decode, read_message,
+    write_message,
 };
 
 /// Chunk size used by `write_file`.
@@ -67,8 +70,14 @@ impl<'a> ExecSession<'a> {
         self.client.send(&Request::stdin(data))
     }
 
+    /// Tell the agent no more stdin is coming. Best-effort: a fast command can
+    /// finish and close the connection before this frame lands (observed as
+    /// `Broken pipe` on ~10% of `exec true`), which is not a command failure.
     pub fn close_stdin(&mut self) -> io::Result<()> {
-        self.client.send(&Request::StdinClose)
+        match self.client.send(&Request::StdinClose) {
+            Err(e) if is_peer_gone(&e) => Ok(()),
+            other => other,
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> io::Result<()> {
@@ -117,6 +126,18 @@ impl<'a> ExecSession<'a> {
     }
 }
 
+/// The peer closed the stream. A fast command can finish (and the agent close)
+/// before a terminal `stdin_close` frame lands; for that fire-and-forget frame
+/// the closed peer is not an error.
+fn is_peer_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+    )
+}
+
 fn decode(data: &str) -> io::Result<Vec<u8>> {
     b64_decode(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
@@ -140,7 +161,8 @@ impl AgentClient {
     /// Connect to an arbitrary guest port through the same UDS.
     pub fn connect_port(uds: &Path, port: u32) -> io::Result<Self> {
         let mut wr = UnixStream::connect(uds)?;
-        write!(wr, "CONNECT {port}\n")?;
+        write!(wr, "CONNECT {port}\n")
+            .map_err(|e| io::Error::new(e.kind(), format!("handshake write: {e}")))?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
         let mut line = String::new();
@@ -230,7 +252,21 @@ impl AgentClient {
         argv: Vec<String>,
         opts: ExecOptions,
     ) -> io::Result<ExecSession<'_>> {
-        self.send(&Request::exec(argv, opts))?;
+        self.start_request(Request::exec(argv, opts))
+    }
+
+    /// Start the image's default command (OCI entrypoint + `args`, or its cmd
+    /// when `args` is empty). Same event stream as `exec`.
+    pub fn start_image(
+        &mut self,
+        args: Vec<String>,
+        opts: ExecOptions,
+    ) -> io::Result<ExecSession<'_>> {
+        self.start_request(Request::image_exec(args, opts))
+    }
+
+    fn start_request(&mut self, request: Request) -> io::Result<ExecSession<'_>> {
+        self.send(&request)?;
         match self.recv()? {
             Event::Started { pid } => Ok(ExecSession {
                 client: self,
@@ -248,6 +284,11 @@ impl AgentClient {
     /// Run a command to completion, collecting output.
     pub fn run(&mut self, argv: Vec<String>, opts: ExecOptions) -> io::Result<ExecResult> {
         self.start_exec(argv, opts)?.collect()
+    }
+
+    /// Run the image's default command to completion.
+    pub fn run_image(&mut self, args: Vec<String>, opts: ExecOptions) -> io::Result<ExecResult> {
+        self.start_image(args, opts)?.collect()
     }
 
     /// Run a command with a fixed stdin payload, then collect.
@@ -311,7 +352,7 @@ impl AgentClient {
     ) -> io::Result<u64> {
         self.send(&Request::WriteFile { path: path.to_string(), mode, mkdirs: Some(mkdirs) })?;
         match self.recv()? {
-            Event::Ready => {}
+            Event::Ready { .. } => {}
             other => return Err(unexpected("ready", &other)),
         }
         let mut buf = vec![0u8; WRITE_CHUNK];
@@ -343,6 +384,24 @@ impl AgentClient {
             Err(e) if e.to_string().contains("agent error") => e,
             Err(_) => original,
         }
+    }
+
+    /// Ask the agent to pipe this connection to 127.0.0.1:<port> in the guest.
+    /// After this returns, no more framed messages may be exchanged.
+    pub fn connect_tcp(&mut self, port: u16) -> io::Result<()> {
+        self.send(&Request::TcpConnect { port })?;
+        match self.recv()? {
+            Event::Connected => Ok(()),
+            other => Err(unexpected("connected", &other)),
+        }
+    }
+
+    /// Consume the client after `connect_tcp`: returns the raw stream plus any
+    /// bytes the guest already sent (e.g. a server banner).
+    pub fn into_pipe(self) -> AgentPipe {
+        let pending = self.rd.buffer().to_vec();
+        let stream = self.rd.into_inner();
+        AgentPipe { stream, pending }
     }
 
     /// Set the guest clock and reseed its RNG.
@@ -382,6 +441,13 @@ impl AgentClient {
     }
 }
 
+/// The raw byte stream of a `tcp_connect` operation.
+pub struct AgentPipe {
+    pub stream: UnixStream,
+    /// Bytes the agent sent before the client started reading.
+    pub pending: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pong {
     pub version: String,
@@ -405,7 +471,8 @@ fn describe(ev: &Event) -> String {
         Event::File { .. } => "file".into(),
         Event::Chunk { .. } => "chunk".into(),
         Event::Eof => "eof".into(),
-        Event::Ready => "ready".into(),
+        Event::Ready { .. } => "ready".into(),
+        Event::Connected => "connected".into(),
         Event::Written { .. } => "written".into(),
         Event::Synced => "synced".into(),
         Event::Configured => "configured".into(),
@@ -488,5 +555,421 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         handle.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Port forwarding (host 127.0.0.1:<local> -> guest 127.0.0.1:<guest>)
+// ---------------------------------------------------------------------------
+
+/// A socket that can be cloned and shut down; implemented for the two stream
+/// types the bridge copies between.
+pub trait PipeEnd: Read + Write + Send + Sized + 'static {
+    fn try_clone_self(&self) -> io::Result<Self>;
+    /// Half-close: deliver EOF to the peer without discarding unread input
+    /// (a full shutdown with unread data can make the peer see ECONNRESET).
+    fn shutdown_write(&self);
+}
+
+impl PipeEnd for UnixStream {
+    fn try_clone_self(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+impl PipeEnd for TcpStream {
+    fn try_clone_self(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+/// Copy bytes both ways until either side closes, then shut both down.
+pub fn bridge<A: PipeEnd, B: PipeEnd>(a: A, b: B) -> io::Result<()> {
+    let mut a_read = a.try_clone_self()?;
+    let mut a_write = a.try_clone_self()?;
+    let mut b_read = b.try_clone_self()?;
+    let mut b_write = b.try_clone_self()?;
+
+    let ab = thread::spawn(move || {
+        let _ = copy_until_eof(&mut a_read, &mut b_write);
+        b_write.shutdown_write();
+    });
+    let ba = thread::spawn(move || {
+        let _ = copy_until_eof(&mut b_read, &mut a_write);
+        a_write.shutdown_write();
+    });
+    let _ = ab.join();
+    let _ = ba.join();
+    Ok(())
+}
+
+fn copy_until_eof<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<u64> {
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        w.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+}
+
+/// Listens on a local TCP port and forwards each connection to the guest's
+/// 127.0.0.1:<guest_port> through a fresh vsock connection.
+pub struct Forwarder {
+    listener: TcpListener,
+    uds: PathBuf,
+    guest_port: u16,
+}
+
+impl Forwarder {
+    pub fn bind(local: SocketAddr, vsock_uds: impl AsRef<Path>, guest_port: u16) -> io::Result<Self> {
+        let listener = TcpListener::bind(local)?;
+        Ok(Self {
+            listener,
+            uds: vsock_uds.as_ref().to_path_buf(),
+            guest_port,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Accept and forward forever.
+    pub fn run(&self) -> io::Result<()> {
+        for conn in self.listener.incoming() {
+            match conn {
+                Ok(conn) => self.spawn(conn),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Accept and forward until `timeout` elapses (tests and one-shot tools).
+    pub fn run_for(&self, timeout: Duration) -> io::Result<()> {
+        self.listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match self.listener.accept() {
+                Ok((conn, _)) => self.spawn(conn),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn(&self, conn: TcpStream) {
+        // BSD/macOS accepted sockets inherit O_NONBLOCK from a nonblocking
+        // listener (run_for sets it); the bridge needs blocking IO.
+        let _ = conn.set_nonblocking(false);
+        let uds = self.uds.clone();
+        let guest_port = self.guest_port;
+        let _ = thread::Builder::new()
+            .name("forward".into())
+            .spawn(move || forward_one(conn, &uds, guest_port));
+    }
+}
+
+fn forward_one(local: TcpStream, uds: &Path, guest_port: u16) {
+    let _ = local.set_nodelay(true);
+    let mut client = match AgentClient::connect(uds) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    if client.connect_tcp(guest_port).is_err() {
+        return;
+    }
+    let pipe = client.into_pipe();
+    if !pipe.pending.is_empty() {
+        if let Ok(mut w) = local.try_clone() {
+            let _ = w.write_all(&pipe.pending);
+        }
+    }
+    let _ = bridge(pipe.stream, local);
+}
+
+// ---------------------------------------------------------------------------
+// Readiness events (host side of vsock port 5253)
+// ---------------------------------------------------------------------------
+
+/// One readiness announcement received from the guest agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyInfo {
+    pub version: String,
+    pub uptime_ms: u64,
+    pub boot_id: String,
+}
+
+/// The unix socket the VMM dials for guest -> host port 5253.
+pub fn ready_socket_path(vsock_uds: &Path) -> PathBuf {
+    let mut s = vsock_uds.as_os_str().to_os_string();
+    s.push(format!("_{READY_PORT}"));
+    PathBuf::from(s)
+}
+
+/// Read one frame body from a nonblocking socket, bounded by `timeout`.
+fn read_frame_deadline(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> io::Result<Option<Vec<u8>>> {
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut need: Option<usize> = None;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() && buf.len() >= 4 {
+                    let len =
+                        u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    if len > flint_proto::MAX_FRAME {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("frame of {len} bytes exceeds the limit"),
+                        ));
+                    }
+                    need = Some(4 + len);
+                }
+                if let Some(total) = need {
+                    if buf.len() >= total {
+                        // Include the length prefix: read_message expects a frame.
+                        return Ok(Some(buf[..total].to_vec()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out reading a readiness frame",
+                    ));
+                }
+                let ms = (deadline - now).as_millis().min(50) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(stream),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut pfd, 1, ms) };
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Listen on `<vsock_uds>_5253` until `expected` ready frames arrive or
+/// `timeout` expires. This is the host side flintd needs; returned events are
+/// in arrival order.
+pub fn listen_ready(
+    vsock_uds: &Path,
+    expected: usize,
+    timeout: Duration,
+) -> io::Result<Vec<ReadyInfo>> {
+    use std::os::unix::net::UnixListener;
+
+    let path = ready_socket_path(vsock_uds);
+    // sun_path is 104 bytes on macOS, 108 on Linux; bind() reports EINVAL /
+    // ENAMETOOLONG with no hint, so check up front.
+    let max = if cfg!(target_os = "macos") { 104 } else { 108 };
+    if path.as_os_str().len() >= max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ready socket path {} is {} bytes (max {max} for AF_UNIX); use a shorter --vsock-uds",
+                path.display(),
+                path.as_os_str().len()
+            ),
+        ));
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| io::Error::new(e.kind(), format!("set_nonblocking(listener): {e}")))?;
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+
+    while events.len() < expected {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
+                // macOS, so bound the read with poll instead.
+                match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
+                    Ok(Some(body)) => {
+                        match read_message::<_, Event>(&mut &body[..]) {
+                            Ok(Some(Event::Ready {
+                                version: Some(version),
+                                uptime_ms: Some(uptime_ms),
+                                boot_id: Some(boot_id),
+                            })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
+                            Ok(Some(other)) => {
+                                eprintln!("ready-listen: ignoring {}", describe(&other));
+                            }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        eprintln!("ready-listen: peer stalled mid-frame")
+                    }
+                    Err(e) => eprintln!("ready-listen: read: {e}"),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "ready-listen: got {} of {expected} events in {}s",
+                            events.len(),
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(events)
+}
+
+
+#[cfg(test)]
+mod round2_tests {
+    use super::*;
+    use flint_proto::{AGENT_VERSION, write_message};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        // Short on purpose: AF_UNIX paths on macOS are limited to 104 bytes.
+        let dir = PathBuf::from(format!("/tmp/flint-r2-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn peer_gone_is_recognised() {
+        // A fast command can close the connection before the stdin_close frame
+        // lands; that must not be reported as a command failure.
+        let (mut a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        let err = a.write_all(b"x").unwrap_err();
+        assert!(is_peer_gone(&err), "got {err:?}");
+        assert!(!is_peer_gone(&io::Error::from(io::ErrorKind::WouldBlock)));
+    }
+
+    #[test]
+    fn ready_listen_receives_and_validates_frames() {
+        let dir = temp_dir("ready");
+        let uds = dir.join("v.sock");
+        let path = ready_socket_path(&uds);
+        let uds_for_thread = uds.clone();
+        let handle =
+            thread::spawn(move || listen_ready(&uds_for_thread, 1, Duration::from_secs(5)));
+
+        for _ in 0..200 {
+            if path.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut s = UnixStream::connect(&path).unwrap();
+        write_message(&mut s, &Event::agent_ready(AGENT_VERSION, 17, "boot-abc")).unwrap();
+        drop(s);
+
+        let events = match handle.join().unwrap() {
+            Ok(ev) => ev,
+            Err(e) => panic!("listen_ready failed: {e}"),
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].version, AGENT_VERSION);
+        assert_eq!(events[0].uptime_ms, 17);
+        assert_eq!(events[0].boot_id, "boot-abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forwarder_pipes_a_local_connection_to_the_guest() {
+        let dir = temp_dir("fwd");
+        let uds = dir.join("v.sock");
+
+        // The "guest service": a TCP echo server.
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = echo.accept() {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = conn.read(&mut buf) {
+                    let _ = conn.write_all(&buf[..n]);
+                }
+            }
+        });
+
+        // A fake agent: CONNECT handshake, tcp_connect reply, then bridge.
+        let listener = std::os::unix::net::UnixListener::bind(&uds).unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!(line, "CONNECT 5252\n");
+            s.write_all(b"OK 1100\n").unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let req: Request = read_message(&mut rd).unwrap().unwrap();
+            assert_eq!(req, Request::TcpConnect { port: echo_port });
+            write_message(&mut s, &Event::Connected).unwrap();
+            let tcp = TcpStream::connect(("127.0.0.1", echo_port)).unwrap();
+            let _ = bridge(s, tcp);
+        });
+
+        let fwd = Forwarder::bind("127.0.0.1:0".parse().unwrap(), &uds, echo_port).unwrap();
+        let local = fwd.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = fwd.run_for(Duration::from_secs(5));
+        });
+
+        let mut c = TcpStream::connect(local).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(b"hello through vsock").unwrap();
+        let mut buf = [0u8; 32];
+        let mut got = Vec::new();
+        while got.len() < b"hello through vsock".len() {
+            let n = c.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"hello through vsock");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

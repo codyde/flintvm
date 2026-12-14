@@ -9,6 +9,8 @@ mod exec;
 mod fsops;
 mod init;
 mod net;
+mod ready;
+mod tcp;
 
 use std::io::BufReader;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -27,18 +29,43 @@ use flint_proto::{
 pub struct Out {
     stream: Mutex<UnixStream>,
     failed: AtomicBool,
+    /// Set just before the final frame (`exec` exit): late output can never
+    /// appear after it.
+    sealed: AtomicBool,
 }
 
 impl Out {
     fn new(stream: UnixStream) -> Self {
-        Self { stream: Mutex::new(stream), failed: AtomicBool::new(false) }
+        Self {
+            stream: Mutex::new(stream),
+            failed: AtomicBool::new(false),
+            sealed: AtomicBool::new(false),
+        }
     }
 
-    /// Write one event; returns false once the connection is unusable.
+    /// Write one event; returns false once the connection is unusable or the
+    /// frame stream has been sealed for its final frame.
     pub fn send(&self, ev: &Event) -> bool {
+        if self.failed.load(Ordering::Relaxed) || self.sealed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.write(ev)
+    }
+
+    /// Seal the stream: only [`Out::send_final`] may write from now on.
+    pub fn seal(&self) {
+        self.sealed.store(true, Ordering::Relaxed);
+    }
+
+    /// Write the final frame (e.g. `exit`), ignoring the seal.
+    pub fn send_final(&self, ev: &Event) -> bool {
         if self.failed.load(Ordering::Relaxed) {
             return false;
         }
+        self.write(ev)
+    }
+
+    fn write(&self, ev: &Event) -> bool {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if write_message(&mut *stream, ev).is_ok() {
             true
@@ -51,10 +78,29 @@ impl Out {
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
     }
+
+    /// A dup of the underlying stream for raw byte piping (`tcp_connect`).
+    pub fn raw_clone(&self) -> std::io::Result<UnixStream> {
+        let stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        stream.try_clone()
+    }
 }
 
 fn main() {
-    let is_init = unsafe { libc::getpid() } == 1;
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("flint-agent {AGENT_VERSION}");
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "flint-agent {AGENT_VERSION}: flint microVM guest init and vsock agent\n\
+             usage: flint-agent [--version]   (normally run as init=/sbin/flint-agent)"
+        );
+        return;
+    }
+
+    let is_init = init::is_init();
 
     // The reaper must exist before any exec forks.
     init::spawn_reaper();
@@ -77,6 +123,7 @@ fn main() {
     };
 
     init::announce_readiness();
+    ready::announce("boot");
 
     loop {
         let fd = unsafe {
@@ -104,6 +151,19 @@ fn main() {
             init::console(&format!("spawn connection thread: {e}"));
             unsafe { libc::close(fd) };
         }
+    }
+}
+
+fn set_send_timeout(fd: RawFd) {
+    let tv = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            &tv as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
     }
 }
 
@@ -139,6 +199,9 @@ fn serve(fd: RawFd) {
 /// Serve one client connection. Split out from [`serve`] so tests can drive it
 /// over a `UnixStream::pair()` without vsock.
 fn serve_stream(stream: UnixStream) {
+    // Bound blocking writes: a client that stops reading must not wedge a
+    // pump (or PID 1) forever.
+    set_send_timeout(stream.as_raw_fd());
     let Ok(read_half) = stream.try_clone() else { return };
     let mut rd = BufReader::new(read_half);
     let out = Arc::new(Out::new(stream));
@@ -165,6 +228,17 @@ fn serve_stream(stream: UnixStream) {
         Err(FrameError::Eof) => return,
     };
 
+    if let Request::TcpConnect { port } = req {
+        // This op takes over the connection as a raw byte pipe; framing ends
+        // after the `connected` reply.
+        if let Err(e) = tcp::serve(&out, &mut rd, port) {
+            let code = error_code(&e);
+            init::console(&format!("tcp_connect failed ({code}): {e}"));
+            out.send(&Event::error(e.to_string(), code));
+        }
+        return;
+    }
+
     if let Err(e) = dispatch(&out, &mut rd, req) {
         let code = error_code(&e);
         // Also leave a line on the serial console: host-side clients cannot
@@ -189,6 +263,17 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             argv,
             ExecOptions { env, cwd, tty, rows, cols, user },
         ),
+        // The image's default command (OCI entrypoint + args or cmd), then the
+        // same exec streaming path.
+        Request::ImageExec { args, env, cwd, tty, rows, cols, user } => {
+            let argv = exec::image_default_argv(&args)?;
+            exec::run(
+                out.clone(),
+                rd,
+                argv,
+                ExecOptions { env, cwd, tty, rows, cols, user },
+            )
+        }
         Request::ReadFile { path } => fsops::read_file(out, &path),
         Request::WriteFile { path, mode, mkdirs } => {
             fsops::write_file(out, rd, &path, mode, mkdirs.unwrap_or(false))
@@ -209,6 +294,11 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             thread::sleep(Duration::from_millis(50));
             init::poweroff(reboot.unwrap_or(false));
         }
+        // In-operation frames are only valid after `exec`/`write_file`.
+        // Handled directly in `serve_stream` (it takes over the connection).
+        Request::TcpConnect { .. } => Err(std::io::Error::other(
+            "tcp_connect must be dispatched by the connection handler",
+        )),
         // In-operation frames are only valid after `exec`/`write_file`.
         Request::Stdin { .. }
         | Request::StdinClose
@@ -241,7 +331,11 @@ fn do_sync(unix_time_ns: i64, entropy_b64: &str) -> std::io::Result<()> {
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    add_entropy(&entropy)
+    add_entropy(&entropy)?;
+    // `sync` is the host's restore/fork signal: tell it the guest is ready
+    // again (best-effort, never blocks this reply).
+    ready::announce("sync");
+    Ok(())
 }
 
 /// `_IOW('R', 3, int[2])`, from linux/random.h. libc does not expose it.
@@ -328,6 +422,7 @@ mod loopback_tests {
     use flint_agent_client::AgentClient;
     use flint_proto::ExecOptions;
     use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
 
     fn connect() -> AgentClient {
         init::spawn_reaper();
@@ -509,6 +604,74 @@ mod loopback_tests {
                 "unexpected sync error: {e}"
             ),
         }
+    }
+
+    #[test]
+    fn exec_does_not_block_on_unread_stdin() {
+        let mut c = connect();
+        let mut session = c
+            .start_exec(
+                vec!["sh".into(), "-c".into(), "sleep 0.2; echo done".into()],
+                ExecOptions::default(),
+            )
+            .unwrap();
+        // Nobody reads this: the child must still exit and the op must finish.
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..16 {
+            session.write_stdin(&chunk).unwrap();
+        }
+        session.close_stdin().unwrap();
+        let t = Instant::now();
+        let out = session.collect().unwrap();
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, b"done\n");
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn exec_returns_without_waiting_for_a_grandchild_holding_stdout() {
+        let mut c = connect();
+        let t = Instant::now();
+        let out = c
+            .run(
+                vec!["sh".into(), "-c".into(), "sleep 2 & echo hi".into()],
+                ExecOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, b"hi\n");
+        // The background sleep still holds the pipe write end for 2 s.
+        assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn tcp_connect_pipes_bytes_to_a_guest_listener() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap();
+            conn.write_all(&buf[..n]).unwrap();
+        });
+
+        let mut c = connect();
+        c.connect_tcp(port).unwrap();
+        let pipe = c.into_pipe();
+        assert!(pipe.pending.is_empty());
+        let mut stream = pipe.stream;
+        stream.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[test]
+    fn tcp_connect_to_a_closed_port_is_an_error() {
+        let mut c = connect();
+        // Port 1 on loopback is essentially never listening in the test env.
+        assert!(c.connect_tcp(1).is_err());
     }
 
     #[test]

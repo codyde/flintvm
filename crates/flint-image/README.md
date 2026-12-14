@@ -24,6 +24,7 @@ reference ──▶ resolve linux/arm64/v8 manifest ──▶ layer blobs (sha25
 ## CLI
 
 ```console
+$ flint-image pull                 # default image: alpine (latest)
 $ flint-image pull alpine:3.21 --agent ~/flint/assets/flint-agent
 $ flint-image pull python:3.12-slim --size 4G
 $ flint-image build ubuntu:24.04        # rebuild from cached layers
@@ -32,11 +33,30 @@ $ flint-image info alpine:3.21
 $ flint-image resolve ghcr.io/owner/app:tag
 $ flint-image clone alpine:3.21 /tmp/vm.ext4
 $ flint-image rm alpine:3.21
+$ flint-image prune              # delete layer blobs no built image references
+$ flint-image resolve alpine --refresh   # bypass the 10-minute resolve cache
+$ flint-image resolve alpine              # cached: no registry request
+
+$ flint-image kernel fetch        # pinned guest kernel -> ~/.flint/kernels
+$ flint-image kernel ls
+$ flint-image kernel path
+$ flint-image kernel fetch --from images/kernel/out/flint-kernel-6.18.67-arm64
 ```
 
 The store defaults to `~/.flint/images` (override with `--store` or
 `$FLINT_IMAGE_STORE`). `pull` resolves, downloads, flattens, injects the agent
-and builds the ext4; `build` skips the registry if the layers are cached.
+and builds the ext4; with no reference it pulls `alpine`. `build` skips the
+registry if the layers are cached.
+
+Tag resolutions are cached for 10 minutes (`--manifest-ttl SECS`,
+`FLINT_MANIFEST_TTL_SECS`, or `BuildOptions::manifest_ttl_secs`; 0 disables the
+cache). A cached `resolve` makes the second `flint run alpine` instant, while
+`--refresh` forces a registry check. Digest references are immutable but use
+the same TTL policy.
+
+Measured on the M1: cold default pull + build `alpine` = 1.53 s internally
+(1.75 s wall); cached `resolve alpine` = 10.8 ms median; cached
+`pull alpine` = 236 ms; `resolve --refresh` = 1.0 s.
 
 ## Library
 
@@ -59,8 +79,8 @@ println!("env:      {:?}", image.meta.config.env);
 image.clone_to("/tmp/vm-python.ext4".as_ref())?;
 ```
 
-`Store::{resolve, pull, rebuild, list, get, remove}` are the daemon-facing
-entry points. `Progress` reports `phase`, `layer_index/layer_count`,
+`Store::{resolve, resolve_with, pull, rebuild, list, get, remove, prune}` are
+the daemon-facing entry points. `Progress` reports `phase`, `layer_index/layer_count`,
 per-layer `layer_done/layer_total` and `overall_done/overall_total`, so a CLI can
 draw both per-layer and whole-pull bars. Layers download in parallel
 (`BuildOptions::layer_threads`, default 4).
@@ -76,10 +96,28 @@ alone:
 - mount points `/proc /sys /dev /run /tmp` (0755, `/tmp` is 01777) — existing
   directories keep their metadata;
 - `/etc/resolv.conf` and `/etc/hostname` placeholders, rewritten by the agent at
-  boot from the kernel cmdline.
+  boot from the kernel cmdline;
+- `/etc/flint/env` (OCI `Env`, one `KEY=VALUE` per line), `/etc/flint/cmd.json`
+  (`{"entrypoint":[...],"cmd":[...]}`), and `/etc/flint/workdir` /
+  `/etc/flint/user` when the image sets them. These are exec defaults for
+  `flint-agent`; they are written through merged-usr parent symlinks and
+  replaced idempotently on every build.
 
-The image's OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
-labels, exposed ports, stop signal) is stored in `meta.json` next to the disk.
+The image's full OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
+labels, exposed ports, stop signal) is also stored in `meta.json` next to the
+disk.
+
+## Guest kernel assets
+
+`assets.rs` pins flint's own kernel (`images/kernel/`, Linux 6.18.67 LTS,
+`uname` `6.18.67-flint`, 18,061,824 bytes, sha256
+`ae4c4ba6…`). `fetch_kernel` downloads the asset by URL, streams it to a
+`.part` file while hashing, verifies the sha256 and renames it into
+`~/.flint/kernels/` (override with `FLINT_KERNEL_DIR`). Existing correct files
+are skipped. The release URL is a placeholder for now; override it with
+`FLINT_KERNEL_URL` / `FLINT_KERNEL_SHA256` (or `--kernel-url` / `--kernel-sha256`)
+and install a local build with `install_from_file` / `kernel fetch --from`.
+`ensure_default_kernel()` is the daemon's one-call first-run path.
 
 ## Store layout
 
@@ -108,6 +146,16 @@ cached per repository. Manifest lists and OCI indexes are resolved to
 streamed to disk, hashed while writing, and only renamed into place when the
 sha256 matches. Range requests make interrupted downloads resumable, and a
 completed blob is skipped on the next pull via its `.ok` marker.
+
+### Injection and merged usr
+
+flint adds its agent and placeholders after flattening, but does not blindly
+create `/sbin/flint-agent`: Ubuntu and Debian use merged-usr, where `/sbin`,
+`/bin` and `/lib` are symlinks into `/usr`. Parent symlinks are resolved against
+the merged tree, so the agent lands in `usr/sbin/flint-agent` and
+`/sbin/flint-agent` still works. Replacing `/sbin` with a directory used to
+break `ldconfig.real` and make `apt-get install` fail on Ubuntu; the matrix test
+below covers it. Existing mount-point symlinks are left alone.
 
 ### Flattening and whiteouts
 
@@ -156,6 +204,14 @@ mknod "/path" c 1 3
 needs only stock e2fsprogs (`brew install e2fsprogs`); the tar-based mke2fs
 path can be added later if Homebrew enables libarchive.
 
+Some images (the official `golang` image has both
+`xt_connmark.h` and `xt_CONNMARK.h`) cannot be staged on default
+case-insensitive APFS. flint detects case-colliding paths and switches to a
+`debugfs` populator that creates the tree inside the ext4 image itself
+(`mkdir`, `write`, `symlink`, `ln`, `mknod`, then `sif`/`ea_set`), so names never
+touch the host filesystem. `FLINT_DEBUGFS_POPULATE=1` forces that path for
+testing; it is slower (tens of seconds; 47 s for the 33k-entry golang image under load) but exact.
+
 Other build choices: 4 KiB blocks, 256-byte inodes (`ea_set` needs the extra
 inode space), no journal (`^has_journal`; per-VM disks are clones and microVMs
 are killed, so journal replay is not worth it), `-m 0` (no reserved blocks).
@@ -166,11 +222,11 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 
 ### Limitations
 
-- Linux/arm64 only, one platform per store.
-- Staging happens on the store's filesystem. On default case-insensitive APFS,
-  an image with paths differing only by case is rejected with a clear error
-  (`FLINT_CASE_SENSITIVE_STORE=1` skips the check on a case-sensitive volume).
-- Non-UTF-8 paths are converted lossily.
+- Linux/arm64 only, one platform per store. References with no arm64 manifest
+  fail with `image X has no linux/arm64 variant; available: amd64, ...`.
+- Staging normally happens on the store's filesystem; case-colliding images use
+  the slower in-image `debugfs` populator instead. Non-UTF-8 paths are lossily
+  converted.
 - Layer blobs are never garbage-collected by `remove`; they are shared by
   digest between tags.
 - OCI zstd layers and gzip layers are supported; foreign/non-distributable
@@ -180,7 +236,7 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 ## Testing
 
 ```console
-$ cargo test -p flint-image                        # 34 pure-Rust tests
+$ cargo test -p flint-image                        # 47 pure-Rust tests
 $ cargo test -p flint-image -- --ignored           # xattr -> ext4 roundtrip
 $ cargo build --release -p flint-image
 $ ./target/release/flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike

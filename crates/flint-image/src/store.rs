@@ -7,9 +7,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::OciImageConfig;
+use crate::config::{ImageConfig, OciImageConfig};
 use crate::error::{Error, Result};
 use crate::ext4::{self, ToolPaths};
 use crate::flatten::{DataSource, FsTree, MetaEntry, MetaKind, materialize_layer, scan_layer};
@@ -48,6 +49,11 @@ pub struct BuildOptions {
     pub keep_tar: bool,
     /// Parallel layer downloads.
     pub layer_threads: usize,
+    /// How long a cached tag resolution stays valid (default 10 minutes;
+    /// `FLINT_MANIFEST_TTL_SECS` overrides). 0 disables the cache.
+    pub manifest_ttl_secs: u64,
+    /// Ignore cached resolutions and contact the registry.
+    pub refresh: bool,
 }
 
 impl Default for BuildOptions {
@@ -60,9 +66,24 @@ impl Default for BuildOptions {
             default_disk_size: 2 * 1024 * 1024 * 1024,
             keep_tar: true,
             layer_threads: 4,
+            manifest_ttl_secs: default_manifest_ttl_secs(),
+            refresh: false,
         }
     }
 }
+
+/// Default tag-resolution cache lifetime: 10 minutes, or
+/// `$FLINT_MANIFEST_TTL_SECS`. 0 disables caching.
+pub fn default_manifest_ttl_secs() -> u64 {
+    std::env::var("FLINT_MANIFEST_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600)
+}
+
+/// The image `flint-image pull` uses when no reference is given. It is the
+/// smallest common base and makes `flint run alpine` fast on the second run.
+pub const DEFAULT_IMAGE: &str = "alpine";
 
 /// A built image: metadata plus the base disk and flattened tar paths.
 #[derive(Clone, Debug)]
@@ -84,6 +105,20 @@ impl Image {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedResolve {
+    cached_at: u64,
+    resolved: ResolvedImage,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PruneStats {
+    pub removed_blobs: usize,
+    pub removed_bytes: u64,
+    pub kept_blobs: usize,
+    pub kept_bytes: u64,
+}
+
 pub struct Store {
     root: PathBuf,
     client: RegistryClient,
@@ -94,6 +129,7 @@ impl Store {
         let root = root.into();
         fs::create_dir_all(root.join("blobs/sha256"))?;
         fs::create_dir_all(root.join("images"))?;
+        fs::create_dir_all(root.join("manifests"))?;
         fs::create_dir_all(root.join("tmp"))?;
         Ok(Self {
             root,
@@ -116,7 +152,25 @@ impl Store {
 
     /// Resolve a reference to its arm64 manifest, config and layer list.
     pub fn resolve(&self, reference: &str) -> Result<ResolvedImage> {
+        self.resolve_with(reference, default_manifest_ttl_secs(), false)
+    }
+
+    /// Resolve with an explicit cache lifetime and refresh flag.
+    ///
+    /// Tags are mutable, so resolutions are cached for `ttl_secs` (default 10
+    /// minutes). Digest references and tags use the same policy; `refresh`
+    /// bypasses the cache and overwrites it. `ttl_secs == 0` disables the cache.
+    pub fn resolve_with(
+        &self,
+        reference: &str,
+        ttl_secs: u64,
+        refresh: bool,
+    ) -> Result<ResolvedImage> {
         let reference = Reference::parse(reference)?;
+        let cache_path = self.resolve_cache_path(&reference);
+        if !refresh && let Some(resolved) = read_resolve_cache(&cache_path, ttl_secs) {
+            return Ok(resolved);
+        }
         let (manifest, manifest_digest) =
             self.fetch_platform_manifest(&reference, reference.manifest_ref(), 0)?;
         let config_bytes = self.client.fetch_blob_bytes(&reference, &manifest.config)?;
@@ -133,7 +187,16 @@ impl Store {
             manifest,
             oci,
         )?;
+        if ttl_secs > 0 {
+            let _ = write_resolve_cache(&cache_path, &resolved);
+        }
         Ok(resolved)
+    }
+
+    fn resolve_cache_path(&self, reference: &Reference) -> PathBuf {
+        self.root
+            .join("manifests")
+            .join(format!("{}.json", reference.cache_key()))
     }
 
     fn fetch_platform_manifest(
@@ -197,7 +260,7 @@ impl Store {
             message: Some(format!("resolving {reference}")),
         });
         let resolve_start = Instant::now();
-        let resolved = self.resolve(reference)?;
+        let resolved = self.resolve_with(reference, opts.manifest_ttl_secs, opts.refresh)?;
         timings.resolve_ms = resolve_start.elapsed().as_millis() as u64;
         sink.emit(Progress {
             phase: Phase::Resolving,
@@ -339,6 +402,22 @@ impl Store {
                                 }
                             };
                             let short = short_digest(&layer.digest);
+                            sink.emit(Progress {
+                                phase: Phase::Downloading,
+                                layer_index: index,
+                                layer_count: count,
+                                layer_digest: Some(short.clone()),
+                                layer_done: 0,
+                                layer_total: layer.size,
+                                overall_done: overall(&done),
+                                overall_total: total,
+                                message: Some(format!(
+                                    "layer {}/{} {short} ({} bytes)",
+                                    index + 1,
+                                    count,
+                                    layer.size
+                                )),
+                            });
                             let mut last_emit = Instant::now() - Duration::from_secs(1);
                             let mut on_bytes = |bytes: u64| {
                                 done[index].store(bytes, Ordering::SeqCst);
@@ -404,7 +483,11 @@ impl Store {
             layer_total: 0,
             overall_done: total,
             overall_total: total,
-            message: Some(format!("{count} layers verified")),
+            message: Some(if count == 1 {
+                "1 layer verified".to_string()
+            } else {
+                format!("{count} layers verified")
+            }),
         });
         Ok(())
     }
@@ -459,7 +542,13 @@ impl Store {
         }
 
         let generation = layer_count + 1;
-        inject_flint_bits(&mut tree, generation, &agent_path, &opts.agent_dest)?;
+        inject_flint_bits(
+            &mut tree,
+            generation,
+            &agent_path,
+            &opts.agent_dest,
+            &resolved.config,
+        )?;
 
         let tar_part = image_dir.join("rootfs.tar.part");
         let flat = tree.write_tar(&tar_part)?;
@@ -586,6 +675,70 @@ impl Store {
         Ok(image)
     }
 
+    /// Delete cached layer blobs that no built image references.
+    ///
+    /// `dry_run` reports what would be removed. Incomplete `.part` downloads
+    /// are removed too; do not run prune concurrently with a pull.
+    pub fn prune(&self, dry_run: bool) -> Result<PruneStats> {
+        let mut referenced: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for image in self.list()? {
+            for layer in &image.meta.layers {
+                referenced.insert(layer.digest.clone());
+            }
+        }
+        let blob_dir = self.root.join("blobs/sha256");
+        let mut stats = PruneStats::default();
+        let entries = match fs::read_dir(&blob_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let name = entry.file_name().to_string_lossy().into_owned();
+
+            if name.ends_with(".part") {
+                // An interrupted download. Only the partial file goes; a
+                // completed blob and its marker are handled separately.
+                stats.removed_bytes += size;
+                stats.removed_blobs += 1;
+                if !dry_run {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            if let Some(base) = name.strip_suffix(".ok") {
+                let digest = format!("sha256:{base}");
+                if !referenced.contains(&digest) && !dry_run {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let digest = format!("sha256:{name}");
+                if referenced.contains(&digest) {
+                    stats.kept_blobs += 1;
+                    stats.kept_bytes += size;
+                } else {
+                    stats.removed_blobs += 1;
+                    stats.removed_bytes += size;
+                    if !dry_run {
+                        let _ = fs::remove_file(&path);
+                        let mut marker = path.as_os_str().to_os_string();
+                        marker.push(".ok");
+                        let _ = fs::remove_file(PathBuf::from(marker));
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     pub fn load_meta(&self, reference: &str) -> Result<ImageMeta> {
         let dir = self.image_dir(reference)?;
         let path = dir.join("meta.json");
@@ -688,23 +841,30 @@ fn select_arm64<'a>(manifests: &'a [Descriptor], reference: &Reference) -> Resul
     if let Some(first) = arm.first() {
         return Ok(first);
     }
-    let available: Vec<String> = manifests
+    let mut available: Vec<String> = manifests
         .iter()
         .filter_map(|d| {
-            d.platform
-                .as_ref()
-                .map(|p| format!("{}/{}", p.os, p.architecture))
+            d.platform.as_ref().and_then(|p| {
+                if p.architecture.is_empty() || p.architecture == "unknown" {
+                    return None;
+                }
+                Some(match p.variant.as_deref() {
+                    Some(v) if !v.is_empty() => format!("{}/{}", p.architecture, v),
+                    _ => p.architecture.clone(),
+                })
+            })
         })
         .collect();
-    Err(Error::NoArm64(format!(
-        "{} (available platforms: {})",
-        reference.canonical(),
-        if available.is_empty() {
-            "none".to_string()
+    available.sort();
+    available.dedup();
+    Err(Error::NoArm64Variant {
+        reference: reference.canonical(),
+        available: if available.is_empty() {
+            "unknown".to_string()
         } else {
             available.join(", ")
-        }
-    )))
+        },
+    })
 }
 
 fn resolve_agent(opts: &BuildOptions) -> Result<PathBuf> {
@@ -740,6 +900,7 @@ fn inject_flint_bits(
     generation: usize,
     agent: &Path,
     agent_dest: &Path,
+    config: &ImageConfig,
 ) -> Result<()> {
     const INJECT_MTIME: u64 = 1_700_000_000; // deterministic, not 1970
 
@@ -751,7 +912,10 @@ fn inject_flint_bits(
         ("run", 0o755),
         ("tmp", 0o1777),
     ] {
-        if !tree.is_dir(dir) {
+        // Leave an existing directory or symlink alone: merged-usr images make
+        // /sbin, /lib and friends symlinks, and replacing one with a directory
+        // breaks the image (e.g. Ubuntu's /sbin/ldconfig.real).
+        if !tree.is_dir(dir) && !tree.is_symlink(dir) {
             tree.apply_layer(
                 generation,
                 vec![MetaEntry {
@@ -769,13 +933,14 @@ fn inject_flint_bits(
 
     // Agent binary, plus /sbin/flint-init as a relative symlink for the
     // documented `init=/sbin/flint-init` boot path.
-    let dest = agent_dest
+    let raw_dest = agent_dest
         .to_string_lossy()
         .trim_start_matches('/')
         .to_string();
-    if dest.is_empty() {
+    if raw_dest.is_empty() {
         return Err(Error::Other("agent destination path is empty".into()));
     }
+    let dest = resolve_injection_path(tree, &raw_dest);
     let size = fs::metadata(agent)?.len();
     tree.apply_layer(
         generation,
@@ -811,7 +976,7 @@ fn inject_flint_bits(
     tree.apply_layer(
         generation,
         vec![MetaEntry {
-            path: "etc/resolv.conf".to_string(),
+            path: resolve_injection_path(tree, "etc/resolv.conf"),
             kind: MetaKind::Regular(DataSource::Bytes(
                 b"# flint: rewritten by flint-agent at boot\nnameserver 1.1.1.1\n".to_vec(),
             )),
@@ -825,7 +990,7 @@ fn inject_flint_bits(
     tree.apply_layer(
         generation,
         vec![MetaEntry {
-            path: "etc/hostname".to_string(),
+            path: resolve_injection_path(tree, "etc/hostname"),
             kind: MetaKind::Regular(DataSource::Bytes(b"flint\n".to_vec())),
             mode: 0o644,
             uid: 0,
@@ -834,7 +999,82 @@ fn inject_flint_bits(
             xattrs: Vec::new(),
         }],
     )?;
+
+    // Image config for the agent's exec defaults. These live under
+    // /etc/flint so they never collide with the image's own files, and are
+    // written through any parent symlink (merged-usr rules).
+    for (path, bytes) in flint_config_files(config) {
+        let path = resolve_injection_path(tree, &path);
+        tree.apply_layer(
+            generation,
+            vec![MetaEntry {
+                path,
+                kind: MetaKind::Regular(DataSource::Bytes(bytes)),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: INJECT_MTIME,
+                xattrs: Vec::new(),
+            }],
+        )?;
+    }
     Ok(())
+}
+
+/// Files the agent reads for exec defaults. Kept pure so their format is easy
+/// to test: `env` is one KEY=VALUE per line, `cmd.json` is the OCI config's
+/// entrypoint/cmd, and workdir/user only exist when the image sets them.
+fn flint_config_files(config: &ImageConfig) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut env = String::new();
+    for entry in &config.env {
+        env.push_str(entry);
+        env.push('\n');
+    }
+    files.push(("etc/flint/env".to_string(), env.into_bytes()));
+
+    let cmd = serde_json::json!({
+        "entrypoint": config.entrypoint.clone().unwrap_or_default(),
+        "cmd": config.cmd.clone().unwrap_or_default(),
+    });
+    files.push((
+        "etc/flint/cmd.json".to_string(),
+        format!("{cmd}\n").into_bytes(),
+    ));
+
+    if let Some(workdir) = config.working_dir.as_deref()
+        && !workdir.is_empty()
+    {
+        files.push((
+            "etc/flint/workdir".to_string(),
+            format!("{workdir}\n").into_bytes(),
+        ));
+    }
+    if let Some(user) = config.user.as_deref()
+        && !user.is_empty()
+    {
+        files.push((
+            "etc/flint/user".to_string(),
+            format!("{user}\n").into_bytes(),
+        ));
+    }
+    files
+}
+
+/// Resolve symlinked parent directories for an injected path, so writing
+/// `sbin/flint-agent` follows a merged-usr `/sbin -> usr/sbin` symlink.
+fn resolve_injection_path(tree: &FsTree, path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((parent, base)) => {
+            let parent = tree.resolve_path(parent);
+            if parent.is_empty() {
+                base.to_string()
+            } else {
+                format!("{parent}/{base}")
+            }
+        }
+        None => tree.resolve_path(path),
+    }
 }
 
 fn blob_path(blob_dir: &Path, digest: &str) -> Result<PathBuf> {
@@ -872,6 +1112,37 @@ fn short_digest(digest: &str) -> String {
     hex[..hex.len().min(12)].to_string()
 }
 
+fn cache_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn read_resolve_cache(path: &Path, ttl_secs: u64) -> Option<ResolvedImage> {
+    if ttl_secs == 0 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let cached: CachedResolve = serde_json::from_slice(&bytes).ok()?;
+    let age = cache_now().saturating_sub(cached.cached_at);
+    (age <= ttl_secs).then_some(cached.resolved)
+}
+
+fn write_resolve_cache(path: &Path, resolved: &ResolvedImage) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let cached = CachedResolve {
+        cached_at: cache_now(),
+        resolved: resolved.clone(),
+    };
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec(&cached)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -884,5 +1155,149 @@ pub fn human_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_blob(dir: &Path, hex: &str, bytes: &[u8]) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(hex);
+        fs::write(&path, bytes).unwrap();
+        fs::write(dir.join(format!("{hex}.ok")), b"ok\n").unwrap();
+        path
+    }
+
+    fn fake_resolved(digest: &str) -> ResolvedImage {
+        ResolvedImage {
+            reference: "docker.io/library/alpine:latest".into(),
+            manifest_digest: format!("sha256:{digest}"),
+            config_digest: format!("sha256:{}", "c".repeat(64)),
+            layers: Vec::new(),
+            config: ImageConfig::default(),
+            architecture: "arm64".into(),
+            os: "linux".into(),
+            variant: Some("v8".into()),
+        }
+    }
+
+    #[test]
+    fn flint_config_files_follow_image_config() {
+        let cfg = ImageConfig {
+            entrypoint: Some(vec!["/bin/sh".into()]),
+            cmd: Some(vec!["-c".into(), "echo hi".into()]),
+            env: vec!["A=1".into(), "B=two".into()],
+            working_dir: Some("/work".into()),
+            user: Some("1000:1000".into()),
+            ..ImageConfig::default()
+        };
+        let files: std::collections::BTreeMap<_, _> =
+            flint_config_files(&cfg).into_iter().collect();
+        assert_eq!(files["etc/flint/env"], b"A=1\nB=two\n");
+        let cmd: serde_json::Value = serde_json::from_slice(&files["etc/flint/cmd.json"]).unwrap();
+        assert_eq!(cmd["entrypoint"], serde_json::json!(["/bin/sh"]));
+        assert_eq!(cmd["cmd"], serde_json::json!(["-c", "echo hi"]));
+        assert_eq!(files["etc/flint/workdir"], b"/work\n");
+        assert_eq!(files["etc/flint/user"], b"1000:1000\n");
+
+        let empty = flint_config_files(&ImageConfig::default());
+        let paths: Vec<&str> = empty.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["etc/flint/env", "etc/flint/cmd.json"]);
+        let cmd: serde_json::Value = serde_json::from_slice(&empty[1].1).unwrap();
+        assert_eq!(cmd["entrypoint"], serde_json::json!([]));
+        assert_eq!(cmd["cmd"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn resolve_cache_roundtrip_and_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let reference = Reference::parse("alpine").unwrap();
+        let cache = store.resolve_cache_path(&reference);
+        assert!(read_resolve_cache(&cache, 600).is_none());
+
+        let resolved = fake_resolved(&"a".repeat(64));
+        write_resolve_cache(&cache, &resolved).unwrap();
+        let got = store.resolve_with("alpine", 600, false).unwrap();
+        assert_eq!(got.manifest_digest, resolved.manifest_digest);
+        assert_eq!(got.reference, resolved.reference);
+        // ttl=0 disables reading.
+        assert!(read_resolve_cache(&cache, 0).is_none());
+
+        let expired = CachedResolve {
+            cached_at: cache_now().saturating_sub(1000),
+            resolved: fake_resolved(&"b".repeat(64)),
+        };
+        fs::write(&cache, serde_json::to_vec(&expired).unwrap()).unwrap();
+        assert!(read_resolve_cache(&cache, 60).is_none());
+        assert!(read_resolve_cache(&cache, 2000).is_some());
+    }
+
+    fn write_image(store: &Store, layer_hex: &str) {
+        let dir = store.root().join("images/example");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rootfs.ext4"), b"disk").unwrap();
+        let meta = serde_json::json!({
+            "schema": 1,
+            "reference": "docker.io/library/example:1",
+            "requested": "example:1",
+            "digest": format!("sha256:{}", "d".repeat(64)),
+            "config_digest": format!("sha256:{}", "c".repeat(64)),
+            "architecture": "arm64",
+            "os": "linux",
+            "created_at": 0,
+            "content_bytes": 0,
+            "disk_bytes": 0,
+            "disk": "rootfs.ext4",
+            "config": {},
+            "layers": [{
+                "digest": format!("sha256:{layer_hex}"),
+                "size": 4,
+                "media_type": "application/vnd.oci.image.layer.v1.tar+gzip"
+            }]
+        });
+        fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_unreferenced_blobs_and_partials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let dir = tmp.path().join("blobs/sha256");
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        write_blob(&dir, &a, b"aaaa");
+        write_blob(&dir, &b, b"bbbb");
+        fs::write(dir.join(format!("{a}.part")), b"partial").unwrap();
+
+        let stats = store.prune(false).unwrap();
+        assert_eq!(stats.removed_blobs, 3, "{stats:?}");
+        assert_eq!(stats.removed_bytes, 4 + 4 + 7);
+        assert!(!dir.join(&a).exists());
+        assert!(!dir.join(&b).exists());
+        assert!(!dir.join(format!("{a}.part")).exists());
+    }
+
+    #[test]
+    fn prune_keeps_layers_of_built_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let dir = tmp.path().join("blobs/sha256");
+        let kept = "1".repeat(64);
+        let gone = "2".repeat(64);
+        write_blob(&dir, &kept, b"keep");
+        write_blob(&dir, &gone, b"gone");
+        write_image(&store, &kept);
+
+        let stats = store.prune(false).unwrap();
+        assert_eq!(stats.kept_blobs, 1);
+        assert_eq!(stats.kept_bytes, 4);
+        assert_eq!(stats.removed_blobs, 1);
+        assert!(dir.join(&kept).exists());
+        assert!(dir.join(format!("{kept}.ok")).exists());
+        assert!(!dir.join(&gone).exists());
+        assert!(!dir.join(format!("{gone}.ok")).exists());
     }
 }

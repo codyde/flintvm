@@ -65,8 +65,16 @@ pub trait VirtioDevice: Send {
         Vec::new()
     }
 
+    /// Like [`vsock_poll_set`] but with per-fd write interest (true when the
+    /// device has guest->host bytes the socket has not accepted yet). Default:
+    /// read-only interest over [`vsock_poll_set`].
+    fn vsock_poll_interest(&self) -> Vec<(std::os::unix::io::RawFd, bool)> {
+        self.vsock_poll_set().into_iter().map(|fd| (fd, false)).collect()
+    }
+
     /// Accept a host control client for vsock E2 (no-op for non-vsock devices).
     fn vsock_accept_control(&mut self, _stream: std::os::unix::net::UnixStream) {}
+
 
     /// Push a new display mode (width/height) to a display device. Returns true if
     /// this device is a display and handled it. Default: not a display.
@@ -261,18 +269,27 @@ impl VirtioMmio {
 
     fn notify(&mut self, queue_idx: u32) {
         let idx = queue_idx as usize;
-        let Some(q) = self.queues.get_mut(idx) else {
-            return;
+        let serviced = {
+            let Some(q) = self.queues.get_mut(idx) else {
+                return;
+            };
+            if q.ready == 0 {
+                return;
+            }
+            let Some(vq) = q.vq.as_mut() else {
+                return;
+            };
+            self.dev.handle_notify(idx, vq, &self.mem)
         };
-        if q.ready == 0 {
-            return;
-        }
-        let Some(vq) = q.vq.as_mut() else {
-            return;
-        };
-        let serviced = self.dev.handle_notify(idx, vq, &self.mem);
         if serviced {
             self.raise();
+        }
+        // A guest kick on any non-RX queue (e.g. vsock TX) can also mean the guest
+        // just granted credit or freed RX buffers: try to push pending host->guest
+        // data now instead of waiting for the reactor's next tick. Non-vsock
+        // devices' `fill_rx` is a no-op.
+        if idx != 0 {
+            self.poll_vsock_rx();
         }
     }
 
@@ -345,6 +362,12 @@ impl VirtioMmio {
     pub fn vsock_poll_set(&self) -> Vec<std::os::unix::io::RawFd> {
         self.dev.vsock_poll_set()
     }
+
+    /// vsock reactor support: fds plus write interest (tx backlog on a conn).
+    pub fn vsock_poll_interest(&self) -> Vec<(std::os::unix::io::RawFd, bool)> {
+        self.dev.vsock_poll_interest()
+    }
+
 
     /// vsock reactor support: hand an accepted host control client to the device.
     pub fn vsock_accept_control(&mut self, stream: std::os::unix::net::UnixStream) {

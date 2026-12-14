@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flint_image::{BuildOptions, Image, Phase, Progress, Store, default_store_dir, human_bytes};
+use flint_image::registry::sha256_file;
+use flint_image::{
+    BuildOptions, DEFAULT_IMAGE, Image, KernelAsset, Phase, Progress, Store, default_kernel_dir,
+    default_manifest_ttl_secs, default_store_dir, fetch_kernel, human_bytes, install_from_file,
+};
 
 fn main() {
     if let Err(error) = run() {
@@ -32,9 +36,14 @@ COMMANDS:
   info <REFERENCE>     Print an image's metadata
   resolve <REFERENCE>  Resolve a reference and print its arm64 manifest/layers
   rm <REFERENCE>       Remove a built image (layer blobs are kept)
+  prune                Remove layer blobs no built image references
   clone <REFERENCE> <DEST>
                        Clone the base disk to a writable per-VM disk
   path <REFERENCE>     Print the image's root disk path
+
+  kernel fetch        Download/install the pinned guest kernel
+  kernel path         Print the cached kernel path
+  kernel ls           List cached kernels
 
 OPTIONS:
   --store DIR          Image store root (default ~/.flint/images, $FLINT_IMAGE_STORE)
@@ -43,6 +52,13 @@ OPTIONS:
   --size SIZE          Explicit sparse disk size, e.g. 2G, 1536M
   --no-tar             Do not keep the flattened rootfs.tar
   --threads N          Parallel layer downloads (default 4)
+  --refresh            Ignore cached tag/manifest resolutions
+  --manifest-ttl SECS  Resolution cache lifetime (default 600; 0 disables)
+  --kernel-dir DIR     Kernel cache (default ~/.flint/kernels, $FLINT_KERNEL_DIR)
+  --from PATH          kernel fetch: install a locally built Image
+  --kernel-url URL     Override the pinned kernel URL
+  --kernel-sha256 HEX  Override the pinned kernel sha256
+  --dry-run            prune: report what would be removed
   --json               Machine-readable output
 
 EXAMPLES:
@@ -50,6 +66,8 @@ EXAMPLES:
   flint-image pull python:3.12-slim --size 4G
   flint-image ls
   flint-image clone docker.io/library/alpine:3.21 /tmp/vm-alpine.ext4
+  flint-image kernel fetch --from images/kernel/out/flint-kernel-6.18.67-arm64
+  flint-image kernel fetch          # download the pinned release asset
 "
 }
 
@@ -62,6 +80,13 @@ struct Cli {
     size: Option<u64>,
     keep_tar: bool,
     threads: Option<usize>,
+    from: Option<PathBuf>,
+    kernel_dir: Option<PathBuf>,
+    kernel_url: Option<String>,
+    kernel_sha256: Option<String>,
+    dry_run: bool,
+    refresh: bool,
+    manifest_ttl: Option<u64>,
     json: bool,
 }
 
@@ -98,6 +123,30 @@ fn run() -> Result<(), String> {
                 );
             }
             "--no-tar" => cli.keep_tar = false,
+            "--from" => {
+                cli.from = Some(PathBuf::from(args.next().ok_or("--from needs a path")?));
+            }
+            "--kernel-dir" => {
+                cli.kernel_dir = Some(PathBuf::from(
+                    args.next().ok_or("--kernel-dir needs a directory")?,
+                ));
+            }
+            "--kernel-url" => {
+                cli.kernel_url = Some(args.next().ok_or("--kernel-url needs a URL")?);
+            }
+            "--kernel-sha256" => {
+                cli.kernel_sha256 = Some(args.next().ok_or("--kernel-sha256 needs a digest")?);
+            }
+            "--dry-run" => cli.dry_run = true,
+            "--refresh" => cli.refresh = true,
+            "--manifest-ttl" => {
+                cli.manifest_ttl = Some(
+                    args.next()
+                        .ok_or("--manifest-ttl needs seconds")?
+                        .parse()
+                        .map_err(|_| "--manifest-ttl must be a number of seconds")?,
+                );
+            }
             "--json" => cli.json = true,
             "-V" | "--version" => {
                 println!("flint-image {}", env!("CARGO_PKG_VERSION"));
@@ -124,16 +173,141 @@ fn run() -> Result<(), String> {
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
 
     match command.as_str() {
+        "kernel" => {
+            let sub = cli.positional.first().ok_or_else(|| {
+                format!("kernel needs a subcommand (fetch|path|ls)\n\n{}", usage())
+            })?;
+            let mut asset = KernelAsset::from_env();
+            if let Some(url) = &cli.kernel_url {
+                asset.url = url.clone();
+            }
+            if let Some(sha) = &cli.kernel_sha256 {
+                asset.sha256 = sha.trim().to_ascii_lowercase();
+            }
+            let dir = cli.kernel_dir.clone().unwrap_or_else(default_kernel_dir);
+            match sub.as_str() {
+                "fetch" => {
+                    let path = if let Some(from) = &cli.from {
+                        install_from_file(&asset, from, &dir)
+                    } else {
+                        let last = Mutex::new(-1i32);
+                        let callback = |done: u64, total: u64| {
+                            if cli.json {
+                                return;
+                            }
+                            let percent =
+                                done.saturating_mul(100).checked_div(total).unwrap_or(0) as i32;
+                            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                            if percent >= *last + 10 {
+                                *last = percent;
+                                eprintln!(
+                                    "kernel  {:>3}%  {}/{}",
+                                    percent,
+                                    human_bytes(done),
+                                    if total == 0 {
+                                        "?".to_string()
+                                    } else {
+                                        human_bytes(total)
+                                    }
+                                );
+                            }
+                        };
+                        let cb: Option<&(dyn Fn(u64, u64) + Send + Sync)> =
+                            if cli.json { None } else { Some(&callback) };
+                        fetch_kernel(&asset, &dir, cb)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "version": asset.version,
+                                "path": path,
+                                "sha256": asset.sha256,
+                            })
+                        );
+                    } else {
+                        println!("kernel {} -> {}", asset.version, display_path(&path));
+                        println!("sha256 {}", asset.sha256);
+                    }
+                }
+                "path" => {
+                    let path = dir.join(&asset.file_name);
+                    if path.is_file() {
+                        println!("{}", display_path(&path));
+                    } else {
+                        return Err(format!(
+                            "kernel {} is not cached; run `flint-image kernel fetch`",
+                            asset.version
+                        ));
+                    }
+                }
+                "ls" => {
+                    let entries = match std::fs::read_dir(&dir) {
+                        Ok(entries) => entries,
+                        Err(_) => {
+                            println!("no kernels in {}", display_path(&dir));
+                            return Ok(());
+                        }
+                    };
+                    let mut files: Vec<PathBuf> = entries
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_file())
+                        .collect();
+                    files.sort();
+                    if files.is_empty() {
+                        println!("no kernels in {}", display_path(&dir));
+                        return Ok(());
+                    }
+                    println!("{:<44} {:>10}  {:<14}  SHA256", "FILE", "SIZE", "STATE");
+                    for file in files {
+                        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                        let name = file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let digest = sha256_file(&file).unwrap_or_default();
+                        let state = if name == asset.file_name {
+                            if digest == format!("sha256:{}", asset.sha256) {
+                                "pinned"
+                            } else {
+                                "sha-mismatch"
+                            }
+                        } else {
+                            "other"
+                        };
+                        println!(
+                            "{:<44} {:>10}  {:<14}  {}",
+                            name,
+                            human_bytes(size),
+                            state,
+                            digest.strip_prefix("sha256:").unwrap_or(&digest)
+                        );
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown kernel subcommand {other:?} (fetch|path|ls)"
+                    ));
+                }
+            }
+        }
         "pull" | "build" => {
             let reference = cli
                 .positional
                 .first()
-                .ok_or_else(|| format!("{command} needs an image reference"))?;
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_IMAGE);
+            if cli.positional.is_empty() && !cli.json {
+                eprintln!("using default image {DEFAULT_IMAGE}");
+            }
             let opts = BuildOptions {
                 agent: cli.agent.clone(),
                 disk_size: cli.size,
                 keep_tar: cli.keep_tar,
                 layer_threads: cli.threads.unwrap_or(4),
+                manifest_ttl_secs: cli.manifest_ttl.unwrap_or_else(default_manifest_ttl_secs),
+                refresh: cli.refresh,
                 ..BuildOptions::default()
             };
             let printer = Mutex::new(Printer::new());
@@ -190,7 +364,13 @@ fn run() -> Result<(), String> {
                 .positional
                 .first()
                 .ok_or("resolve needs an image reference")?;
-            let resolved = store.resolve(reference).map_err(|e| e.to_string())?;
+            let resolved = store
+                .resolve_with(
+                    reference,
+                    cli.manifest_ttl.unwrap_or_else(default_manifest_ttl_secs),
+                    cli.refresh,
+                )
+                .map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
                     "{}",
@@ -231,6 +411,31 @@ fn run() -> Result<(), String> {
                 if !resolved.config.env.is_empty() {
                     println!("env         {}", resolved.config.env.join(" "));
                 }
+            }
+        }
+        "prune" => {
+            let stats = store.prune(cli.dry_run).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+                );
+            } else if cli.dry_run {
+                println!(
+                    "would remove {} blobs ({}) and keep {} ({})",
+                    stats.removed_blobs,
+                    human_bytes(stats.removed_bytes),
+                    stats.kept_blobs,
+                    human_bytes(stats.kept_bytes)
+                );
+            } else {
+                println!(
+                    "removed {} blobs ({}), kept {} ({})",
+                    stats.removed_blobs,
+                    human_bytes(stats.removed_bytes),
+                    stats.kept_blobs,
+                    human_bytes(stats.kept_bytes)
+                );
             }
         }
         "rm" | "remove" => {
@@ -302,6 +507,7 @@ struct Printer {
     tty: bool,
     last_phase: Option<Phase>,
     last_percent: i64,
+    last_message: Option<String>,
     line_open: bool,
 }
 
@@ -311,6 +517,7 @@ impl Printer {
             tty: std::io::stderr().is_terminal(),
             last_phase: None,
             last_percent: -1,
+            last_message: None,
             line_open: false,
         }
     }
@@ -322,9 +529,34 @@ impl Printer {
             let phase_changed = self.last_phase != Some(progress.phase);
             let noteworthy =
                 progress.phase == Phase::Downloading && percent >= self.last_percent + 10;
-            if phase_changed || noteworthy || progress.phase == Phase::Done {
-                let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
+            let message_changed = progress
+                .message
+                .as_ref()
+                .map(|m| self.last_message.as_deref() != Some(m.as_str()))
+                .unwrap_or(false);
+            if phase_changed || noteworthy || message_changed || progress.phase == Phase::Done {
+                let _ = writeln!(
+                    err,
+                    "[{}] {}{}",
+                    progress.phase,
+                    describe(progress),
+                    if progress.layer_count > 0
+                        && progress.phase == Phase::Downloading
+                        && progress.message.is_none()
+                    {
+                        format!(
+                            "  (layer {}/{})",
+                            (progress.layer_index + 1).min(progress.layer_count),
+                            progress.layer_count
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
                 self.last_percent = percent;
+            }
+            if let Some(message) = &progress.message {
+                self.last_message = Some(message.clone());
             }
             self.last_phase = Some(progress.phase);
             return;
@@ -340,16 +572,30 @@ impl Printer {
                     "#".repeat(filled.min(width)),
                     "-".repeat(width - filled.min(width))
                 );
+                let layer = if progress.layer_count == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "  layer {}/{}",
+                        (progress.layer_index + 1).min(progress.layer_count),
+                        progress.layer_count
+                    )
+                };
+                let digest = progress
+                    .layer_digest
+                    .as_ref()
+                    .map(|d| format!("  {d}"))
+                    .unwrap_or_default();
                 let _ = write!(
                     err,
-                    "\r\x1b[2K{} [{}] {:3.0}%  {:>9}/{:<9}  layer {}/{}",
+                    "\r\x1b[2K{} [{}] {:3.0}%  {:>9}/{:<9}{}{}",
                     progress.phase,
                     bar,
                     fraction * 100.0,
                     human_bytes(progress.overall_done),
                     human_bytes(progress.overall_total),
-                    (progress.layer_index + 1).min(progress.layer_count),
-                    progress.layer_count
+                    layer,
+                    digest
                 );
                 let _ = err.flush();
                 self.line_open = true;
@@ -361,6 +607,9 @@ impl Printer {
                 }
                 let _ = writeln!(err, "[{}] {}", progress.phase, describe(progress));
             }
+        }
+        if let Some(message) = &progress.message {
+            self.last_message = Some(message.clone());
         }
         self.last_phase = Some(progress.phase);
         if progress.phase == Phase::Done && self.line_open {

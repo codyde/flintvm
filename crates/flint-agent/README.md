@@ -11,7 +11,9 @@ the wire types are shared with host tooling through
 **PID 1 duties**
 
 - mounts `devtmpfs` on `/dev`, `proc`, `sysfs`, `devpts` on `/dev/pts`,
-  `tmpfs` on `/run`, `/tmp` and `/dev/shm`; creates `/dev/ptmx`, `/dev/fd`,
+  `tmpfs` on `/run`, `/tmp` and `/dev/shm`, **cgroup v2 on `/sys/fs/cgroup`**
+  and `mqueue` on `/dev/mqueue` (when the kernel has them), so `dockerd` and
+  `containerd` run unmodified; creates `/dev/ptmx`, `/dev/fd`,
   `/dev/std{in,out,err}` when the image lacks them;
 - sets the hostname from `flint.hostname=` on the kernel cmdline;
 - brings up `lo`, and configures `eth0` from
@@ -29,7 +31,43 @@ the wire types are shared with host tooling through
 signal frames; exit code or signal; true stdout/stderr separation in pipe
 mode), `read_file`, `write_file` (chunked, exact modes, optional mkdirs),
 `sync` (clock_settime + `RNDADDENTROPY` with full entropy credit), `configure`,
-`shutdown`.
+`shutdown`, `tcp_connect` (turn the vsock connection into a raw pipe to
+`127.0.0.1:<port>` in the guest), and `image_exec` (run the image's OCI
+entrypoint + cmd, or the request's args in place of cmd; same event stream as
+`exec`).
+
+Exec liveness: stdin is written by a dedicated poll-based thread, so a child
+that never reads its input cannot stall the frame loop; after the main child
+exits the agent drains output for 100 ms (or EOF), stops the pumps, then sends
+`exit`, so a grandchild holding stdout cannot hold the operation open; a client
+disconnect kills the child's process group.
+
+**Image defaults.** The image builder may write three files, and `exec` uses
+them when the request omits the corresponding field:
+
+| file | contents |
+|---|---|
+| `/etc/flint/env` | one `KEY=VALUE` per line (no quoting or expansion; blank lines and `#` comments ignored; later duplicates win). Merged **under** the request's `env`: the request wins. |
+| `/etc/flint/workdir` | default `cwd` (one path, trimmed) |
+| `/etc/flint/user` | default `user` (OCI form: name, uid, or `user:group` / `uid:gid`, trimmed) |
+| `/etc/flint/cmd.json` | the OCI entrypoint/cmd: `{"entrypoint":[...],"cmd":[...]}`, unset fields `[]`; used by `image_exec` |
+
+`image_exec` builds its argv as entrypoint + request `args` when args are
+given, else entrypoint + the image's `cmd` (Docker semantics). Both empty and
+no args is an error; both empty with args runs just the args.
+
+Fallbacks when the files are absent: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+`HOME` from `/etc/passwd` for the resolved user (root's home if no user),
+`TERM=xterm-256color` for tty requests. Request fields always override image
+defaults.
+
+**Readiness events (new, additive):** on boot and after every successful
+`sync`, the agent dials the host on vsock port **5253** (CID 2) and sends one
+`{"kind":"ready","version":"0.1.0","uptime_ms":N,"boot_id":"..."}` frame, then
+closes. Retries five times with 100–800 ms backoff; never blocks init. The host
+listens on the VMM's `<vsock-uds>_5253` unix socket. `sync` remains the
+authoritative restore signal; the ready event is a push notification for
+`flintd`.
 
 Exec is implemented with `fork`/`execve` (no tokio, no shell wrapper). The
 child gets its argv/envp resolved before the fork, so nothing allocates between
@@ -44,13 +82,18 @@ It depends on `../flint-proto` by path, so that crate must stay
 OS-independent (it is).
 
 ```sh
-cd crates/flint-agent
-cargo build --release --target aarch64-unknown-linux-musl
-# -> target/aarch64-unknown-linux-musl/release/flint-agent  (static, ~1 MB)
+crates/flint-agent/scripts/build-agent.sh
+# dist/flint-agent-aarch64              static aarch64-musl binary
+# dist/flint-agent-aarch64.sha256       sha256 of the binary
 ```
 
-`.cargo/config.toml` pins `rust-lld` and `link-self-contained=yes`, same as the
-original spike init.
+The script works on macOS and on Linux (with `rustup target add
+aarch64-unknown-linux-musl`), remaps absolute build paths with
+`-C remap-path-prefix` for reproducible bytes, writes `dist/flint-agent-aarch64`
+and its `.sha256`, and accepts extra cargo args (`-j 4`). `.cargo/config.toml`
+pins `rust-lld` and `link-self-contained=yes`, same as the spike init.
+
+Inside a VM: `flint-agent --version` prints `flint-agent 0.1.0`.
 
 Tests (framing, request parsing, cmdline parsing, netlink layout, and loopback
 tests that run the real serve loop and host client over a socketpair, including
@@ -77,6 +120,8 @@ cargo build --release -p flint-agent-client
 CLI=target/release/flint-agent-client
 
 $CLI --uds /path/v.sock --timeout 10 ping
+$CLI --uds /path/v.sock forward --local 8080 --guest 80   # flint run -p 8080:80
+$CLI --uds /path/v.sock ready-listen --expect 2           # readiness on <uds>_5253
 $CLI --uds /path/v.sock exec -- uname -a
 $CLI --uds /path/v.sock exec --tty --rows 30 --cols 100 -- sh
 $CLI --uds /path/v.sock exec --stdin input.txt -- cat
@@ -88,7 +133,10 @@ $CLI --uds /path/v.sock bench --runs 50 --cmd true
 
 `exec` streams the child's stdout/stderr to the local streams and exits with
 the child's code (128+signal for a signal death), so it composes with shell
-redirects.
+redirects. `forward` listens on 127.0.0.1 and opens a fresh vsock connection
+per accepted TCP connection, so `flint run -p 8080:80` works without guest
+networking. The `AgentClient` library and `Forwarder`/`listen_ready` helpers are
+intended for `flintd`.
 
 ## End-to-end test on Apple silicon
 
@@ -125,8 +173,10 @@ entitlement, and the guest agent runs as root *inside* the VM.
 ## Status
 
 `ping`, `exec` (pipe + PTY, stdin/resize/signal), `read_file`, `write_file`,
-`sync`, `configure` (hostname and static eth0) and `shutdown` are implemented
-and exercised end to end by `scripts/e2e.sh` on an M1, including SIGTERM.
+`sync`, `configure` (hostname and static eth0), `shutdown` and `tcp_connect`
+are implemented and exercised end to end by `scripts/e2e.sh` on an M1,
+including SIGTERM and two forwarded HTTP requests. Readiness events are
+verified on boot and after `sync`.
 
 Known issue (VMM side, not the agent): one run out of ~7 stalled in the middle
 of a 5 MiB `read_file` upload. The guest agent thread was blocked writing to

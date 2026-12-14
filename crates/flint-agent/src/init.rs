@@ -45,6 +45,11 @@ pub fn parse_cmdline(cmdline: &str) -> BootConfig {
     cfg
 }
 
+/// True when the agent is the guest's init (PID 1).
+pub fn is_init() -> bool {
+    (unsafe { libc::getpid() }) == 1
+}
+
 /// Monotonic milliseconds since boot (the clock `ping` reports).
 pub fn uptime_ms() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -132,6 +137,15 @@ pub fn mount_basics() {
     let _ = mount("tmpfs", "/run", "tmpfs", 0, Some("mode=0755"));
     let _ = mount("tmpfs", "/tmp", "tmpfs", 0, Some("mode=1777"));
     let _ = mount("tmpfs", "/dev/shm", "tmpfs", 0, Some("mode=1777"));
+    // POSIX message queues: optional (some kernels are built without it).
+    let _ = mount("mqueue", "/dev/mqueue", "mqueue", 0, None);
+    // cgroup v2 is what dockerd and containerd look for. A kernel without it
+    // must not stop init; the mount simply logs and is skipped.
+    match mount("none", "/sys/fs/cgroup", "cgroup2", 0, None) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {}
+        Err(e) => console(&format!("mount /sys/fs/cgroup (cgroup2): {e}")),
+    }
 
     // devtmpfs usually provides /dev/ptmx, but busybox/minimal images may not.
     symlink_if_missing("pts/ptmx", "/dev/ptmx");

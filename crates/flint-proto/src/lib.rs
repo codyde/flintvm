@@ -20,6 +20,13 @@ use serde::{Deserialize, Serialize};
 /// Guest vsock port the agent listens on.
 pub const AGENT_PORT: u32 = 5252;
 
+/// Guest -> host port the agent dials to report readiness (boot and after a
+/// restore). The host listens on the VMM's `<vsock-uds>_5253` unix socket.
+pub const READY_PORT: u32 = 5253;
+
+/// Vsock CID of the host, from the guest's point of view.
+pub const HOST_CID: u32 = 2;
+
 /// Version reported by `ping`.
 pub const AGENT_VERSION: &str = "0.1.0";
 
@@ -216,6 +223,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    /// Run the image's default command: the OCI entrypoint plus `args` when
+    /// non-empty, else the OCI cmd (Docker semantics: provided args replace
+    /// cmd, the entrypoint is kept). The reply stream is identical to `exec`.
+    ImageExec {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        tty: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+    },
     ReadFile {
         path: String,
     },
@@ -240,6 +266,10 @@ pub enum Request {
     Shutdown {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reboot: Option<bool>,
+    },
+    /// Turn the connection into a raw pipe to 127.0.0.1:<port> in the guest.
+    TcpConnect {
+        port: u16,
     },
     /// Write data to a running exec's stdin.
     Stdin {
@@ -273,6 +303,20 @@ impl Request {
     pub fn exec(argv: Vec<String>, opts: ExecOptions) -> Self {
         Request::Exec {
             argv,
+            env: opts.env,
+            cwd: opts.cwd,
+            tty: opts.tty,
+            rows: opts.rows,
+            cols: opts.cols,
+            user: opts.user,
+        }
+    }
+
+    /// Build an `image_exec` request: the image's entrypoint plus `args` (or
+    /// its cmd when `args` is empty).
+    pub fn image_exec(args: Vec<String>, opts: ExecOptions) -> Self {
+        Request::ImageExec {
+            args,
             env: opts.env,
             cwd: opts.cwd,
             tty: opts.tty,
@@ -332,14 +376,25 @@ pub enum Event {
     Chunk { data: String },
     /// End of a read_file stream.
     Eof,
-    /// Reply to `write_file`, ready for chunks.
-    Ready,
+    /// Reply to `write_file`, ready for chunks. On the readiness port the same
+    /// kind carries `version`/`uptime_ms`/`boot_id` (see PROTOCOL.md §1).
+    Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uptime_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_id: Option<String>,
+    },
     /// Reply to the write_file `eof` frame.
     Written { size: u64 },
     /// Reply to `sync`.
     Synced,
     /// Reply to `configure`.
     Configured,
+    /// Reply to `tcp_connect`: the stream is now a raw byte pipe to the guest's
+    /// 127.0.0.1:<port>.
+    Connected,
     /// Reply to `shutdown`.
     Ok,
     /// Any failure; the agent closes the connection after this.
@@ -369,6 +424,20 @@ impl Event {
 
     pub fn error(message: impl Into<String>, code: impl Into<String>) -> Self {
         Event::Error { message: message.into(), code: code.into() }
+    }
+
+    /// The plain `write_file` acknowledgement: `{"kind":"ready"}`.
+    pub fn ready() -> Self {
+        Event::Ready { version: None, uptime_ms: None, boot_id: None }
+    }
+
+    /// One readiness announcement for the host (PROTOCOL.md §1).
+    pub fn agent_ready(version: impl Into<String>, uptime_ms: u64, boot_id: impl Into<String>) -> Self {
+        Event::Ready {
+            version: Some(version.into()),
+            uptime_ms: Some(uptime_ms),
+            boot_id: Some(boot_id.into()),
+        }
     }
 
     /// Decode a `data` field; errors if this event has none.
@@ -452,6 +521,26 @@ mod tests {
             roundtrip_request(r#"{"op":"read_file","path":"/etc/hostname"}"#),
             Request::read_file("/etc/hostname")
         );
+        match roundtrip_request(r#"{"op":"image_exec","args":["-c","echo hi"],"tty":true}"#) {
+            Request::ImageExec { args, tty, env, .. } => {
+                assert_eq!(args, ["-c", "echo hi"]);
+                assert!(tty);
+                assert!(env.is_empty());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            roundtrip_request(r#"{"op":"image_exec"}"#),
+            Request::ImageExec {
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                tty: false,
+                rows: None,
+                cols: None,
+                user: None,
+            }
+        );
         assert_eq!(
             roundtrip_request(r#"{"op":"write_file","path":"/tmp/x","mode":420,"mkdirs":true}"#),
             Request::WriteFile { path: "/tmp/x".into(), mode: Some(420), mkdirs: Some(true) }
@@ -476,6 +565,10 @@ mod tests {
             roundtrip_request(r#"{"op":"shutdown","reboot":true}"#),
             Request::Shutdown { reboot: Some(true) }
         );
+        assert_eq!(
+            roundtrip_request(r#"{"op":"tcp_connect","port":8080}"#),
+            Request::TcpConnect { port: 8080 }
+        );
         assert_eq!(roundtrip_request(r#"{"op":"shutdown"}"#), Request::Shutdown { reboot: None });
         assert_eq!(
             roundtrip_request(r#"{"op":"stdin","data":"aGk="}"#),
@@ -499,6 +592,7 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"op":"exec"}"#).is_err()); // argv missing
         assert!(serde_json::from_str::<Request>(r#"{}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"op":"exec","argv":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"op":"image_exec","args":"nope"}"#).is_err());
     }
 
     #[test]
@@ -532,7 +626,18 @@ mod tests {
             json(r#"{"kind":"file","mode":420,"size":5}"#)
         );
         assert_eq!(json(&serde_json::to_string(&Event::Eof).unwrap()), json(r#"{"kind":"eof"}"#));
-        assert_eq!(json(&serde_json::to_string(&Event::Ready).unwrap()), json(r#"{"kind":"ready"}"#));
+        assert_eq!(
+            json(&serde_json::to_string(&Event::ready()).unwrap()),
+            json(r#"{"kind":"ready"}"#)
+        );
+        assert_eq!(
+            json(&serde_json::to_string(&Event::agent_ready("0.1.0", 175, "boot-1")).unwrap()),
+            json(r#"{"kind":"ready","version":"0.1.0","uptime_ms":175,"boot_id":"boot-1"}"#)
+        );
+        assert_eq!(
+            json(&serde_json::to_string(&Event::Connected).unwrap()),
+            json(r#"{"kind":"connected"}"#)
+        );
         assert_eq!(
             json(&serde_json::to_string(&Event::Written { size: 9 }).unwrap()),
             json(r#"{"kind":"written","size":9}"#)
@@ -556,6 +661,8 @@ mod tests {
             r#"{"kind":"chunk","data":"aGk="}"#,
             r#"{"kind":"eof"}"#,
             r#"{"kind":"ready"}"#,
+            r#"{"kind":"ready","version":"0.1.0","uptime_ms":1,"boot_id":"b"}"#,
+            r#"{"kind":"connected"}"#,
             r#"{"kind":"written","size":1}"#,
             r#"{"kind":"synced"}"#,
             r#"{"kind":"configured"}"#,

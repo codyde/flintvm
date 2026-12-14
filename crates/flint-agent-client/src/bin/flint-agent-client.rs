@@ -33,6 +33,7 @@ usage: flint-agent-client --uds <vsock.sock> [--timeout SECS] <command> [args]
 commands:
   ping                            agent version and uptime
   exec [opts] -- CMD [ARG...]     run a command (streams output)
+  image-exec [opts] [-- ARG...]   run the image's entrypoint+cmd (or args)
       --tty                       allocate a PTY (stdout+stderr merged)
       --rows N --cols N           PTY size (default 24x80)
       --cwd DIR                   working directory
@@ -42,6 +43,10 @@ commands:
   cat REMOTE                      write a guest file to stdout
   put LOCAL REMOTE [--mode OCT]   upload a file (mode defaults to 0644)
   get REMOTE LOCAL                download a file
+  forward --local PORT --guest PORT
+                                  listen on 127.0.0.1:PORT and pipe each
+                                  connection to the guest's 127.0.0.1:PORT
+  ready-listen [--expect N]       wait for readiness events on <uds>_5253
   sync                            set guest clock and reseed its RNG
   configure [--hostname H] [--ip CIDR] [--gateway IP] [--dns A,B]
   shutdown [--reboot]             power the guest off (or reboot)
@@ -102,6 +107,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "exec" => exec_cmd(&mut connect()?, rest),
+        "image-exec" => image_exec_cmd(&mut connect()?, rest),
         "cat" => {
             let path = rest.first().ok_or("cat needs a remote path")?;
             let mut c = connect()?;
@@ -119,6 +125,75 @@ fn run(args: &[String]) -> Result<i32, String> {
             let mut c = connect()?;
             let mut f = File::create(local).map_err(|e| format!("create {local}: {e}"))?;
             c.read_file_to(remote, &mut f).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        "ready-listen" => {
+            let mut expect = 1usize;
+            let mut j = 0;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--expect" => {
+                        expect = rest
+                            .get(j + 1)
+                            .ok_or("--expect needs a count")?
+                            .parse()
+                            .map_err(|_| "--expect must be a number")?;
+                        j += 2;
+                    }
+                    other => return Err(format!("unknown ready-listen flag {other}")),
+                }
+            }
+            let uds = uds.as_deref().ok_or("--uds <vsock.sock> is required")?;
+            let deadline = Duration::from_secs(timeout.unwrap_or(30));
+            let events = flint_agent_client::listen_ready(uds, expect, deadline)
+                .map_err(|e| e.to_string())?;
+            for ev in &events {
+                println!(
+                    "ready version={} uptime_ms={} boot_id={}",
+                    ev.version, ev.uptime_ms, ev.boot_id
+                );
+            }
+            println!("ready-events {}", events.len());
+            Ok(0)
+        }
+        "forward" => {
+            let mut local = 0u16;
+            let mut guest = None;
+            let mut j = 0;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--local" => {
+                        local = rest
+                            .get(j + 1)
+                            .ok_or("--local needs a port")?
+                            .parse()
+                            .map_err(|_| "--local must be a port")?;
+                        j += 2;
+                    }
+                    "--guest" => {
+                        guest = Some(
+                            rest.get(j + 1)
+                                .ok_or("--guest needs a port")?
+                                .parse()
+                                .map_err(|_| "--guest must be a port")?,
+                        );
+                        j += 2;
+                    }
+                    other => return Err(format!("unknown forward flag {other}")),
+                }
+            }
+            let guest = guest.ok_or("forward needs --guest PORT")?;
+            let uds = uds.as_deref().ok_or("--uds <vsock.sock> is required")?;
+            let fwd = flint_agent_client::Forwarder::bind(
+                std::net::SocketAddr::from(([127, 0, 0, 1], local)),
+                uds,
+                guest,
+            )
+            .map_err(|e| e.to_string())?;
+            let addr = fwd.local_addr().map_err(|e| e.to_string())?;
+            println!("listening {addr} -> guest 127.0.0.1:{guest}");
+            std::io::stdout().flush().ok();
+            fwd.run().map_err(|e| e.to_string())?;
             Ok(0)
         }
         "sync" => {
@@ -194,6 +269,24 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn exec_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
+    let (opts, argv, stdin_path) = parse_exec_flags(args)?;
+    if argv.is_empty() {
+        return Err("exec needs a command after --".into());
+    }
+    let session = c.start_exec(argv, opts).map_err(|e| e.to_string())?;
+    stream_session(session, stdin_path)
+}
+
+/// Like `exec`, but runs the image's own entrypoint/cmd (or the given args).
+fn image_exec_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
+    let (opts, argv, stdin_path) = parse_exec_flags(args)?;
+    let session = c.start_image(argv, opts).map_err(|e| e.to_string())?;
+    stream_session(session, stdin_path)
+}
+
+fn parse_exec_flags(
+    args: &[String],
+) -> Result<(ExecOptions, Vec<String>, Option<PathBuf>), String> {
     let mut opts = ExecOptions::default();
     let mut stdin_path: Option<PathBuf> = None;
     let mut i = 0;
@@ -248,14 +341,17 @@ fn exec_cmd(c: &mut AgentClient, args: &[String]) -> Result<i32, String> {
         }
     }
     let argv: Vec<String> = args[i..].to_vec();
-    if argv.is_empty() {
-        return Err("exec needs a command after --".into());
-    }
     if opts.tty {
         opts.rows.get_or_insert(24);
         opts.cols.get_or_insert(80);
     }
-    let mut session = c.start_exec(argv, opts).map_err(|e| e.to_string())?;
+    Ok((opts, argv, stdin_path))
+}
+
+fn stream_session(
+    mut session: flint_agent_client::ExecSession<'_>,
+    stdin_path: Option<PathBuf>,
+) -> Result<i32, String> {
     if let Some(path) = stdin_path {
         let mut f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let mut buf = vec![0u8; 64 * 1024];

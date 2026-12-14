@@ -15,6 +15,7 @@ dependencies = [
  "flint-agent-client",
  "flint-proto",
  "libc",
+ "serde_json",
 ]
 
 [[package]]
@@ -22,6 +23,7 @@ name = "flint-agent-client"
 version = "0.1.0"
 dependencies = [
  "flint-proto",
+ "libc",
 ]
 
 [[package]]
