@@ -248,9 +248,13 @@ pub enum ExecEvent {
     Error(String),
 }
 
-fn b64(bytes: &[u8]) -> String {
+pub fn b64_encode(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn b64(bytes: &[u8]) -> String {
+    b64_encode(bytes)
 }
 
 pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {

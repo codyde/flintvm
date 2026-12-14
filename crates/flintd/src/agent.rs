@@ -192,6 +192,11 @@ pub async fn start_exec(conn: &mut AgentClient, req: &ExecRequest) -> std::io::R
         frame["cols"] = json!(cols);
     }
     conn.send(&frame).await?;
+    if req.tty {
+        // An interactive session owns stdin: the caller forwards bytes and
+        // closes it when the local terminal goes away.
+        return Ok(());
+    }
     if let Some(stdin) = &req.stdin {
         let bytes = unb64(stdin)?;
         for chunk in bytes.chunks(32 * 1024) {

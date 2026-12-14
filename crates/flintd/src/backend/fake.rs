@@ -12,7 +12,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use flint_api::PortMapping;
 use serde_json::{Value, json};
 
 use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend};
@@ -37,7 +36,6 @@ struct GuestCtx {
     image: String,
     env: BTreeMap<String, String>,
     fs: PathBuf,
-    ports: Vec<PortMapping>,
 }
 
 fn append_log(spec: &StartSpec, line: &str) {
@@ -160,7 +158,6 @@ impl VmmBackend for FakeBackend {
             image: spec.image.clone(),
             env: spec.env.clone(),
             fs: spec.vm_dir.join("fs"),
-            ports: spec.ports.clone(),
         };
         std::fs::create_dir_all(&ctx.fs)?;
         tokio::spawn(async move {
@@ -251,6 +248,32 @@ async fn exec_op(io: &mut tokio::io::DuplexStream, frame: &Value, ctx: &GuestCtx
     send(io, json!({"kind": "started", "pid": 1})).await;
     if tty {
         shell_session(io, ctx, &env).await;
+        return;
+    }
+    // `cat` with no arguments reads stdin; the daemon has already queued any
+    // stdin frames and the close marker on this connection.
+    if argv.len() == 1 && argv[0] == "cat" {
+        let mut data = Vec::new();
+        loop {
+            match agent::read_frame(io).await {
+                Ok(Some(f)) => match f.get("op").and_then(|o| o.as_str()).unwrap_or("") {
+                    "stdin" | "chunk" => {
+                        if let Some(s) = f.get("data").and_then(|d| d.as_str()) {
+                            if let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
+                                data.append(&mut bytes);
+                            }
+                        }
+                    }
+                    "stdin_close" | "eof" => break,
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+        if !data.is_empty() {
+            send(io, json!({"kind": "stdout", "data": b64(&data)})).await;
+        }
+        send(io, json!({"kind": "exit", "code": 0})).await;
         return;
     }
     if argv.first().is_some_and(|a| a == "flint-fake-stream") {

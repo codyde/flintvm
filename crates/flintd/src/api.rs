@@ -124,9 +124,13 @@ async fn resume_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DRe
 async fn exec_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(req): Json<ExecRequest>,
+    Json(mut req): Json<ExecRequest>,
 ) -> DResult<Response> {
     let row = d.resolve_vm(&key)?;
+    // VM-level env applies to every exec; request-level values win.
+    for (k, v) in &row.info.env {
+        req.env.entry(k.clone()).or_insert_with(|| v.clone());
+    }
     d.require_running(&row)?;
     if !row.info.agent {
         return Err(no_agent_error(&row.info));
@@ -220,6 +224,9 @@ async fn shell_vm(
     } else {
         serde_json::from_slice(&raw).map_err(|e| DaemonError::bad_request(format!("bad shell request: {e}")))?
     };
+    for (k, v) in &row.info.env {
+        exec_req.env.entry(k.clone()).or_insert_with(|| v.clone());
+    }
     if exec_req.argv.is_empty() {
         exec_req.argv = vec!["/bin/sh".into()];
     }
@@ -282,7 +289,13 @@ where
 
     let stdout_task = async {
         loop {
-            let frame = agent::read_frame(&mut agent_r).await?;
+            let frame = match agent::read_frame(&mut agent_r).await {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::debug!("shell: agent read error: {e}");
+                    return Err(e);
+                }
+            };
             let Some(v) = frame else { break };
             match v.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
                 "stdout" | "stderr" => {

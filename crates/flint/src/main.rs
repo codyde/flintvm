@@ -1,1 +1,501 @@
-fn main() {}
+//! flint — microVMs on Apple silicon that feel like `docker run`.
+
+mod cmd_exec;
+mod cmd_run;
+mod cmd_snapshot;
+mod cmd_system;
+mod cmd_vm;
+mod daemon;
+mod doctor;
+mod error;
+mod term;
+mod ui;
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use flint_client::Client;
+
+use crate::error::CliError;
+use crate::ui::Ui;
+
+pub const ABOUT: &str = "MicroVMs on Apple silicon, fast enough to feel local";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "flint",
+    version,
+    about = ABOUT,
+    long_about = "flint runs Linux microVMs on Apple silicon in well under a second.\n\n\
+                  Get started with `flint run` — it boots the default image and drops you\n\
+                  into a shell. Run a command instead with `flint run alpine -- uname -a`.",
+    disable_help_subcommand = true,
+    after_help = "Docs: https://github.com/flint-vm/flint\n\
+                  Examples:\n  \
+                  flint run\n  \
+                  flint run alpine -- uname -a\n  \
+                  flint run --name web -p 8080:80\n  \
+                  flint ls\n  \
+                  flint snapshot web --name clean\n  \
+                  flint fork clean -n 3"
+)]
+pub struct Cli {
+    /// Print machine-readable JSON (read commands).
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Daemon socket path (default ~/.flint/flintd.sock).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    /// Disable colour.
+    #[arg(long, global = true)]
+    pub no_color: bool,
+    /// Suppress progress output.
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Cmd {
+    /// Create and start a VM, then run a command or open a shell.
+    Run(RunArgs),
+    /// List VMs.
+    #[command(visible_alias = "ps", alias = "list")]
+    Ls(LsArgs),
+    /// Run a command in a running VM and stream its output.
+    Exec(ExecArgs),
+    /// Open an interactive shell in a VM.
+    Shell(ShellArgs),
+    /// Copy a file between the host and a VM (NAME:/path).
+    Cp(CpArgs),
+    /// Stop a VM.
+    Stop(NamesArgs),
+    /// Start a stopped VM.
+    Start(NamesArgs),
+    /// Pause a running VM.
+    #[command(hide = true)]
+    Pause(NamesArgs),
+    /// Resume a paused VM.
+    #[command(hide = true)]
+    Resume(NamesArgs),
+    /// Remove a VM.
+    #[command(visible_alias = "remove", alias = "delete")]
+    Rm(RmArgs),
+    /// Save a snapshot of a running VM.
+    Snapshot(SnapshotArgs),
+    /// List or remove snapshots.
+    Snapshots(SnapshotsArgs),
+    /// Boot N clones from a snapshot in milliseconds.
+    Fork(ForkArgs),
+    /// Pull an image (local dev store resolves instantly).
+    Pull(PullArgs),
+    /// List images.
+    Images,
+    /// Show a VM's console log.
+    Logs(LogsArgs),
+    /// Show full details of a VM.
+    Inspect(NamesArgs),
+    /// Show daemon, host and version information.
+    Info,
+    /// Check that this Mac can run flint; print fixes for anything missing.
+    Doctor,
+    /// Stream daemon events (state changes, snapshots).
+    Events,
+    /// Manage the flintd daemon.
+    Daemon(DaemonArgs),
+    /// Print shell completions.
+    Completions(CompletionsArgs),
+    /// Print version information.
+    Version,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Image to boot (default: alpine).
+    #[arg(value_name = "IMAGE", default_value = "alpine")]
+    pub image: String,
+    /// Command to run; without it you get a shell.
+    #[arg(last = true, value_name = "CMD", num_args = 0.., allow_hyphen_values = true)]
+    pub cmd: Vec<String>,
+    /// Name the VM (default: a friendly random name).
+    #[arg(short = 'n', long)]
+    pub name: Option<String>,
+    /// vCPUs (default 2).
+    #[arg(long)]
+    pub cpus: Option<u32>,
+    /// Memory, e.g. 512m or 1g (default 512m).
+    #[arg(short = 'm', long, value_name = "SIZE")]
+    pub mem: Option<String>,
+    /// Environment variable for the VM (repeatable; KEY inherits from your shell).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+    /// Publish a port, host:guest (repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    pub ports: Vec<String>,
+    /// Label the VM, KEY=VAL (repeatable).
+    #[arg(long = "label", value_name = "K=V")]
+    pub labels: Vec<String>,
+    /// Keep the VM after the command exits.
+    #[arg(long)]
+    pub keep: bool,
+    /// Allocate a TTY for the command.
+    #[arg(short = 't', long)]
+    pub tty: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct LsArgs {
+    /// Show only VMs in this state (running, paused, stopped, error).
+    #[arg(long, value_name = "STATE")]
+    pub filter: Option<String>,
+    /// Show only running VMs.
+    #[arg(long)]
+    pub running: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExecArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Command and arguments (after `--`).
+    #[arg(last = true, value_name = "CMD", num_args = 0.., allow_hyphen_values = true)]
+    pub cmd: Vec<String>,
+    /// Allocate a TTY (use for interactive programs).
+    #[arg(short = 't', long)]
+    pub tty: bool,
+    /// Working directory inside the VM.
+    #[arg(short = 'w', long, value_name = "DIR")]
+    pub workdir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ShellArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Shell to run (default /bin/sh).
+    #[arg(last = true, value_name = "SHELL", num_args = 0..)]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CpArgs {
+    /// SOURCE (NAME:/path or a local path).
+    #[arg(value_name = "SRC")]
+    pub src: String,
+    /// DESTINATION (NAME:/path or a local path).
+    #[arg(value_name = "DST")]
+    pub dst: String,
+}
+
+#[derive(Args, Debug)]
+pub struct NamesArgs {
+    /// VM name(s) or id(s).
+    #[arg(value_name = "NAME", required = true)]
+    pub names: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct RmArgs {
+    /// VM name(s) or id(s).
+    #[arg(value_name = "NAME", required = true)]
+    pub names: Vec<String>,
+    /// Stop and remove even if running.
+    #[arg(short, long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Snapshot name (default: generated).
+    #[arg(long = "name", value_name = "SNAPSHOT")]
+    pub snapshot_name: Option<String>,
+    /// Pause the VM before snapshotting and leave it paused.
+    #[arg(long, hide = true)]
+    pub leave_paused: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SnapshotsArgs {
+    #[command(subcommand)]
+    pub cmd: Option<SnapshotsCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SnapshotsCmd {
+    /// List snapshots (default).
+    Ls {
+        /// Only snapshots of this VM.
+        #[arg(long, value_name = "NAME")]
+        vm: Option<String>,
+    },
+    /// Remove a snapshot.
+    Rm {
+        /// Snapshot name, id, or VM/SNAPSHOT.
+        #[arg(value_name = "SNAPSHOT")]
+        key: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct ForkArgs {
+    /// VM (its latest snapshot) or a snapshot name/id.
+    #[arg(value_name = "SOURCE")]
+    pub source: String,
+    /// Number of clones.
+    #[arg(short = 'n', long, default_value = "1")]
+    pub count: u32,
+    /// Name for a single clone.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Create but do not boot the clones.
+    #[arg(long)]
+    pub no_start: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PullArgs {
+    /// Image reference, e.g. alpine.
+    #[arg(value_name = "IMAGE")]
+    pub image: String,
+}
+
+#[derive(Args, Debug)]
+pub struct LogsArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Follow the log as it grows.
+    #[arg(short, long)]
+    pub follow: bool,
+    /// Show only the last N lines.
+    #[arg(long, value_name = "N")]
+    pub tail: Option<usize>,
+}
+
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub cmd: Option<DaemonCmd>,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCmd {
+    /// Show whether flintd is running.
+    Status,
+    /// Start flintd in the background.
+    Start,
+    /// Stop flintd.
+    Stop,
+    /// Restart flintd.
+    Restart,
+    /// Install a launchd agent so flintd starts at login.
+    Install,
+    /// Remove the launchd agent.
+    Uninstall,
+    /// Read or write daemon configuration.
+    Config(ConfigArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: Option<ConfigCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Show all configuration.
+    Ls,
+    /// Read one key.
+    Get { key: String },
+    /// Set one key (vm_budget, kernel, rootfs, image, vmm_bin).
+    Set { key: String, value: String },
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionsArgs {
+    /// Shell: bash, zsh, fish, elvish or powershell.
+    #[arg(value_name = "SHELL")]
+    pub shell: clap_complete::Shell,
+}
+
+pub struct Ctx {
+    pub client: Client,
+    pub ui: Ui,
+    pub json: bool,
+    pub quiet: bool,
+}
+
+impl Ctx {
+    fn by_json(&self, value: &impl serde::Serialize) -> Result<i32, CliError> {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
+        );
+        Ok(0)
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            let ui = Ui::new(false, false);
+            eprintln!("{} {}", ui.red("error:"), e.message);
+            if let Some(hint) = &e.hint {
+                eprintln!("  {} {hint}", ui.yellow("hint:"));
+            }
+            e.exit
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(cli: Cli) -> Result<i32, CliError> {
+    let ui = Ui::new(cli.no_color, cli.quiet);
+    let json = cli.json;
+    let socket = cli.socket.clone().unwrap_or_else(daemon::default_socket);
+    let quiet = cli.quiet;
+    let ctx = |needs_daemon: bool| -> Result<Ctx, CliError> {
+        let client = if needs_daemon {
+            daemon::connect(&socket, &ui)?
+        } else {
+            Client::new(&socket)
+        };
+        Ok(Ctx { client, ui, json, quiet })
+    };
+
+    match cli.cmd {
+        Cmd::Run(args) => cmd_run::run(&ctx(true)?, args),
+        Cmd::Ls(args) => cmd_vm::ls(&ctx(true)?, args),
+        Cmd::Exec(args) => cmd_exec::exec(&ctx(true)?, args),
+        Cmd::Shell(args) => cmd_exec::shell(&ctx(true)?, args),
+        Cmd::Cp(args) => cmd_exec::cp(&ctx(true)?, args),
+        Cmd::Stop(args) => cmd_vm::stop(&ctx(true)?, args),
+        Cmd::Start(args) => cmd_vm::start(&ctx(true)?, args),
+        Cmd::Pause(args) => cmd_vm::pause(&ctx(true)?, args),
+        Cmd::Resume(args) => cmd_vm::resume(&ctx(true)?, args),
+        Cmd::Rm(args) => cmd_vm::remove(&ctx(true)?, args),
+        Cmd::Inspect(args) => cmd_vm::inspect(&ctx(true)?, args),
+        Cmd::Snapshot(args) => cmd_snapshot::snapshot(&ctx(true)?, args),
+        Cmd::Snapshots(args) => cmd_snapshot::snapshots(&ctx(true)?, args),
+        Cmd::Fork(args) => cmd_snapshot::fork(&ctx(true)?, args),
+        Cmd::Pull(args) => cmd_system::pull(&ctx(true)?, args),
+        Cmd::Images => cmd_system::images(&ctx(true)?),
+        Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),
+        Cmd::Info => cmd_system::info(&ctx(true)?),
+        Cmd::Events => cmd_system::events(&ctx(true)?),
+        Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
+        Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),
+        Cmd::Completions(args) => {
+            use clap::CommandFactory as _;
+            let mut cmd = Cli::command();
+            clap_complete::generate(args.shell, &mut cmd, "flint", &mut std::io::stdout());
+            Ok(0)
+        }
+        Cmd::Version => {
+            println!("flint {} (api {})", env!("CARGO_PKG_VERSION"), flint_api::API_VERSION);
+            Ok(0)
+        }
+    }
+}
+
+/// Parse `KEY=VAL` (or inherit `KEY` from the environment) arguments.
+pub fn parse_kv(items: &[String]) -> Result<std::collections::BTreeMap<String, String>, CliError> {
+    let mut out = std::collections::BTreeMap::new();
+    for item in items {
+        match item.split_once('=') {
+            Some((k, v)) => {
+                if k.is_empty() {
+                    return Err(CliError::new(format!("bad KEY=VAL: {item:?}"))
+                        .hint("for example -e FOO=bar"));
+                }
+                out.insert(k.to_string(), v.to_string());
+            }
+            None => {
+                if let Ok(v) = std::env::var(item) {
+                    out.insert(item.clone(), v);
+                } else {
+                    return Err(CliError::new(format!(
+                        "-e {item} has no value and {item} is not set in your environment"
+                    ))
+                    .hint("use -e KEY=VAL, or export KEY first to inherit it"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_run_forms() {
+        let cli = Cli::try_parse_from(["flint", "run"]).unwrap();
+        match cli.cmd {
+            Cmd::Run(a) => {
+                assert_eq!(a.image, "alpine");
+                assert!(a.cmd.is_empty());
+                assert!(!a.keep);
+            }
+            _ => panic!("expected run"),
+        }
+        let cli = Cli::try_parse_from(["flint", "run", "alpine", "--", "uname", "-a"]).unwrap();
+        match cli.cmd {
+            Cmd::Run(a) => {
+                assert_eq!(a.image, "alpine");
+                assert_eq!(a.cmd, vec!["uname", "-a"]);
+            }
+            _ => panic!("expected run"),
+        }
+        let cli = Cli::try_parse_from(["flint", "run", "--", "echo", "hi"]).unwrap();
+        match cli.cmd {
+            Cmd::Run(a) => {
+                assert_eq!(a.image, "alpine");
+                assert_eq!(a.cmd, vec!["echo", "hi"]);
+            }
+            _ => panic!("expected run"),
+        }
+        let cli = Cli::try_parse_from([
+            "flint", "run", "alpine", "-n", "web", "--mem", "1g", "-e", "A=B", "-p", "8080:80",
+            "--", "true",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Run(a) => {
+                assert_eq!(a.name.as_deref(), Some("web"));
+                assert_eq!(a.mem.as_deref(), Some("1g"));
+                assert_eq!(a.env, vec!["A=B"]);
+            }
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn kv_parsing_and_inheritance() {
+        unsafe { std::env::set_var("FLINT_TEST_KV", "inherited") };
+        let kv = parse_kv(&["A=1".into(), "FLINT_TEST_KV".into()]).unwrap();
+        assert_eq!(kv["A"], "1");
+        assert_eq!(kv["FLINT_TEST_KV"], "inherited");
+        assert!(parse_kv(&["MISSING_KEY_XYZ".into()]).is_err());
+    }
+
+    #[test]
+    fn ls_aliases() {
+        let cli = Cli::try_parse_from(["flint", "ps"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Ls(_)));
+        let cli = Cli::try_parse_from(["flint", "rm", "--force", "a"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Rm(a) if a.force && a.names == ["a"]));
+    }
+}

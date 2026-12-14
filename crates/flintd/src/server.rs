@@ -92,7 +92,16 @@ pub async fn serve(cfg: Config) -> DResult<()> {
     };
 
     let listener = SocketListener { inner: listener, path: cfg.socket.clone() };
-    let result = axum::serve(listener, app).with_graceful_shutdown(shutdown).await;
+    let served = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    // Streaming clients (SSE, tail -f) hold connections open; don't let them
+    // delay a restart forever. 3 s is generous for in-flight requests.
+    let result = match tokio::time::timeout(std::time::Duration::from_secs(3), served).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!("graceful shutdown timed out; dropping streaming connections");
+            Ok(())
+        }
+    };
     let _ = std::fs::remove_file(&cfg.socket);
     let _ = std::fs::remove_file(&pid_file);
     result.map_err(|e| crate::error::DaemonError::internal(format!("server error: {e}")))?;

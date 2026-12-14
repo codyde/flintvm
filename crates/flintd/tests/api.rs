@@ -1,0 +1,384 @@
+//! End-to-end tests for the daemon API against the in-process fake backend:
+//! lifecycle, streaming exec, shell upgrade, logs, events, snapshots, forks,
+//! files, admission control and restart reconciliation.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use flint_api::*;
+use flint_client::Client;
+
+fn write_assets(dir: &Path) {
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("vmlinux"), b"fake-kernel").unwrap();
+    std::fs::write(assets.join("alpine.ext4"), vec![0u8; 16 * 1024]).unwrap();
+}
+
+/// Start flintd on a background thread. Returns (socket, join handle).
+fn start_daemon(dir: &Path, budget_mib: Option<u64>) -> (PathBuf, JoinHandle<()>) {
+    write_assets(dir);
+    let mut cfg = flintd::Config::resolve(true, Some(dir.to_path_buf()));
+    cfg.socket = dir.join("flintd.sock");
+    cfg.fake_boot_ms = 5;
+    cfg.boot_timeout = Duration::from_secs(5);
+    if let Some(b) = budget_mib {
+        cfg.budget_mib = b;
+    }
+    let socket = cfg.socket.clone();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(flintd::server::serve(cfg));
+    });
+    flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("daemon ready");
+    (socket, handle)
+}
+
+fn stop_daemon(socket: &Path, handle: JoinHandle<()>) {
+    let _ = Client::new(socket).shutdown();
+    let _ = handle.join();
+}
+
+fn exec_capture(client: &Client, vm: &str, argv: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
+    let req = ExecRequest {
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = client
+        .exec(vm, &req, |ev| match ev {
+            ExecEvent::Stdout(d) => out.extend_from_slice(&d),
+            ExecEvent::Stderr(d) => err.extend_from_slice(&d),
+            _ => {}
+        })
+        .unwrap();
+    (out, err, status.code())
+}
+
+#[test]
+fn lifecycle_exec_streams_logs_snapshots_forks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+
+    let info = c.info().unwrap();
+    assert_eq!(info.vmm.backend, "fake");
+    assert!(info.capabilities.iter().any(|c| c == "streaming-exec"));
+    assert_eq!(c.list_vms().unwrap().len(), 0);
+
+    let vm = c
+        .create_vm(&CreateVmRequest {
+            name: Some("web".into()),
+            cpus: Some(2),
+            mem_mib: Some(256),
+            env: [("GREETING".to_string(), "hello".to_string())].into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(vm.name, "web");
+    assert_eq!(vm.state, VmState::Running);
+    assert!(vm.boot_ms.is_some());
+    assert!(vm.agent);
+
+    // VM env reaches exec (the fake guest implements printenv).
+    let (out, _, code) = exec_capture(&c, "web", &["printenv", "GREETING"]);
+    assert_eq!(String::from_utf8_lossy(&out), "hello\n");
+    assert_eq!(code, 0);
+
+    // Exit codes propagate.
+    let (out, _, code) = exec_capture(&c, "web", &["sh", "-c", "exit 42"]);
+    assert_eq!(code, 42);
+    assert!(out.is_empty());
+
+    // Streaming: stdout chunks, stderr, then exit 3.
+    let mut order = Vec::new();
+    let status = c
+        .exec(
+            "web",
+            &ExecRequest { argv: vec!["flint-fake-stream".into()], ..Default::default() },
+            |ev| match ev {
+                ExecEvent::Stdout(d) => order.push(format!("out:{}", String::from_utf8_lossy(&d))),
+                ExecEvent::Stderr(d) => order.push(format!("err:{}", String::from_utf8_lossy(&d))),
+                _ => {}
+            },
+        )
+        .unwrap();
+    assert_eq!(status.code(), 3);
+    assert_eq!(order, ["out:one\n", "out:two\n", "err:warn: fake stderr\n"]);
+
+    // Console log.
+    let mut log = Vec::new();
+    c.logs("web", false, None, |chunk| log.extend_from_slice(chunk)).unwrap();
+    let log = String::from_utf8_lossy(&log);
+    assert!(log.contains("FLINT_AGENT_READY"), "log: {log}");
+
+    // Files.
+    c.upload("web", "/tmp/notes.txt", 0o600, b"from the host").unwrap();
+    assert_eq!(c.download("web", "/tmp/notes.txt").unwrap(), b"from the host");
+    let err = c.download("web", "/nope").unwrap_err();
+    assert_eq!(err.status(), Some(400));
+
+    // Snapshot and fork.
+    let snap = c.snapshot_vm("web", Some("clean")).unwrap();
+    assert_eq!(snap.name, "clean");
+    assert_eq!(snap.vm_name, "web");
+    assert_eq!(snap.kind, "full");
+    assert!(Path::new(&snap.path).join("manifest.json").exists());
+    assert_eq!(c.list_snapshots(None).unwrap().len(), 1);
+    assert_eq!(c.list_snapshots(Some("web")).unwrap().len(), 1);
+
+    let forks = c
+        .fork_vm("clean", &ForkRequest { count: Some(2), ..Default::default() })
+        .unwrap();
+    assert_eq!(forks.len(), 2);
+    for f in &forks {
+        assert_eq!(f.state, VmState::Running);
+        assert_eq!(f.parent.as_deref(), Some(snap.id.as_str()));
+        assert_eq!(f.cpus, 2);
+    }
+    // Forks are bootable and independent.
+    let (out, _, code) = exec_capture(&c, &forks[0].name, &["echo", "forked"]);
+    assert_eq!(String::from_utf8_lossy(&out), "forked\n");
+    assert_eq!(code, 0);
+
+    // Forking by VM name uses its latest snapshot.
+    let more = c
+        .fork_vm("web", &ForkRequest { count: Some(1), ..Default::default() })
+        .unwrap();
+    assert_eq!(more.len(), 1);
+
+    // Pause/resume/stop/start.
+    assert_eq!(c.pause_vm("web").unwrap().state, VmState::Paused);
+    assert_eq!(c.resume_vm("web").unwrap().state, VmState::Running);
+    assert_eq!(c.stop_vm("web").unwrap().state, VmState::Stopped);
+    let err = c.exec("web", &ExecRequest { argv: vec!["true".into()], ..Default::default() }, |_| {}).unwrap_err();
+    assert_eq!(err.status(), Some(409));
+    assert_eq!(c.start_vm("web").unwrap().state, VmState::Running);
+    assert_eq!(c.get_vm("web").unwrap().state, VmState::Running);
+
+    // Remove needs force while running, and then the record and dir are gone.
+    let err = c.remove_vm("web", false).unwrap_err();
+    assert_eq!(err.status(), Some(409));
+    c.remove_vm("web", true).unwrap();
+    assert!(c.get_vm("web").is_err());
+    assert!(!Path::new(&vm.vm_dir).exists());
+
+    // Images.
+    let images = c.list_images().unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].reference, "alpine");
+    let pulled = c.pull_image("alpine").unwrap();
+    assert!(!pulled.pulled);
+
+    // Unknown endpoints and VMs have actionable errors.
+    let missing = c.get_vm("nope").unwrap_err();
+    assert_eq!(missing.status(), Some(404));
+    assert!(missing.hint().unwrap().contains("flint ls"));
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn admission_control_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), Some(600));
+    let c = Client::new(&socket);
+
+    c.create_vm(&CreateVmRequest { mem_mib: Some(512), ..Default::default() })
+        .unwrap();
+    let err = c
+        .create_vm(&CreateVmRequest { mem_mib: Some(512), ..Default::default() })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(409));
+    let msg = err.to_string();
+    assert!(msg.contains("not enough VM memory"), "{msg}");
+    assert!(err.hint().unwrap().contains("vm_budget"));
+
+    // Stopped VMs do not hold budget.
+    let vm = c.list_vms().unwrap().into_iter().next().unwrap();
+    c.stop_vm(&vm.name).unwrap();
+    c.create_vm(&CreateVmRequest { mem_mib: Some(512), ..Default::default() })
+        .unwrap();
+
+    // Name validation.
+    let err = c
+        .create_vm(&CreateVmRequest { name: Some("Bad Name".into()), ..Default::default() })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(400));
+    assert!(err.hint().unwrap().contains("--name"));
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn shell_upgrade_is_bidirectional() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    c.create_vm(&CreateVmRequest { name: Some("shell".into()), ..Default::default() })
+        .unwrap();
+
+    let mut session = c
+        .shell(
+            "shell",
+            &ExecRequest { argv: vec!["/bin/sh".into()], tty: true, rows: Some(30), cols: Some(100), ..Default::default() },
+        )
+        .unwrap();
+    session.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut saw_prompt = false;
+    let mut all = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !saw_prompt {
+        let n = session.read(&mut buf).unwrap();
+        assert!(n > 0, "shell closed before prompt");
+        all.extend_from_slice(&buf[..n]);
+        saw_prompt = String::from_utf8_lossy(&all).contains(":~#");
+    }
+    session.write_all(b"echo interactive\n").unwrap();
+    session.flush().unwrap();
+    let mut text = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !text.contains("interactive") && std::time::Instant::now() < deadline {
+        let n = session.read(&mut buf).unwrap();
+        text.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(text.contains("interactive"), "shell output: {text:?}");
+    session.write_all(b"exit\n").unwrap();
+    let mut tail = String::new();
+    loop {
+        match session.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => tail.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    assert!(tail.contains("exit") || tail.is_empty());
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn events_stream_reports_state_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    // Subscribe before creating anything.
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    raw.write_all(b"GET /v1/events HTTP/1.1\r\nHost: flintd\r\nAccept: text/event-stream\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(raw);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+    }
+
+    let c = Client::new(&socket);
+    let vm = c.create_vm(&CreateVmRequest { name: Some("ev".into()), ..Default::default() }).unwrap();
+    c.stop_vm(&vm.name).unwrap();
+
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        line.clear();
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        if let Some(data) = line.strip_prefix("data: ") {
+            let ev: Event = serde_json::from_str(data.trim()).unwrap();
+            events.push(ev);
+            if events
+                .iter()
+                .any(|e| e.kind == "vm.state" && e.state == Some(VmState::Stopped))
+            {
+                break;
+            }
+        }
+    }
+    assert!(events.iter().any(|e| e.kind == "vm.created"), "{events:?}");
+    assert!(
+        events.iter().any(|e| e.kind == "vm.state" && e.state == Some(VmState::Stopped)),
+        "{events:?}"
+    );
+    // Sequence numbers increase.
+    let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn log_follow_ends_when_the_vm_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    c.create_vm(&CreateVmRequest { name: Some("logs".into()), ..Default::default() })
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let follow_client = Client::new(&socket);
+    let t = std::thread::spawn(move || {
+        let mut text = String::new();
+        let result = follow_client.logs("logs", true, Some(5), |chunk| {
+            text.push_str(&String::from_utf8_lossy(chunk));
+        });
+        let _ = tx.send((result.is_ok(), text));
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    c.stop_vm("logs").unwrap();
+    let (ok, text) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(ok);
+    assert!(text.contains("FLINT_AGENT_READY") || text.contains("powered off"), "{text}");
+    t.join().unwrap();
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn restart_reconciles_running_vms_to_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    let vm = c
+        .create_vm(&CreateVmRequest { name: Some("phoenix".into()), ..Default::default() })
+        .unwrap();
+    assert_eq!(vm.state, VmState::Running);
+    stop_daemon(&socket, handle);
+
+    // New daemon, same state.db: the fake guest cannot have survived.
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    let after = c.get_vm("phoenix").unwrap();
+    assert_eq!(after.state, VmState::Stopped);
+    assert!(after.pid.is_none());
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn http_shape_and_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    raw.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"ok\":true"));
+
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    raw.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.contains("no such endpoint"));
+    stop_daemon(&socket, handle);
+}

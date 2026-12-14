@@ -623,9 +623,12 @@ dependencies = [
  "clap_complete",
  "flint-api",
  "flint-client",
+ "flintd",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

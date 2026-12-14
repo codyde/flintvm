@@ -609,6 +609,11 @@ impl ShellSession {
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown(std::net::Shutdown::Both);
     }
+
+    /// Bound blocking reads (useful for scripts and tests).
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
 }
 
 impl Read for ShellSession {
@@ -700,6 +705,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Wait for a daemon socket to answer, up to `timeout`.
+#[allow(unused_assignments)]
 pub fn wait_for_daemon(socket: &Path, timeout: Duration) -> Result<Info> {
     let start = Instant::now();
     let client = Client::new(socket);
