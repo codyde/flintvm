@@ -74,7 +74,7 @@ pub struct WorkspaceCreateArgs {
     /// Mount HOST:GUEST (recorded; virtio-fs wiring lands with the VMM lane).
     #[arg(long = "mount", value_name = "HOST:GUEST")]
     pub mounts: Vec<String>,
-    /// Egress policy: full, none, or allow:domain1,domain2.
+    /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
     /// Env var for the workspace, KEY=VAL or KEY (repeatable).
