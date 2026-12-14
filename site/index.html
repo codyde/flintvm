@@ -569,19 +569,12 @@
         font-style: normal;
         font-weight: 600;
       }
-      .fleet-term i:before {
-        content: "◆ ";
-        font-size: 0.8em;
-      }
       .op-run,
       .op-create {
         color: #ffe3b3;
       }
       .op-snapshot {
         color: #fff;
-      }
-      .op-snapshot:before {
-        content: "◇ " !important;
       }
       .op-fork {
         color: #ff8a4c;
@@ -619,11 +612,27 @@
         stroke-dasharray: 1;
         opacity: 0;
       }
-      .snapmark {
+      .snapframe,
+      .snapdot {
         opacity: 0;
       }
-      .snapmark.on {
+      .snapmark.on .snapframe,
+      .snapmark.src .snapdot {
         opacity: 1;
+      }
+      .flags g {
+        opacity: 0;
+      }
+      .flags path,
+      .flags rect {
+        stroke: currentColor;
+      }
+      .flags text {
+        fill: currentColor;
+        font: 600 13px Menlo, Consolas, "Liberation Mono", monospace;
+      }
+      .reduce .flags {
+        display: none;
       }
       .ring {
         opacity: 0;
@@ -656,7 +665,8 @@
         .snapmark.on .snapring {
           animation: flash 0.9s ease-out both;
         }
-        .snapmark.on {
+        .snapframe,
+        .snapdot {
           transition: opacity 0.3s;
         }
         .held *,
@@ -1429,12 +1439,13 @@
         </g>
         <g class="links" fill="none" aria-hidden="true" pointer-events="none"></g>
         <g class="snapmark" transform="translate(348.5 169.25)" aria-hidden="true" pointer-events="none">
-          <path class="snapring" d="M-21 0 0-10.5 21 0 0 10.5Z" fill="none" stroke="#fff" stroke-width="2" />
-          <path d="M-29 0 0-14.5 29 0 0 14.5Z" fill="none" stroke="#fff2d4" stroke-width="1.6" stroke-dasharray="4 3" />
-          <path d="M0-3V-38" stroke="#fff2d4" stroke-width="1.6" />
-          <rect x="0" y="-56" width="64" height="20" rx="2" fill="#171612" stroke="#fff2d4" stroke-width="1.2" />
-          <text x="8" y="-41.5" fill="#fff2d4" font-family="Menlo, Consolas, monospace" font-size="13">◇ warm</text>
+          <g class="snapframe">
+            <path class="snapring" d="M-21 0 0-10.5 21 0 0 10.5Z" fill="none" stroke="#fff" stroke-width="2" />
+            <path d="M-29 0 0-14.5 29 0 0 14.5Z" fill="none" stroke="#fff2d4" stroke-width="1.6" stroke-dasharray="4 3" />
+          </g>
+          <circle class="snapdot" r="3.6" fill="#fff2d4" stroke="#171612" stroke-width="1.2" />
         </g>
+        <g class="flags" aria-hidden="true" pointer-events="none"></g>
         <path class="ring" d="M-24 0 0-12 24 0 0 12Z" fill="none" stroke="#fffbf1" stroke-width="2.4" aria-hidden="true" pointer-events="none" />
       </svg>
             <p id="fleet-desc" class="sr">Illustrative animation of a VM fleet, not a measurement: one VM boots, is snapshotted as warm and forked; more VMs are created; forks fan out to 128 tiles; idle workspaces pause; then everything is removed. Lit tiles can be focused, and arrow keys move between them, to show a sample status card.</p>
@@ -1817,6 +1828,21 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
         [17500, "rm", "workspace rm", "flint workspace rm blog ×8"],
         [19100, "rm", "rm app", "flint rm -f app"],
       ];
+      // One glyph per primitive, shared by the op label and the tile flags.
+      const glyph = { run: "◆", snapshot: "◇", fork: "⑂", create: "+", idle: "‖", rm: "✕" };
+      const stepEnd = (time) => (phases.find(([start]) => start > time) || [LOOP])[0];
+      // [tile, from, to, primitive, label]: flags mark the tiles the current step touches.
+      const flags = [];
+      const flag = (i, from, to, primitive, label) => flags.push([i, from, to, primitive, `${glyph[primitive]} ${label}`]);
+      // Up to n tiles from a group, spread around the snapshot tile.
+      function spread(group, n) {
+        const around = [...group].sort(
+          (a, b) =>
+            Math.atan2((pos[a].y - origin.y) * 2, pos[a].x - origin.x) -
+            Math.atan2((pos[b].y - origin.y) * 2, pos[b].x - origin.x),
+        );
+        return around.length <= n ? around : [...Array(n)].map((_, k) => around[Math.floor(((k + 0.5) * around.length) / n)]);
+      }
       const SNAP = 1800;
       const END = 19200;
 
@@ -1826,6 +1852,9 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
       const linkAt = [];
       kind[0] = "app";
       events[0].push([150, "boot"], [SNAP, "snap"], [END, "gone"]);
+      flag(0, 150, 1650, "run", "run");
+      flag(0, SNAP, 3250, "snapshot", "snapshot warm");
+      flag(0, END - 150, END + 700, "rm", "rm");
 
       const free = [...tiles.keys()].filter((i) => i > 7);
       const spaces = [
@@ -1874,7 +1903,77 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
         return from + count;
       }, 0);
       const outer = Math.max(...forks.map((i) => dist[i]));
-      forks.forEach((i) => events[i].push([15600 + (1100 * (outer - dist[i])) / (outer - 1), "gone"]));
+      const goneAt = (i) => 15600 + (1100 * (outer - dist[i])) / (outer - 1);
+      forks.forEach((i) => events[i].push([goneAt(i), "gone"]));
+
+      const at = (i, name) => events[i].find(([, state]) => state === name)[0];
+      const workspaces = Object.keys(space).map(Number);
+      spread(workspaces, 5).forEach((i) => flag(i, at(i, "boot"), 7650, "create", "create"));
+      spread(workspaces, 5).forEach((i) => flag(i, at(i, "paused"), 15450, "idle", "paused"));
+      workspaces.forEach((i) => flag(i, at(i, "gone") - 250, at(i, "gone") + 350, "rm", "rm"));
+      // Fork flags sit on the leading edge of each wave until the next step.
+      [7, 16, 32, 64].reduce((from, count) => {
+        const wave = forks.slice(from, from + count);
+        const far = Math.max(...wave.map((i) => dist[i]));
+        const edge = count > 7 ? wave.filter((i) => dist[i] >= far - 1) : wave;
+        spread(edge, count > 16 ? 5 : 4).forEach((i) => flag(i, linkAt[i], stepEnd(linkAt[i]) - 50, "fork", "fork"));
+        return from + count;
+      }, 0);
+      // Removal flags ride the reverse ripple inward.
+      [0.4, 1.6, 2.8, 4].forEach((depth, k) => {
+        const band = forks.filter((i) => Math.abs(dist[i] - (outer - depth)) < 0.5);
+        spread(band, 4).forEach((i, j) => {
+          if ((j + k) % 2 === 0) flag(i, goneAt(i) - 260, goneAt(i) + 320, "rm", "rm");
+        });
+      });
+
+      const flagLayer = machine.querySelector(".flags");
+      const slots = [...Array(6)].map(() => {
+        const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        g.innerHTML =
+          '<path d="M0-4V-30" stroke-width="1.6"/><circle cy="-2" r="2.4" fill="currentColor"/>' +
+          '<rect y="-48" height="20" rx="2" fill="#171612" stroke-width="1.2"/><text x="7" y="-33.5"></text>';
+        flagLayer.append(g);
+        return { g, rect: g.querySelector("rect"), text: g.querySelector("text"), owner: -1, label: "" };
+      });
+      function drawFlags() {
+        const live = new Set();
+        flags.forEach(([, from, to], n) => t >= from && t < to && live.add(n));
+        slots.forEach((slot) => {
+          if (slot.owner >= 0 && !live.has(slot.owner)) slot.owner = -1;
+          live.delete(slot.owner);
+        });
+        // A flag waits while its label would overlap one already showing.
+        const box = (n) => {
+          const [i, , , , label] = flags[n];
+          return [pos[i].x - 4, pos[i].y - 50, pos[i].x + label.length * 8 + 18, pos[i].y - 26];
+        };
+        const clash = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        const taken = slots.filter((slot) => slot.owner >= 0).map((slot) => box(slot.owner));
+        slots.forEach((slot) => {
+          if (slot.owner < 0)
+            for (const n of live) {
+              if (taken.some((other) => clash(other, box(n)))) continue;
+              slot.owner = n;
+              live.delete(n);
+              taken.push(box(n));
+              break;
+            }
+          if (slot.owner < 0) {
+            if (slot.shown) slot.g.style.opacity = slot.shown = 0;
+            return;
+          }
+          const [i, from, to, primitive, label] = flags[slot.owner];
+          if (slot.label !== label) {
+            slot.label = slot.text.textContent = label;
+            slot.rect.setAttribute("width", Math.ceil(slot.text.getComputedTextLength()) + 14);
+          }
+          const fade = Math.min(1, (t - from) / 180, (to - t) / 240);
+          slot.g.setAttribute("class", `op-${primitive}`);
+          slot.g.setAttribute("transform", `translate(${pos[i].x} ${pos[i].y - 4 * (1 - fade)})`);
+          slot.g.style.opacity = slot.shown = fade;
+        });
+      }
 
       const lines = forks.map((i) => {
         const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
@@ -1997,7 +2096,9 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
           const on = t >= link.at && t < link.at + 1000;
           if (on !== link.on) link.line.classList.toggle("go", (link.on = on));
         });
-        mark.classList.toggle("on", t >= SNAP && t < END);
+        mark.classList.toggle("on", t >= SNAP && t < 3300);
+        mark.classList.toggle("src", t >= 3300 && t < 13300);
+        drawFlags();
         if (lights !== count) countEl.textContent = count = lights;
         let now = 0;
         while (now + 1 < phases.length && phases[now + 1][0] <= t) now++;
@@ -2005,7 +2106,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
           phase = now;
           const [, primitive, op, command] = phases[now];
           cmdEl.textContent = command;
-          opEl.textContent = op;
+          opEl.textContent = `${glyph[primitive]} ${op}`;
           opEl.className = `op-${primitive}`;
         }
       }
