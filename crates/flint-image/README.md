@@ -32,6 +32,7 @@ $ flint-image info alpine:3.21
 $ flint-image resolve ghcr.io/owner/app:tag
 $ flint-image clone alpine:3.21 /tmp/vm.ext4
 $ flint-image rm alpine:3.21
+$ flint-image prune              # delete layer blobs no built image references
 
 $ flint-image kernel fetch        # pinned guest kernel -> ~/.flint/kernels
 $ flint-image kernel ls
@@ -126,6 +127,16 @@ streamed to disk, hashed while writing, and only renamed into place when the
 sha256 matches. Range requests make interrupted downloads resumable, and a
 completed blob is skipped on the next pull via its `.ok` marker.
 
+### Injection and merged usr
+
+flint adds its agent and placeholders after flattening, but does not blindly
+create `/sbin/flint-agent`: Ubuntu and Debian use merged-usr, where `/sbin`,
+`/bin` and `/lib` are symlinks into `/usr`. Parent symlinks are resolved against
+the merged tree, so the agent lands in `usr/sbin/flint-agent` and
+`/sbin/flint-agent` still works. Replacing `/sbin` with a directory used to
+break `ldconfig.real` and make `apt-get install` fail on Ubuntu; the matrix test
+below covers it. Existing mount-point symlinks are left alone.
+
 ### Flattening and whiteouts
 
 Each layer is materialised (gzip, zstd or plain tar; detected by magic) and
@@ -173,6 +184,14 @@ mknod "/path" c 1 3
 needs only stock e2fsprogs (`brew install e2fsprogs`); the tar-based mke2fs
 path can be added later if Homebrew enables libarchive.
 
+Some images (the official `golang` image has both
+`xt_connmark.h` and `xt_CONNMARK.h`) cannot be staged on default
+case-insensitive APFS. flint detects case-colliding paths and switches to a
+`debugfs` populator that creates the tree inside the ext4 image itself
+(`mkdir`, `write`, `symlink`, `ln`, `mknod`, then `sif`/`ea_set`), so names never
+touch the host filesystem. `FLINT_DEBUGFS_POPULATE=1` forces that path for
+testing; it is slower (tens of seconds; 47 s for the 33k-entry golang image under load) but exact.
+
 Other build choices: 4 KiB blocks, 256-byte inodes (`ea_set` needs the extra
 inode space), no journal (`^has_journal`; per-VM disks are clones and microVMs
 are killed, so journal replay is not worth it), `-m 0` (no reserved blocks).
@@ -183,11 +202,11 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 
 ### Limitations
 
-- Linux/arm64 only, one platform per store.
-- Staging happens on the store's filesystem. On default case-insensitive APFS,
-  an image with paths differing only by case is rejected with a clear error
-  (`FLINT_CASE_SENSITIVE_STORE=1` skips the check on a case-sensitive volume).
-- Non-UTF-8 paths are converted lossily.
+- Linux/arm64 only, one platform per store. References with no arm64 manifest
+  fail with `image X has no linux/arm64 variant; available: amd64, ...`.
+- Staging normally happens on the store's filesystem; case-colliding images use
+  the slower in-image `debugfs` populator instead. Non-UTF-8 paths are lossily
+  converted.
 - Layer blobs are never garbage-collected by `remove`; they are shared by
   digest between tags.
 - OCI zstd layers and gzip layers are supported; foreign/non-distributable
@@ -197,7 +216,7 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 ## Testing
 
 ```console
-$ cargo test -p flint-image                        # 34 pure-Rust tests
+$ cargo test -p flint-image                        # 43 pure-Rust tests
 $ cargo test -p flint-image -- --ignored           # xattr -> ext4 roundtrip
 $ cargo build --release -p flint-image
 $ ./target/release/flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike

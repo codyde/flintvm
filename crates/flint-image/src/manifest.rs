@@ -114,15 +114,18 @@ impl ResolvedImage {
         oci: OciImageConfig,
     ) -> Result<Self> {
         if oci.architecture.as_deref() != Some("arm64") {
-            return Err(Error::NoArm64(format!(
-                "{reference} (config architecture is {:?})",
-                oci.architecture
-            )));
+            return Err(Error::NoArm64Variant {
+                reference: reference.clone(),
+                available: oci.architecture.clone().unwrap_or_else(|| "unknown".into()),
+            });
         }
         if let Some(os) = oci.os.as_deref()
             && os != "linux"
         {
-            return Err(Error::NoArm64(format!("{reference} (config os is {os:?})")));
+            return Err(Error::NoArm64Variant {
+                reference: reference.clone(),
+                available: format!("{os}/{}", oci.architecture.as_deref().unwrap_or("arm64")),
+            });
         }
         Ok(ResolvedImage {
             reference,
