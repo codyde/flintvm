@@ -321,7 +321,7 @@ fi
 echo
 echo "Next:"
 echo "  flint doctor                       # check this Mac"
-echo "  flint run alpine -- uname -a       # first run pulls alpine, then boots (~115 ms to init)"
+echo "  flint run alpine -- uname -a       # first run pulls alpine, then boots (p50 151 ms, 2 vCPU)"
 echo
 echo "Later boots reuse the local image; no network needed after the first pull."
 echo "Docs: https://github.com/$REPO"
