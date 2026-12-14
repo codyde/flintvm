@@ -32,13 +32,18 @@ Tactile controls and illustrated step markers make the guide approachable for a 
 The Linux guest is a miniature landscape sitting on the VMM and Apple silicon.
 Orange marks the layers and actions, while the field-guide typography carries the onboarding story.
 
+### 7. [Fleet harbor](7/index.html)
+
+A compact silver Mac holds a harbor of sailboats, one per guest. Change the fleet size
+to compare cold boot, CLI fork, raw restore fan-out and idle memory on a quiet M1 Pro.
+
 ## Benchmark studies
 
-[Alpine field guide](1/benchmarks/index.html) · [Silicon stack](3/benchmarks/index.html) · [Alpine silicon](6/benchmarks/index.html)
+[Alpine field guide](1/benchmarks/index.html) · [Silicon stack](3/benchmarks/index.html) · [Alpine silicon](6/benchmarks/index.html) · [Fleet harbor](7/benchmarks/index.html)
 
 The charts embed measurements from [the December 14 run](../../bench/results/2026-12-14.json).
 The source notes distinguish that suite from separate networking, workspace, storage and release measurements.
-The 0.33 ms exec median comes from the project brief; the published 1.0.0 result is 0.66 ms.
+The 0.33 ms exec median comes from the project brief; the measured result in the README is 0.66 ms.
 
 Full-page Chromium captures: `shots/N-desktop.png` (1440 px) and `shots/N-mobile.png` (390 px).
 Benchmark pages use `shots/N-benchmarks-desktop.png` and `shots/N-benchmarks-mobile.png`.

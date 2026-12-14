@@ -893,6 +893,12 @@
           height: 40%;
         }
       }
+      footer .license { margin-right: 0; order: 0; width: auto; }
+      #install {scroll-margin-top: 20vh}
+      .install code {overflow-wrap:anywhere; text-wrap:pretty}
+      @media(max-width:740px){ .install code {word-break:normal; text-wrap:balance} }
+      .begin{border-top:1px solid var(--line);padding:48px 0 24px}
+      .begin p{margin:12px 0 24px}
     </style></head
   ><body id="top"
     ><header class="wrap"
@@ -903,7 +909,7 @@
         >flint</a
       ><nav
         ><a href="../#start">Quickstart</a><a href="../">Home</a><a href="../#faq">FAQ</a
-        ><a class="gh" href="https://github.com/codyde/flint">GitHub ↗</a></nav
+        ><a class="gh" href="#install">Install</a></nav
       ></header
     ><main
       ><div class="mast"
@@ -2703,11 +2709,10 @@
           ><h1>Benchmarks</h1
           ><p class="lead"
             >From cold boot to 64 idle guests. Measurements from an Apple M1 Pro on 14 December 2026.</p
-          ><a href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json">Raw JSON ↗</a
-          ><a href="https://github.com/codyde/flint/blob/main/docs/benchmarks.md">Methodology ↗</a></div
+          ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart data ↓</a><a href="#method">Methodology ↓</a></div
         ></div
       ><div class="wrap"
-        ><div class="testbed"
+        ><div id="method" class="testbed"
           ><div
             ><strong>Apple M1 Pro · 8 cores · 16 GiB</strong
             ><p
@@ -2731,10 +2736,7 @@
               >Each dot represents one boot, from starting the VMM to the first guest agent reply over vsock.
               The 1-vCPU guest has the lower median, but also the slowest individual boot at 319.65 ms.</p
             ><p class="source"
-              >n = 50 per configuration<br /><a
-                href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json"
-                >Run JSON</a
-              >
+              >n = 50 per configuration<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · cold-1cpu, cold-2cpu<br />Start load: 2.25 / 1.74</p
             ></div
           ><div class="plates"
@@ -2776,11 +2778,8 @@
               restore can take 0.2–1.2 seconds.</p
             ><p class="source"
               >n = 50 ·
-              <a href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json">Run JSON</a> ·
-              restore<br />Start load: 2.90<br /><a
-                href="https://github.com/codyde/flint/blob/main/docs/benchmarks.md"
-                >Cache effects and IRQ fix</a
-              ></p
+              <a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a> ·
+              restore<br />Start load: 2.90<br />Cache effects and IRQ fix</p
             ></div
           ><div class="plates"
             ><figure
@@ -2838,10 +2837,7 @@
               <strong>115.4 ms</strong> at the median. This measures the raw VMM, from first spawn to last
               reply, without the CLI.</p
             ><p class="source"
-              >3 runs per group · 0 failures<br /><a
-                href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json"
-                >Run JSON</a
-              >
+              >3 runs per group · 0 failures<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · fork<br />Start load: 2.44</p
             ></div
           ><div class="plates"
@@ -2907,10 +2903,7 @@
               physical footprints reached <strong>395.5 MiB</strong> at the test cap. Memory pressure stayed
               normal.</p
             ><p class="source"
-              >One sequence · n = 64<br /><a
-                href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json"
-                >Run JSON</a
-              >
+              >One sequence · n = 64<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · density<br />Start load: 3.66</p
             ></div
           ><div class="plates"
@@ -3023,10 +3016,7 @@
               ends after a ping and shutdown. One restore took 1,015.56 ms. Its cause is still open. The log
               scale keeps that outlier visible.</p
             ><p class="source"
-              >Warmup excluded: 289.8 ms<br /><a
-                href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json"
-                >Run JSON</a
-              >
+              >Warmup excluded: 289.8 ms<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · soak<br />Start load: 3.58</p
             ></div
           ><div class="plates"
@@ -3066,10 +3056,7 @@
               >The harness also restored a 4-vCPU snapshot 200 times in sequence, then ran four groups of 16.
               All 264 guests replied. Concurrent idle CPU peaked at 3.4% per clone.</p
             ><p class="source"
-              >200 sequential + 64 parallel<br /><a
-                href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json"
-                >Run JSON</a
-              >
+              >200 sequential + 64 parallel<br /><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · soak4<br />Start load: 5.47</p
             ></div
           ><div class="plates"
@@ -3127,10 +3114,9 @@
               70 ms, or 0.7 ms each. The separate policy tests compare an allowlist against full egress.
               Neither mode led consistently.</p
             ><p class="source"
-              ><a href="https://github.com/codyde/flint/blob/main/bench/results/2026-12-14.json">Run JSON</a>
+              ><a class="data-file" href="#method" download="flint-benchmarks-2026-12-14.json">Chart JSON</a>
               · net<br />Start load: 2.51<br />Policy tests:
-              <a href="https://github.com/codyde/flint/blob/main/docs/NETWORKING.md">docs/NETWORKING.md</a
-              ><br />M1 Pro · same OS and kernel · release build, sandbox on · 2 vCPU, 512 MiB · load not
+              docs/NETWORKING.md<br />M1 Pro · same OS and kernel · release build, sandbox on · 2 vCPU, 512 MiB · load not
               reported.</p
             ></div
           ><div class="plates"
@@ -3196,11 +3182,8 @@
               trip for each metadata operation. Guest ext4 wins on small files; the shared mount moved more
               data in sequential tests.</p
             ><p class="source"
-              >Separate M1 Pro tests<br /><a
-                href="https://github.com/codyde/flint/blob/main/docs/workspaces.md"
-                >2,000-file test</a
-              >
-              · <a href="https://github.com/codyde/flint/blob/main/docs/virtio-fs.md">Guest tests</a></p
+              >Separate M1 Pro tests<br />2,000-file test
+              · Guest tests</p
             ></div
           ><div class="plates"
             ><div class="scroll" tabindex="0"
@@ -3214,7 +3197,7 @@
                 ><tbody
                   ><tr><th scope="row">2k creates¹</th><td>532 ms</td><td>27 ms</td></tr
                   ><tr><th scope="row">10k creates</th><td>2.0–3.4 s</td><td>80–100 ms</td></tr
-                  ><tr><th scope="row">Git status</th><td>7–8.5 ms</td><td>0.5–1.0 ms</td></tr
+                  ><tr><th scope="row">Git status</th><td>7–8.5 ms</td><td>0.5–1 ms</td></tr
                   ><tr><th scope="row">Write + fsync</th><td>1,074–2,147</td><td>344–451</td></tr
                   ><tr><th scope="row">Direct read</th><td>5,691–6,228</td><td>580–741</td></tr></tbody
                 ></table
@@ -3239,7 +3222,7 @@
             ><div
               ><h3>Exec round trip · 0.33–0.66 ms p50</h3
               ><p
-                >The <a href="https://github.com/codyde/flint/releases/tag/v1.0.0">1.0.0 results</a> report
+                >The project results report
                 0.66 ms over vsock. The lower figure is a separately reported project measurement without
                 published samples or load data.</p
               ></div
@@ -3247,20 +3230,34 @@
               ><h3>Warm resume · ~20–50 ms</h3
               ><p
                 >The
-                <a href="https://github.com/codyde/flint/blob/main/docs/workspaces.md">workspace guide</a>
+                workspace guide
                 records a 26 ms start after a warm stop on the M1 Pro. This includes resuming the workspace.
                 Starting load was not reported.</p
               ></div
             ><div
               ><h3>1 GiB write · 601.5 MB/s</h3
               ><p
-                >The <a href="https://github.com/codyde/flint/releases/tag/v1.0.1">1.0.1 release test</a> used
+                >The v0.1.1 release test used
                 dd with conv=fsync on Alpine, 2 vCPU and 1 GiB RAM. The shared M1 Pro was busy (load ~53).
                 Treat this as a lower bound.</p
               ></div
             ></div
           ></section
-        ><a class="back" href="../#start">← Start your first workspace</a></div
+        ><div class="begin"><h2>Install flint</h2><p>Apple silicon · macOS 15+ · No sudo</p><div id="install" class="cmd install"
+            ><code>curl -fsSL https://flint-build.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+              ><svg
+                width="19"
+                height="19"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <rect x="8" y="8" width="13" height="13" rx="2" />
+                <path d="M15 5V3H3V15H5" /></svg
+              ><span>Copy</span></button
+            ></div
+          ></div><a class="back" href="../#start">← Start your first workspace</a></div
       ></main
     ><div class="wrap"
       ><footer
@@ -3270,8 +3267,7 @@
             <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
           >flint</a
         ><span>With thanks to Firecracker, libkrun and ignition.</span
-        ><a href="https://github.com/codyde/flint">GitHub ↗</a
-        ><a href="https://github.com/codyde/flint/blob/main/LICENSE">Apache-2.0</a></footer
+        ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
       ></div
     ><div id="status" role="status"></div
     ><script>
@@ -3570,6 +3566,38 @@
           el.innerHTML = `<div class="scroll" tabindex="0"><table><caption>Samples in run order · ms</caption><thead><tr><th scope="col">Sample</th>${labels.map((label) => `<th scope="col">${label}</th>`).join("")}</tr></thead><tbody>${series[0].map((_, i) => `<tr><th scope="row">${i + 1}</th>${series.map((s) => `<td>${s[i]}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
         });
       });
+
+      const statusBox = document.querySelector("#status");
+      let timer;
+      document.querySelectorAll(".cmd button").forEach(
+        (button) =>
+          (button.onclick = async () => {
+            const code = button.previousElementSibling;
+            try {
+              await navigator.clipboard.writeText(code.textContent);
+              button.classList.add("done");
+              setTimeout(() => button.classList.remove("done"), 1800);
+              statusBox.textContent = "Copied";
+            } catch {
+              const r = document.createRange();
+              r.selectNodeContents(code);
+              getSelection().removeAllRanges();
+              getSelection().addRange(r);
+              statusBox.textContent = "Selected. Press ⌘C to copy.";
+            }
+            clearTimeout(timer);
+            timer = setTimeout(() => (statusBox.textContent = ""), 2000);
+          }),
+      );
+
+      // Export only the plotted measurements, without private host metadata.
+      const measurements = charts.map((chart, index) => ({
+        title: document.querySelectorAll('figcaption')[index].textContent.trim(),
+        legend: Array.from(document.querySelectorAll('figure')[index].querySelectorAll('.key span'), span=>span.textContent),
+        ...chart
+      }));
+      const fileUrl = URL.createObjectURL(new Blob([JSON.stringify(measurements, null, 2)], {type:'application/json'}));
+      document.querySelectorAll('.data-file').forEach(link => link.href = fileUrl);
     </script></body
   ></html
 >

@@ -609,6 +609,10 @@
           font-size: 30px;
         }
       }
+      footer .license { margin-right: 0; order: 0; width: auto; }
+      #install {scroll-margin-top: 20vh}
+      .install code {overflow-wrap:anywhere; text-wrap:pretty}
+      @media(max-width:740px){ .install code {word-break:normal; text-wrap:balance} }
     </style></head
   ><body id="top"
     ><header class="wrap"
@@ -619,7 +623,7 @@
         >flint</a
       ><nav
         ><a href="#start">Quickstart</a><a href="#speed">Performance</a><a href="#faq">FAQ</a
-        ><a class="gh" href="https://github.com/codyde/flint">GitHub ↗</a></nav
+        ><a class="gh" href="#install">Install</a></nav
       ></header
     ><main
       ><div class="hero"
@@ -628,8 +632,8 @@
             ><h1>Local Linux<br />workspaces<br />for your agents.</h1
             ><p class="lead"
               >Run each task in its own microVM on your Mac. Bring back only the branch you choose.</p
-            ><div class="cmd install"
-              ><code>curl -fsSL https://<wbr />raw.githubusercontent.com/<wbr />codyde/flint/main/install.sh | sh</code><button aria-label="Copy installer"
+            ><div id="install" class="cmd install"
+              ><code>curl -fsSL https://flint-build.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
                 ><svg
                   width="19"
                   height="19"
@@ -814,7 +818,7 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
             ><h2>Time to first reply</h2
             ><p
               >Median time to a guest agent reply on a quiet M1 Pro, excluding CLI overhead.
-              <a href="https://github.com/codyde/flint/blob/main/docs/benchmarks.md">Benchmarks ↗</a></p
+              <a href="../7/benchmarks/">Benchmarks →</a></p
             ></div
           ><div class="chart"
             ><div>Cold boot · 1 vCPU<strong>122 ms</strong><i style="--w: 100%"></i></div
@@ -888,8 +892,7 @@ Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre
             <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
           >flint</a
         ><span>With thanks to Firecracker, libkrun and ignition.</span
-        ><a href="https://github.com/codyde/flint">GitHub ↗</a
-        ><a href="https://github.com/codyde/flint/blob/main/LICENSE">Apache-2.0</a></footer
+        ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
       ></div
     ><div id="status" role="status"></div
     ><script>
