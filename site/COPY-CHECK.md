@@ -199,3 +199,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 | R8 | removed | 601.5 MB/s 1 GiB write | No qualifying source. |
 | R9 | removed | ~20–50 ms typical warm start | W · observed 89 ms; retain only the documented example. |
 - 0.1.3: secrets copy updated to the shipped fail-closed behaviour (capture refused unless the agent confirms the managed secret map and /run/secrets are empty; explicit --allow-secrets-in-snapshot override).
+- Headline: "A fleet of VMs in your Mac mini." → "A fleet of VMs in your Mac." (user request; any Apple-silicon Mac).
