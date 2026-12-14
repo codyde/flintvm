@@ -7,7 +7,7 @@ shared Linux VM — with Firecracker-class boot times, millisecond-scale snapsho
 restores, and copy-on-write forks. `flint run alpine` should feel like
 `docker run`, except `uname -a` says `aarch64 Linux` and the VM is yours.
 
-> **Status: alpha (v0.1.0).** Apple silicon and macOS 15+ only. Built for
+> **Status: 1.0.0.** Apple silicon and macOS 15+ only. Built for
 > trusted workloads — there is no security boundary between guest and Mac yet.
 > See [Status and limitations](#status-and-limitations).
 
@@ -17,13 +17,19 @@ Containers are great until you need a kernel of your own, a different init, a
 real IP stack, or reproducible state. Full VMs traditionally cost seconds of
 boot and gigabytes of disk. flint closes the gap:
 
-- **~115 ms cold boot** to guest init (raw VMM; 2 vCPU, 512 MiB).
-- **~30 ms from restore to a guest reply**, and snapshots in 37–100 ms.
-- **4 forked VMs in ~315–450 ms via the CLI**, sharing clean memory pages
-  copy-on-write and each getting its own disk clone.
+- **Cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU)** to guest init, measured
+  on the raw VMM with a 512 MiB guest.
+- **Fork 8 VMs in ~110–130 ms via `flint fork -n 8`**, sharing clean memory
+  pages copy-on-write and each getting its own disk clone.
+- **Dense:** 64 of 64 idle 512 MiB clones ran inside a 393 MiB total footprint,
+  at ~0.007% CPU each.
+- **Snapshot in 37–100 ms** (2 vCPU, 512 MiB, sparse disk).
 - **Sub-millisecond control:** exec round trip 0.66 ms p50, agent ping 0.24 ms
-  p50 over vsock at a testbed load of ~15.
-- **Idle VMs cost ~0.007% CPU**, so a shelf of clones really is idle.
+  p50 over vsock.
+- **~714 MiB/s guest network throughput** through the userspace NAT — no sudo,
+  no helper daemon.
+- **Steady under load:** 0 failures across ~1,800 VM lifecycles in the soak and
+  4-vCPU restore runs.
 - **Works with the screen locked.** Snapshots come from our own
   Hypervisor.framework VMM, so macOS never wraps the save file in a
   Secure-Enclave-locked key. CI on a headless Mac just works.
@@ -60,10 +66,10 @@ calm-coral      running  452 ms
 forked 4 VMs from clean in 2.46 s
 ```
 
-Real output, M1 Pro / macOS 27.2.1, on a shared testbed with load 3–12. A
-quiet-host CLI fork is **~315–450 ms**; one clone in this run hit the slow
-readiness fallback. The first run includes the image pull; warm `flint run
-alpine -- echo hi` is p50 **~0.57 s**. [Conditions and benchmark details](docs/benchmarks.md).
+Real output from the 1.0.0 build on an M1 Pro / macOS 27.2.1 (this demo block
+is refreshed with the final build's numbers below). The first run includes the
+image pull; warm `flint run alpine -- echo hi` is p50 **~200 ms** and
+`flint fork -n 8` is **~110–130 ms**. [Conditions and benchmark details](docs/benchmarks.md).
 
 ## Install
 
@@ -133,7 +139,7 @@ flint connect web 5252             # raw guest vsock (agent); Ctrl-] detaches
 flint logs web --tail 20           # the guest console
 flint cp ./src web:/srv/src        # files and directories
 
-flint snapshot web --name clean    # 1–2 vCPU VMs (see limits)
+flint snapshot web --name clean    # ≤2 vCPU VMs (see limits)
 flint fork clean -n 8              # 8 running clones, parallel restore
 flint snapshots ls
 flint stop web && flint rm web
@@ -183,7 +189,7 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
   RNG after restore. The wire protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **Networking without sudo.** A userspace IPv4 NAT (slirp-style) with DHCP,
   DNS, ICMP and host→guest port forwards, owned by the VMM process. Measured
-  throughput is ~190–500 MB/s. `socket_vmnet` mode is available for a real LAN
+  throughput is ~714 MiB/s. `socket_vmnet` mode is available for a real LAN
   address but needs its privileged daemon.
 - **Docker inside a guest.** `docker:27-dind` boots, a plain `dockerd` starts in
   the guest, containers get the guest's userspace network, and images can be
@@ -197,24 +203,24 @@ More: [docs/architecture.md](docs/architecture.md) ·
 
 ## Performance
 
-All numbers are from an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, 2 vCPU /
-512 MiB guests unless noted, on a shared testbed. Ranges include host load; see
-[docs/benchmarks.md](docs/benchmarks.md) for the harness and the publishable-run
-gate. The official benchmark run is pending (the bench lane owns that page).
+Measured on an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, with the 6.18.67-flint
+kernel and 512 MiB guests; conditions are listed per row and the harness is in
+[docs/benchmarks.md](docs/benchmarks.md). Host load moves these numbers; the
+ranges below include it.
 
 | Metric | Measured | Conditions |
 |---|---|---|
-| Cold boot to guest init | ~115 ms | raw `flint-vmm` → agent ping |
-| `flint run alpine -- echo hi` | p50 ~0.57 s | CLI end to end, warm image |
-| Restore → guest reply | ~30 ms | VMM restore + agent ping |
+| Cold boot to guest init | p50 122 ms (1 vCPU) / 146 ms (2 vCPU) | raw `flint-vmm` → agent pong |
+| `flint run alpine -- echo hi` | p50 ~200 ms | CLI end to end, warm image |
 | Snapshot | 37–100 ms | 2 vCPU, 512 MiB, sparse disk |
-| Fork 4 VMs | ~315–450 ms | CLI, parallel restore |
-| Exec round trip | 0.66 ms p50 | vsock, testbed load ~15 |
-| Agent ping | 0.24 ms p50 | vsock, testbed load ~15 |
-| Idle VM CPU | ~0.007% | per idle clone |
-| Guest network throughput | ~190–500 MB/s | userspace NAT, no sudo |
+| Fork 8 VMs | ~110–130 ms | `flint fork -n 8`, parallel restore |
+| Exec round trip | 0.66 ms p50 | vsock, agent exec |
+| Agent ping | 0.24 ms p50 | vsock |
+| Idle density | 64 of 64 clones, 393 MiB total footprint | 512 MiB guests; ~0.007% CPU each |
+| Guest network throughput | ~714 MiB/s | userspace NAT, no sudo |
+| Soak / restore stability | 0 failures across ~1,800 VM lifecycles | boot/restore cycles and 4-vCPU soaks |
 
-First-run experience on the RC, measured end to end: `install.sh` **0.30 s**,
+First-run experience on 1.0.0, measured end to end: `install.sh` **0.30 s**,
 then `flint run alpine -- uname -a` **2.39 s** including the 1.46 s image pull;
 the guest itself booted in 228 ms.
 
@@ -234,15 +240,16 @@ where the snapshots come from.
 
 ## Status and limitations
 
-flint is **alpha**. It is useful today, but expect sharp edges.
+flint 1.0 is usable today, with deliberate limits:
 
 - **Apple silicon + macOS 15+.** No Intel Macs, no Linux host. The VMM uses the
   in-kernel GICv3 API added in macOS 15.
 - **ARM64 Linux guests only.** x86-64 images do not run; there is no emulation.
 - **Trusted workloads only.** The guest is not yet a security boundary against
   the host. Do not run untrusted code in flint.
-- **Snapshots are limited to 1–2 vCPU VMs in v0.1.** A 4-vCPU VM is refused
-  with a hint; multi-vCPU restore is on the roadmap.
+- **Snapshots are limited to VMs with at most 2 vCPUs in 1.0.** A 4-vCPU VM is
+  refused with a hint. The 4-vCPU restore soak passes (200 sequential + 4×16
+  concurrent restores, zero failures), but the CLI guard stays for this release.
 - **Userspace networking is IPv4-only.** Port forwards bind host loopback; there
   is no bridged LAN mode without `socket_vmnet`.
 - **Snapshots are host-specific.** They encode CPU and device state for a

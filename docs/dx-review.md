@@ -1,4 +1,4 @@
-# First-run DX review (v0.1, lane/cli @ bcc0abb)
+# First-run DX review (pre-1.0, lane/cli @ bcc0abb)
 
 > **Status after RC1 (main @ 2e4c714).** This review is kept as the recorded
 > first-run pass. Both P0s are fixed: per-VM disk clones are writable, and forks
@@ -285,7 +285,7 @@ the build and the Linux pure-crate suite gate. The self-hosted `hvf` job runs
 ## How this was tested
 
 - Release tarball built with
-  `scripts/release.sh --version 0.1.0 --kernel ~/flint/assets/vmlinux` on the
+  `scripts/release.sh --version 1.0.0 --kernel ~/flint/assets/vmlinux` on the
   M1 Pro; installed with `install.sh` into a fresh `HOME` from the local tarball
   (`FLINT_INSTALL_FROM`) with the real sha256.
 - `flint --help`, every subcommand `--help`, `flint doctor`, `info`, `ls`,

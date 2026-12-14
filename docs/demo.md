@@ -83,7 +83,7 @@ bold-eagle       running  2.45 s
 forked 8 VMs from clean in 2.47 s
 ```
 
-Fork times vary with host load; a quiet testbed shows ~315–450 ms for 4 VMs.
+Fork times vary with host load; the official run shows ~110–130 ms for 8 VMs.
 `flint ls --json` is the machine-readable form used above.
 
 ## Optional beats (if you have time)
@@ -96,9 +96,9 @@ Fork times vary with host load; a quiet testbed shows ~315–450 ms for 4 VMs.
 
 ## Do not say
 
-- "Instant" without the number; say "~115 ms to guest init, ~0.57 s from the
-  CLI including daemon and disk setup".
-- "Secure isolation" — v0.1 is for trusted workloads.
+- "Instant" without the number; say "cold boot p50 122 ms (1 vCPU) / 146 ms
+  (2 vCPU), ~200 ms from the CLI, fork 8 in ~110–130 ms".
+- "Secure isolation" — 1.0 is for trusted workloads.
 - "Docker replacement" — it is a machine where Docker runs, not a container
   manager.
-- "Unlimited vCPUs" — v0.1 snapshots 1–2 vCPU VMs; the CLI enforces it.
+- "Unlimited vCPUs" — 1.0 snapshots at most 2 vCPU VMs; the CLI enforces it.

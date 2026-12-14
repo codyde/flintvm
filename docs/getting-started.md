@@ -43,11 +43,11 @@ curl -fsSL .../install.sh | sh -s -- --prefix /opt/homebrew
 or pin a version:
 
 ```sh
-curl -fsSL .../install.sh | sh -s -- --version 0.1.0
+curl -fsSL .../install.sh | sh -s -- --version 1.0.0
 ```
 
 A Homebrew tap (`codyde/flint/flint`) is prepared in
-`packaging/homebrew/flint.rb`; the installer is the supported path for v0.1.
+`packaging/homebrew/flint.rb`; the installer is the supported path for 1.0.
 
 ## Check the Mac
 
@@ -65,7 +65,7 @@ flint doctor
 ✓ images                  1 image · 2.00 GiB logical · ~/.flint/images
 ✓ e2fsprogs               mke2fs · /opt/homebrew/opt/e2fsprogs/sbin/mke2fs
 ✓ disk space              17 GiB free
-✓ flintd                  0.1.0 (process) on ~/.flint/flintd.sock
+✓ flintd                  1.0.0 (process) on ~/.flint/flintd.sock
 
 all 10 checks passed
 ```
@@ -133,7 +133,7 @@ filters by label.
 
 ```sh
 flint run -d --name base alpine
-flint snapshot base --name clean       # 1–2 vCPU VMs in v0.1
+flint snapshot base --name clean       # at most 2 vCPU VMs in 1.0
 flint fork clean -n 4
 flint ls
 ```
@@ -141,9 +141,8 @@ flint ls
 A snapshot saves CPU state, GIC state, guest RAM and a disk clone. A fork boots
 copies in parallel; they share clean memory pages copy-on-write and get their
 own disk clones, MAC and clock/RNG reseed. On the M1 Pro testbed, a 2 vCPU /
-512 MiB VM snapshots in 37–100 ms and `flint fork -n 4` takes ~315–450 ms on a
-quiet host (2.4 s on a loaded one). See
-[snapshots-and-forks.md](snapshots-and-forks.md).
+512 MiB VM snapshots in 37–100 ms and `flint fork -n 8` lands in ~110–130 ms.
+See [snapshots-and-forks.md](snapshots-and-forks.md).
 
 Snapshot and fork take labels:
 
@@ -155,7 +154,7 @@ flint snapshots inspect base/clean
 ```
 
 `flint fork SOURCE --no-start` creates the clones without booting them.
-Snapshots are limited to 1–2 vCPU VMs in v0.1; a 4-vCPU VM is refused with a
+Snapshots are limited to at most 2 vCPU VMs in 1.0; a 4-vCPU VM is refused with a
 hint.
 
 ## Images
@@ -183,7 +182,7 @@ default.
 The VMM includes a userspace IPv4 NAT (slirp-style) next to virtio-net: outbound
 TCP/UDP/DNS/ICMP and host→guest port forwarding work without sudo, and a
 built-in DHCP server covers images that ignore the kernel command line.
-Measured throughput is ~190–500 MB/s.
+Measured throughput is ~714 MiB/s.
 
 ```sh
 flint run -d --name web -p 8080:80 nginx
@@ -272,7 +271,7 @@ rm -rf ~/.flint
 | `kernel: flint kernel not installed` | `flint pull alpine` fetches the pinned kernel, or set `FLINT_KERNEL` to an uncompressed arm64 Image. |
 | `flint-vmm exited before the guest was ready` | Run `flint logs NAME --vmm`; the hint shows the console tail. Usually the kernel has no virtio-blk or the init path is wrong (`FLINT_INIT`). |
 | `no VM matching "x"` | `flint ls` shows names; `flint run` creates one. |
-| Snapshot refused | v0.1 snapshots 1–2 vCPU VMs only; recreate with `--cpus 2`. |
+| Snapshot refused | 1.0 snapshots VMs with at most 2 vCPUs; recreate with `--cpus 2`. |
 | First command is slow | `flintd` starts on demand and the first image pull is cached; later runs are fast. |
 | VM tests fail in CI | GitHub's hosted macOS runners cannot use HVF. Use a self-hosted Mac. |
 

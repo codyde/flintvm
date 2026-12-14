@@ -3,7 +3,8 @@
 Snapshots are why flint exists. A container runtime can checkpoint a process
 tree, but it cannot save a kernel's CPU state, and most macOS VM tools cannot
 save a VM while the screen is locked. flint saves the whole machine — vCPUs,
-GIC, guest RAM and disk — to plain files, and restores it in milliseconds.
+GIC, guest RAM and disk — to plain files, and restores it without booting
+Linux.
 
 ## Why not Virtualization.framework
 
@@ -49,7 +50,7 @@ A full snapshot's memory file is the guest RAM size. A diff snapshot records
 only pages dirtied since its parent, which keeps periodic checkpoints cheap.
 Diff layers form an immutable parent chain resolved by `manifest.json`.
 
-## Restore, fast
+## Restore path
 
 Restore does not re-run the boot path:
 
@@ -61,11 +62,11 @@ Restore does not re-run the boot path:
 4. Let the agent reseed the guest clock and RNG (`sync` op), and re-establish
    vsock/net connections.
 
-On the M1 Pro testbed, the time from "start restore" to "guest answers the
-agent" is **~30 ms**, including the vsock round trip. That is why `flint fork`
-feels instant: most of the work is page-table setup, not booting Linux. The
-vsock transport is explicitly reset on restore, so every clone starts with a
-clean agent connection.
+Most of restore is page-table setup, not booting Linux; the guest agent
+re-seeds the clock/RNG and sets the clone's hostname in the same restore sync.
+The vsock transport is explicitly reset on restore, so every clone starts with
+a clean agent connection. Forked clones are restored in parallel with staggered
+starts and tight readiness retries.
 
 ## Forking
 
@@ -85,8 +86,8 @@ Measured on the M1 Pro testbed:
 | Measurement | Result |
 |---|---|
 | Snapshot (2 vCPU, 512 MiB, sparse disk) | 37–100 ms |
-| Fork 4 VMs via the CLI | ~315–450 ms (quiet host; parallel restore) |
-| Restore → guest reply | ~30 ms |
+| Fork 8 VMs via the CLI | ~110–130 ms (parallel restore) |
+| Idle density | 64 of 64 clones, 393 MiB total footprint |
 | Idle clone CPU | ~0.007% per VM |
 
 Numbers vary with host load, disk state and image size. The CLI banner includes
@@ -96,9 +97,9 @@ daemon and APFS clone work; VMM-level numbers are lower.
 
 ```sh
 flint run -d --name base -m 256m alpine   # keep a warm VM
-flint snapshot base --name clean          # 37–100 ms, 1–2 vCPU
+flint snapshot base --name clean          # 37–100 ms, at most 2 vCPU
 flint snapshots ls                        # VM NAME KIND MEM SIZE AGE ID
-flint fork clean -n 4                     # 4 running clones
+flint fork clean -n 8                     # 8 running clones, ~110–130 ms
 flint exec <clone> -- make test
 flint rm -f <clone>
 flint snapshots rm base/clean
@@ -114,7 +115,7 @@ was restored from (as long as that parent is immutable).
   VMM build and this Mac. Restoring on a different macOS build or chip is not
   supported; a host fingerprint check is planned. Treat snapshots as a fast
   local checkpoint, not a portable image format.
-- **1–2 vCPU VMs in v0.1.** VMs with more than 2 actual vCPUs are refused with a
+- **At most 2 vCPUs in 1.0.** VMs with more than 2 actual vCPUs are refused with a
   hint (requested vCPUs are clamped to the host's core count at create, so a
   2-core CI runner cannot end up with a 3-vCPU VM);
   multi-vCPU restore is on the roadmap.

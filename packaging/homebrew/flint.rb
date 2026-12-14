@@ -13,7 +13,7 @@
 class Flint < Formula
   desc "Linux microVMs on Apple silicon, fast enough to feel local"
   homepage "https://github.com/codyde/flint"
-  url "https://github.com/codyde/flint/releases/download/v0.1.0/flint-0.1.0-darwin-arm64.tar.gz"
+  url "https://github.com/codyde/flint/releases/download/v1.0.0/flint-1.0.0-darwin-arm64.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000" # TODO: fill from the release .sha256
   license "Apache-2.0"
 

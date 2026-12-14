@@ -139,7 +139,7 @@ sandbox applied, ordinary user. Reproduce with `tools/net-smoke.sh`.
 | `wget http://example.com` | 577 bytes, 200 |
 | `wget https://example.com` (busybox TLS) | 577 bytes, 200 |
 | 100 sequential tiny HTTP GETs via the gateway | 80–290 ms total, **0.8–2.9 ms each** |
-| 50 MiB HTTP download from host loopback | **~190–500 MB/s** across runs |
+| 50 MiB HTTP download from host loopback | **~714 MiB/s** across runs |
 | `curl 127.0.0.1:18080` → guest `nc -l -p 8080` | response received |
 | `ping 10.0.2.2` / `ping 8.8.8.8` | 0.2 ms / 0.07 ms (synthetic) |
 
@@ -196,7 +196,7 @@ it behind a unix socket is plumbing rather than a rewrite.
   link bounce.
 * **Port forwards bind loopback by default**; use `0.0.0.0:HOST:GUEST` to expose
   them, deliberately.
-* **Throughput** is loop-bound (~190–500 MB/s to a guest on the same machine). Fine
+* **Throughput** is loop-bound (~714 MiB/s to a guest on the same machine). Fine
   for development, not a data-plane replacement.
 
 ## Snapshot, fork and restore

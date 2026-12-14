@@ -29,12 +29,13 @@ with the screen locked, so we write our own VMM state.
 
 ### How fast is it, really?
 
-On an M1 Pro (2 vCPU, 512 MiB): ~115 ms cold boot to guest init (raw VMM),
-~30 ms from restore to a guest reply, snapshots in 37–100 ms, and 4 forked VMs
-in ~315–450 ms via the CLI on a quiet host. A warm `flint run alpine -- echo hi`
-is p50 ~0.57 s end to end; exec round trip is 0.66 ms p50 and idle clones use
-~0.007% CPU. These are testbed ranges, not guarantees; [README](../README.md)
-has the conditions.
+On an M1 Pro (512 MiB guests): cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU)
+to guest init, `flint run alpine -- echo hi` p50 ~200 ms end to end with a warm
+image, snapshots 37–100 ms, and `flint fork -n 8` ~110–130 ms. Exec round trip
+is 0.66 ms p50, agent ping 0.24 ms p50, idle clones use ~0.007% CPU, 64 idle
+512 MiB clones fit in a 393 MiB footprint, guest networking reaches ~714 MiB/s,
+and the soak/restore runs saw 0 failures across ~1,800 VM lifecycles. These are
+testbed ranges, not guarantees; [README](../README.md) has the conditions.
 
 ### Does it work with the screen locked?
 
@@ -64,7 +65,7 @@ are much cheaper than their nominal memory.
 
 ### Is it secure enough for untrusted code?
 
-Not yet. The guest is not a security boundary against the host in v0.1, and the
+Not yet. The guest is not a security boundary against the host in 1.0, and the
 VMM has not been hardened or fuzzed to Firecracker's level. Run trusted
 workloads. The daemon API is a 0600 unix socket owned by your user. Snapshot
 files are plaintext and contain guest memory. See [SECURITY.md](../SECURITY.md).
@@ -73,7 +74,7 @@ files are plaintext and contain guest memory. See [SECURITY.md](../SECURITY.md).
 
 Yes. The VMM includes a userspace IPv4 NAT (slirp-style): outbound
 TCP/UDP/DNS/ICMP and host→guest port forwarding (`-p 8080:80`), no sudo and no
-helper, on by default (`--net user`). Measured throughput is ~190–500 MB/s.
+helper, on by default (`--net user`). Measured throughput is ~714 MiB/s.
 `socket_vmnet` mode exists for a real LAN address but needs its privileged
 daemon. IPv6 is not implemented in the userspace stack.
 
@@ -112,9 +113,9 @@ local checkpoints. Exporting a disk image is a separate, future feature.
 ### Does `flint fork` work today?
 
 Yes. `flint fork SNAPSHOT -n 4` restores clones in parallel, each with its own
-disk clone, MAC and clock/RNG reseed; 4 clones take ~315–450 ms on a quiet
-testbed. Snapshots are limited to 1–2 vCPU VMs in v0.1, so a 4-vCPU VM is
-refused with a hint. Clones inherit the image's machine-id and SSH host keys;
+disk clone, MAC and clock/RNG reseed; 8 clones take ~110–130 ms via the CLI.
+Snapshots are limited to VMs with at most 2 vCPUs in 1.0, so a 4-vCPU VM is
+refused with a hint (the 4-vCPU restore soak itself passes). Clones inherit the image's machine-id and SSH host keys;
 rotate them if that matters to you.
 
 ### Where do images, VMs and snapshots live?
