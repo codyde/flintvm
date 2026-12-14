@@ -561,7 +561,7 @@ mod tests {
             write_message(
                 &mut s,
                 &Event::Pong {
-                    version: "1.0.0".into(),
+                    version: "1.0.1".into(),
                     uptime_ms: 7,
                 },
             )
@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(
             c.ping().unwrap(),
             Pong {
-                version: "1.0.0".into(),
+                version: "1.0.1".into(),
                 uptime_ms: 7
             }
         );
