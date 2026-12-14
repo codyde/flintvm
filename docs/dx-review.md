@@ -263,6 +263,23 @@ pluralisation helper.
    validation, VMM help, pull copy.
 6. Size display and doctor grammar.
 
+## Test-infrastructure note (not user-facing)
+
+On macOS, `cargo test --workspace` currently fails 8 tests that pass on Linux:
+
+- `crates/flintd`: `backend::fake::tests::fake_boot_and_real_agent_protocol`,
+  `backend::fake::tests::fake_file_round_trip`,
+  `manager::tests::create_start_exec_snapshot_fork_remove`.
+- `crates/flint/tests/cli.rs`: `run_executes_and_removes_the_vm`,
+  `run_propagates_the_command_exit_code`, `run_keep_ls_table_and_json`,
+  `exec_streams_stdout_stderr_and_exit_code`, `cp_uploads_and_downloads`
+  (the CLI reports `Broken pipe` after a fake boot).
+
+Both blocks appeared with the agent-client rework; they are the fake backend, not
+HVF. CI keeps the macOS test step advisory until they are fixed, while the build
+and the Linux pure-crate suite gate. The self-hosted `hvf` job runs the real
+agent e2e.
+
 ## How this was tested
 
 - Release tarball built with
