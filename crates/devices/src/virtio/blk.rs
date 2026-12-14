@@ -12,6 +12,11 @@ const SECTOR_SIZE: u64 = 512;
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
+/// `VIRTIO_BLK_F_FLUSH` (feature bit 9). MUST be advertised or the guest
+/// never sends FLUSH: `sync`/fsync return without the host fsyncing, ext4
+/// cannot order metadata after data, and a disk copied out of a stopped VM
+/// (an imported image) can be torn.
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
 
 const VIRTIO_BLK_S_OK: u8 = 0;
@@ -183,8 +188,12 @@ impl VirtioDevice for VirtioBlk {
     fn device_id(&self) -> u32 {
         DEVICE_ID_BLK
     }
-    fn device_features(&self, _sel: u32) -> u32 {
-        0 // only VIRTIO_F_VERSION_1, added by the transport
+    fn device_features(&self, sel: u32) -> u32 {
+        if sel == 0 {
+            VIRTIO_BLK_F_FLUSH
+        } else {
+            0
+        }
     }
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         // virtio-blk config: bytes 0..8 = capacity in sectors (u64 LE).
@@ -222,6 +231,15 @@ mod tests {
 
     fn mem(backing: &mut Vec<u8>) -> GuestRam {
         GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE)
+    }
+
+    #[test]
+    fn flush_feature_is_advertised_so_sync_reaches_the_host() {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&[0u8; 1024]).unwrap();
+        let dev = VirtioBlk::new(f).unwrap();
+        assert_ne!(dev.device_features(0) & VIRTIO_BLK_F_FLUSH, 0);
+        assert_eq!(dev.device_features(1), 0);
     }
 
     /// A two-sector file: sector 0 all 0xAA, sector 1 all 0xBB.
