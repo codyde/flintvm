@@ -1,10 +1,16 @@
 #!/bin/bash
-# m1 '<shell command>' : run on the M1 via Rex, print combined output and exit status
+# m1 '<shell command>': run a command on the M1 testbed through Rex (zsh, Rust toolchain
+# first on PATH), then print its combined output and "[exit N]".
+# M1_TIMEOUT (default 600s) bounds the remote command.
 S=codys-m1-pro-rex.tailbc4743.ts.net
-SP=/tmp/claude-1000/-home-codyde/17809532-b183-4c52-9d21-925235472777/scratchpad
-id=$RANDOM$RANDOM
-{ echo "export PATH=\$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:\$PATH"; printf "%s" "$1"; } > $SP/cmd.$id.sh
-rex -S $S cp $SP/cmd.$id.sh :/tmp/m1cmd.$id.sh >/dev/null || exit 99
-rex -S $S --timeout ${M1_TIMEOUT:-600s} run --wait --focus=false -s icy-steppe -- /bin/zsh -lc "/bin/zsh /tmp/m1cmd.$id.sh > /tmp/m1out.$id.txt 2>&1; echo \"[exit \$?]\" >> /tmp/m1out.$id.txt" >/dev/null
-rex -S $S cp :/tmp/m1out.$id.txt $SP/out.$id.txt >/dev/null && cat $SP/out.$id.txt
-rm -f $SP/cmd.$id.sh $SP/out.$id.txt
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+id=$$$RANDOM$RANDOM
+{ echo 'export PATH=$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:/opt/homebrew/bin:$PATH'
+  echo 'export HOMEBREW_NO_AUTO_UPDATE=1'
+  printf '%s\n' "$1"; } > "$TMP/cmd.sh"
+rex -S $S cp "$TMP/cmd.sh" ":/tmp/m1cmd.$id.sh" >/dev/null || { echo "m1: upload failed"; exit 99; }
+rex -S $S --timeout "${M1_TIMEOUT:-600s}" run --wait --focus=false -s icy-steppe -- /bin/zsh -lc \
+  "/bin/zsh /tmp/m1cmd.$id.sh > /tmp/m1out.$id.txt 2>&1; echo \"[exit \$?]\" >> /tmp/m1out.$id.txt" >/dev/null
+rex -S $S cp ":/tmp/m1out.$id.txt" "$TMP/out.txt" >/dev/null && cat "$TMP/out.txt"
+rex -S $S run --wait --focus=false -s icy-steppe -- /bin/rm -f "/tmp/m1cmd.$id.sh" "/tmp/m1out.$id.txt" >/dev/null 2>&1
