@@ -1928,13 +1928,37 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
       });
 
       const flagLayer = machine.querySelector(".flags");
+      // Labels open up-right, up-left, down-right or down-left, whichever first fits
+      // inside the lid's inner outline.
+      const onLid = (x, y) => Math.abs(x - 360) / 288 + Math.abs(y - 187.8) / 153.6 <= 1;
+      const corners = (i, [right, up], width) => {
+        const x0 = right ? pos[i].x - 4 : pos[i].x - width;
+        const y0 = up ? pos[i].y - 50 : pos[i].y + 26;
+        return [x0, y0, x0 + width + 4, y0 + 24];
+      };
+      const ways = [
+        [true, true],
+        [false, true],
+        [true, false],
+        [false, false],
+      ];
+      flags.forEach((entry) => {
+        const width = entry[4].length * 8 + 14;
+        const way =
+          ways.find((w) => {
+            const [x0, y0, x1, y1] = corners(entry[0], w, width);
+            return onLid(x0, y0) && onLid(x1, y0) && onLid(x0, y1) && onLid(x1, y1);
+          }) || ways[0];
+        entry.push(way, corners(entry[0], way, width));
+      });
       const slots = [...Array(6)].map(() => {
         const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
         g.innerHTML =
-          '<path d="M0-4V-30" stroke-width="1.6"/><circle cy="-2" r="2.4" fill="currentColor"/>' +
-          '<rect y="-48" height="20" rx="2" fill="#171612" stroke-width="1.2"/><text x="7" y="-33.5"></text>';
+          '<path stroke-width="1.6"/><circle cy="-2" r="2.4" fill="currentColor"/>' +
+          '<rect height="20" rx="2" fill="#171612" stroke-width="1.2"/><text></text>';
         flagLayer.append(g);
-        return { g, rect: g.querySelector("rect"), text: g.querySelector("text"), owner: -1, label: "" };
+        const [pole, , rect, text] = g.children;
+        return { g, pole, rect, text, owner: -1 };
       });
       function drawFlags() {
         const live = new Set();
@@ -1944,10 +1968,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
           live.delete(slot.owner);
         });
         // A flag waits while its label would overlap one already showing.
-        const box = (n) => {
-          const [i, , , , label] = flags[n];
-          return [pos[i].x - 4, pos[i].y - 50, pos[i].x + label.length * 8 + 18, pos[i].y - 26];
-        };
+        const box = (n) => flags[n][6];
         const clash = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
         const taken = slots.filter((slot) => slot.owner >= 0).map((slot) => box(slot.owner));
         slots.forEach((slot) => {
@@ -1963,14 +1984,22 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
             if (slot.shown) slot.g.style.opacity = slot.shown = 0;
             return;
           }
-          const [i, from, to, primitive, label] = flags[slot.owner];
-          if (slot.label !== label) {
-            slot.label = slot.text.textContent = label;
-            slot.rect.setAttribute("width", Math.ceil(slot.text.getComputedTextLength()) + 14);
+          const [i, from, to, primitive, label, [right, up]] = flags[slot.owner];
+          if (slot.drawn !== slot.owner) {
+            slot.drawn = slot.owner;
+            slot.text.textContent = label;
+            const width = Math.ceil(slot.text.getComputedTextLength()) + 14;
+            const x = right ? 0 : -width;
+            slot.pole.setAttribute("d", up ? "M0-4V-30" : "M0 4V30");
+            slot.rect.setAttribute("x", x);
+            slot.rect.setAttribute("y", up ? -48 : 28);
+            slot.rect.setAttribute("width", width);
+            slot.text.setAttribute("x", x + 7);
+            slot.text.setAttribute("y", up ? -33.5 : 42.5);
           }
           const fade = Math.min(1, (t - from) / 180, (to - t) / 240);
           slot.g.setAttribute("class", `op-${primitive}`);
-          slot.g.setAttribute("transform", `translate(${pos[i].x} ${pos[i].y - 4 * (1 - fade)})`);
+          slot.g.setAttribute("transform", `translate(${pos[i].x} ${pos[i].y + (up ? -4 : 4) * (1 - fade)})`);
           slot.g.style.opacity = slot.shown = fade;
         });
       }

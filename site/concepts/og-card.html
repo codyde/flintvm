@@ -544,19 +544,12 @@
         font-style: normal;
         font-weight: 600;
       }
-      .fleet-term i:before {
-        content: "◆ ";
-        font-size: 0.8em;
-      }
       .op-run,
       .op-create {
         color: #ffe3b3;
       }
       .op-snapshot {
         color: #fff;
-      }
-      .op-snapshot:before {
-        content: "◇ " !important;
       }
       .op-fork {
         color: #ff8a4c;
@@ -594,11 +587,27 @@
         stroke-dasharray: 1;
         opacity: 0;
       }
-      .snapmark {
+      .snapframe,
+      .snapdot {
         opacity: 0;
       }
-      .snapmark.on {
+      .snapmark.on .snapframe,
+      .snapmark.src .snapdot {
         opacity: 1;
+      }
+      .flags g {
+        opacity: 0;
+      }
+      .flags path,
+      .flags rect {
+        stroke: currentColor;
+      }
+      .flags text {
+        fill: currentColor;
+        font: 600 13px Menlo, Consolas, "Liberation Mono", monospace;
+      }
+      .reduce .flags {
+        display: none;
       }
       .ring {
         opacity: 0;
@@ -631,7 +640,8 @@
         .snapmark.on .snapring {
           animation: flash 0.9s ease-out both;
         }
-        .snapmark.on {
+        .snapframe,
+        .snapdot {
           transition: opacity 0.3s;
         }
         .held *,
@@ -1058,7 +1068,26 @@
       }
       .cmd + .cmd { margin-top: 10px; }
       .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
-    
+          /* Keep the installer on one line; scroll sideways on narrow screens instead of
+         breaking mid-word (the copy button copies the whole command). */
+      .install code {
+        white-space: nowrap;
+        overflow-x: auto;
+        overflow-wrap: normal;
+        word-break: normal;
+        text-wrap: nowrap;
+        scrollbar-width: none;
+      }
+      .install code::-webkit-scrollbar {
+        display: none;
+      }
+      @media (max-width: 600px) {
+        .install code {
+          -webkit-mask-image: linear-gradient(90deg, #000 82%, transparent);
+          mask-image: linear-gradient(90deg, #000 82%, transparent);
+        }
+      }
+
 html,body{margin:0;width:1200px;height:630px;overflow:hidden;background:#ff5c23}
 .og{position:relative;width:1200px;height:630px;color:#1b1916}
 .og .logo{position:absolute;left:60px;top:56px;font-size:50px;gap:10px}
@@ -1066,7 +1095,7 @@ html,body{margin:0;width:1200px;height:630px;overflow:hidden;background:#ff5c23}
 .og h1{position:absolute;left:58px;top:208px;font:400 96px/0.99 Georgia,"Times New Roman",serif;letter-spacing:-0.055em;margin:0}
 .og p{position:absolute;left:60px;top:432px;font:400 27px/1.38 -apple-system,"Helvetica Neue",Arial,sans-serif;color:#1b1916;max-width:none;letter-spacing:-0.015em}
 .og .machine{position:absolute;left:600px;top:44px;width:600px;height:auto}
-.og .term{position:absolute;left:748px;top:560px;background:#1b1916;color:#fff4e2;font:500 16px/1 Menlo,Consolas,"Liberation Mono",monospace;padding:10px 16px;border-radius:3px;white-space:nowrap}
+.og .term{position:absolute;left:773px;top:560px;background:#1b1916;color:#fff4e2;font:500 16px/1 Menlo,Consolas,"Liberation Mono",monospace;padding:10px 16px;border-radius:3px;white-space:nowrap}
 .og .term span{color:#a69d91} .og .term i{font-style:normal;color:#ff8a4c;font-weight:600}
 *{animation:none!important}
 </style></head><body><div class="og">
@@ -1367,17 +1396,18 @@ html,body{margin:0;width:1200px;height:630px;overflow:hidden;background:#ff5c23}
         </g>
         <g class="links" fill="none" aria-hidden="true" pointer-events="none"></g>
         <g class="snapmark" transform="translate(348.5 169.25)" aria-hidden="true" pointer-events="none">
-          <path class="snapring" d="M-21 0 0-10.5 21 0 0 10.5Z" fill="none" stroke="#fff" stroke-width="2" />
-          <path d="M-29 0 0-14.5 29 0 0 14.5Z" fill="none" stroke="#fff2d4" stroke-width="1.6" stroke-dasharray="4 3" />
-          <path d="M0-3V-38" stroke="#fff2d4" stroke-width="1.6" />
-          <rect x="0" y="-56" width="64" height="20" rx="2" fill="#171612" stroke="#fff2d4" stroke-width="1.2" />
-          <text x="8" y="-41.5" fill="#fff2d4" font-family="Menlo, Consolas, monospace" font-size="13">◇ warm</text>
+          <g class="snapframe">
+            <path class="snapring" d="M-21 0 0-10.5 21 0 0 10.5Z" fill="none" stroke="#fff" stroke-width="2" />
+            <path d="M-29 0 0-14.5 29 0 0 14.5Z" fill="none" stroke="#fff2d4" stroke-width="1.6" stroke-dasharray="4 3" />
+          </g>
+          <circle class="snapdot" r="3.6" fill="#fff2d4" stroke="#171612" stroke-width="1.2" />
         </g>
+        <g class="flags" aria-hidden="true" pointer-events="none"></g>
         <path class="ring" d="M-24 0 0-12 24 0 0 12Z" fill="none" stroke="#fffbf1" stroke-width="2.4" aria-hidden="true" pointer-events="none" />
       </svg>
-<div class="term"><span>vm_count:</span> 64 <span>op:</span> <i>◆ fork -n 32</i></div>
+<div class="term"><span>vm_count:</span> 64 <span>op:</span> <i>⑂ fork</i></div>
 </div><script>
 const tiles=[...document.querySelectorAll('.cell')];
 tiles.forEach(t=>{const r=+t.dataset.rank; if(r<64) t.setAttribute('class','cell '+(r==0?'snap':'fork'));});
-document.querySelector('.snapmark').classList.add('on');
+document.querySelector('.snapmark').classList.add('src');
 </script></body></html>
