@@ -454,7 +454,7 @@ impl Event {
 /// Map an OS error to one of the protocol's error codes.
 pub fn error_code(e: &io::Error) -> &'static str {
     match e.raw_os_error() {
-        Some(libc_enoent) if libc_enoent == 2 => codes::ENOENT, // ENOENT
+        Some(2) => codes::ENOENT, // ENOENT
         Some(13) => codes::EACCES,
         Some(22) => codes::EINVAL,
         Some(_) => codes::EIO,

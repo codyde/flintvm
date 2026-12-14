@@ -148,7 +148,7 @@ async fn exec_vm(
     if !row.info.agent {
         return Err(no_agent_error(&row.info));
     }
-    if req.argv.is_empty() {
+    if req.argv.is_empty() && !req.image_exec {
         return Err(DaemonError::bad_request("exec needs an argv")
             .with_hint("for example `flint exec NAME -- uname -a`"));
     }
@@ -290,7 +290,7 @@ async fn shell_vm(
     for (k, v) in &row.info.env {
         exec_req.env.entry(k.clone()).or_insert_with(|| v.clone());
     }
-    if exec_req.argv.is_empty() {
+    if exec_req.argv.is_empty() && !exec_req.image_exec {
         exec_req.argv = vec!["/bin/sh".into()];
     }
     if exec_req.cwd.is_none() {
@@ -392,6 +392,12 @@ where
                         {
                             break;
                         }
+                    }
+                    Ok(Some(AgentEvent::Error { message, code })) => {
+                        let _ = out_tx.send(Some(Bytes::from(format!(
+                            "\r\n[flint] {message} ({code})\r\n"
+                        ))));
+                        break;
                     }
                     Ok(Some(AgentEvent::Exit { .. })) | Ok(None) | Err(_) => break,
                     Ok(Some(_)) => {}

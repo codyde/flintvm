@@ -176,7 +176,7 @@ impl AgentClient {
             wr.set_read_timeout(Some(t))?;
             wr.set_write_timeout(Some(t))?;
         }
-        write!(wr, "CONNECT {port}\n")
+        writeln!(wr, "CONNECT {port}")
             .map_err(|e| io::Error::new(e.kind(), format!("handshake write: {e}")))?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);

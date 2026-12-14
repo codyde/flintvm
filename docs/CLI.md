@@ -34,9 +34,9 @@ inspected.
 | `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
-| `snapshot NAME [--name S]` | snapshot a running VM |
+| `snapshot NAME [--name S]` | snapshot a running 1-2 vCPU VM (v0.1 restore limit; `--cpus 4` VMs are refused with a hint) |
 | `snapshots ls [--vm NAME]` / `snapshots rm KEY` | `KEY` is a name, id or `VM/NAME` |
-| `fork SOURCE [-n N] [--name X] [--no-start]` | fork a snapshot, or a VM's latest snapshot |
+| `fork SOURCE [-n N] [--name X] [--no-start]` | fork a snapshot (or a VM's latest), restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops; `--vmm` shows VMM events/diagnostics |
 | `pull IMAGE` / `images` | OCI → ext4 with progress bars; images are shared read-only bases, cloned per VM |
 | `inspect NAME` | full details, `--json` |
@@ -60,6 +60,7 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
   config.json          optional: vm_budget_mib, kernel, rootfs, image, vmm_bin
   logs/flintd.log      daemon log
   kernels/flint-kernel-6.18.67-arm64   pinned guest kernel (auto-fetched)
+  assets/             flint-agent and optional vmlinux (release installers symlink here)
   images/              OCI image store: blobs, rootfs.ext4 bases, meta.json
   vms/<id>/
     disk.img           APFS clone of the image base (writable copy)
@@ -76,7 +77,8 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
 | `FLINT_DATA_DIR` | replace `~/.flint` |
 | `FLINT_SOCKET` | API socket path |
 | `FLINT_KERNEL` | guest kernel override (default: pinned flint kernel, cached under ~/.flint/kernels) |
-| `FLINT_AGENT` | flint-agent binary injected into images (default ~/.flint/assets/flint-agent) |
+| `FLINT_AGENT` | flint-agent binary injected into images |
+| `FLINT_ASSETS` | asset directory (default lookup: `<exe>/../share/flint`, then `~/.flint/assets`) |
 | `FLINT_IMAGE_STORE` | OCI image store (default ~/.flint/images) |
 | `FLINT_NET` | default network mode (user, none, socket_vmnet) |
 | `FLINT_NET_SOCKET` | socket_vmnet daemon socket (only for --net socket_vmnet) |
