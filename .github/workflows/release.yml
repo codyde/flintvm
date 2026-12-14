@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing tag to verify (kernel build only; no release upload)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,24 +22,63 @@ jobs:
     name: Build guest kernel
     # The kernel is a Linux build; build it once on Linux and hand the arm64
     # Image to the macOS job. `images/kernel/build.sh` verifies the tarball and
-    # pins the config, so the same Image can be rebuilt byte for byte.
+    # pins the config. The toolchain is pinned to the reference build (Ubuntu
+    # 24.04 clang/lld/llvm 18.1.3, no rustc/pahole) so the Image should be
+    # byte-identical to the authoritative Mac-built sha; if it is not, this job
+    # still serves as a build check and the release job is skipped.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      LLVM: "-18"
+      RUSTC: /bin/false
+      HOSTRUSTC: /bin/false
+      RUSTDOC: /bin/false
+      BINDGEN: /bin/false
+      PAHOLE: /bin/false
+    outputs:
+      pinned: ${{ steps.pin.outputs.pinned }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install kernel build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang lld llvm flex bison bc \
+            build-essential clang-18 lld-18 llvm-18 flex bison bc \
             libssl-dev libelf-dev cpio xz-utils curl
+
+      - name: Show pinned toolchain
+        run: |
+          clang-18 --version | head -1
+          ld.lld-18 --version | head -1
+          command -v rustc || echo "rustc hidden (RUSTC=/bin/false)"
+          command -v pahole || echo "pahole hidden (PAHOLE=/bin/false)"
+
+      - name: Unit-test the config drift filter
+        run: images/kernel/test-drift-filter.sh
 
       - name: Build the pinned kernel
         run: |
           chmod +x images/kernel/build.sh
           JOBS="$(nproc)" ./images/kernel/build.sh
           ls -l images/kernel/out/
+
+      - name: Verify the Image against the Mac-built pin
+        id: pin
+        run: |
+          expected=$(sed -n 's/^KERNEL_IMAGE_SHA256=//p' images/kernel/kernel.env)
+          got=$(sha256sum images/kernel/out/flint-kernel-* | awk '{print $1}')
+          echo "expected Mac-built sha256: $expected"
+          echo "CI-built sha256:           $got"
+          if [ "$got" = "$expected" ]; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+            echo "==> byte-identical to the authoritative Mac build"
+          else
+            echo "pinned=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CI-built kernel differs from the authoritative Mac build; this is a build check only and the release job will be skipped."
+          fi
 
       - name: Upload the Image
         uses: actions/upload-artifact@v4
@@ -45,6 +90,9 @@ jobs:
   release:
     name: Tarball + GitHub release
     needs: kernel
+    # Only a pushed tag releases, and only when the CI kernel is the exact
+    # authoritative Mac-built Image. workflow_dispatch is a kernel build check.
+    if: github.event_name == 'push' && needs.kernel.outputs.pinned == 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:

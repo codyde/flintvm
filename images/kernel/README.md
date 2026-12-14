@@ -29,9 +29,12 @@ apt-get install -y build-essential clang lld llvm flex bison bc \
 ./build.sh                    # ~10 min on 4 vCPUs, ~25 min on 11 vCPUs with 8 jobs
 ```
 
-Environment knobs: `JOBS`, `WORK` (source/tarball cache), `OUT` (default
-`out/`). The script downloads and verifies the tarball, builds
-`arch/arm64/boot/Image`, and prints its size and sha256. It pins
+Environment knobs: `JOBS`, `LLVM`, `WORK` (source/tarball cache), `OUT`
+(default `out/`). `LLVM=1` uses the tools on PATH; the release workflow sets
+`LLVM=-18` to select clang-18/lld-18/llvm-*-18, and sets
+`RUSTC=HOSTRUSTC=RUSTDOC=BINDGEN=PAHOLE=/bin/false` so the kernel never probes
+the runner's newer Rust or pahole. The script downloads and verifies the
+tarball, builds `arch/arm64/boot/Image`, and prints its size and sha256. It pins
 `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER/HOST`, `SOURCE_DATE_EPOCH` and
 `KBUILD_BUILD_VERSION=1`, so rebuilding in an existing tree does not change the
 `#N SMP` string. Two builds of this config on the reference box (fresh
@@ -74,6 +77,24 @@ flint's additions on top of the Firecracker base:
 4 KiB pages (`ARM64_4K_PAGES=y`) match what the VMM currently places in the
 FDT. `CONFIG_MODULES` is not set and `build.sh` refuses to build if that
 changes.
+
+## CI and release
+
+The release kernel job (`.github/workflows/release.yml`) installs
+`clang-18 lld-18 llvm-18` explicitly and builds with the pinned env above. It
+runs `filter-drift.awk` before failing on config drift: compiler-derived symbols
+(`CC_*`, `CLANG_VERSION`, `LLVM_VERSION`, `GCC_VERSION`, `RUSTC_*`, `*_RUSTC`,
+`RUST_*`, `AS_*`, `LD_*`, `TOOLCHAIN_*`, `PAHOLE_VERSION`) are reported but
+ignored, while any real feature change (e.g. `NFT_MASQ`) still fails.
+`test-drift-filter.sh` unit-tests that boundary and is run by the job.
+
+After building, CI compares the Image sha256 with `KERNEL_IMAGE_SHA256` from
+`kernel.env`. This reference build matched exactly (`128a279a…`, 13m22s on a
+2 vCPU Ubuntu 24.04 box with the CI env). If a future runner produces a
+different Image, the job reports the difference as a build check and the
+release job is skipped; the Mac-built tarball remains authoritative.
+`workflow_dispatch` (input `tag`) runs the kernel build only, with no release
+upload.
 
 ## Verification (M1 Pro, flint-vmm from main)
 

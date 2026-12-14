@@ -21,6 +21,9 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$here/kernel.env"
 
 JOBS=${JOBS:-$(nproc)}
+# `LLVM=1` uses the tools on PATH; `LLVM=-18` selects clang-18/lld-18/llvm-*-18,
+# which is how the release workflow pins the reference toolchain.
+LLVM=${LLVM:-1}
 WORK=${WORK:-$here/build}
 OUT=${OUT:-$here/out}
 TARBALL="$WORK/linux-$KERNEL_VERSION.tar.xz"
@@ -42,18 +45,28 @@ if [ ! -d "$SRC" ]; then
     tar -C "$WORK" -xf "$TARBALL"
 fi
 
-echo "==> configuring linux-$KERNEL_VERSION (arm64, LLVM)"
+echo "==> configuring linux-$KERNEL_VERSION (arm64, LLVM=$LLVM)"
 cp "$here/config-flint-aarch64" "$SRC/.config"
-make -C "$SRC" ARCH=arm64 LLVM=1 olddefconfig >/dev/null
+make -C "$SRC" ARCH=arm64 LLVM="$LLVM" olddefconfig >/dev/null
 
-# The checked-in config is the resolved, dependency-correct one. If a symbol
-# changes meaning after a compiler/toolchain update, fail loudly instead of
-# silently shipping a different kernel.
-drift=$("$SRC/scripts/diffconfig" "$here/config-flint-aarch64" "$SRC/.config")
+# The checked-in config is the resolved, dependency-correct one. A new compiler
+# legitimately changes probes such as CONFIG_CLANG_VERSION or RUSTC_HAS_*; those
+# are not guest features. Filter only toolchain-derived symbols so a real
+# feature change (missing NFT_MASQ, overlayfs, ...) still fails the build.
+raw=$("$SRC/scripts/diffconfig" "$here/config-flint-aarch64" "$SRC/.config")
+if [ -n "$raw" ]; then
+    drift=$(printf '%s\n' "$raw" | awk -f "$here/filter-drift.awk")
+else
+    drift=
+fi
 if [ -n "$drift" ]; then
     echo "config drifted from images/kernel/config-flint-aarch64:" >&2
     echo "$drift" >&2
     exit 1
+fi
+if [ -n "$raw" ]; then
+    echo "==> ignoring toolchain-derived config differences:"
+    printf '%s\n' "$raw" | sed 's/^/    /'
 fi
 if ! grep -qx '# CONFIG_MODULES is not set' "$SRC/.config"; then
     echo "refusing to build: CONFIG_MODULES is enabled (guest must be module-free)" >&2
@@ -69,7 +82,7 @@ export KBUILD_BUILD_USER=flint
 export KBUILD_BUILD_HOST=flint
 export KBUILD_BUILD_VERSION=1
 export SOURCE_DATE_EPOCH=1704067200
-make -C "$SRC" ARCH=arm64 LLVM=1 -j"$JOBS" Image
+make -C "$SRC" ARCH=arm64 LLVM="$LLVM" -j"$JOBS" Image
 
 cp "$SRC/arch/arm64/boot/Image" "$ASSET.part"
 mv "$ASSET.part" "$ASSET"
@@ -89,4 +102,4 @@ if [ -n "${KERNEL_IMAGE_SHA256:-}" ]; then
         echo "    Update images/kernel/kernel.env and flint-image's KERNEL_SHA256 when publishing."
     fi
 fi
-echo "version: $(make -s -C "$SRC" ARCH=arm64 LLVM=1 kernelrelease)"
+echo "version: $(make -s -C "$SRC" ARCH=arm64 LLVM="$LLVM" kernelrelease)"
