@@ -935,6 +935,17 @@ def bench_soak(b, n):
     shutil.rmtree(b.store / "instances", ignore_errors=True)
     df_before = df_free_kb(b.store)
 
+    # Warm the snapshot into the page cache first: the first restore after the
+    # snapshot's 512 MiB memory file has been evicted pays a one-time cold-start
+    # (guest page faults; the VMM itself reports running at ~17 ms). Recorded
+    # separately so the 500-cycle distribution is per-restore cost, not cold start.
+    warm = None
+    wp, wms, wpong = b.cycle("soak-warm", restore="bench", ping_timeout=60.0)
+    if wms is not None:
+        warm = round(wms, 1)
+        print(f"  warmup restore: {warm} ms (cold page cache is expected to be slow)")
+    b.stop(wp, graceful=False)
+
     def cycles(kind, count):
         samples, fails, killed = [], 0, 0
         t_start = time.monotonic()
@@ -998,7 +1009,7 @@ def bench_soak(b, n):
     mem_final = vm_stat()
     df_cleanup = df_free_kb(b.store)
     payload = {
-        "boot": boot, "restore": restore,
+        "warmup_ms": warm, "boot": boot, "restore": restore,
         "leftovers": {
             "alive_vmms": alive,
             "socket_files": len(socks),

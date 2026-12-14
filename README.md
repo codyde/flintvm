@@ -17,8 +17,8 @@ Containers are great until you need a kernel of your own, a different init, a
 real IP stack, or reproducible state. Full VMs traditionally cost seconds of
 boot and gigabytes of disk. flint closes the gap:
 
-- **~115 ms cold boot** to guest init (raw VMM; 2 vCPU, 512 MiB).
-- **~30 ms from restore to a guest reply**, and snapshots in 37–100 ms.
+- **~122 ms cold boot** to guest init (raw VMM; 1 vCPU, 512 MiB) and **~19 ms
+  from restore to a guest reply**, with snapshots in 37–100 ms.
 - **4 forked VMs in ~315–450 ms via the CLI**, sharing clean memory pages
   copy-on-write and each getting its own disk clone.
 - **Sub-millisecond control:** exec round trip 0.66 ms p50, agent ping 0.24 ms
@@ -197,26 +197,31 @@ More: [docs/architecture.md](docs/architecture.md) ·
 
 ## Performance
 
-All numbers are from an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, 2 vCPU /
-512 MiB guests unless noted, on a shared testbed. Ranges include host load; see
-[docs/benchmarks.md](docs/benchmarks.md) for the harness and the publishable-run
-gate. The official benchmark run is pending (the bench lane owns that page).
+Measured on an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, flint kernel
+`vmlinux-flint`, 512 MiB guests, with **no other VMs and 1-minute load 1.7–5.5**
+(gated run; every section recorded its load). Full methodology, distributions
+and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14).
 
 | Metric | Measured | Conditions |
 |---|---|---|
-| Cold boot to guest init | ~115 ms | raw `flint-vmm` → agent ping |
+| Cold boot | **122 ms** p50, 132 p90 (1 vCPU) · **151 ms** p50, 165 p90 (2 vCPU) | raw `flint-vmm` → agent pong, n=50 |
+| Restore → guest reply | **18.9 ms** p50, 19.9 p90, 22.1 p99 | snapshot → agent pong, n=50 |
+| Fork fan-out 1 / 8 / 16 / 32 | **18.5 / 37 / 72 / 115 ms** | all clones answered, 3 runs each |
+| Density | **64 clones in 396 MiB** total (~6.1 MiB each) | 64 × 512 MiB guests at the cap |
+| Idle VM CPU | 0.25% p50, 1.4% max per clone | CPU-time delta after restore |
+| Snapshot | 37–100 ms | 2 vCPU, 512 MiB, sparse memory |
+| Soak | 500 boots + 500 restores, **0 failures, 0 leftovers** | p50 150 ms boot / 18.3 ms restore |
+| 4-vCPU soak | 200 sequential + 4×16 concurrent restores, **0 failures** | p50 18.4 ms; every clone pinged |
+| Guest network throughput | **556–714 MiB/s** | userspace NAT, 50 MiB download |
+| Guest network latency | **0.7 ms** per tiny GET | 100 sequential requests |
 | `flint run alpine -- echo hi` | p50 ~0.57 s | CLI end to end, warm image |
-| Restore → guest reply | ~30 ms | VMM restore + agent ping |
-| Snapshot | 37–100 ms | 2 vCPU, 512 MiB, sparse disk |
-| Fork 4 VMs | ~315–450 ms | CLI, parallel restore |
-| Exec round trip | 0.66 ms p50 | vsock, testbed load ~15 |
-| Agent ping | 0.24 ms p50 | vsock, testbed load ~15 |
-| Idle VM CPU | ~0.007% | per idle clone |
-| Guest network throughput | ~190–500 MB/s | userspace NAT, no sudo |
+| Fork 4 VMs (CLI) | 315–450 ms | CLI daemon path, parallel restore |
+| Exec round trip | 0.66 ms p50 | vsock |
+| Agent ping | 0.24 ms p50 | vsock |
 
-First-run experience on the RC, measured end to end: `install.sh` **0.30 s**,
-then `flint run alpine -- uname -a` **2.39 s** including the 1.46 s image pull;
-the guest itself booted in 228 ms.
+Known outliers are listed in [docs/benchmarks.md](docs/benchmarks.md): the first
+restore after the snapshot's memory file leaves the page cache costs 0.2–1.2 s,
+and about one restore in 500 shows a ~1 s first reply (open item).
 
 ## How flint compares
 

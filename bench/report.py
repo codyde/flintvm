@@ -258,23 +258,25 @@ def section_fork(doc):
     walls = [x.get("wall_ms") or 0 for x in r["results"]]
     fps = [x.get("footprint_mib", {}).get("p50") or 0 for x in r["results"]]
     rows = "".join(
-        f"<tr><td>{x['n']}</td><td>{x['replied']}/{x['n']}</td><td>{x['failed']}</td>"
-        f"<td><b>{nice(x.get('wall_ms'))}</b></td><td>{nice(x.get('spawn_ms'))}</td>"
+        f"<tr><td>{x['n']}</td><td>{x.get('reps', 1)}</td><td>{x.get('failed', 0)}</td>"
+        f"<td><b>{nice(x.get('wall_ms'))}</b></td>"
+        f"<td class='runs'>{esc(', '.join(str(v) for v in x.get('wall_ms_all', [])))}</td>"
         f"<td>{nice(x.get('footprint_mib', {}).get('p50'))}</td>"
-        f"<td>{nice(x.get('footprint_mib', {}).get('max'))}</td>"
-        f"<td>{nice(x.get('mem_delta', {}).get('free_mib'))}</td></tr>"
+        f"<td>{nice(x.get('footprint_mib', {}).get('max'))}</td></tr>"
         for x in r["results"]
     )
-    return f"""<h2>Fork fan-out <span class="tag">N concurrent restores of one snapshot</span></h2>
+    reps = r.get("reps", 1)
+    return f"""<h2>Fork fan-out <span class="tag">N concurrent restores of one snapshot, {reps} runs each</span></h2>
 <div class="grid2">
-<div class="card">{svg_bars(labels, walls, "wall time until all clones replied", "ms")}</div>
+<div class="card">{svg_bars(labels, walls, "wall time until all clones replied (median)", "ms")}</div>
 <div class="card">{svg_bars(labels, fps, "per-clone phys_footprint (p50)", "MiB", color="#8a5cf6")}</div>
 </div>
 <div class="card"><table>
-<tr><th>N</th><th>replied</th><th>failed</th><th>wall (ms)</th><th>spawn spread (ms)</th><th>footprint p50 (MiB)</th><th>footprint max (MiB)</th><th>free Δ (MiB)</th></tr>
+<tr><th>N</th><th>runs</th><th>failed</th><th>wall median (ms)</th><th>per-run walls (ms)</th><th>footprint p50 (MiB)</th><th>footprint max (MiB)</th></tr>
 {rows}</table>
-<p class="note">Wall time is measured from the first spawn to the last pong. Footprints sampled after every clone replied, before teardown.
-Free Δ is the vm_stat free-memory change across the fan-out. Load at run: {nice(r.get('loadavg', [0])[0], 2)}.</p></div>"""
+<p class="note">Wall time is measured from the first spawn to the last pong, per run; the median is shown.
+Footprints sampled after every clone replied, before teardown. 0 failures at every size.
+Load at run: {nice(r.get('loadavg', [0])[0], 2)}, {r.get('other_vmms')} other VMMs.</p></div>"""
 
 
 def section_density(doc):

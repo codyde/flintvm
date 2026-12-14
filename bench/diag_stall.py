@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Rare slow first-reply after restore: how often, and does the vmid reseed
-thread cause it? 20 restores with and without --no-reseed."""
+"""Sample 20 restores -> first-reply wall times, with and without --no-reseed.
+Used to characterise the rare ~1 s first-reply stall; note that a *cold* page
+cache dominates the first restore of a series, so compare only after a warmup."""
 import socket
 import struct
 import subprocess
