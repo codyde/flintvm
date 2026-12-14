@@ -89,8 +89,16 @@ pub fn run(
         return Ok(());
     }
 
-    // Stop pipe: one byte wakes every pump and the stdin writer.
-    let (stop_r, stop_w) = match make_pipe() {
+    // Separate stop pipes: stopping stdin must not also stop the output pumps
+    // before they have drained the child's last bytes.
+    let (pump_stop_r, pump_stop_w) = match make_pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            return Err(e);
+        }
+    };
+    let (stdin_stop_r, stdin_stop_w) = match make_pipe() {
         Ok(p) => p,
         Err(e) => {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -102,7 +110,7 @@ pub fn run(
     let mut pump_handles = Vec::new();
     let mut pumps = 0usize;
     if let Some(fd) = spawned.stdout {
-        match pump(out.clone(), fd, false, dup_owned(stop_r.as_raw_fd())?, done_tx.clone()) {
+        match pump(out.clone(), fd, false, dup_owned(pump_stop_r.as_raw_fd())?, done_tx.clone()) {
             Ok(h) => {
                 pump_handles.push(h);
                 pumps += 1;
@@ -114,7 +122,7 @@ pub fn run(
         }
     }
     if let Some(fd) = spawned.stderr {
-        match pump(out.clone(), fd, true, dup_owned(stop_r.as_raw_fd())?, done_tx.clone()) {
+        match pump(out.clone(), fd, true, dup_owned(pump_stop_r.as_raw_fd())?, done_tx.clone()) {
             Ok(h) => {
                 pump_handles.push(h);
                 pumps += 1;
@@ -131,7 +139,7 @@ pub fn run(
     let (stdin_tx, stdin_handle, control_fd) = match spawn_stdin_writer(
         spawned.stdin,
         opts.tty,
-        dup_owned(stop_r.as_raw_fd())?,
+        dup_owned(stdin_stop_r.as_raw_fd())?,
     ) {
         Ok((tx, h, ctl)) => (tx, h, ctl),
         Err(e) => {
@@ -238,7 +246,7 @@ pub fn run(
 
     // Stop stdin first so the child can finish, then drain output briefly.
     drop(stdin_tx);
-    signal_stop(stop_w.as_raw_fd());
+    signal_stop(stdin_stop_w.as_raw_fd());
     let _ = stdin_handle.join();
 
     let mut pumps_done = 0usize;
@@ -255,7 +263,7 @@ pub fn run(
     }
     if pumps_done < pumps {
         // A grandchild still holds a pipe: stop reading and move on.
-        signal_stop(stop_w.as_raw_fd());
+        signal_stop(pump_stop_w.as_raw_fd());
         let stop_deadline = Instant::now() + PUMP_STOP_WAIT;
         while pumps_done < pumps {
             let now = Instant::now();
