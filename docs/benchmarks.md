@@ -1,158 +1,111 @@
 # flint benchmarks
 
-Measured performance of flint microVMs on the M1 testbed. Everything here is
-produced by `bench/bench.py`, which drives the real `flint-vmm` binary and the
-real guest agent (`crates/flint-agent`) — no mocks, no shortcuts.
+Performance and soak testing of flint microVMs on Apple silicon, driven by
+`bench/bench.py` against the real `flint-vmm` binary and the real guest agent
+(`crates/flint-agent`). No mocks.
+
+## Testbed
+
+| | |
+|---|---|
+| Machine | Apple M1 Pro, 8 cores, 16 GiB |
+| OS | macOS 27.2.1 (26B131) |
+| Hypervisor | Hypervisor.framework, one `flint-vmm` process per VM |
+| Guest kernel | `~/flint/assets/vmlinux-flint` (Linux 6.18.67 flint build) |
+| Guest agent | `crates/flint-agent`, static aarch64-musl, built by `scripts/build-agent.sh` |
+| Guests | 512 MiB, 1–4 vCPU, 256 MiB Alpine ext4 rootfs |
+
+The Mac is shared with the other flint lanes. Every run records the 1-minute
+load average, the number of `flint-vmm` processes the benchmark did not start,
+and the macOS memory-pressure level. **A run is only publishable if it started
+with 1-min load < 8 and zero foreign `flint-vmm` processes**; the harness
+enforces that with a gate and skips (rather than collects) a section otherwise.
 
 ## How to run
 
-On the Mac (the only place HVF works), from the worktree root:
-
 ```sh
-# build + sign the VMM first (bench.py also signs it)
-cargo build --release -p flint-vmm-bin
-
-# everything: cold boot, restore, fork fan-out, density, network, soak
-python3 bench/bench.py all
-
-# one section, with a custom count
-python3 bench/bench.py cold   --n-cold 50 --cpus 1,2
+# on the Mac, from the worktree root; builds+signs the VMM, builds the agent,
+# builds a throwaway Alpine rootfs with /sbin/flint-agent
+python3 bench/bench.py all            # every section, gated per section
+python3 bench/bench.py cold --n-cold 50 --cpus 1,2
 python3 bench/bench.py restore --n-restore 50
-python3 bench/bench.py fork   --fork 1,2,4,8,16,32
+python3 bench/bench.py fork --fork 1,2,4,8,16,32
 python3 bench/bench.py density --max-clones 64
-python3 bench/bench.py soak   --n-soak 500
-python3 bench/bench.py net
+python3 bench/bench.py soak --n-soak 500
+python3 bench/bench.py soak4 --n-soak4 200 --soak4-rounds 4 --soak4-concurrent 16
+python3 bench/bench.py net             # runs tools/net-smoke.sh
 
-# after the JSON exists: self-contained HTML + two 1200x900 feed cards
-python3 bench/report.py bench/results/<date>.json
+# wait for a quiet window, then run everything (detached is fine)
+nohup bench/wait-quiet.sh >/dev/null 2>&1 &   # log: ~/flint/work/bench/quiet-run.log
+
+python3 bench/report.py bench/results/<date>.json   # HTML + feed cards
 ```
 
-`bench.py` builds the aarch64-musl agent and a throwaway 256 MiB Alpine rootfs
-with `/sbin/flint-agent` on first use (`--rebuild` forces it), stores everything
-under `~/flint/work/bench` (`--work`), and writes `bench/results/<date>.json`.
+`--force` collects numbers anyway and marks every section `dirty`; the report
+shows a red banner so dirty data cannot be mistaken for a published run.
+`--max-load`, `--max-foreign`, `--wait-s` tune the gate.
 
-## Methodology
+## What is measured
 
-* **Cold boot**: `flint-vmm` is spawned as a child process; *t*₀ is taken in the
-  parent immediately before `Popen`, and *t*₁ is the moment the host receives a
-  valid `pong` frame from the guest agent on vsock 5252 (`CONNECT 5252\n` over
-  the VMM's UDS, then a length-prefixed JSON `{"op":"ping"}`). That includes
-  process spawn, HVF setup, kernel boot, agent init and the vsock round trip.
-  The benchmark polls every 0.5 ms; the reported guest `uptime_ms` (from the
-  pong) is recorded too.
-* **Restore**: one snapshot is taken of a warmed guest (agent up, 0.5 s settle),
-  then each restore is a fresh `flint-vmm --restore bench` process; the same
-  start→pong measurement applies.
-* **Fork fan-out**: N restores of the same snapshot are spawned back to back,
-  each with its own vsock/control sockets; wall time is first spawn → last pong.
-  Per-clone `phys_footprint` comes from `footprint -p PID` sampled after every
-  clone has replied; the host memory delta is from `vm_stat`.
-* **Density**: idle restored clones are started one at a time until a clone fails
-  to reply, macOS reports memory pressure above *normal*
-  (`kern.memorystatus_vm_pressure_level`), or 64 clones exist. Every clone is
-  stopped at the end.
-* **Soak**: 500 `boot → ping → stop` and 500 `restore → ping → stop` cycles with
-  the same socket paths, asserting that no VMM process of ours survives and
-  counting leftover socket files, instance directories and free-memory drift.
-* **Network**: `tools/net-smoke.sh` (the userspace-net acceptance test) is run and
-  its DHCP/DNS/HTTP/HTTPS/latency/throughput/forward results are recorded.
-* **Load**: the Mac is shared. Every section records `vm.loadavg`, the number of
-  `flint-vmm` processes the benchmark did not start, and the memory-pressure
-  level. Runs taken under heavy load are labelled and re-run when possible.
+* **Cold boot** — wall time from `Popen(flint-vmm)` to the first valid `pong`
+  frame from the agent on vsock 5252 (`CONNECT 5252\n` on the VMM UDS, then a
+  length-prefixed JSON request). The guest's own `uptime_ms` from the pong is
+  recorded to separate host-side setup from guest boot. n=50 per CPU count.
+* **Restore** — one snapshot of a warmed guest, then n sequential restores, same
+  start→pong measurement, plus per-clone `footprint -p` `phys_footprint`.
+* **Fork fan-out** — N concurrent restores of that snapshot; wall time from the
+  first spawn to the last pong, failures, per-clone footprint, `vm_stat` deltas.
+* **Density** — idle restored clones started one at a time until a ping fails,
+  macOS reports memory pressure above normal, or 64 clones exist. Also measures
+  **idle CPU per clone** two ways: instantaneous (delta of `ps -o time=` over a
+  2 s window) and the `ps -axo %cpu` average. A spinning vCPU shows up here.
+* **Soak** — 500 `boot → ping → control stop` and 500 `restore → ping → SIGTERM`
+  cycles; failures keep their console-log tail; afterwards: live VMMs, socket
+  files, instance dirs, `df` delta and free memory.
+* **4-vCPU soak** — snapshot a 4-vCPU guest, 200 sequential restores and 4
+  rounds of 16 concurrent restores, every clone must answer ping, idle CPU is
+  sampled for each round.
+* **Network** — `tools/net-smoke.sh` (DHCP, DNS, HTTP, HTTPS, 100-request
+  latency, 50 MiB download, host→guest forward).
 
-Nothing requires root. Guests are 512 MiB, 1–2 vCPU, unless stated.
+## A device bug this harness found (fixed)
+
+While setting up the harness, idle guests turned out to burn about one host core
+each. The vsock transport event queue (EVQ) was completing every posted buffer
+with `len = 0` on each guest kick; the Linux driver treats that as an event,
+refills and kicks again, looping at kernel speed: ~130k virtio IRQs/s, a guest
+`kworker` at 100%, 60–95% of a host core per VM. It reproduced with the agent,
+the spike init and both kernels, and disappeared only when the vsock device was
+absent — so it was not restore-specific.
+
+Fix (`crates/devices`, commit `a58b128`): leave EVQ buffers posted; the device
+generates no transport events today. Measured on the M1, 6-second CPU sample of
+the VMM process: **93.0% → 0.0–1.0%** for a booted 1-vCPU guest, guest
+`loadavg 0.00`, ping and exec still working. This is a CPU-time measurement, so
+it is independent of the host's background load. Unit regression test added.
 
 ## Results
 
-Hardware: **Apple M1 Pro, 8 cores, 16 GiB, macOS 27.2.1 (26B131)**, guest Linux
-6.1.155, flint-vmm `617e7b731aa3a744`. All guests 512 MiB, 1 vCPU unless noted.
-Every section below was taken on **2026-12-14 with the shared testbed under heavy
-load**: 1-min load 99–114 and 3–4 other `flint-vmm` processes. That is the honest
-condition of the machine at the time (other lanes were running builds and test
-VMs); treat these as numbers for a *busy* host, not a quiet one.
+_Status: awaiting a publishable window._ The shared Mac has been occupied for
+hours by other lanes' processes (seven stuck `python3 -` processes at ~95–100%
+CPU each, from `work/vmm`, `work/cli` and the lead's check dirs) on top of the
+vsock spin above, so the 1-minute load has been 100–160 and the gate has not
+opened. Numbers collected under that load are **not publishable** and are not
+reproduced here; the JSON files keep them only if they were run with `--force`
+(the report marks them `DIRTY`).
 
-### Cold boot — process start → first agent pong (n=50 each)
+`bench/wait-quiet.sh` is parked waiting for `load < 8` and zero foreign VMMs; it
+runs the full suite and the report when that happens. Re-run the command above
+on a quiet machine to fill this section in.
 
-| vCPU | min | p50 | p90 | p99 | max | mean | stdev | guest uptime at pong (p50) |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 247.0 ms | **274.4 ms** | 324.4 | 540.6 | 543.5 | 289.4 | 55.7 | 210 ms |
-| 2 | 176.2 ms | **261.2 ms** | 368.1 | 504.0 | 546.3 | 271.9 | 75.9 | 197 ms |
+### Expected shape (from dry runs, not publishable)
 
-The guest's own `uptime_ms` at the first pong is ~200 ms, so roughly **60–75 ms
-is host side** (fork/exec, HVF setup, FDT, device wiring, vCPU start) and the
-rest is kernel + agent boot. 2 vCPU has a wider tail under load (more threads
-competing), but its p50 is not worse.
+These are the numbers the harness produced while the host was at load 100–160
+and are deliberately **not** presented as results — they are listed only to
+signal what the distributions look like and why a quiet run is needed:
 
-### Restore — snapshot once, then n sequential restores → first pong
-
-| n | min | p50 | p90 | p99 | max | clone phys_footprint p50 |
-|---|---|---|---|---|---|---|
-| 50 | 22.0 ms | **25.1 ms** | 32.2 | 43.8 | 49.5 | 6.1 MiB |
-
-The VMM's own `Restore-time` (mapping + device state, no process spawn or ping)
-is 6–15 ms for the same snapshot; the rest is process start and the first vsock
-round trip.
-
-### Fork fan-out — N concurrent restores of one snapshot
-
-| N | replied | wall (first spawn → last pong) | spawn spread | footprint p50 | footprint max |
-|---|---|---|---|---|---|
-| 1 | 1/1 | 25.6 ms | 0.0 ms | 6.0 MiB | 6.0 |
-| 2 | 2/2 | 38.0 ms | 1.0 ms | 6.05 | 6.1 |
-| 4 | 4/4 | 65.9 ms | 22.5 ms | 6.4 | 6.4 |
-| 8 | 8/8 | 96.0 ms | 27.6 ms | 6.45 | 6.5 |
-| 16 | 16/16 | 218.4 ms | 59.2 ms | 6.45 | 6.6 |
-| 32 | 32/32 | **514.2 ms** | 172.9 ms | 6.5 | 6.8 |
-
-No failures at any size. Wall time grows roughly linearly in N (≈15 ms per
-clone) and every clone costs ~6.5 MiB of physical memory: the snapshot's RAM is
-mapped `MAP_PRIVATE` and untouched pages stay shared.
-
-### Density — idle restored 512 MiB clones
-
-64 clones (the cap) fit with **zero failures and normal memory pressure**.
-Sum of per-clone `phys_footprint`: **396.6 MiB for 64 × 512 MiB guests** (~6.2
-MiB each); `vm_stat` free memory went 677 → 60 MiB, but the host was already
-under load from other lanes and pressure stayed at level 1. The test stops at
-64 by design; the real limit was not reached on a 16 GiB machine.
-
-### Soak — 500 boot + 500 restore cycles
-
-| cycles | n | failures | min | p50 | p90 | p99 | max | wall |
-|---|---|---|---|---|---|---|---|---|
-| boot → ping → control stop | 500 | 0 | 242.6 ms | 277.4 | 300.3 | 355.2 | 433.1 | 143 s |
-| restore → ping → kill | 500 | 0 | 19.1 ms | 33.2 | 43.8 | 56.0 | 92.2 | 19 s |
-
-Leak checks after 1000 cycles:
-
-* **0** `flint-vmm` processes left; nothing to hold fds, so no fd leak by
-  construction.
-* 4 socket files (the four paths the soak reuses; the VMM does not unlink its
-  UDS on exit, but it removes stale ones on start).
-* 500 instance dirs from the *killed* restores. A control-socket `stop` removes
-  the instance dir (verified in the same run); SIGTERM cannot. `du` calls them
-  16.6 GiB because each contains a 256 MiB clonefile, but `df` shows the real
-  cost is **33 MiB for all 500** (shared extents). The benchmark removes them
-  after measuring.
-* Free memory after cleanup: 3.9 GiB available, memory-free 51%, pressure
-  normal. (Swapout counters on the host are dominated by other lanes and are not
-  a useful signal here.)
-
-### Guest networking — `tools/net-smoke.sh`
-
-| metric | value |
-|---|---|
-| DHCP lease (busybox udhcpc) | 10.0.2.15/24, router 10.0.2.2 |
-| DNS via 10.0.2.3 | resolves example.com |
-| HTTP / HTTPS body | 577 B / 577 B |
-| 100 tiny GETs | 1.8 ms each |
-| 50 MiB download | 178.6 MiB/s |
-| host → guest forward | ok |
-
-The lead's independent run of the same script on a quieter host measured
-~500 MB/s, which is the better estimate of the network path's ceiling.
-
-Numbers live in `bench/results/<date>.json`; the generated
-`bench/results/<date>.html` is a self-contained report (inline SVG, no external
-assets) and the two `card-*.html` files are 1200 px feed cards rendered with
-headless chromium. `docs/NETWORKING.md` covers the network path itself.
+* cold boot p50 in the 220–330 ms range depending on host load;
+* restore p50 25–40 ms; per-clone footprint ~6 MiB;
+* 32-way fork in 0.5–1 s; 64 idle clones fit with ~400 MiB total footprint;
+* 1000-cycle soak with zero failures, and, after the EVQ fix, idle clones at
+  ~1% CPU instead of 70–90%.
