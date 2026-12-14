@@ -23,6 +23,10 @@ IMG=$WORK/alpine-agent.ext4
 VSOCK=$WORK/v.sock
 CONTROL=$WORK/c.sock
 NAME=a1
+# Every client call is bounded, so a stalled vsock operation fails the test
+# instead of hanging the run.
+TMO=${E2E_TIMEOUT:-30}
+C() { "$CLIENT" --uds "$VSOCK" --timeout "$TMO" "$@"; }
 
 say() { printf '\n== %s\n' "$*"; }
 ok() { printf 'PASS  %s\n' "$*"; }
@@ -91,28 +95,28 @@ ok "guest announced: $READY"
 
 say "ping"
 for _ in $(seq 1 100); do
-  if "$CLIENT" --uds "$VSOCK" ping 2>/dev/null; then break; fi
+  if C ping 2>/dev/null; then break; fi
   sleep 0.1
 done
-"$CLIENT" --uds "$VSOCK" ping | tee "$WORK/ping.txt" | grep -q 'version=0.1.0' || die "ping"
+C ping | tee "$WORK/ping.txt" | grep -q 'version=0.1.0' || die "ping"
 ok "ping answered on vsock 5252"
 
 say "PID 1 state (hostname, pid 1, mounts, lo)"
-"$CLIENT" --uds "$VSOCK" exec -- sh -c \
+C exec -- sh -c \
   'echo "pid1=$(cat /proc/1/comm) host=$(hostname)"; grep -E " /(dev|proc|sys|run|tmp) " /proc/mounts | cut -d" " -f2,3; ip -o link show lo 2>/dev/null || cat /sys/class/net/lo/operstate'
 
 say "configure hostname at runtime"
-"$CLIENT" --uds "$VSOCK" configure --hostname demo2
-HOST_NOW=$("$CLIENT" --uds "$VSOCK" exec -- hostname)
+C configure --hostname demo2
+HOST_NOW=$(C exec -- hostname)
 [ "$HOST_NOW" = demo2 ] || die "configure hostname gave $HOST_NOW"
 ok "configure set hostname to demo2"
 
 say "exec uname -a"
-"$CLIENT" --uds "$VSOCK" exec -- uname -a
+C exec -- uname -a
 
 say "exec streams and exit code"
 set +e
-"$CLIENT" --uds "$VSOCK" exec -- sh -c 'echo out; echo err >&2; exit 3' \
+C exec -- sh -c 'echo out; echo err >&2; exit 3' \
   >"$WORK/out.txt" 2>"$WORK/err.txt"
 CODE=$?
 set -e
@@ -123,28 +127,28 @@ cat "$WORK/out.txt" "$WORK/err.txt" | sed 's/^/      /'
 ok "exit code 3 propagated, stdout/stderr separated"
 
 say "PTY exec of tty"
-PTY_OUT=$("$CLIENT" --uds "$VSOCK" exec --tty --rows 30 --cols 100 -- tty)
+PTY_OUT=$(C exec --tty --rows 30 --cols 100 -- tty)
 echo "      $PTY_OUT"
 case "$PTY_OUT" in *"/dev/pts/"*) ok "PTY allocated" ;; *) die "no PTY: $PTY_OUT" ;; esac
 
 say "exec env/cwd, user and stdin"
 CMB=$(printf '/tmp\nbar')
-CMB_OUT=$("$CLIENT" --uds "$VSOCK" exec --cwd /tmp --env FOO=bar -- sh -c 'pwd; echo $FOO')
+CMB_OUT=$(C exec --cwd /tmp --env FOO=bar -- sh -c 'pwd; echo $FOO')
 [ "$CMB_OUT" = "$CMB" ] || die "env/cwd output: $CMB_OUT"
-UID_OUT=$("$CLIENT" --uds "$VSOCK" exec --user nobody -- id -u)
+UID_OUT=$(C exec --user nobody -- id -u)
 [ "$UID_OUT" = 65534 ] || die "--user nobody gave uid $UID_OUT"
 printf 'demo\n' >"$WORK/stdin.txt"
-STDIN_OUT=$("$CLIENT" --uds "$VSOCK" exec --stdin "$WORK/stdin.txt" -- cat)
+STDIN_OUT=$(C exec --stdin "$WORK/stdin.txt" -- cat)
 [ "$STDIN_OUT" = demo ] || die "--stdin cat gave $STDIN_OUT"
 ok "cwd/env, --user nobody (uid 65534) and --stdin all work"
 
 say "5 MiB write_file/read_file round trip"
 dd if=/dev/urandom of="$WORK/big.bin" bs=1048576 count=5 2>/dev/null
-"$CLIENT" --uds "$VSOCK" put "$WORK/big.bin" /tmp/big.bin
-"$CLIENT" --uds "$VSOCK" get /tmp/big.bin "$WORK/copy.bin"
+C put "$WORK/big.bin" /tmp/big.bin
+C get /tmp/big.bin "$WORK/copy.bin"
 HOST_SHA=$(shasum -a 256 "$WORK/big.bin" | cut -d' ' -f1)
 COPY_SHA=$(shasum -a 256 "$WORK/copy.bin" | cut -d' ' -f1)
-GUEST_SHA=$("$CLIENT" --uds "$VSOCK" exec -- sha256sum /tmp/big.bin | cut -d' ' -f1)
+GUEST_SHA=$(C exec -- sha256sum /tmp/big.bin | cut -d' ' -f1)
 echo "      host  $HOST_SHA"
 echo "      copy  $COPY_SHA"
 echo "      guest $GUEST_SHA"
@@ -153,19 +157,19 @@ echo "      guest $GUEST_SHA"
 ok "5 MiB sha256 matches on host copy and inside the guest"
 
 say "sync (clock + entropy)"
-"$CLIENT" --uds "$VSOCK" sync
-"$CLIENT" --uds "$VSOCK" exec -- date -u '+guest clock: %Y-%m-%dT%H:%M:%SZ'
+C sync
+C exec -- date -u '+guest clock: %Y-%m-%dT%H:%M:%SZ'
 ok "sync accepted"
 
 say "exec round-trip latency (p50 over 50 runs of true)"
-"$CLIENT" --uds "$VSOCK" bench --runs 50 --cmd true | tee "$WORK/bench.txt"
+C bench --runs 50 --cmd true | tee "$WORK/bench.txt"
 
 if [ "${E2E_STOP:-shutdown}" = sigterm ]; then
   say "SIGTERM to PID 1"
-  "$CLIENT" --uds "$VSOCK" exec -- kill -TERM 1 || true
+  C exec -- kill -TERM 1 || true
 else
   say "shutdown"
-  "$CLIENT" --uds "$VSOCK" shutdown || true
+  C shutdown || true
 fi
 for _ in $(seq 1 100); do
   kill -0 "$VMM_PID" 2>/dev/null || break

@@ -189,6 +189,12 @@ impl AgentClient {
         self.rd.get_ref().set_read_timeout(timeout)
     }
 
+    /// Bound both directions of the stream (used by the CLI's `--timeout`).
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.rd.get_ref().set_read_timeout(timeout)?;
+        self.wr.set_write_timeout(timeout)
+    }
+
     pub fn send(&mut self, req: &Request) -> io::Result<()> {
         write_message(&mut self.wr, req)
     }

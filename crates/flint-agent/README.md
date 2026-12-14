@@ -72,7 +72,7 @@ connect, `CONNECT 5252\n`, expect `OK <port>\n`, then frames. The library
 cargo build --release -p flint-agent-client
 CLI=target/release/flint-agent-client
 
-$CLI --uds /path/v.sock ping
+$CLI --uds /path/v.sock --timeout 10 ping
 $CLI --uds /path/v.sock exec -- uname -a
 $CLI --uds /path/v.sock exec --tty --rows 30 --cols 100 -- sh
 $CLI --uds /path/v.sock exec --stdin input.txt -- cat
@@ -103,7 +103,8 @@ Environment overrides: `FLINT_ASSETS` (default `~/flint/assets`),
 signed from this worktree if missing), `WORK` (default
 `~/flint/work/agent-e2e`, kept outside the synced worktree because
 `tools/m1-sync` clears it), `E2E_STOP=sigterm` to stop the guest with
-`kill -TERM 1` instead of the `shutdown` op (tests the signal handler).
+`kill -TERM 1` instead of the `shutdown` op (tests the signal handler),
+`E2E_TIMEOUT` (default 30) to bound each client operation.
 
 Until the vsock fixes in this branch (see the e2e output) are merged into the
 main VMM, point `FLINT_VMM` at this lane's build:

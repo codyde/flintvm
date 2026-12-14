@@ -28,7 +28,7 @@ fn main() -> ExitCode {
 fn usage() {
     eprintln!(
         "\
-usage: flint-agent-client --uds <vsock.sock> <command> [args]
+usage: flint-agent-client --uds <vsock.sock> [--timeout SECS] <command> [args]
 
 commands:
   ping                            agent version and uptime
@@ -54,11 +54,21 @@ The --uds path is the VMM's --vsock-uds socket (Firecracker CONNECT protocol)."
 
 fn run(args: &[String]) -> Result<i32, String> {
     let mut uds: Option<PathBuf> = None;
+    let mut timeout: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--uds" => {
                 uds = Some(args.get(i + 1).ok_or("--uds needs a path")?.into());
+                i += 2;
+            }
+            "--timeout" => {
+                timeout = Some(
+                    args.get(i + 1)
+                        .ok_or("--timeout needs seconds")?
+                        .parse()
+                        .map_err(|_| "--timeout must be a number of seconds")?,
+                );
                 i += 2;
             }
             "-h" | "--help" | "help" => {
@@ -72,7 +82,12 @@ fn run(args: &[String]) -> Result<i32, String> {
     let rest = &args[i + 1..];
     let connect = || -> Result<AgentClient, String> {
         let uds = uds.as_deref().ok_or("--uds <vsock.sock> is required")?;
-        AgentClient::connect(uds).map_err(|e| format!("connect {}: {e}", uds.display()))
+        let c = AgentClient::connect(uds).map_err(|e| format!("connect {}: {e}", uds.display()))?;
+        if let Some(secs) = timeout {
+            c.set_timeout(Some(Duration::from_secs(secs)))
+                .map_err(|e| format!("set timeout: {e}"))?;
+        }
+        Ok(c)
     };
 
     match cmd.as_str() {
