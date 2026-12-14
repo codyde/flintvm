@@ -84,7 +84,9 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Cross-build the guest agent
-        run: cargo build --manifest-path crates/flint-agent/Cargo.toml --release --target aarch64-unknown-linux-musl
+        # The script runs cargo inside crates/flint-agent so its .cargo/config.toml
+        # (rust-lld, self-contained musl) applies; --manifest-path would not load it.
+        run: crates/flint-agent/scripts/build-agent.sh
 
       - name: Check the release scripts parse
         run: |
