@@ -117,6 +117,8 @@ pub struct Ready {
     pub vmm_running_ms: Option<u64>,
     /// Running event → agent sync/readiness confirmed.
     pub agent_ready_ms: Option<u64>,
+    /// Capability names reported by the guest agent (empty for old agents).
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

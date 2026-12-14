@@ -271,7 +271,15 @@ impl AgentClient {
     pub fn ping(&mut self) -> io::Result<Pong> {
         self.send(&Request::Ping)?;
         match self.recv()? {
-            Event::Pong { version, uptime_ms } => Ok(Pong { version, uptime_ms }),
+            Event::Pong {
+                version,
+                uptime_ms,
+                features,
+            } => Ok(Pong {
+                version,
+                uptime_ms,
+                features,
+            }),
             other => Err(unexpected("pong", &other)),
         }
     }
@@ -516,6 +524,8 @@ pub struct AgentPipe {
 pub struct Pong {
     pub version: String,
     pub uptime_ms: u64,
+    /// Capability names reported by the agent (empty for older agents).
+    pub features: Vec<String>,
 }
 
 fn unexpected(want: &str, got: &Event) -> io::Error {
@@ -585,6 +595,7 @@ mod tests {
                 &Event::Pong {
                     version: "1.0.1".into(),
                     uptime_ms: 7,
+                    features: Vec::new(),
                 },
             )
             .unwrap();
@@ -604,7 +615,8 @@ mod tests {
             c.ping().unwrap(),
             Pong {
                 version: "1.0.1".into(),
-                uptime_ms: 7
+                uptime_ms: 7,
+                features: Vec::new()
             }
         );
         let out = c.run(vec!["x".into()], ExecOptions::default()).unwrap();
@@ -837,6 +849,8 @@ pub struct ReadyInfo {
     pub version: String,
     pub uptime_ms: u64,
     pub boot_id: String,
+    /// Capability names reported by the agent (empty for older agents).
+    pub features: Vec<String>,
 }
 
 /// The unix socket the VMM dials for guest -> host port 5253.
@@ -953,10 +967,12 @@ impl ReadyListener {
                                 version: Some(version),
                                 uptime_ms: Some(uptime_ms),
                                 boot_id: Some(boot_id),
+                                features,
                             })) => events.push(ReadyInfo {
                                 version,
                                 uptime_ms,
                                 boot_id,
+                                features,
                             }),
                             Ok(Some(other)) => {
                                 eprintln!("ready-listen: ignoring {}", describe(&other));

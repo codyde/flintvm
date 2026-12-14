@@ -433,7 +433,17 @@ if "$FLINT" workspace create livews --image e2e-gitimg --mount "$LIVE:/work" >/d
     "$FLINT" workspace start livews >/dev/null 2>&1
   kept=$("$FLINT" workspace exec livews -- cat /work/from-host.txt 2>/dev/null)
   "$FLINT" workspace exec livews -- sh -c 'echo after-resume > /work/after-resume.txt' >/dev/null 2>&1
+  warm_ok=0
   if [ "$kept" = "from-host" ] && [ "$(cat "$LIVE/after-resume.txt" 2>/dev/null)" = "after-resume" ]; then
+    warm_ok=1
+  fi
+  # Cold stop/start keeps the same share too.
+  "$FLINT" workspace stop livews --cold >/dev/null 2>&1 &&
+    "$FLINT" workspace start livews >/dev/null 2>&1
+  cold_kept=$("$FLINT" workspace exec livews -- cat /work/from-host.txt 2>/dev/null)
+  "$FLINT" workspace exec livews -- sh -c 'echo after-cold > /work/after-cold.txt' >/dev/null 2>&1
+  if [ "$warm_ok" = "1" ] && [ "$cold_kept" = "from-host" ] &&
+     [ "$(cat "$LIVE/after-cold.txt" 2>/dev/null)" = "after-cold" ]; then
     live_ok=1
   fi
 fi
@@ -443,9 +453,22 @@ pull_live=$("$FLINT" workspace pull livews 2>&1); pull_rc=$?
 fork_read=$("$FLINT" workspace exec live-fork -- cat /work/from-guest.txt 2>/dev/null)
 if [ "$live_ok" = "1" ] && [ "$pull_rc" -ne 0 ] && echo "$pull_live" | grep -q "live host mount" &&
    [ "$refused_rc" -ne 0 ] && [ "$allowed_rc" -eq 0 ] && [ "$fork_read" = "from-guest" ]; then
-  pass "live mount host<->guest, warm restore, pull guard, fork --allow-shared-writes"
+  pass "live mount host<->guest, warm+cold restore, pull guard, fork --allow-shared-writes"
 else
   fail "workspace live mount" "live=$live_ok pull_rc=$pull_rc refused=$refused_rc allowed=$allowed_rc read=$fork_read"
+fi
+
+begin "read-only mount fork"
+RO="$TMP/ro-share"
+rm -rf "$RO"; mkdir -p "$RO"
+echo ro-data > "$RO/data.txt"
+if "$FLINT" workspace create rows --image e2e-gitimg --mount "$RO:/work:ro" >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec rows -- cat /work/data.txt 2>/dev/null)" = "ro-data" ] &&
+   "$FLINT" workspace fork rows --clone-name ro-fork >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec ro-fork -- cat /work/data.txt 2>/dev/null)" = "ro-data" ]; then
+  pass "read-only mount forks without --allow-shared-writes"
+else
+  fail "read-only mount fork"
 fi
 
 begin "workspace idle auto-pause"
@@ -549,6 +572,7 @@ begin "rm all"
 "$FLINT" workspace rm idlews --force >/dev/null 2>&1
 "$FLINT" workspace rm portws --force >/dev/null 2>&1
 "$FLINT" workspace rm livews --force >/dev/null 2>&1
+"$FLINT" workspace rm rows --force >/dev/null 2>&1
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')
 if "$FLINT" rm -f $names >/dev/null 2>&1 &&
    [ "$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = "0" ]; then

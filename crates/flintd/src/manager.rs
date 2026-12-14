@@ -754,6 +754,41 @@ impl Daemon {
         self.start_vm_timed(key).await.map(|(info, _)| info)
     }
 
+    /// Host shares must still exist at start/restore/cold-boot time; the VMM
+    /// would otherwise fail with an opaque share error.
+    fn validate_start_volumes(&self, row: &VmRow) -> DResult<()> {
+        for v in &row.info.volumes {
+            let path = std::path::Path::new(&v.host);
+            if !path.is_dir() {
+                let what = if path.exists() {
+                    "is not a directory"
+                } else {
+                    "does not exist"
+                };
+                return Err(DaemonError::unavailable(
+                    format!(
+                        "host share {} for {} is not available: {what}",
+                        v.host, v.guest
+                    ),
+                    "the host directory must exist before starting; recreate it, or remove/recreate the workspace with a valid --mount",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_agent_mount_support(features: &[String], image: &str) -> DResult<()> {
+        if features.iter().any(|f| f == "virtiofs-mounts") {
+            return Ok(());
+        }
+        Err(DaemonError::unavailable(
+            format!("the guest agent in image {image} does not support virtio-fs mounts"),
+            format!(
+                "image built by an older flint; rebuild it: `flint pull {image} --refresh` (or re-import an updated disk)"
+            ),
+        ))
+    }
+
     /// `start_vm` with a phase breakdown for `--timings` / debug logs.
     async fn start_vm_timed(self: &Arc<Self>, key: &str) -> DResult<(VmInfo, StartTimings)> {
         let row = self.resolve_vm(key)?;
@@ -780,6 +815,7 @@ impl Daemon {
             }
             _ => {}
         }
+        self.validate_start_volumes(&row)?;
         self.check_admission(row.info.mem_mib)?;
         let spec = self.spec_for(&row)?;
         if row.info.parent.is_some() && spec.restore.is_none() {
@@ -827,6 +863,23 @@ impl Daemon {
 
         match self.backend.wait_ready(&spec, pid).await {
             Ok(ready) => {
+                if !row.info.volumes.is_empty()
+                    && let Err(e) =
+                        Self::check_agent_mount_support(&ready.features, &row.info.image)
+                {
+                    let _ = self.backend.stop(&spec, pid).await;
+                    row.info.state = VmState::Error;
+                    row.info.pid = None;
+                    row.info.last_error = Some(e.body.error.clone());
+                    let _ = self.store.update_vm(&row);
+                    self.emit(
+                        "vm.error",
+                        Some(&row.info),
+                        Some(VmState::Error),
+                        Some(e.body.error.clone()),
+                    );
+                    return Err(e);
+                }
                 let finalize_start = Instant::now();
                 row.info.state = VmState::Running;
                 row.info.boot_ms = Some(ready.boot_ms);
@@ -3326,6 +3379,56 @@ mod tests {
 
     fn daemon(dir: &Path) -> Arc<Daemon> {
         Daemon::new(config(dir)).unwrap()
+    }
+
+    #[test]
+    fn mount_capability_is_required_and_actionable() {
+        assert!(
+            Daemon::check_agent_mount_support(&["virtiofs-mounts".to_string()], "agent").is_ok()
+        );
+        let err = Daemon::check_agent_mount_support(&[], "old-image").unwrap_err();
+        assert!(
+            err.body.error.contains("does not support virtio-fs mounts"),
+            "{}",
+            err.body.error
+        );
+        let hint = err.body.hint.unwrap_or_default();
+        assert!(hint.contains("flint pull old-image --refresh"), "{hint}");
+        assert!(hint.contains("re-import"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn missing_host_share_fails_start_with_a_friendly_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let host = dir.path().join("share");
+        std::fs::create_dir_all(&host).unwrap();
+        d.create_workspace(WorkspaceCreateRequest {
+            name: "share".into(),
+            mounts: vec![WorkspaceMount {
+                host: host.display().to_string(),
+                guest: "/work".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        d.stop_workspace("share", false).await.unwrap();
+        std::fs::remove_dir_all(&host).unwrap();
+        let err = d.start_workspace("share").await.unwrap_err();
+        assert!(
+            err.body.error.contains(&host.display().to_string()),
+            "{}",
+            err.body.error
+        );
+        assert!(
+            err.body.error.contains("not available"),
+            "{}",
+            err.body.error
+        );
+        std::fs::create_dir_all(&host).unwrap();
+        d.start_workspace("share").await.unwrap();
     }
 
     #[tokio::test]

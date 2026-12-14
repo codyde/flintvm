@@ -63,7 +63,9 @@ flint workspace pull web --branch agent-result
 
 A workspace can have several shares: `--mount ./repo:/work --mount ./cache:/cache:ro`.
 Mount paths are canonicalized and persisted; they are present on create, cold
-start and warm restore. Combining `--repo` with a mount covering `/work` is
+start and warm restore. Before every start/restore/cold boot the daemon checks
+that each host path still exists and is a directory, returning a friendly error
+naming the path instead of a VMM share failure. Combining `--repo` with a mount covering `/work` is
 refused (pick one mode). Forks of a workspace with a writable mount are refused
 by default because all clones would write the same host directory; pass
 `--allow-shared-writes` to fork anyway, or use a read-only mount (`:ro`).
@@ -96,10 +98,20 @@ $ flint workspace exec live-fork -- cat /work/from-guest.txt
 from-guest
 ```
 
-Note: images built before virtio-fs support embed an older `flint-agent` and
-ignore `flint.mounts`; rebuild the image (`flint images rm IMAGE && flint pull
-IMAGE`, or rebuild an imported disk with a current agent) so the guest mounts
-its shares.
+Images built before virtio-fs support embed an older `flint-agent` that ignores
+`flint.mounts`. The daemon now checks the agent's capability list in `ping`/
+`ready`: with mounts configured, a VM whose agent lacks `virtiofs-mounts` fails
+fast with:
+
+```
+the guest agent in image IMAGE does not support virtio-fs mounts
+  hint: image built by an older flint; rebuild it: `flint pull IMAGE --refresh`
+        (or re-import an updated disk)
+```
+
+OCI images built with the old schema auto-rebuild from cached layers on first
+use (the image schema is now 3); `flint pull IMAGE --refresh` forces a rebuild,
+and imported disks must be re-imported with a current agent.
 
 ## Run an agent (or a test suite) with the secret visible
 

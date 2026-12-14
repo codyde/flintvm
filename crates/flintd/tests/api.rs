@@ -754,7 +754,15 @@ fn raw_connect_reaches_the_guest_agent() {
         .unwrap()
         .expect("pong");
     match ev {
-        flint_proto::Event::Pong { version, .. } => assert_eq!(version, flint_proto::AGENT_VERSION),
+        flint_proto::Event::Pong {
+            version, features, ..
+        } => {
+            assert_eq!(version, flint_proto::AGENT_VERSION);
+            assert!(
+                features.iter().any(|f| f == "virtiofs-mounts"),
+                "agent must advertise virtiofs-mounts: {features:?}"
+            );
+        }
         other => panic!("expected pong, got {other:?}"),
     }
     stop_daemon(&socket, handle);
