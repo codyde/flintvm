@@ -28,6 +28,9 @@ pub struct Config {
     pub db_path: PathBuf,
     pub vms_dir: PathBuf,
     pub log_dir: PathBuf,
+    /// Short directory for per-VM unix sockets (AF_UNIX paths are limited to
+    /// 104 bytes; never derive them from a possibly long data dir).
+    pub run_dir: PathBuf,
     pub image_store: PathBuf,
     pub backend: BackendKind,
     pub vmm_bin: Option<PathBuf>,
@@ -200,10 +203,15 @@ impl Config {
         let image_store = env_path("FLINT_IMAGE_STORE")
             .or_else(|| file.image_store.clone().map(PathBuf::from))
             .unwrap_or_else(flint_image::default_store_dir);
+        let run_dir = env_path("FLINT_RUN_DIR").unwrap_or_else(|| {
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/flint-{uid}"))
+        });
         Config {
             db_path: data_dir.join("state.db"),
             vms_dir: data_dir.join("vms"),
             log_dir: data_dir.join("logs"),
+            run_dir: absolute(run_dir),
             image_store: absolute(image_store),
             socket,
             data_dir,

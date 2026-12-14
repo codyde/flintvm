@@ -18,6 +18,54 @@ use async_trait::async_trait;
 
 use crate::error::DResult;
 
+/// A raw bidirectional guest stream (an arbitrary vsock port).
+pub trait RawStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RawStream for T {}
+pub type BoxStream = Box<dyn RawStream>;
+
+/// Firecracker-style `CONNECT <port>` handshake on the VMM's vsock UDS, async.
+pub(crate) async fn vsock_connect(
+    uds: &std::path::Path,
+    port: u32,
+) -> std::io::Result<tokio::net::UnixStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(uds).await?;
+    stream
+        .write_all(format!("CONNECT {port}\n").as_bytes())
+        .await?;
+    stream.flush().await?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                format!("nothing listening on guest vsock port {port}"),
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > 128 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vsock handshake line too long",
+            ));
+        }
+    }
+    let line = String::from_utf8_lossy(&line);
+    if line.trim_end().starts_with("OK") {
+        Ok(stream)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("vsock handshake refused: {}", line.trim_end()),
+        ))
+    }
+}
+
 /// Everything a backend needs to boot or restore one VM.
 #[derive(Debug, Clone)]
 pub struct StartSpec {
@@ -97,6 +145,9 @@ pub trait VmmBackend: Send + Sync {
     async fn is_alive(&self, spec: &StartSpec, pid: u32) -> bool;
     /// Exit code if the backend has reaped the process.
     async fn exit_code(&self, pid: u32) -> Option<i32>;
+
+    /// Open a raw byte stream to an arbitrary guest vsock port.
+    async fn connect_guest(&self, spec: &StartSpec, port: u32) -> std::io::Result<BoxStream>;
 
     /// Remove sockets and other ephemeral files after the process is gone.
     fn cleanup(&self, spec: &StartSpec) {

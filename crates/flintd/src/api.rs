@@ -41,15 +41,18 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/vms/{key}/shell", get(shell_vm))
         .route("/v1/vms/{key}/logs", get(logs_vm))
         .route("/v1/vms/{key}/files", get(download_file).put(upload_file))
+        .route("/v1/vms/{key}/connect", post(connect_vm))
         .route("/v1/vms/{key}/snapshots", post(snapshot_vm))
         .route("/v1/vms/{key}/fork", post(fork_vm))
         .route("/v1/snapshots", get(list_snapshots))
+        .route("/v1/snapshots/prune", post(prune_snapshots))
         .route(
             "/v1/snapshots/{key}",
             get(get_snapshot).delete(delete_snapshot),
         )
         .route("/v1/images", get(list_images))
         .route("/v1/images/pull", post(pull_image))
+        .route("/v1/images/import", post(import_image))
         .route(
             "/v1/images/{reference}",
             axum::routing::delete(delete_image),
@@ -78,8 +81,23 @@ async fn info(State(d): State<Arc<Daemon>>) -> Json<Info> {
     Json(d.info())
 }
 
-async fn list_vms(State(d): State<Arc<Daemon>>) -> DResult<Json<VmList>> {
-    let vms = d.store.list_vms()?.into_iter().map(|r| r.info).collect();
+fn label_filters(q: &[(String, String)]) -> Vec<(String, String)> {
+    q.iter()
+        .filter(|(k, _)| k == "label")
+        .filter_map(|(_, v)| v.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+async fn list_vms(
+    State(d): State<Arc<Daemon>>,
+    Query(q): Query<Vec<(String, String)>>,
+) -> DResult<Json<VmList>> {
+    let labels = label_filters(&q);
+    let mut vms: Vec<VmInfo> = d.store.list_vms()?.into_iter().map(|r| r.info).collect();
+    if !labels.is_empty() {
+        vms.retain(|v| labels.iter().all(|(k, val)| v.labels.get(k) == Some(val)));
+    }
     Ok(Json(VmList { vms }))
 }
 
@@ -125,6 +143,60 @@ async fn pause_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DRes
 
 async fn resume_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<Json<VmInfo>> {
     Ok(Json(d.resume_vm(&key).await?))
+}
+
+// ---------------------------------------------------------------------------
+// raw guest vsock port (PROTOCOL §2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ConnectQuery {
+    pub port: u32,
+}
+
+async fn connect_vm(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    Query(q): Query<ConnectQuery>,
+    req: axum::extract::Request,
+) -> DResult<Response> {
+    let row = d.resolve_vm(&key)?;
+    d.require_running(&row)?;
+    let (parts, _body) = req.into_parts();
+    let on_upgrade = parts
+        .extensions
+        .get::<hyper::upgrade::OnUpgrade>()
+        .cloned()
+        .ok_or_else(|| {
+            DaemonError::bad_request("connect requires an HTTP upgrade")
+                .with_hint("for example `curl --unix-socket ~/.flint/flintd.sock -X POST 'http://localhost/v1/vms/NAME/connect?port=5252' -H 'Connection: Upgrade' -H 'Upgrade: flint-connect'`")
+        })?;
+    let port = q.port;
+    let spec = d.spec_for(&row)?;
+    // Connect before acknowledging the upgrade so a refused port is a real
+    // HTTP error the client can print.
+    let mut guest = d.backend.connect_guest(&spec, port).await.map_err(|e| {
+        DaemonError::unavailable(
+            format!("cannot connect to guest port {port} on VM {}: {e}", row.info.name),
+            "check that a service is listening on that guest vsock port (5252 is flint-agent); this is vsock, not TCP — publish TCP services with `flint run -p HOST:GUEST`",
+        )
+    })?;
+    let name = row.info.name.clone();
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                let _ = tokio::io::copy_bidirectional(&mut io, &mut guest).await;
+            }
+            Err(e) => tracing::debug!(vm = %name, "connect upgrade failed: {e}"),
+        }
+    });
+    Ok(Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "flint-connect")
+        .body(Body::empty())
+        .unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -650,7 +722,7 @@ async fn snapshot_vm(
     Path(key): Path<String>,
     Json(req): Json<CreateSnapshotRequest>,
 ) -> DResult<Response> {
-    let snap = d.snapshot_vm(&key, req.name, "").await?;
+    let snap = d.snapshot_vm(&key, req.name, req.labels).await?;
     Ok((StatusCode::CREATED, Json(snap)).into_response())
 }
 
@@ -659,7 +731,11 @@ async fn list_snapshots(
     Query(q): Query<Vec<(String, String)>>,
 ) -> DResult<Json<SnapshotList>> {
     let vm = q.iter().find(|(k, _)| k == "vm").map(|(_, v)| v.as_str());
-    let snapshots = d.store.list_snapshots(vm)?;
+    let labels = label_filters(&q);
+    let mut snapshots = d.store.list_snapshots(vm)?;
+    if !labels.is_empty() {
+        snapshots.retain(|s| labels.iter().all(|(k, val)| s.labels.get(k) == Some(val)));
+    }
     Ok(Json(SnapshotList { snapshots }))
 }
 
@@ -673,9 +749,19 @@ async fn get_snapshot(
 async fn delete_snapshot(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
+    Query(q): Query<DeleteQuery>,
 ) -> DResult<StatusCode> {
-    d.delete_snapshot(&key).await?;
+    let force = matches!(q.force.as_deref(), Some("1" | "true" | "yes"));
+    d.delete_snapshot(&key, force).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn prune_snapshots(
+    State(d): State<Arc<Daemon>>,
+    Json(req): Json<PruneSnapshotsRequest>,
+) -> DResult<Json<PruneSnapshotsResponse>> {
+    let pruned = d.prune_snapshots(req.dry_run).await?;
+    Ok(Json(PruneSnapshotsResponse { pruned }))
 }
 
 async fn fork_vm(
@@ -744,6 +830,15 @@ async fn pull_image(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(stream))
         .unwrap())
+}
+
+async fn import_image(
+    State(d): State<Arc<Daemon>>,
+    Json(req): Json<ImportImageRequest>,
+) -> DResult<Response> {
+    let path = std::path::PathBuf::from(&req.path);
+    let info = d.images.import(&req.name, &path, req.labels).await?;
+    Ok((StatusCode::CREATED, Json(info)).into_response())
 }
 
 async fn delete_image(

@@ -249,6 +249,9 @@ impl VmmBackend for ProcessBackend {
             }
         }
         std::fs::create_dir_all(&spec.vm_dir)?;
+        if let Some(dir) = spec.vsock_uds.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let _ = std::fs::remove_file(&spec.control_sock);
         let _ = std::fs::remove_file(&spec.vsock_uds);
         let _ = std::fs::remove_file(flint_agent_client::ready_socket_path(&spec.vsock_uds));
@@ -623,6 +626,16 @@ impl VmmBackend for ProcessBackend {
 
     async fn exit_code(&self, pid: u32) -> Option<i32> {
         self.exits.lock().unwrap().get(&pid).copied()
+    }
+
+    async fn connect_guest(
+        &self,
+        spec: &StartSpec,
+        port: u32,
+    ) -> std::io::Result<super::BoxStream> {
+        super::vsock_connect(&spec.vsock_uds, port)
+            .await
+            .map(|s| Box::new(s) as super::BoxStream)
     }
 }
 

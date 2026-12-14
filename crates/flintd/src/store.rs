@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     workdir TEXT,
     user TEXT,
     cmd TEXT NOT NULL DEFAULT '[]',
+    labels TEXT NOT NULL DEFAULT '{}',
     agent INTEGER NOT NULL DEFAULT 0,
     UNIQUE(vm_id, name)
 );
@@ -120,6 +121,7 @@ impl StateStore {
             "ALTER TABLE snapshots ADD COLUMN workdir TEXT",
             "ALTER TABLE snapshots ADD COLUMN user TEXT",
             "ALTER TABLE snapshots ADD COLUMN cmd TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE snapshots ADD COLUMN labels TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE vms ADD COLUMN vmm_log TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE vms ADD COLUMN workdir TEXT",
             "ALTER TABLE vms ADD COLUMN user TEXT",
@@ -228,14 +230,15 @@ impl StateStore {
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image,net,env,workdir,user,cmd,agent)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
                 s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
                 serde_json::to_string(&s.env).unwrap_or_else(|_| "{}".into()),
                 s.workdir, s.user,
                 serde_json::to_string(&s.cmd).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
                 s.agent as i64
             ],
         )?;
@@ -324,6 +327,7 @@ impl StateStore {
                 rootfs: r.get("rootfs")?,
                 created_at_ms: r.get("created_at_ms")?,
                 labels: json_map(r.get::<_, String>("labels")?),
+                kind: "oci".into(),
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -400,6 +404,7 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         user: r.get("user")?,
         cmd: serde_json::from_str(&r.get::<_, String>("cmd").unwrap_or_default())
             .unwrap_or_default(),
+        labels: json_map(r.get::<_, String>("labels").unwrap_or_default()),
         agent: r.get::<_, i64>("agent").unwrap_or(0) != 0,
     })
 }
@@ -488,6 +493,7 @@ mod tests {
             workdir: Some("/".into()),
             user: None,
             cmd: vec!["/bin/sh".into()],
+            labels: [("suite".into(), "test".into())].into(),
         };
         s.insert_snapshot(&snap).unwrap();
         assert!(

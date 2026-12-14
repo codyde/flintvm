@@ -246,6 +246,16 @@ pub struct ForkRequest {
     /// Explicit name; requires `count <= 1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Prefix for generated names, e.g. `--name-prefix web-`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_prefix: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Fork overrides must match the snapshot (v0.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
 }
@@ -272,6 +282,8 @@ pub struct SnapshotInfo {
     /// The source VM had a working guest agent when snapshotted.
     #[serde(default)]
     pub agent: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     /// Environment a fork should get for exec.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -288,6 +300,8 @@ pub struct SnapshotInfo {
 pub struct CreateSnapshotRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +417,9 @@ pub struct ImageInfo {
     pub created_at_ms: i64,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// "oci", "imported" or "local".
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -415,6 +432,29 @@ pub struct PullImageResponse {
     pub image: ImageInfo,
     /// False when the image was already present.
     pub pulled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportImageRequest {
+    /// Name to register, usable as `flint run NAME`.
+    pub name: String,
+    /// Host path to a prebuilt arm64 ext4 disk.
+    pub path: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneSnapshotsRequest {
+    /// Also remove snapshots whose VM records are gone (always true) or only
+    /// those with missing files.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneSnapshotsResponse {
+    pub pruned: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +537,12 @@ pub struct Event {
     pub state: Option<VmState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Labels of the VM (or of the snapshot's source VM).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// Snapshot name for snapshot/fork events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

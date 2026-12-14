@@ -2,7 +2,7 @@
 //! forwarders, state reconciliation and the event bus. HTTP handlers are a thin
 //! shell over this.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,12 @@ impl Daemon {
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(&cfg.vms_dir)?;
         std::fs::create_dir_all(&cfg.log_dir)?;
+        std::fs::create_dir_all(&cfg.run_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cfg.run_dir, std::fs::Permissions::from_mode(0o700));
+        }
         if let Some(dir) = cfg.socket.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -92,6 +98,17 @@ impl Daemon {
         state: Option<VmState>,
         message: Option<String>,
     ) {
+        self.emit_snapshot(kind, info, state, message, None);
+    }
+
+    fn emit_snapshot(
+        &self,
+        kind: &str,
+        info: Option<&VmInfo>,
+        state: Option<VmState>,
+        message: Option<String>,
+        snapshot: Option<&str>,
+    ) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let ev = Event {
             seq,
@@ -101,6 +118,8 @@ impl Daemon {
             vm_name: info.map(|i| i.name.clone()),
             state,
             message,
+            labels: info.map(|i| i.labels.clone()).unwrap_or_default(),
+            snapshot: snapshot.map(str::to_string),
         };
         let _ = self.events.send(ev);
     }
@@ -250,6 +269,8 @@ impl Daemon {
                 .create_from_snapshot(
                     &snap,
                     req.name.clone(),
+                    None,
+                    req.labels.clone(),
                     req.cpus,
                     req.mem_mib,
                     req.start,
@@ -370,15 +391,34 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_from_snapshot(
         self: &Arc<Self>,
         snap: &SnapshotInfo,
         requested_name: Option<String>,
+        name_prefix: Option<String>,
+        labels: BTreeMap<String, String>,
         cpus: Option<u32>,
         mem_mib: Option<u64>,
         start: Option<bool>,
         net_override: Option<String>,
     ) -> DResult<VmInfo> {
+        let requested_name = match (requested_name, name_prefix) {
+            (Some(name), _) => Some(name),
+            (None, Some(prefix)) => {
+                if !prefix.is_empty()
+                    && !prefix.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')
+                    })
+                {
+                    return Err(DaemonError::bad_request(format!(
+                        "invalid --name-prefix {prefix:?}: use lowercase letters, digits, '.', '_' or '-'"
+                    )));
+                }
+                Some(format!("{prefix}{}", names::generate()))
+            }
+            (None, None) => None,
+        };
         let name = self.unique_name(requested_name)?;
         let cpus = cpus
             .unwrap_or(snap.cpus)
@@ -443,11 +483,15 @@ impl Daemon {
             exit_code: None,
             boot_ms: None,
             parent: Some(snap.id.clone()),
-            labels: [(
-                "forked-from".to_string(),
-                format!("{}/{}", snap.vm_name, snap.name),
-            )]
-            .into(),
+            labels: {
+                let mut merged = snap.labels.clone();
+                merged.extend(labels);
+                merged.insert(
+                    "forked-from".to_string(),
+                    format!("{}/{}", snap.vm_name, snap.name),
+                );
+                merged
+            },
             env: snap.env.clone(),
             ports,
             cmd: snap.cmd.clone(),
@@ -468,11 +512,12 @@ impl Daemon {
             cmdline_extra: String::new(),
         };
         self.store.insert_vm(&row)?;
-        self.emit(
-            "vm.created",
+        self.emit_snapshot(
+            "vm.forked",
             Some(&row.info),
             Some(row.info.state),
             Some(format!("forked from snapshot {}", snap.name)),
+            Some(&snap.name),
         );
         if start.unwrap_or(true) {
             match self.start_vm(&id).await {
@@ -532,7 +577,12 @@ impl Daemon {
         row.info.started_at_ms = Some(now_ms());
         row.info.stopped_at_ms = None;
         self.store.update_vm(&row)?;
-        self.emit("vm.state", Some(&row.info), Some(VmState::Starting), None);
+        self.emit(
+            "vm.starting",
+            Some(&row.info),
+            Some(VmState::Starting),
+            None,
+        );
 
         let pid = match self.backend.start(&spec).await {
             Ok(pid) => pid,
@@ -541,7 +591,7 @@ impl Daemon {
                 row.info.last_error = Some(e.body.error.clone());
                 let _ = self.store.update_vm(&row);
                 self.emit(
-                    "vm.state",
+                    "vm.error",
                     Some(&row.info),
                     Some(VmState::Error),
                     Some(e.body.error.clone()),
@@ -565,7 +615,7 @@ impl Daemon {
                     row.info.last_error = Some(e.body.error.clone());
                     let _ = self.store.update_vm(&row);
                     self.emit(
-                        "vm.state",
+                        "vm.error",
                         Some(&row.info),
                         Some(VmState::Error),
                         Some(e.body.error.clone()),
@@ -573,7 +623,7 @@ impl Daemon {
                     return Err(e);
                 }
                 self.emit(
-                    "vm.state",
+                    "vm.ready",
                     Some(&row.info),
                     Some(VmState::Running),
                     Some(format!("ready in {} ms", ready.boot_ms)),
@@ -599,7 +649,7 @@ impl Daemon {
                 });
                 self.store.update_vm(&row)?;
                 self.emit(
-                    "vm.state",
+                    "vm.error",
                     Some(&row.info),
                     Some(VmState::Error),
                     Some(e.body.error.clone()),
@@ -640,7 +690,7 @@ impl Daemon {
                     None => "guest stopped".to_string(),
                 };
                 d.emit(
-                    "vm.state",
+                    "vm.exited",
                     Some(&row.info),
                     Some(VmState::Stopped),
                     Some(message),
@@ -672,7 +722,7 @@ impl Daemon {
         row.info.exit_code = self.backend.exit_code(pid).await;
         self.store.update_vm(&row)?;
         self.emit(
-            "vm.state",
+            "vm.stopped",
             Some(&row.info),
             Some(VmState::Stopped),
             Some("stopped by user".into()),
@@ -729,7 +779,7 @@ impl Daemon {
         row.info.state = VmState::Running;
         self.store.update_vm(&row)?;
         self.emit(
-            "vm.state",
+            "vm.ready",
             Some(&row.info),
             Some(VmState::Running),
             Some("resumed".into()),
@@ -785,8 +835,9 @@ impl Daemon {
         self: &Arc<Self>,
         key: &str,
         name: Option<String>,
-        _prefix: &str,
+        labels: BTreeMap<String, String>,
     ) -> DResult<SnapshotInfo> {
+        let request_labels = labels;
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
         let guard = self.lock_for(&id);
@@ -809,6 +860,9 @@ impl Daemon {
             ))
             .with_hint("recreate it with `--cpus 2` (the default) to snapshot or fork"));
         }
+        // A snapshot carries the VM labels so forks inherit provenance.
+        let mut labels = row.info.labels.clone();
+        labels.extend(request_labels);
         let snap_name = match name {
             Some(n) => {
                 if n.is_empty() || n.len() > 63 || n.contains('/') {
@@ -852,6 +906,7 @@ impl Daemon {
             image: row.info.image.clone(),
             net: row.info.net.clone(),
             agent: row.info.agent,
+            labels,
             env: row.info.env.clone(),
             workdir: row.info.workdir.clone(),
             user: row.info.user.clone(),
@@ -878,6 +933,11 @@ impl Daemon {
                 "--name only makes sense with a single fork",
             ));
         }
+        if req.name.is_some() && req.name_prefix.is_some() {
+            return Err(DaemonError::bad_request(
+                "use either --name or --name-prefix, not both",
+            ));
+        }
         let snap = match self.resolve_snapshot(source) {
             Ok(s) => s,
             Err(e) if e.status == axum::http::StatusCode::NOT_FOUND => {
@@ -899,6 +959,32 @@ impl Daemon {
             }
             Err(e) => return Err(e),
         };
+        // Resources are fixed by the snapshot in v0.1; accept the flags only
+        // when they match so scripts can be explicit without silently differing.
+        if let Some(cpus) = req.cpus
+            && cpus != snap.cpus
+        {
+            {
+                return Err(DaemonError::conflict(format!(
+                    "a fork must match the snapshot: it has {} vCPU{}, you asked for {cpus}",
+                    snap.cpus,
+                    if snap.cpus == 1 { "" } else { "s" }
+                ))
+                .with_hint("fork resources are fixed by the snapshot in v0.1; snapshot a VM with the size you want"));
+            }
+        }
+        if let Some(mem) = req.mem_mib
+            && mem != snap.mem_mib
+        {
+            {
+                return Err(DaemonError::conflict(format!(
+                    "a fork must match the snapshot: it has {} of memory, you asked for {}",
+                    format_mib(snap.mem_mib),
+                    format_mib(mem)
+                ))
+                .with_hint("fork resources are fixed by the snapshot in v0.1; snapshot a VM with the size you want"));
+            }
+        }
         // Restores in parallel: the whole point of forks is that N clones take
         // about as long as one.
         let mut futures = Vec::new();
@@ -906,9 +992,11 @@ impl Daemon {
             let d = Arc::clone(self);
             let snap = snap.clone();
             let name = req.name.clone();
+            let prefix = req.name_prefix.clone();
+            let labels = req.labels.clone();
             let start = req.start;
             futures.push(async move {
-                d.create_from_snapshot(&snap, name, None, None, start, None)
+                d.create_from_snapshot(&snap, name, prefix, labels, None, None, start, None)
                     .await
             });
         }
@@ -931,20 +1019,100 @@ impl Daemon {
         Ok(out)
     }
 
-    pub async fn delete_snapshot(&self, key: &str) -> DResult<()> {
+    pub async fn delete_snapshot(&self, key: &str, force: bool) -> DResult<()> {
         let snap = self.resolve_snapshot(key)?;
+        let forks: Vec<VmInfo> = self
+            .store
+            .list_vms()?
+            .into_iter()
+            .filter(|r| r.info.parent.as_deref() == Some(snap.id.as_str()))
+            .map(|r| r.info)
+            .collect();
+        if !forks.is_empty() && !force {
+            let names: Vec<&str> = forks.iter().take(3).map(|v| v.name.as_str()).collect();
+            return Err(DaemonError::conflict(format!(
+                "snapshot {}/{} is the parent of {} fork{} ({}{})",
+                snap.vm_name,
+                snap.name,
+                forks.len(),
+                if forks.len() == 1 { "" } else { "s" },
+                names.join(", "),
+                if forks.len() > 3 { ", …" } else { "" }
+            ))
+            .with_hint(format!(
+                "remove those VMs first, or force it: `flint snapshots rm {} --force` (running forks keep running but cannot be restarted)",
+                snap.id
+            )));
+        }
         let path = PathBuf::from(&snap.path);
         if path.starts_with(&self.cfg.vms_dir) {
             let _ = std::fs::remove_dir_all(&path);
         }
         self.store.delete_snapshot(&snap.id)?;
-        self.emit(
+        self.emit_snapshot(
             "snapshot.removed",
             None,
             None,
             Some(format!("snapshot {}/{} removed", snap.vm_name, snap.name)),
+            Some(&snap.name),
         );
         Ok(())
+    }
+
+    /// Remove snapshot records whose files are gone and snapshot directories
+    /// with no record (e.g. after a crash or a manual delete).
+    pub async fn prune_snapshots(&self, dry_run: bool) -> DResult<Vec<String>> {
+        let mut pruned = Vec::new();
+        let records = self.store.list_snapshots(None)?;
+        for snap in &records {
+            if !Path::new(&snap.path).is_dir() {
+                pruned.push(format!("{}/{}", snap.vm_name, snap.name));
+                if !dry_run {
+                    self.store.delete_snapshot(&snap.id)?;
+                }
+            }
+        }
+        if let Ok(vms) = std::fs::read_dir(&self.cfg.vms_dir) {
+            for vm in vms.flatten() {
+                let snaps_dir = vm.path().join("snapshots");
+                let Ok(entries) = std::fs::read_dir(&snaps_dir) else {
+                    continue;
+                };
+                let vm_id = vm.file_name().to_string_lossy().to_string();
+                // Forks keep a copy of their parent's snapshot chain in their
+                // store so restores work; those directories are not orphans.
+                if self
+                    .store
+                    .get_vm(&vm_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.info.parent.is_some())
+                {
+                    continue;
+                }
+                for entry in entries.flatten() {
+                    if !entry.path().is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let known = records.iter().any(|s| s.vm_id == vm_id && s.name == name);
+                    if !known {
+                        let vm_name = self
+                            .store
+                            .get_vm(&vm_id)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.info.name)
+                            .unwrap_or_else(|| vm_id.clone());
+                        pruned.push(format!("{vm_name}/{name}"));
+                        if !dry_run {
+                            let _ = std::fs::remove_dir_all(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(pruned)
     }
 
     // -- port forwards -----------------------------------------------------
@@ -1047,8 +1215,8 @@ impl Daemon {
             cmdline: row.cmdline_extra.clone(),
             vm_dir: dir.clone(),
             store: dir,
-            vsock_uds: PathBuf::from(&info.vm_dir).join("vsock.sock"),
-            control_sock: PathBuf::from(&info.vm_dir).join("control.sock"),
+            vsock_uds: self.cfg.run_dir.join(&info.id).join("vsock.sock"),
+            control_sock: self.cfg.run_dir.join(&info.id).join("control.sock"),
             console_log: PathBuf::from(&info.console_log),
             vmm_log: PathBuf::from(&info.vmm_log),
             clone_id: restore.as_ref().map(|_| clone_id_for(&info.id)),
@@ -1165,7 +1333,7 @@ impl Daemon {
                         row.info.state = VmState::Running;
                         self.store.update_vm(&row)?;
                         self.emit(
-                            "vm.state",
+                            "vm.ready",
                             Some(&row.info),
                             Some(VmState::Running),
                             Some("adopted after restart".into()),
@@ -1198,7 +1366,7 @@ impl Daemon {
                     }
                     changes += 1;
                     self.emit(
-                        "vm.state",
+                        "vm.stopped",
                         Some(&row.info),
                         Some(VmState::Stopped),
                         Some("reconciled: VM process was gone".into()),
@@ -1429,7 +1597,7 @@ mod tests {
         assert_eq!(out.code, Some(0));
 
         let snap = d
-            .snapshot_vm(&vm.name, Some("base".into()), "")
+            .snapshot_vm(&vm.name, Some("base".into()), BTreeMap::new())
             .await
             .unwrap();
         assert_eq!(snap.kind, "full");
@@ -1532,7 +1700,7 @@ mod tests {
             .await
             .unwrap();
         let err = d
-            .snapshot_vm(&vm.name, Some("s".into()), "")
+            .snapshot_vm(&vm.name, Some("s".into()), BTreeMap::new())
             .await
             .unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
@@ -1579,7 +1747,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path());
         let vm = d.create_vm(CreateVmRequest::default()).await.unwrap();
-        d.snapshot_vm(&vm.name, Some("base".into()), "")
+        d.snapshot_vm(&vm.name, Some("base".into()), BTreeMap::new())
             .await
             .unwrap();
         let fork = d
@@ -1593,7 +1761,7 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        d.delete_snapshot("base").await.unwrap();
+        d.delete_snapshot("base", true).await.unwrap();
         d.remove_vm(&fork.name, true).await.unwrap();
         assert!(d.resolve_vm(&fork.name).is_err());
     }

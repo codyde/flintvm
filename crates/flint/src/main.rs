@@ -67,6 +67,8 @@ pub enum Cmd {
     Exec(ExecArgs),
     /// Open an interactive shell in a VM.
     Shell(ShellArgs),
+    /// Connect stdio to a raw guest vsock port (like nc).
+    Connect(ConnectArgs),
     /// Copy a file between the host and a VM (NAME:/path).
     Cp(CpArgs),
     /// Stop a VM.
@@ -90,8 +92,8 @@ pub enum Cmd {
     Fork(ForkArgs),
     /// Pull an OCI image and build a bootable root disk.
     Pull(PullArgs),
-    /// List images.
-    Images,
+    /// List, import or remove images.
+    Images(ImagesArgs),
     /// Show a VM's console log.
     Logs(LogsArgs),
     /// Show full details of a VM.
@@ -183,6 +185,16 @@ pub struct ExecArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct ConnectArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Guest vsock port (e.g. 5252 for flint-agent).
+    #[arg(value_name = "PORT")]
+    pub port: u16,
+}
+
+#[derive(Args, Debug)]
 pub struct ShellArgs {
     /// VM name or id.
     #[arg(value_name = "NAME")]
@@ -227,6 +239,9 @@ pub struct SnapshotArgs {
     /// Snapshot name (default: generated).
     #[arg(long = "name", value_name = "SNAPSHOT")]
     pub snapshot_name: Option<String>,
+    /// Label the snapshot, KEY=VAL (repeatable).
+    #[arg(long = "label", value_name = "K=V")]
+    pub labels: Vec<String>,
     /// Pause the VM before snapshotting and leave it paused.
     #[arg(long, hide = true)]
     pub leave_paused: bool,
@@ -245,12 +260,30 @@ pub enum SnapshotsCmd {
         /// Only snapshots of this VM.
         #[arg(long, value_name = "NAME")]
         vm: Option<String>,
+        /// Only snapshots with this label (repeatable).
+        #[arg(long = "label", value_name = "K=V")]
+        label: Vec<String>,
+    },
+    /// Show one snapshot in detail.
+    Inspect {
+        /// Snapshot name, id, or VM/SNAPSHOT.
+        #[arg(value_name = "SNAPSHOT")]
+        key: String,
     },
     /// Remove a snapshot.
     Rm {
         /// Snapshot name, id, or VM/SNAPSHOT.
         #[arg(value_name = "SNAPSHOT")]
         key: String,
+        /// Remove even if live forks use it (they keep running, cannot restart).
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Remove orphaned snapshots (missing files or no record).
+    Prune {
+        /// Show what would be removed without removing it.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -265,6 +298,18 @@ pub struct ForkArgs {
     /// Name for a single clone.
     #[arg(long)]
     pub name: Option<String>,
+    /// Prefix for generated clone names, e.g. `web-`.
+    #[arg(long)]
+    pub name_prefix: Option<String>,
+    /// Label each clone, KEY=VAL (repeatable).
+    #[arg(long = "label", value_name = "K=V")]
+    pub labels: Vec<String>,
+    /// Must match the snapshot's vCPUs.
+    #[arg(long)]
+    pub cpus: Option<u32>,
+    /// Must match the snapshot's memory.
+    #[arg(short = 'm', long, value_name = "SIZE")]
+    pub mem: Option<String>,
     /// Create but do not boot the clones.
     #[arg(long)]
     pub no_start: bool,
@@ -291,6 +336,35 @@ pub struct LogsArgs {
     /// Show the VMM's diagnostics and machine-readable events instead of the guest console.
     #[arg(long)]
     pub vmm: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ImagesArgs {
+    #[command(subcommand)]
+    pub cmd: Option<ImagesCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ImagesCmd {
+    /// List images (default).
+    Ls,
+    /// Register a prebuilt arm64 ext4 disk as an image.
+    Import {
+        /// Name to register (usable with `flint run NAME`).
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Path to a prebuilt ext4 disk.
+        #[arg(value_name = "DISK")]
+        path: PathBuf,
+        /// Label the image, KEY=VAL (repeatable).
+        #[arg(long = "label", value_name = "K=V")]
+        label: Vec<String>,
+    },
+    /// Remove an image.
+    Rm {
+        #[arg(value_name = "IMAGE")]
+        reference: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -400,6 +474,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Ls(args) => cmd_vm::ls(&ctx(true)?, args),
         Cmd::Exec(args) => cmd_exec::exec(&ctx(true)?, args),
         Cmd::Shell(args) => cmd_exec::shell(&ctx(true)?, args),
+        Cmd::Connect(args) => cmd_exec::connect(&ctx(true)?, args),
         Cmd::Cp(args) => cmd_exec::cp(&ctx(true)?, args),
         Cmd::Stop(args) => cmd_vm::stop(&ctx(true)?, args),
         Cmd::Start(args) => cmd_vm::start(&ctx(true)?, args),
@@ -411,7 +486,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Snapshots(args) => cmd_snapshot::snapshots(&ctx(true)?, args),
         Cmd::Fork(args) => cmd_snapshot::fork(&ctx(true)?, args),
         Cmd::Pull(args) => cmd_system::pull(&ctx(true)?, args),
-        Cmd::Images => cmd_system::images(&ctx(true)?),
+        Cmd::Images(args) => cmd_system::images(&ctx(true)?, args),
         Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),

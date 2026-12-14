@@ -15,7 +15,8 @@ use crate::error::{Error, Result};
 use crate::ext4::{self, ToolPaths};
 use crate::flatten::{DataSource, FsTree, MetaEntry, MetaKind, materialize_layer, scan_layer};
 use crate::manifest::{
-    AgentInfo, Descriptor, ImageIndex, ImageManifest, ImageMeta, LayerInfo, ResolvedImage, Timings,
+    AgentInfo, Descriptor, ImageIndex, ImageManifest, ImageMeta, LayerInfo, ResolvedImage,
+    SCHEMA_VERSION, Timings,
 };
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::reference::Reference;
@@ -625,7 +626,7 @@ impl Store {
         timings.total_ms = started.elapsed().as_millis() as u64;
 
         let meta = ImageMeta {
-            schema: 1,
+            schema: SCHEMA_VERSION,
             reference: resolved.reference.clone(),
             requested: requested.to_string(),
             digest: resolved.manifest_digest.clone(),
@@ -1059,6 +1060,10 @@ fn flint_config_files(config: &ImageConfig) -> Vec<(String, Vec<u8>)> {
         env.push('\n');
     }
     files.push(("etc/flint/env".to_string(), env.into_bytes()));
+    files.push((
+        "etc/flint/version".to_string(),
+        format!("{SCHEMA_VERSION}\n").into_bytes(),
+    ));
 
     let cmd = serde_json::json!({
         "entrypoint": config.entrypoint.clone().unwrap_or_default(),

@@ -7,18 +7,37 @@ use crate::error::CliError;
 use crate::ui::Table;
 
 pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
-    let mut vms = ctx.client.list_vms().map_err(CliError::from_client)?;
+    // `--filter label=k=v` asks the daemon; state filters stay client-side.
+    let (label_filter, state_filter) = match args.filter.as_deref() {
+        Some(filter) => match filter
+            .strip_prefix("label=")
+            .and_then(|s| s.split_once('='))
+        {
+            Some((k, v)) => (
+                std::collections::BTreeMap::from([(k.to_string(), v.to_string())]),
+                None,
+            ),
+            None => (std::collections::BTreeMap::new(), Some(filter.to_string())),
+        },
+        None => (std::collections::BTreeMap::new(), None),
+    };
+    let mut vms = if label_filter.is_empty() {
+        ctx.client.list_vms()
+    } else {
+        ctx.client.list_vms_with_labels(&label_filter)
+    }
+    .map_err(CliError::from_client)?;
     if args.running {
         vms.retain(|v| v.state.is_active());
     }
-    if let Some(filter) = &args.filter {
+    if let Some(filter) = &state_filter {
         let wanted: VmState = filter.parse().map_err(|e: String| {
-            CliError::new(e).hint("states: running, paused, stopped, error")
+            CliError::new(e).hint("states: running, paused, stopped, error; or label=k=v")
         })?;
         vms.retain(|v| v.state == wanted);
     }
     if ctx.json {
-        return ctx.by_json(&VmList { vms });
+        return ctx.by_json(&vms);
     }
     if vms.is_empty() {
         ctx.ui

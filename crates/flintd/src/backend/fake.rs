@@ -91,6 +91,9 @@ impl VmmBackend for FakeBackend {
         )?;
 
         // Bind the vsock UDS and serve the agent protocol for real.
+        if let Some(dir) = spec.vsock_uds.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let _ = std::fs::remove_file(&spec.vsock_uds);
         let listener = UnixListener::bind(&spec.vsock_uds).map_err(|e| {
             DaemonError::internal(format!("fake vsock bind {}: {e}", spec.vsock_uds.display()))
@@ -222,6 +225,22 @@ impl VmmBackend for FakeBackend {
 
     async fn exit_code(&self, _pid: u32) -> Option<i32> {
         None
+    }
+
+    async fn connect_guest(
+        &self,
+        spec: &StartSpec,
+        port: u32,
+    ) -> std::io::Result<super::BoxStream> {
+        if !self.running.lock().unwrap().contains(&spec.vm_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "fake VM is not running",
+            ));
+        }
+        super::vsock_connect(&spec.vsock_uds, port)
+            .await
+            .map(|s| Box::new(s) as super::BoxStream)
     }
 
     fn cleanup(&self, spec: &StartSpec) {
