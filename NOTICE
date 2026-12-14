@@ -12,3 +12,11 @@ have been modified (renamed and extended).
 ignition's HVF backend (crates/hvf) is derived from libkrun
 (https://github.com/containers/libkrun), Copyright the libkrun authors, licensed
 under the Apache License, Version 2.0.
+
+Linux kernel Images built from images/kernel are Linux kernel binaries,
+licensed under GPL-2.0. They are built from the unmodified upstream tarball
+pinned in images/kernel/kernel.env with images/kernel/config-flint-aarch64;
+there are no local source patches. The build scripts and kernel config in
+images/kernel are licensed under the Apache License, Version 2.0 like flint.
+Any published kernel Image must be accompanied by the corresponding source
+(upstream tarball) and this config.

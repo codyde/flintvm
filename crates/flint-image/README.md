@@ -32,6 +32,11 @@ $ flint-image info alpine:3.21
 $ flint-image resolve ghcr.io/owner/app:tag
 $ flint-image clone alpine:3.21 /tmp/vm.ext4
 $ flint-image rm alpine:3.21
+
+$ flint-image kernel fetch        # pinned guest kernel -> ~/.flint/kernels
+$ flint-image kernel ls
+$ flint-image kernel path
+$ flint-image kernel fetch --from images/kernel/out/flint-kernel-6.18.67-arm64
 ```
 
 The store defaults to `~/.flint/images` (override with `--store` or
@@ -80,6 +85,18 @@ alone:
 
 The image's OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
 labels, exposed ports, stop signal) is stored in `meta.json` next to the disk.
+
+## Guest kernel assets
+
+`assets.rs` pins flint's own kernel (`images/kernel/`, Linux 6.18.67 LTS,
+`uname` `6.18.67-flint`, 18,061,824 bytes, sha256
+`ae4c4ba6…`). `fetch_kernel` downloads the asset by URL, streams it to a
+`.part` file while hashing, verifies the sha256 and renames it into
+`~/.flint/kernels/` (override with `FLINT_KERNEL_DIR`). Existing correct files
+are skipped. The release URL is a placeholder for now; override it with
+`FLINT_KERNEL_URL` / `FLINT_KERNEL_SHA256` (or `--kernel-url` / `--kernel-sha256`)
+and install a local build with `install_from_file` / `kernel fetch --from`.
+`ensure_default_kernel()` is the daemon's one-call first-run path.
 
 ## Store layout
 
