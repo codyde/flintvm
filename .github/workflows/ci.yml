@@ -101,10 +101,13 @@ jobs:
     # runner with the labels `self-hosted, macOS, ARM64, hvf`.
     # Run on demand, on main, or on a PR labelled `hvf` (VM tests take minutes
     # and the machine is shared).
+    # Set the repository variable FLINT_HVF_RUNNER=true once such a runner exists;
+    # without it this job is skipped instead of waiting in the queue.
     if: >
+      vars.FLINT_HVF_RUNNER == 'true' && (
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'hvf'))
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'hvf')))
     runs-on: [self-hosted, macOS, ARM64, hvf]
     timeout-minutes: 60
     steps:
