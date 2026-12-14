@@ -194,6 +194,7 @@ impl Muxer {
                 }
             }
             OP_SHUTDOWN | OP_RST => {
+                log::warn!("vsock: guest closed connection {key:?} (op={})", hdr.op);
                 if let Some(mut conn) = self.conns.remove(&key) {
                     conn.close();
                     self.queue(OP_RST, guest_port, host_port, 0);

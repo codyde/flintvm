@@ -133,7 +133,12 @@ impl Connection {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
+                Err(e) => {
+                    log::warn!(
+                        "vsock: host write failed, closing {}/{}: {e}",
+                        self.guest_port,
+                        self.host_port
+                    );
                     self.state = ConnState::Closed;
                     return;
                 }
