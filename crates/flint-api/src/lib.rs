@@ -190,6 +190,9 @@ pub struct VmInfo {
     /// Network mode: "user", "socket_vmnet" or None for no NIC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Host directories shared into this VM over virtio-fs.
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
     pub kernel: String,
     pub rootfs: String,
     pub vm_dir: String,
@@ -260,6 +263,34 @@ pub struct ForkResponse {
     pub timings: Vec<CloneTiming>,
 }
 
+/// A host directory shared into the guest over virtio-fs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volume {
+    /// Absolute host directory path.
+    pub host: String,
+    /// Absolute mount point inside the guest.
+    pub guest: String,
+    /// Mount read-only (device also rejects mutating operations).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// The mount tag the VMM/agent use for volume `i`.
+pub fn volume_tag(i: usize) -> String {
+    format!("vol{i}")
+}
+
+impl Volume {
+    /// `flint.mounts=` entry (`TAG:/guest[:ro]`).
+    pub fn mount_spec(&self, tag: &str) -> String {
+        format!(
+            "{tag}:{}{}",
+            self.guest,
+            if self.read_only { ":ro" } else { "" }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateVmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +322,9 @@ pub struct CreateVmRequest {
     /// Network mode ("user" is the default; "none" disables the NIC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Host directories shared over virtio-fs (read-write unless marked).
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,6 +346,10 @@ pub struct ForkRequest {
     pub mem_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
+    /// Permit forking a snapshot with writable host shares (clones then write
+    /// the same host directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_shared_writes: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +371,9 @@ pub struct SnapshotInfo {
     /// Network mode of the source VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Host shares the VM had at snapshot time (restore/fork need the same).
+    #[serde(default)]
+    pub volumes: Vec<Volume>,
     /// The source VM had a working guest agent when snapshotted.
     #[serde(default)]
     pub agent: bool,

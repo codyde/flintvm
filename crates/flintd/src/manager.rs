@@ -287,6 +287,48 @@ impl Daemon {
         Ok(())
     }
 
+    /// Validate host shares and make host paths absolute/canonical.
+    fn normalize_volumes(&self, volumes: &[flint_api::Volume]) -> DResult<Vec<flint_api::Volume>> {
+        let mut out = Vec::with_capacity(volumes.len());
+        for (i, v) in volumes.iter().enumerate() {
+            if !v.guest.starts_with('/')
+                || v.guest.contains([':', ','])
+                || v.guest.split('/').any(|c| c == "..")
+                || v.guest.chars().any(char::is_whitespace)
+            {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid guest mount path {:?}",
+                    v.guest
+                ))
+                .with_hint("use an absolute path without ':', ',' or whitespace, e.g. /work"));
+            }
+            if out.iter().any(|o: &flint_api::Volume| o.guest == v.guest) {
+                return Err(DaemonError::bad_request(format!(
+                    "duplicate guest mount path {:?}",
+                    v.guest
+                )));
+            }
+            let host = std::fs::canonicalize(&v.host).map_err(|e| {
+                DaemonError::bad_request(format!("share {}: {}: {e}", v.guest, v.host))
+                    .with_hint("the host path must be an existing directory")
+            })?;
+            if !host.is_dir() {
+                return Err(DaemonError::bad_request(format!(
+                    "share {}: {} is not a directory",
+                    v.guest,
+                    host.display()
+                )));
+            }
+            let _ = i;
+            out.push(flint_api::Volume {
+                host: host.display().to_string(),
+                guest: v.guest.clone(),
+                read_only: v.read_only,
+            });
+        }
+        Ok(out)
+    }
+
     fn normalize_net(&self, requested: Option<String>) -> DResult<Option<String>> {
         let mode = requested
             .filter(|s| !s.is_empty())
@@ -346,6 +388,7 @@ impl Daemon {
             ));
         }
         let net = self.normalize_net(req.net.clone())?;
+        let volumes = self.normalize_volumes(&req.volumes)?;
 
         // Docker semantics: with no CMD, run the image's default command. The CLI
         // falls back to a shell only when the image has none.
@@ -386,7 +429,16 @@ impl Daemon {
         }
         let disk_clone_ms = disk_start.elapsed().as_millis() as u64;
 
-        let cmdline_extra = format!("init={} flint.hostname={name}", self.cfg.init);
+        let mut cmdline_extra = format!("init={} flint.hostname={name}", self.cfg.init);
+        if !volumes.is_empty() {
+            let specs: Vec<String> = volumes
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v.mount_spec(&flint_api::volume_tag(i)))
+                .collect();
+            cmdline_extra.push_str(" flint.mounts=");
+            cmdline_extra.push_str(&specs.join(","));
+        }
         let info = VmInfo {
             id: id.clone(),
             name,
@@ -408,6 +460,7 @@ impl Daemon {
             workdir: image.workdir.clone(),
             user: image.user.clone(),
             net,
+            volumes,
             kernel: image.kernel.display().to_string(),
             rootfs: disk.display().to_string(),
             vm_dir: dir.display().to_string(),
@@ -594,6 +647,7 @@ impl Daemon {
             workdir: snap.workdir.clone(),
             user: snap.user.clone(),
             net,
+            volumes: snap.volumes.clone(),
             kernel: snap.path.clone(),
             rootfs: snap.path.clone(),
             vm_dir: dir.display().to_string(),
@@ -1056,6 +1110,7 @@ impl Daemon {
             cpus: row.info.cpus,
             image: row.info.image.clone(),
             net: row.info.net.clone(),
+            volumes: row.info.volumes.clone(),
             agent: row.info.agent,
             labels,
             env: row.info.env.clone(),
@@ -1135,6 +1190,24 @@ impl Daemon {
                 ))
                 .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
             }
+        }
+        if snap.volumes.iter().any(|v| !v.read_only)
+            && req.allow_shared_writes != Some(true)
+        {
+            return Err(DaemonError::conflict(format!(
+                "snapshot {}/{} has writable host share{} ({}); forked clones would write the same host director{}",
+                snap.vm_name,
+                snap.name,
+                if snap.volumes.iter().filter(|v| !v.read_only).count() == 1 { "" } else { "s" },
+                snap.volumes
+                    .iter()
+                    .filter(|v| !v.read_only)
+                    .map(|v| format!("{} -> {}", v.host, v.guest))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if snap.volumes.iter().filter(|v| !v.read_only).count() == 1 { "y" } else { "ies" }
+            ))
+            .with_hint("pass --allow-shared-writes to fork anyway, or snapshot with a read-only share"));
         }
         // Restores in parallel: the whole point of forks is that N clones take
         // about as long as one.
@@ -1393,6 +1466,7 @@ impl Daemon {
             env: info.env.clone(),
             ports: info.ports.clone(),
             net: info.net.clone(),
+            volumes: info.volumes.clone(),
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
             expect_agent: restore_agent.unwrap_or(true),
         })
@@ -1440,6 +1514,7 @@ impl Daemon {
             "port-forwards".to_string(),
             "net-user".to_string(),
             "agent".to_string(),
+            "virtio-fs".to_string(),
         ];
         capabilities.push(if self.backend.name() == "fake" {
             "fake-vmm".into()

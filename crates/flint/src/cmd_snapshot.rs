@@ -204,6 +204,7 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         cpus: args.cpus,
         mem_mib,
         start: Some(!args.no_start),
+        allow_shared_writes: args.allow_shared_writes.then_some(true),
     };
     let resp = ctx
         .client

@@ -258,6 +258,14 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
     for arg in net_args(spec)? {
         a.push(OsString::from(arg));
     }
+    for (i, v) in spec.volumes.iter().enumerate() {
+        let mut arg = format!("{}={}", flint_api::volume_tag(i), v.host);
+        if v.read_only {
+            arg.push_str(":ro");
+        }
+        a.push("--share".into());
+        a.push(OsString::from(arg));
+    }
     if spec.restore.is_none() {
         a.push(spec.kernel.clone().into_os_string());
         a.push(spec.rootfs.clone().into_os_string());
@@ -729,6 +737,32 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+    }
+
+    #[test]
+    fn volumes_become_share_args() {
+        let spec = StartSpec {
+            volumes: vec![
+                flint_api::Volume {
+                    host: "/tmp/rw".into(),
+                    guest: "/work".into(),
+                    read_only: false,
+                },
+                flint_api::Volume {
+                    host: "/tmp/ro".into(),
+                    guest: "/src".into(),
+                    read_only: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let got: Vec<String> = vmm_args(&spec)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(got.windows(2).any(|w| w == ["--share", "vol0=/tmp/rw"]), "{got:?}");
+        assert!(got.windows(2).any(|w| w == ["--share", "vol1=/tmp/ro:ro"]), "{got:?}");
     }
 
     #[test]

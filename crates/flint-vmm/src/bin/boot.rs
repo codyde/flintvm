@@ -778,7 +778,7 @@ const KNOWN_DEVICE_IDS: &[&str] = &[
 /// Fail if a snapshot record names a device this binary cannot rebuild.
 fn check_known_ids(records: &[DeviceRecord]) -> io::Result<()> {
     for rec in records {
-        if !KNOWN_DEVICE_IDS.contains(&rec.id.as_str()) {
+        if !KNOWN_DEVICE_IDS.contains(&rec.id.as_str()) && !rec.id.starts_with("virtio-fs:") {
             return Err(io::Error::other(format!(
                 "unknown device id in snapshot: {}",
                 rec.id
@@ -806,6 +806,68 @@ enum NetMode {
     Vmnet(Option<PathBuf>),
 }
 
+/// A host directory shared with the guest over virtio-fs.
+#[derive(Clone, Debug)]
+struct Share {
+    tag: String,
+    host_path: PathBuf,
+    read_only: bool,
+    owner: (u32, u32),
+}
+
+/// Parse `--share TAG=/host/path[:ro]`. Relative paths resolve against `base`.
+fn parse_share(spec: &str, base: &Path, owner: (u32, u32)) -> io::Result<Share> {
+    let (tag, rest) = spec.split_once('=').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--share {spec:?}: expected TAG=/host/path[:ro]"),
+        )
+    })?;
+    if tag.is_empty() || tag.len() > 36 || tag.contains([':', '/', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--share: invalid tag {tag:?} (1..=36 chars, no ':' or '/')"),
+        ));
+    }
+    let (path_str, read_only) = match rest.strip_suffix(":ro") {
+        Some(p) => (p, true),
+        None => (rest, false),
+    };
+    if path_str.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--share {spec:?}: missing host path"),
+        ));
+    }
+    let host_path = absolutize_from(base, Path::new(path_str))?;
+    if !host_path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("--share {tag}: {} is not a directory", host_path.display()),
+        ));
+    }
+    Ok(Share {
+        tag: tag.to_string(),
+        host_path,
+        read_only,
+        owner,
+    })
+}
+
+fn parse_owner(s: &str) -> io::Result<(u32, u32)> {
+    let (u, g) = match s.split_once(':') {
+        Some((u, g)) => (u, g),
+        None => (s, "0"),
+    };
+    let uid: u32 = u
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad uid {u:?}")))?;
+    let gid: u32 = g
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad gid {g:?}")))?;
+    Ok((uid, gid))
+}
+
 /// Inputs the device builders read, plus the typed handles they stash for the
 /// console reader / Ctrl-A b / vsock reactor.
 struct DeviceContext {
@@ -820,6 +882,8 @@ struct DeviceContext {
     user_net: Option<flint_net::UserNet>,
     /// Stable clone identity; selects a deterministic virtio-net MAC.
     clone_id: Option<u64>,
+    /// Host directories exposed as virtio-fs shares.
+    shares: Vec<Share>,
     // outputs
     /// Console destination, taken once by the serial builder.
     console: Option<ConsoleOut>,
@@ -1032,6 +1096,56 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
         }
     }
 
+    // virtio-fs shares — one device per share, id "virtio-fs:<tag>".
+    {
+        let want_tags: Vec<String> = match &mode {
+            Mode::Boot => ctx.shares.iter().map(|s| s.tag.clone()).collect(),
+            Mode::Restore(recs) => recs
+                .iter()
+                .filter_map(|r| r.id.strip_prefix("virtio-fs:").map(str::to_string))
+                .collect(),
+        };
+        for tag in want_tags {
+            let share = ctx
+                .shares
+                .iter()
+                .find(|s| s.tag == tag)
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "snapshot contains virtio-fs share {tag:?}: pass --share {tag}=/host/path{} to restore it",
+                        ""
+                    ))
+                })?;
+            let dev = flint_devices::virtio::fs::VirtioFs::new(
+                &share.tag,
+                &share.host_path.to_string_lossy(),
+                share.read_only,
+                share.owner,
+                flint_devices::virtio::fs::CachePolicy::Auto,
+            )
+            .map_err(|e| io::Error::other(format!("virtio-fs {}: {e}", share.tag)))?;
+            let dev_id: &'static str =
+                Box::leak(format!("virtio-fs:{}", share.tag).into_boxed_str());
+            let mem = ctx.guest_ram();
+            let tag_out = share.tag.clone();
+            let host_out = share.host_path.clone();
+            let ro_out = share.read_only;
+            place::<VirtioMmio, _>(
+                mgr,
+                &mode,
+                dev_id,
+                layout::MMIO_WINDOW,
+                move |irq| VirtioMmio::new(dev_id, Box::new(dev), mem, irq),
+            )?;
+            let mode_txt = if ro_out { "read-only" } else { "read-write" };
+            eprintln!(
+                "virtio-fs: tag {tag_out} -> {} ({mode_txt})",
+                host_out.display()
+            );
+        }
+    }
+
     // virtio-gpu + virtio-input — only when a restore record exists (a snapshot
     // taken by the legacy --gui harness). flint-vmm is headless: frames go to a
     // NoopSink, and the input devices are rebuilt inert so their MMIO windows and
@@ -1195,6 +1309,11 @@ struct FileConfig {
     store: Option<PathBuf>,
     /// Stable per-clone identity; sets a deterministic virtio-net MAC.
     clone_id: Option<u64>,
+    /// Host directory shares, "TAG=/host/path[:ro]" (relative paths resolve
+    /// against the config file's directory).
+    shares: Option<Vec<String>>,
+    /// Guest-visible owner for shared files, "UID[:GID]" (default root).
+    share_owner: Option<String>,
 }
 
 /// Resolve `p` against `base` when relative (config paths are relative to the
@@ -1312,6 +1431,21 @@ fn load_file_config(path: &Path) -> FileConfig {
     fix(&mut cfg.console_log);
     fix(&mut cfg.net_socket);
     fix(&mut cfg.store);
+    if let Some(shares) = &mut cfg.shares {
+        for spec in shares.iter_mut() {
+            if let Some((tag, rest)) = spec.split_once('=') {
+                let (path, ro) = match rest.strip_suffix(":ro") {
+                    Some(p) => (p, ":ro"),
+                    None => (rest, ""),
+                };
+                let p = Path::new(path);
+                if !p.is_absolute() {
+                    let abs = resolve_against(base, p);
+                    *spec = format!("{tag}={}{ro}", abs.display());
+                }
+            }
+        }
+    }
     cfg
 }
 
@@ -1384,7 +1518,7 @@ fn print_usage(bin: &str) {
         env!("CARGO_PKG_VERSION")
     );
     println!(
-        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
+        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--share TAG=/host/path[:ro]] [--share-owner UID[:GID]] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
     );
     println!(
         "   or: {bin} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]"
@@ -1433,6 +1567,8 @@ fn main() {
     let mut append: Option<String> = None;
     let mut cmdline: Option<String> = None;
     let mut clone_id: Option<u64> = None;
+    let mut share_specs: Vec<String> = Vec::new();
+    let mut share_owner_arg: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
@@ -1556,6 +1692,16 @@ fn main() {
             "--cmdline" => {
                 cmdline = Some(it.next().expect("--cmdline needs a string").to_string());
             }
+            "--share" => {
+                share_specs.push(it.next().expect("--share needs TAG=/host/path[:ro]").to_string());
+            }
+            "--share-owner" => {
+                share_owner_arg = Some(
+                    it.next()
+                        .expect("--share-owner needs UID[:GID]")
+                        .to_string(),
+                );
+            }
             "--clone-id" => {
                 let n = it
                     .next()
@@ -1642,6 +1788,34 @@ fn main() {
         process::exit(2);
     }
 
+    let owner = parse_owner(
+        share_owner_arg
+            .as_deref()
+            .or(cfg.share_owner.as_deref())
+            .unwrap_or("0:0"),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("--share-owner: {e}");
+        process::exit(2);
+    });
+    let mut shares: Vec<Share> = Vec::new();
+    for spec in cfg
+        .shares
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(share_specs)
+    {
+        let sh = parse_share(&spec, &cwd, owner).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            process::exit(2);
+        });
+        if shares.iter().any(|s| s.tag == sh.tag) {
+            eprintln!("--share: duplicate tag {:?}", sh.tag);
+            process::exit(2);
+        }
+        shares.push(sh);
+    }
     let clone_id = clone_id.or(cfg.clone_id);
     let cmdline_mode = if cmdline.is_some() {
         CmdlineMode::Replace
@@ -1745,6 +1919,7 @@ fn main() {
             control_sock,
             console_log,
             clone_id,
+            shares,
             process_start,
         }) {
             Ok(reason) => {
@@ -1852,6 +2027,7 @@ fn main() {
         user_net_cfg: user_net_cfg.clone(),
         user_net: None,
         clone_id,
+        shares,
         console: Some(console_out),
         serial: None,
         balloon_target: None,
@@ -2072,22 +2248,30 @@ fn main() {
     let console_parent = console_log
         .as_ref()
         .and_then(|p| p.parent().map(PathBuf::from));
-    let sb_paths = flint_sandbox::SandboxPaths {
-        readable: [Some(kernel_path.clone()), disk_path.clone()]
-            .into_iter()
-            .flatten()
-            .collect(),
-        writable: [
-            Some(store.clone()),
-            Some(std::env::temp_dir()),
-            vsock_uds
-                .as_ref()
-                .and_then(|u| u.parent().map(PathBuf::from)),
-            console_parent,
-        ]
+    let mut sb_readable: Vec<PathBuf> = [Some(kernel_path.clone()), disk_path.clone()]
         .into_iter()
         .flatten()
-        .collect(),
+        .collect();
+    let mut sb_writable: Vec<PathBuf> = [
+        Some(store.clone()),
+        Some(std::env::temp_dir()),
+        vsock_uds
+            .as_ref()
+            .and_then(|u| u.parent().map(PathBuf::from)),
+        console_parent,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for sh in &ctx.shares {
+        sb_readable.push(sh.host_path.clone());
+        if !sh.read_only {
+            sb_writable.push(sh.host_path.clone());
+        }
+    }
+    let sb_paths = flint_sandbox::SandboxPaths {
+        readable: sb_readable,
+        writable: sb_writable,
         // The userspace NAT gateway necessarily opens host sockets (that is the
         // feature); every other mode keeps the VMM off the network.
         allow_network: user_net_cfg.is_some(),
@@ -2288,6 +2472,7 @@ struct RestoreArgs<'a> {
     control_sock: Option<PathBuf>,
     console_log: Option<PathBuf>,
     clone_id: Option<u64>,
+    shares: Vec<Share>,
     /// Process start (for the readiness/exit event `ms` fields).
     process_start: std::time::Instant,
 }
@@ -2321,6 +2506,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     let control_sock = a.control_sock.clone();
     let console_log = a.console_log.clone();
     let clone_id = a.clone_id;
+    let shares = a.shares.clone();
     let process_start = a.process_start;
     // Host-side restore clock: chain resolution + mmap + diff overlay + GIC/device/vCPU
     // state restore, up to handing the guest to the run loop. The boot-timer device
@@ -2502,6 +2688,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
         user_net_cfg: user_net_cfg.clone(),
         user_net: None,
         clone_id,
+        shares,
         console: Some(console_out),
         serial: None,
         balloon_target: None,
@@ -2718,19 +2905,27 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     let console_parent = console_log
         .as_ref()
         .and_then(|p| p.parent().map(PathBuf::from));
+    let mut sb_readable: Vec<PathBuf> = vec![store.to_path_buf()];
+    let mut sb_writable: Vec<PathBuf> = [
+        Some(store.to_path_buf()),
+        Some(std::env::temp_dir()),
+        vsock_uds
+            .as_ref()
+            .and_then(|u| u.parent().map(PathBuf::from)),
+        console_parent,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for sh in &ctx.shares {
+        sb_readable.push(sh.host_path.clone());
+        if !sh.read_only {
+            sb_writable.push(sh.host_path.clone());
+        }
+    }
     let sb_paths = flint_sandbox::SandboxPaths {
-        readable: vec![store.to_path_buf()],
-        writable: [
-            Some(store.to_path_buf()),
-            Some(std::env::temp_dir()),
-            vsock_uds
-                .as_ref()
-                .and_then(|u| u.parent().map(PathBuf::from)),
-            console_parent,
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
+        readable: sb_readable,
+        writable: sb_writable,
         allow_network: user_net_cfg.is_some(),
     };
     // 8. Run. Headless: the VMM owns the main thread. The restored scanout is
@@ -2862,6 +3057,7 @@ mod tests {
             rec("virtio-blk"),
             rec("virtio-balloon"),
             rec("vsock"),
+            rec("virtio-fs:work"),
         ];
         assert!(super::check_known_ids(&ok).is_ok());
         let bad = vec![rec("serial"), rec("mystery-device")];
@@ -2888,6 +3084,35 @@ mod tests {
         let got = build_cmdline(Some("init=/sbin/overlay-init"), None);
         assert!(got.starts_with(&layout::default_cmdline()));
         assert!(got.ends_with(" init=/sbin/overlay-init"));
+    }
+
+    #[test]
+    fn parse_share_handles_rw_ro_and_rejects_bad_specs() {
+        let base = std::env::temp_dir().join(format!("flint-share-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let sh = super::parse_share(
+            &format!("work={}", base.display()),
+            &base,
+            (0, 0),
+        )
+        .unwrap();
+        assert_eq!(sh.tag, "work");
+        assert!(!sh.read_only);
+        let ro = super::parse_share(
+            &format!("src={}:ro", base.display()),
+            &base,
+            (1000, 1000),
+        )
+        .unwrap();
+        assert_eq!(ro.tag, "src");
+        assert!(ro.read_only);
+        assert_eq!(ro.owner, (1000, 1000));
+        assert!(super::parse_share("noeq", &base, (0, 0)).is_err());
+        assert!(super::parse_share("bad/tag=/tmp", &base, (0, 0)).is_err());
+        assert!(super::parse_share("x=/definitely/missing/path", &base, (0, 0)).is_err());
+        assert_eq!(super::parse_owner("0").unwrap(), (0, 0));
+        assert_eq!(super::parse_owner("1000:1001").unwrap(), (1000, 1001));
+        let _ = std::fs::remove_dir(&base);
     }
 
     #[test]

@@ -20,8 +20,11 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const DEVICE_ID: &[u8] = b"ignition-vda";
 
-/// Reject a single descriptor larger than this (guest-controlled `len` is u32;
-/// an unbounded allocation would OOM the host). 1 MiB is generous for block bios.
+/// Staging buffer size for block data transfers. Guest descriptors may be
+/// larger than this (the kernel merges bios into multi-MiB descriptors); we
+/// stream through a fixed buffer instead of rejecting or allocating `len` bytes.
+const IO_CHUNK: usize = 256 * 1024;
+/// Limit for metadata descriptors (GET_ID) to avoid allocating `len` bytes.
 const MAX_DESC_LEN: u32 = 1 << 20;
 
 pub struct VirtioBlk {
@@ -86,21 +89,24 @@ impl VirtioBlk {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
         let mut written = 0u32;
+        let mut buf = vec![0u8; IO_CHUNK];
         for d in data {
-            if d.len > MAX_DESC_LEN {
-                return (VIRTIO_BLK_S_IOERR, written);
-            }
-            let mut buf = vec![0u8; d.len as usize];
-            if self.file.seek(SeekFrom::Start(off)).is_err()
-                || self.file.read_exact(&mut buf).is_err()
-            {
-                return (VIRTIO_BLK_S_IOERR, written);
-            }
-            if !mem.write_slice(d.addr, &buf) {
-                return (VIRTIO_BLK_S_IOERR, written);
+            let mut done: usize = 0;
+            let total = d.len as usize;
+            while done < total {
+                let take = (total - done).min(IO_CHUNK);
+                if self.file.seek(SeekFrom::Start(off)).is_err()
+                    || self.file.read_exact(&mut buf[..take]).is_err()
+                {
+                    return (VIRTIO_BLK_S_IOERR, written);
+                }
+                if !mem.write_slice(d.addr + done as u64, &buf[..take]) {
+                    return (VIRTIO_BLK_S_IOERR, written);
+                }
+                done += take;
+                off = off.saturating_add(take as u64);
             }
             written = written.saturating_add(d.len);
-            off = off.saturating_add(u64::from(d.len));
         }
         (VIRTIO_BLK_S_OK, written)
     }
@@ -109,18 +115,23 @@ impl VirtioBlk {
         let Some(mut off) = sector.checked_mul(SECTOR_SIZE) else {
             return VIRTIO_BLK_S_IOERR;
         };
+        let mut buf = vec![0u8; IO_CHUNK];
         for d in data {
-            if d.len > MAX_DESC_LEN {
-                return VIRTIO_BLK_S_IOERR;
+            let mut done: usize = 0;
+            let total = d.len as usize;
+            while done < total {
+                let take = (total - done).min(IO_CHUNK);
+                if !mem.read_slice(d.addr + done as u64, &mut buf[..take]) {
+                    return VIRTIO_BLK_S_IOERR;
+                }
+                if self.file.seek(SeekFrom::Start(off)).is_err()
+                    || self.file.write_all(&buf[..take]).is_err()
+                {
+                    return VIRTIO_BLK_S_IOERR;
+                }
+                done += take;
+                off = off.saturating_add(take as u64);
             }
-            let mut buf = vec![0u8; d.len as usize];
-            if !mem.read_slice(d.addr, &mut buf) {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            if self.file.seek(SeekFrom::Start(off)).is_err() || self.file.write_all(&buf).is_err() {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            off = off.saturating_add(u64::from(d.len));
         }
         VIRTIO_BLK_S_OK
     }
@@ -288,4 +299,61 @@ mod tests {
         m.read_slice(STATUS, &mut s);
         assert_eq!(s[0], VIRTIO_BLK_S_IOERR);
     }
+    #[test]
+    fn large_descriptor_roundtrips_without_rejecting() {
+        // A 2 MiB descriptor (larger than the old 1 MiB MAX_DESC_LEN cap)
+        // must transfer correctly in chunks.
+        let len = 2 << 20;
+        let mut f = tempfile::tempfile().unwrap();
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        f.write_all(&data).unwrap();
+        let mut blk = VirtioBlk::new(f).unwrap();
+
+        let mut backing = vec![0u8; len + 0x2000];
+        let base = BASE;
+        let m = GuestRam::new(backing.as_mut_ptr(), backing.len(), base);
+        let hdr = base + 0x100;
+        let data_addr = base + 0x200;
+        let status_addr = data_addr + len as u64;
+        let mut h = [0u8; 16];
+        h[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        h[8..16].copy_from_slice(&0u64.to_le_bytes());
+        m.write_slice(hdr, &h);
+        m.write_slice(data_addr, &data);
+        let chain_out = DescChain {
+            head: 0,
+            descriptors: vec![
+                Desc { addr: hdr, len: 16, writable: false },
+                Desc { addr: data_addr, len: len as u32, writable: false },
+                Desc { addr: status_addr, len: 1, writable: true },
+            ],
+        };
+        let used = blk.process(&chain_out, &m);
+        assert_eq!(used, 1);
+        let mut st = [0u8; 1];
+        m.read_slice(status_addr, &mut st);
+        assert_eq!(st[0], VIRTIO_BLK_S_OK, "large write must succeed");
+
+        // Read it back into a zeroed region.
+        let out_addr = data_addr;
+        m.write_slice(out_addr, &vec![0u8; len]);
+        h[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        m.write_slice(hdr, &h);
+        let chain_in = DescChain {
+            head: 0,
+            descriptors: vec![
+                Desc { addr: hdr, len: 16, writable: false },
+                Desc { addr: out_addr, len: len as u32, writable: true },
+                Desc { addr: status_addr, len: 1, writable: true },
+            ],
+        };
+        let used = blk.process(&chain_in, &m);
+        assert_eq!(used as usize, len + 1);
+        m.read_slice(status_addr, &mut st);
+        assert_eq!(st[0], VIRTIO_BLK_S_OK);
+        let mut out = vec![0u8; len];
+        m.read_slice(out_addr, &mut out);
+        assert_eq!(out, data);
+    }
+
 }

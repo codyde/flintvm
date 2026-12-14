@@ -21,6 +21,7 @@ pub trait DirtySink: Send + Sync {
     fn mark_dirty(&self, gpa: u64, len: usize);
 }
 
+#[derive(Clone)]
 pub struct GuestRam {
     ptr: *mut u8,
     len: usize,
