@@ -25,6 +25,7 @@ pub mod ext4;
 pub mod flatten;
 pub mod manifest;
 pub mod progress;
+pub mod recipe;
 pub mod reference;
 pub mod registry;
 pub mod store;
@@ -38,8 +39,9 @@ pub use error::{Error, Result};
 pub use ext4::{ToolPaths, clone_disk};
 pub use manifest::{ImageMeta, ResolvedImage, SCHEMA_VERSION, Timings};
 pub use progress::{Phase, Progress, ProgressSink};
+pub use recipe::{Recipe, Step, parse_recipe};
 pub use reference::Reference;
 pub use store::{
-    BuildOptions, DEFAULT_IMAGE, Image, PruneStats, Store, default_manifest_ttl_secs,
-    default_store_dir, human_bytes,
+    BuildOptions, DEFAULT_IMAGE, Image, PruneStats, Store, config_files,
+    default_manifest_ttl_secs, default_store_dir, human_bytes,
 };

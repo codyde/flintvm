@@ -1049,6 +1049,12 @@ fn inject_flint_bits(
     Ok(())
 }
 
+/// Public view of the files flint writes under `/etc/flint` (used by the
+/// daemon's `flint build` to write the same bytes into a built image).
+pub fn config_files(config: &ImageConfig) -> Vec<(String, Vec<u8>)> {
+    flint_config_files(config)
+}
+
 /// Files the agent reads for exec defaults. Kept pure so their format is easy
 /// to test: `env` is one KEY=VALUE per line, `cmd.json` is the OCI config's
 /// entrypoint/cmd, and workdir/user only exist when the image sets them.

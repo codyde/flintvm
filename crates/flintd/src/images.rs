@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use flint_api::{ImageInfo, ImageProgress, PullImageResponse};
+use flint_api::{ImageConfigInfo, ImageInfo, ImageProgress, PullImageResponse};
 
 use crate::config::Config;
 use crate::error::DaemonError;
@@ -22,6 +22,9 @@ pub struct ResolvedImage {
     pub disk: PathBuf,
     /// Entrypoint + Cmd from the image config.
     pub command: Vec<String>,
+    /// The OCI entrypoint and cmd separately, for `flint build` inheritance.
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub workdir: Option<String>,
     pub user: Option<String>,
@@ -50,6 +53,24 @@ pub trait ImageStore: Send + Sync {
         progress: Option<ProgressFn>,
     ) -> Result<PullImageResponse, DaemonError>;
     async fn remove(&self, reference: &str) -> Result<(), DaemonError>;
+
+    /// Import a disk with optional image defaults. The default implementation
+    /// preserves the old import behaviour for stores that do not carry config.
+    async fn import_with_config(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        labels: BTreeMap<String, String>,
+        _config: Option<ImageConfigInfo>,
+    ) -> Result<ImageInfo, DaemonError> {
+        self.import(name, path, labels).await
+    }
+
+    /// Ensure an OCI base image's ext4 base has at least `min_bytes` for a
+    /// build VM. Stores that cannot resize (imported/local) may no-op or error.
+    async fn ensure_disk_size(&self, _reference: &str, _min_bytes: u64) -> Result<(), DaemonError> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +91,8 @@ struct ImportedMeta {
     created_at_ms: i64,
     #[serde(default)]
     labels: BTreeMap<String, String>,
+    #[serde(default)]
+    config: ImageConfigInfo,
 }
 
 /// Validate a name usable with `flint run NAME`.
@@ -311,6 +334,8 @@ impl OciImageStore {
             kernel,
             disk: img.disk.clone(),
             command: meta.config.command(),
+            entrypoint: meta.config.entrypoint.clone().unwrap_or_default(),
+            cmd: meta.config.cmd.clone().unwrap_or_default(),
             env,
             workdir: meta.config.working_dir.clone(),
             user: meta.config.user.clone(),
@@ -358,14 +383,24 @@ impl ImageStore for OciImageStore {
         if let Some((meta, disk)) = self.imported_meta(reference) {
             let kernel = self.kernel()?;
             let info = self.imported_info(&meta, &disk);
+            let mut env = dev_env();
+            for entry in &meta.config.env {
+                if let Some((k, v)) = entry.split_once('=') {
+                    env.insert(k.to_string(), v.to_string());
+                }
+            }
+            let mut command = meta.config.entrypoint.clone();
+            command.extend(meta.config.cmd.clone());
             return Ok(ResolvedImage {
                 info,
                 kernel,
                 disk,
-                command: Vec::new(),
-                env: dev_env(),
-                workdir: Some("/".into()),
-                user: None,
+                command,
+                entrypoint: meta.config.entrypoint.clone(),
+                cmd: meta.config.cmd.clone(),
+                env,
+                workdir: meta.config.working_dir.clone().or(Some("/".into())),
+                user: meta.config.user.clone(),
             });
         }
         self.ensure_current(reference).await?;
@@ -444,27 +479,107 @@ impl ImageStore for OciImageStore {
         path: &std::path::Path,
         labels: BTreeMap<String, String>,
     ) -> Result<ImageInfo, DaemonError> {
+        self.import_with_config(name, path, labels, None).await
+    }
+
+    async fn import_with_config(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        labels: BTreeMap<String, String>,
+        config: Option<ImageConfigInfo>,
+    ) -> Result<ImageInfo, DaemonError> {
         validate_import_name(name).map_err(DaemonError::bad_request)?;
         let size = validate_ext4(path).map_err(DaemonError::bad_request)?;
         let digest = sha256_file(path)
             .map_err(|e| DaemonError::internal(format!("cannot hash {}: {e}", path.display())))?;
         let dir = self.imported_dir(name);
-        std::fs::create_dir_all(&dir)?;
-        let disk = dir.join("disk.img");
-        crate::fsutil::clone_file(path, &disk)
-            .map_err(|e| DaemonError::internal(format!("cannot import {}: {e}", path.display())))?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o444));
-        let meta = ImportedMeta {
-            name: name.to_string(),
-            digest,
-            size_bytes: size,
-            created_at_ms: flint_api::now_ms(),
-            labels,
-        };
-        let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
-        std::fs::write(dir.join("meta.json"), json)?;
-        Ok(self.imported_info(&meta, &disk))
+        // Replacing an image: remove the old directory after a successful clone
+        // would be ideal, but clone into a temp name first so a failed import
+        // does not destroy the previous image.
+        let old = self.root.join("imported").join(format!(".old-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&old);
+        if dir.is_dir() {
+            std::fs::rename(&dir, &old)?;
+        }
+        let result = (|| -> Result<ImageInfo, DaemonError> {
+            std::fs::create_dir_all(&dir)?;
+            let disk = dir.join("disk.img");
+            crate::fsutil::clone_file(path, &disk).map_err(|e| {
+                DaemonError::internal(format!("cannot import {}: {e}", path.display()))
+            })?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o444));
+            let meta = ImportedMeta {
+                name: name.to_string(),
+                digest,
+                size_bytes: size,
+                created_at_ms: flint_api::now_ms(),
+                labels,
+                config: config.unwrap_or_default(),
+            };
+            let json = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::other)?;
+            std::fs::write(dir.join("meta.json"), json)?;
+            Ok(self.imported_info(&meta, &disk))
+        })();
+        match result {
+            Ok(info) => {
+                let _ = std::fs::remove_dir_all(&old);
+                Ok(info)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                if old.is_dir() {
+                    let _ = std::fs::rename(&old, &dir);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn ensure_disk_size(
+        &self,
+        reference: &str,
+        min_bytes: u64,
+    ) -> Result<(), DaemonError> {
+        if let Some((meta, _)) = self.imported_meta(reference) {
+            if meta.size_bytes >= min_bytes {
+                return Ok(());
+            }
+            return Err(DaemonError::bad_request(format!(
+                "base image {reference:?} is imported with a {} MiB disk; build needs {} MiB",
+                meta.size_bytes / (1024 * 1024),
+                min_bytes / (1024 * 1024)
+            ))
+            .with_hint("build FROM an OCI image so flint can grow the sparse disk"));
+        }
+        let store = self.open()?;
+        let meta = store
+            .load_meta(reference)
+            .map_err(|e| Self::map_error(reference, e))?;
+        if meta.disk_bytes >= min_bytes {
+            return Ok(());
+        }
+        let agent = self.agent()?;
+        let root = self.root.clone();
+        let reference = reference.to_string();
+        tokio::task::spawn_blocking(move || {
+            let store = flint_image::Store::open(&root)
+                .map_err(|e| DaemonError::internal(format!("cannot open image store: {e}")))?;
+            let opts = flint_image::BuildOptions {
+                agent: Some(agent),
+                disk_size: Some(min_bytes),
+                keep_tar: false,
+                ..flint_image::BuildOptions::default()
+            };
+            store
+                .rebuild(&reference, &opts, None)
+                .map_err(|e| OciImageStore::map_error(&reference, e))?;
+            Ok::<(), DaemonError>(())
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("image resize task: {e}")))??;
+        Ok(())
     }
 
     async fn remove(&self, reference: &str) -> Result<(), DaemonError> {
@@ -592,6 +707,8 @@ impl ImageStore for LocalImageStore {
             disk: PathBuf::from(&info.rootfs),
             info,
             command: vec!["/bin/sh".into()],
+            entrypoint: Vec::new(),
+            cmd: vec!["/bin/sh".into()],
             env: dev_env(),
             workdir: Some("/".into()),
             user: None,

@@ -50,6 +50,10 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         rootfs: None,
     };
 
+    if let Some(image) = args.image.as_deref() {
+        crate::cmd_build::ensure_agent_for_run(ctx, image)?;
+    }
+
     let t0 = Instant::now();
     let mut spinner = Some(Spinner::start("booting VM", &ctx.ui));
     let vm = match ctx.client.create_vm(&req) {

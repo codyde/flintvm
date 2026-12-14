@@ -1,5 +1,6 @@
 //! flint — microVMs on Apple silicon that feel like `docker run`.
 
+mod cmd_build;
 mod cmd_exec;
 mod cmd_run;
 mod cmd_snapshot;
@@ -90,6 +91,8 @@ pub enum Cmd {
     Snapshots(SnapshotsArgs),
     /// Boot N clones from a snapshot in milliseconds.
     Fork(ForkArgs),
+    /// Build an image from a Flintfile in a throwaway microVM.
+    Build(BuildArgs),
     /// Pull an OCI image and build a bootable root disk.
     Pull(PullArgs),
     /// List, import or remove images.
@@ -345,6 +348,31 @@ pub struct LogsArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct BuildArgs {
+    /// Flintfile to build.
+    #[arg(short = 'f', long = "file", value_name = "PATH", default_value = "Flintfile")]
+    pub file: PathBuf,
+    /// Name to register the image under.
+    #[arg(short = 't', long = "tag", value_name = "NAME")]
+    pub tag: String,
+    /// Ignore a cached build of the same recipe.
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Build VM vCPUs (default 2).
+    #[arg(long)]
+    pub cpus: Option<u32>,
+    /// Build VM memory, e.g. 2g (default 2g).
+    #[arg(short = 'm', long, value_name = "SIZE")]
+    pub mem: Option<String>,
+    /// Build disk size, e.g. 12G (default 8G; Flintfile DISK overrides).
+    #[arg(long, value_name = "SIZE")]
+    pub disk: Option<String>,
+    /// Label the image, KEY=VAL (repeatable).
+    #[arg(long = "label", value_name = "K=V")]
+    pub labels: Vec<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct ImagesArgs {
     #[command(subcommand)]
     pub cmd: Option<ImagesCmd>,
@@ -491,6 +519,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Snapshot(args) => cmd_snapshot::snapshot(&ctx(true)?, args),
         Cmd::Snapshots(args) => cmd_snapshot::snapshots(&ctx(true)?, args),
         Cmd::Fork(args) => cmd_snapshot::fork(&ctx(true)?, args),
+        Cmd::Build(args) => cmd_build::build(&ctx(true)?, args),
         Cmd::Pull(args) => cmd_system::pull(&ctx(true)?, args),
         Cmd::Images(args) => cmd_system::images(&ctx(true)?, args),
         Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),

@@ -491,6 +491,24 @@ pub struct PullImageResponse {
     pub pulled: bool,
 }
 
+/// Image-level defaults (OCI config subset) carried by images created by
+/// `flint build` and imported disks. Additive: older clients omit it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageConfigInfo {
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportImageRequest {
     /// Name to register, usable as `flint run NAME`.
@@ -499,6 +517,65 @@ pub struct ImportImageRequest {
     pub path: String,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Optional image defaults (entrypoint/cmd/env/workdir/user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ImageConfigInfo>,
+}
+
+/// Request to build an image from a Flintfile recipe (`POST /v1/images/build`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildImageRequest {
+    /// Name to register the result under.
+    pub tag: String,
+    /// Flintfile text.
+    pub recipe: String,
+    /// Host directory that COPY sources are resolved against (absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_dir: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Skip the whole-build recipe cache.
+    #[serde(default)]
+    pub no_cache: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u64>,
+    /// Optional build-VM disk size override (bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildImageResponse {
+    pub image: ImageInfo,
+    /// True when an identical recipe build was already cached.
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub build_ms: u64,
+    #[serde(default)]
+    pub steps: usize,
+    #[serde(default)]
+    pub recipe_hash: String,
+}
+
+/// One progress/output frame from `POST /v1/images/build?stream=1`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildProgress {
+    /// "resolve", "pull", "step", "import", "done".
+    pub phase: String,
+    #[serde(default)]
+    pub step: usize,
+    #[serde(default)]
+    pub step_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// "stdout" / "stderr" for streamed step output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

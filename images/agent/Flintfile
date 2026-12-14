@@ -1,0 +1,61 @@
+# flint's built-in coding-agent workspace image.
+#
+# Build with:
+#   flint build -f images/agent/Flintfile -t agent
+# `flint run agent` and `flint workspace create --image agent` build it on first
+# use from this bundled file, then reuse the registered image.
+FROM ubuntu:24.04
+
+# flint extension: the build VM and final image disk. Sparse; content is ~4 GiB.
+DISK 12G
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl git jq ripgrep sudo gnupg \
+      python3 python3-pip python3-venv golang-go unzip tar xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node 22 from the official NodeSource distribution.
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# uv (Astral's Python package/project manager).
+RUN python3 -m pip install --break-system-packages --no-cache-dir uv
+
+# Docker CLI (client only) from Docker's official static Linux arm64 tarball.
+RUN curl -fsSL -o /tmp/docker.tgz \
+      https://download.docker.com/linux/static/stable/aarch64/docker-29.10.2.tgz \
+    && tar -xzf /tmp/docker.tgz -C /tmp docker/docker \
+    && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
+    && rm -rf /tmp/docker /tmp/docker.tgz
+
+# Coding-agent CLIs. Package names verified against the npm registry at build
+# time on 2026-12-14: @anthropic-ai/claude-code 2.1.346,
+# @openai/codex 0.177.4, opencode-ai 1.19.6, pnpm 12.29.0.
+RUN npm install -g --no-fund --no-audit \
+      pnpm @anthropic-ai/claude-code @openai/codex opencode-ai \
+    && npm cache clean --force
+
+# Non-root agent user with passwordless sudo, and a sensible shell.
+RUN useradd -m -s /bin/bash agent \
+    && printf 'agent ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/agent \
+    && chmod 0440 /etc/sudoers.d/agent \
+    && mkdir -p /work && chown agent:agent /work \
+    && printf '%s\n' \
+         '# flint agent shell defaults' \
+         'export PATH="$HOME/.local/bin:/usr/local/go/bin:$PATH"' \
+         'export LANG=C.UTF-8' \
+         "alias ll='ls -alF'" \
+         'cd /work 2>/dev/null || true' \
+       > /home/agent/.bashrc \
+    && chown agent:agent /home/agent/.bashrc
+
+ENV HOME=/home/agent
+ENV SHELL=/bin/bash
+ENV PATH=/home/agent/.local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /work
+USER agent
+CMD ["/bin/bash"]
