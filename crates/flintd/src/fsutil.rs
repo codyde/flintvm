@@ -56,6 +56,32 @@ pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Allocated bytes on disk for a file or tree (APFS aware via st_blocks).
+pub fn dir_allocated(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() {
+        let mut total = 0;
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                total += dir_allocated(&entry.path());
+            }
+        }
+        total
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.blocks().saturating_mul(512)
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len()
+        }
+    }
+}
+
 pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0;
     let Ok(entries) = std::fs::read_dir(path) else {

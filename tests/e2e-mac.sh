@@ -298,9 +298,11 @@ mkdir -p "$TMP/repo" "$TMP/host"
   printf '#!/bin/sh\necho tests-pass\n' > test.sh
   chmod +x test.sh
   echo base > README.md
+  dd if=/dev/urandom of=big-src.bin bs=1M count=16 2>/dev/null
   git add .
   git commit -qm base
 )
+BIG_SHA=$(shasum -a 256 "$TMP/repo/big-src.bin" | awk '{print $1}')
 
 export E2E_SECRET=s3cret
 begin "workspace create (repo + secrets)"
@@ -325,11 +327,31 @@ tests=$("$FLINT" workspace exec e2ews -- sh -c 'cd /work && sh test.sh' 2>/dev/n
 secretenv=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
 secretfile=$("$FLINT" workspace exec e2ews -- cat /run/secrets/API_KEY 2>/dev/null)
 foo=$("$FLINT" workspace exec e2ews -- printenv FOO 2>/dev/null)
+big_size=$("$FLINT" workspace exec e2ews -- sh -c 'wc -c < /work/big-src.bin' 2>/dev/null | tr -d ' \r')
+big_sha=$("$FLINT" workspace exec e2ews -- sh -c 'sha256sum /work/big-src.bin' 2>/dev/null | awk '{print $1}')
 if [ "$tests" = "tests-pass" ] && [ "$secretenv" = "s3cret" ] &&
-   [ "$secretfile" = "s3cret" ] && [ "$foo" = "bar" ]; then
-  pass "workspace repo tests + exec env + /run/secrets"
+   [ "$secretfile" = "s3cret" ] && [ "$foo" = "bar" ] &&
+   [ "$big_size" = "16777216" ] && [ "$big_sha" = "$BIG_SHA" ]; then
+  pass "workspace repo tests + secrets + 16 MiB repo file streamed"
 else
-  fail "workspace exec" "tests=$tests env=$secretenv file=$secretfile foo=$foo"
+  fail "workspace exec" "tests=$tests env=$secretenv file=$secretfile foo=$foo size=$big_size sha=$big_sha/$BIG_SHA"
+fi
+
+begin "workspace secrets set/ls/unset"
+sec_set=0
+if "$FLINT" workspace secrets set e2ews LIVE=now-live >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec e2ews -- printenv LIVE 2>/dev/null)" = "now-live" ] &&
+   "$FLINT" workspace secrets ls e2ews 2>/dev/null | grep -qx "LIVE" &&
+   ! "$FLINT" workspace secrets ls e2ews 2>/dev/null | grep -q "now-live"; then
+  sec_set=1
+fi
+if [ "$sec_set" = "1" ] &&
+   "$FLINT" workspace secrets unset e2ews LIVE >/dev/null 2>&1 &&
+   [ -z "$("$FLINT" workspace exec e2ews -- sh -c 'printenv LIVE; true' 2>/dev/null)" ] &&
+   [ "$("$FLINT" workspace exec e2ews -- sh -c 'test -e /run/secrets/LIVE && echo present || echo gone' 2>/dev/null)" = "gone" ]; then
+  pass "workspace secrets set/ls/unset (names only, live agent update)"
+else
+  fail "workspace secrets" "set=$sec_set"
 fi
 
 begin "workspace warm stop/resume"
@@ -413,6 +435,26 @@ else
   fail "workspace idle"
 fi
 
+begin "workspace ports + idle resume"
+HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+if "$FLINT" workspace create portws --image e2e-gitimg --idle 1 -p "$HOST_PORT:8080" >/dev/null 2>&1 &&
+   "$FLINT" workspace exec portws -- sh -c 'mkdir -p /www && echo port-ok > /www/index.html && httpd -p 8080 -h /www' >/dev/null 2>&1; then
+  sleep 0.5
+  before=$(curl -s --max-time 3 "http://127.0.0.1:$HOST_PORT/index.html" 2>/dev/null)
+  sleep 3
+  pstate=$("$FLINT" --json workspace inspect portws 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"], w["ports"][0]["host"])')
+  after=$(curl -s --max-time 5 "http://127.0.0.1:$HOST_PORT/index.html" 2>/dev/null)
+  pstate2=$("$FLINT" --json workspace inspect portws 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  if [ "$before" = "port-ok" ] && [ "$pstate" = "paused $HOST_PORT" ] &&
+     [ "$after" = "port-ok" ] && [ "$pstate2" = "running" ]; then
+    pass "workspace -p forward + idle pause resumed by curl"
+  else
+    fail "workspace ports/idle" "before=$before state=$pstate after=$after state2=$pstate2"
+  fi
+else
+  fail "workspace ports/idle" "create or httpd failed"
+fi
+
 begin "flint mcp workspace tools"
 mcp_out=$(python3 - "$FLINT" <<'PY'
 import json, subprocess, sys
@@ -435,17 +477,48 @@ r = call(3, "tools/call", {"name": "workspace_exec",
                            "arguments": {"name": "e2ews", "command": "sh /work/test.sh"}})
 text = r["result"]["content"][0]["text"]
 assert r["result"]["isError"] is False and "tests-pass" in text and "[exit 0]" in text, text
+big = "x" * 3_000_000
+r = call(4, "tools/call", {"name": "workspace_write_file",
+                           "arguments": {"name": "e2ews", "path": "/work/mcp-big.txt", "content": big}})
+assert r["result"]["isError"] is False, r
+r = call(5, "tools/call", {"name": "workspace_exec",
+                           "arguments": {"name": "e2ews", "command": "wc -c < /work/mcp-big.txt"}})
+text = r["result"]["content"][0]["text"]
+assert "3000000" in text, text
 p.stdin.close()
 p.wait(timeout=5)
 print("ok")
 PY
 )
-if [ "$mcp_out" = "ok" ]; then pass "flint mcp workspace_exec"; else fail "flint mcp" "$mcp_out"; fi
+if [ "$mcp_out" = "ok" ]; then pass "flint mcp workspace exec + 3 MiB write_file"; else fail "flint mcp" "$mcp_out"; fi
+
+begin "workspace gc + list --size"
+gc_ok=0
+if "$FLINT" --json workspace gc 2>/dev/null | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+w=[x for x in r["workspaces"] if x["name"]=="e2ews"][0]
+assert w["disk_bytes"]>0, w
+assert not any("ws-fork-" in p for p in r["pruned"]), r
+'; then
+  gc_ok=1
+fi
+# Remove all forks; the last one's removal GCs its ws-fork checkpoint.
+forks=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin) if v["name"].startswith("task-") or v["name"]=="kept"))')
+[ -n "$forks" ] && "$FLINT" rm -f $forks >/dev/null 2>&1
+left=$("$FLINT" --json snapshots ls --vm e2ews 2>/dev/null | python3 -c 'import json,sys; print(len([s for s in json.load(sys.stdin) if s["name"].startswith("ws-fork-")]))')
+sized=$("$FLINT" --json workspace ls --size 2>/dev/null | python3 -c 'import json,sys; w=[x for x in json.load(sys.stdin) if x["name"]=="e2ews"][0]; print(w["disk_bytes"])')
+if [ "$gc_ok" = "1" ] && [ "$left" = "0" ] && [ "$sized" -gt 0 ] 2>/dev/null; then
+  pass "workspace gc (no live checkout pruned), fork snapshot GC, ls --size"
+else
+  fail "workspace gc" "gc=$gc_ok ws-fork-left=$left disk=$sized"
+fi
 
 # 12. clean up -------------------------------------------------------------
 begin "rm all"
 "$FLINT" workspace rm e2ews --force >/dev/null 2>&1
 "$FLINT" workspace rm idlews --force >/dev/null 2>&1
+"$FLINT" workspace rm portws --force >/dev/null 2>&1
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')
 if "$FLINT" rm -f $names >/dev/null 2>&1 &&
    [ "$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = "0" ]; then

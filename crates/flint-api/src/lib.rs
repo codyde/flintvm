@@ -298,6 +298,13 @@ pub struct WorkspaceInfo {
     /// Internal snapshot backing a warm stop (`state` is Stopped).
     pub state_snapshot: Option<String>,
     pub warm: bool,
+    /// Host port forwards tied to the workspace VM lifecycle.
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    /// Allocated disk for the VM dir + snapshots + stored workspace files.
+    /// Present on inspect and `ls --size` (None to keep plain `ls` cheap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -314,7 +321,10 @@ pub struct WorkspaceCreateRequest {
     pub mem_mib: Option<u64>,
     #[serde(default)]
     pub mounts: Vec<WorkspaceMount>,
-    /// `full` (default), `allow:...` or `none`.
+    /// Publish host ports, e.g. {"host": 8080, "guest": 80}.
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    /// `full` (default), `none`, `dev`, `llm`, or `allow:...`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
     #[serde(default)]
@@ -368,6 +378,35 @@ pub struct WorkspacePullResponse {
     pub branch: String,
     pub commit: String,
     pub host_repo: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSecretsResponse {
+    /// Names only; values are never returned by the API.
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceSecretsUpdate {
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUsage {
+    pub name: String,
+    /// Allocated bytes (VM dir, state/fork snapshots, secrets dir).
+    pub disk_bytes: u64,
+    pub snapshots: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGcResponse {
+    pub freed_bytes: u64,
+    pub pruned: Vec<String>,
+    pub workspaces: Vec<WorkspaceUsage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

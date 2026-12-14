@@ -3,6 +3,7 @@
 //! agent ops used to populate `/work` and pull branches back.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -136,6 +137,102 @@ pub fn pack_repo(repo: &Path) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// Stream a repo tar straight from the host `tar` process into the guest's
+/// `tar -xf -` using chunked `stdin` frames (64 KiB each). This avoids both a
+/// multi-hundred-MB host buffer and the 1 MiB protocol frame limit.
+pub fn unpack_repo_streaming(uds: &Path, repo: &Path) -> Result<(), String> {
+    let files = run_git(
+        repo,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    )?;
+    let tmp = std::env::temp_dir().join(format!(
+        "flint-repo-list-{}-{}.txt",
+        std::process::id(),
+        flint_api::now_ms()
+    ));
+    let mut list = files;
+    if !list.is_empty() && !list.ends_with('\n') {
+        list.push('\n');
+    }
+    list.push_str(".git\n");
+    std::fs::write(&tmp, list).map_err(|e| format!("write file list: {e}"))?;
+    let mut tar = match Command::new("tar")
+        .arg("-C")
+        .arg(repo)
+        .args(["-cf", "-", "-T"])
+        .arg(&tmp)
+        .env("COPYFILE_DISABLE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot run tar: {e}"));
+        }
+    };
+    let mut stdout = tar.stdout.take().expect("tar stdout");
+    let result = (|| -> Result<(), String> {
+        let mut client = guest_connect(uds).map_err(|e| format!("guest agent: {e}"))?;
+        client
+            .set_timeout(Some(Duration::from_secs(300)))
+            .map_err(|e| format!("guest agent timeout: {e}"))?;
+        let mut session = client
+            .start_exec(
+                vec![
+                    "tar".into(),
+                    "-xf".into(),
+                    "-".into(),
+                    "-C".into(),
+                    "/work".into(),
+                ],
+                ExecOptions::default(),
+            )
+            .map_err(|e| format!("guest tar start: {e}"))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = session.write_stdin(&buf[..n]) {
+                        let detail = session
+                            .collect()
+                            .map(|r| String::from_utf8_lossy(&r.stderr).trim().to_string())
+                            .unwrap_or_else(|_| e.to_string());
+                        return Err(format!("guest tar stdin: {detail}"));
+                    }
+                }
+                Err(e) => return Err(format!("host tar read: {e}")),
+            }
+        }
+        let _ = session.close_stdin();
+        let guest = session
+            .collect()
+            .map_err(|e| format!("guest tar collect: {e}"))?;
+        if !guest.success() {
+            return Err(format!(
+                "guest tar failed: {}",
+                String::from_utf8_lossy(&guest.stderr).trim()
+            ));
+        }
+        Ok(())
+    })();
+    drop(stdout);
+    let host = tar.wait_with_output();
+    let _ = std::fs::remove_file(&tmp);
+    result?;
+    match host {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "tar failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!("tar wait: {e}")),
+    }
+}
+
 pub fn guest_connect(uds: &Path) -> std::io::Result<AgentClient> {
     let c = AgentClient::connect_timeout(uds, Duration::from_secs(5))?;
     c.set_timeout(Some(Duration::from_secs(120)))?;
@@ -203,26 +300,7 @@ pub fn setup_guest_repo(
     match mode {
         "copy" => {
             let repo = host_repo.ok_or_else(|| "missing host repo path".to_string())?;
-            let tar = pack_repo(repo)?;
-            let r = guest_run(
-                uds,
-                vec![
-                    "tar".into(),
-                    "-xf".into(),
-                    "-".into(),
-                    "-C".into(),
-                    "/work".into(),
-                ],
-                None,
-                Some(&tar),
-            )
-            .map_err(|e| format!("guest agent: {e}"))?;
-            if !r.success() {
-                return Err(format!(
-                    "unpacking /work failed: {}",
-                    String::from_utf8_lossy(&r.stderr).trim()
-                ));
-            }
+            unpack_repo_streaming(uds, repo)?;
             // The tar carries the host uid; git refuses a repo owned by a
             // different uid ("dubious ownership"). Everything in the guest
             // belongs to root.
