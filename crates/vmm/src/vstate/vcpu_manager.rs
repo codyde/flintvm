@@ -108,6 +108,10 @@ pub struct VcpuManager {
     /// Installed by the boot harness before `run`; invoked on the leader thread
     /// to roll live RAM/GIC/device state back to the current `ResetPoint`.
     reset_handler: Option<ResetHandler>,
+    /// Installed by the boot harness before `run_restored`; invoked once after the
+    /// shared GIC state is restored and before any vCPU runs guest code (used to
+    /// publish a fresh VMGenID and pulse its interrupt).
+    post_restore_hook: Option<Box<dyn Fn() + Send + Sync>>,
     /// Shared with the handler closures and read by each vCPU at a reset barrier
     /// to find its own checkpoint. `None` until seeded (on `--restore`) or set by
     /// `Ctrl-A c`.
@@ -157,6 +161,7 @@ impl VcpuManager {
             snapshot_handler: None,
             checkpoint_handler: None,
             reset_handler: None,
+            post_restore_hook: None,
             reset_point: Arc::new(Mutex::new(None)),
             dirty: None,
         })
@@ -188,6 +193,14 @@ impl VcpuManager {
     pub fn set_checkpoint_handler(self: &mut Arc<Self>, handler: CheckpointHandler) {
         let me = Arc::get_mut(self).expect("set_checkpoint_handler must be called before run");
         me.checkpoint_handler = Some(handler);
+    }
+
+    /// Install a post-restore hook. MUST be called before `run_restored`. It runs
+    /// once on the GIC-restore leader, after `hv_gic_set_state` and before any
+    /// vCPU executes guest code.
+    pub fn set_post_restore_hook(self: &mut Arc<Self>, hook: Box<dyn Fn() + Send + Sync>) {
+        let me = Arc::get_mut(self).expect("set_post_restore_hook must be called before run");
+        me.post_restore_hook = Some(hook);
     }
 
     /// Install a reset handler. MUST be called before `run`. Invoked on the
@@ -427,12 +440,20 @@ impl VcpuManager {
             .map(|c| c.state.host_counter)
             .unwrap_or(0);
         let vtimer_offset = flint_hvf::shared_vtimer_offset(primary_hc);
-        for cp in checkpoints {
+        // Create vCPUs in checkpoint (MPIDR) order. HVF associates a vCPU with a
+        // GIC redistributor when it is created, while MPIDR is set immediately
+        // after; concurrent creation can therefore pair redistributors with the
+        // wrong cores, which we suspect is why >2-vCPU restores intermittently
+        // fail to deliver the timer PPI. Serialising creation is cheap.
+        let create_turn = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        for (order, cp) in checkpoints.into_iter().enumerate() {
             let me = Arc::clone(self);
             let bar = Arc::clone(&barrier);
             let blob = Arc::clone(&gic_blob);
-            let handle =
-                thread::spawn(move || me.run_restored_one(cp, bar, blob, vtimer_offset));
+            let turn = Arc::clone(&create_turn);
+            let handle = thread::spawn(move || {
+                me.run_restored_one(cp, bar, blob, vtimer_offset, order as u64, turn)
+            });
             self.threads.lock().unwrap().push(handle);
         }
         self.join_all()
@@ -449,8 +470,17 @@ impl VcpuManager {
         barrier: Arc<Barrier>,
         gic_blob: Arc<Option<Vec<u8>>>,
         vtimer_offset: u64,
+        order: u64,
+        create_turn: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<(), flint_hvf::Error> {
+        while create_turn.load(Ordering::Acquire) != order {
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            thread::yield_now();
+        }
         let vcpu = HvfVcpu::new(cp.mpidr);
+        create_turn.store(order + 1, Ordering::Release);
         match &vcpu {
             Ok(v) => self.vcpuids.lock().unwrap().push(v.id()),
             Err(_) => self.shutdown.store(true, Ordering::Release),
@@ -458,13 +488,20 @@ impl VcpuManager {
 
         // Barrier 1: every redistributor now exists (or someone failed).
         let mut gic_err = None;
-        if barrier.wait().is_leader()
-            && !self.shutdown.load(Ordering::Acquire)
-            && let Some(blob) = gic_blob.as_ref()
-            && let Err(e) = flint_hvf::gic::gic_restore(blob)
-        {
-            self.shutdown.store(true, Ordering::Release);
-            gic_err = Some(e);
+        if barrier.wait().is_leader() && !self.shutdown.load(Ordering::Acquire) {
+            if let Some(blob) = gic_blob.as_ref() {
+                if let Err(e) = flint_hvf::gic::gic_restore(blob) {
+                    self.shutdown.store(true, Ordering::Release);
+                    gic_err = Some(e);
+                }
+            }
+            if gic_err.is_none()
+                && let Some(hook) = &self.post_restore_hook
+            {
+                // Every redistributor exists and the shared GIC state is applied;
+                // publish the clone's identity now, before any vCPU runs.
+                hook();
+            }
         }
         // Barrier 2: GIC restore (if any) is complete before any register restore.
         barrier.wait();

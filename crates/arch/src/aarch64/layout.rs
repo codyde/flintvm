@@ -14,6 +14,13 @@ pub const MMIO_LEN: u64 = 0x0020_0000; // 2 MiB of device space
 pub const BOOT_TIMER_ADDR: u64 = MMIO_BASE + MMIO_LEN - 0x1000; // 0x091F_F000
 /// Per-device window size; 16550 and virtio-mmio both fit in 0x1000.
 pub const MMIO_WINDOW: u64 = 0x1000;
+/// Fixed 16 KiB page (the macOS host page size) holding the 16-byte VMGenID ID. Placed just above
+/// the bump-allocated device MMIO region and mapped as its own host page (not
+/// guest RAM), so a restore can rewrite the ID without touching the snapshot.
+pub const VMGENID_ADDR: u64 = MMIO_BASE + MMIO_LEN; // 0x0920_0000
+pub const VMGENID_PAGE: u64 = 0x4000; // macOS/HVF host page size (16 KiB)
+/// The Linux DT binding (`microsoft,vmgenid`) defines a 16-byte generation ID.
+pub const VMGENID_SIZE: u64 = 16;
 /// SPI allocation range (FDT interrupt index; GIC INTID = index + 32).
 pub const SPI_BASE: u32 = 0;
 pub const SPI_COUNT: u32 = 32;
@@ -100,6 +107,8 @@ mod tests {
     #[test]
     fn mmio_region_is_below_ram() {
         const { assert!(MMIO_BASE + MMIO_LEN <= RAM_BASE) };
+        const { assert!(VMGENID_ADDR + VMGENID_PAGE <= RAM_BASE) };
+        const { assert!(VMGENID_SIZE <= VMGENID_PAGE) };
     }
 
     #[test]
