@@ -22,6 +22,3 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "socket-tcp",
     "socket-udp",
 ] }
-
-[dev-dependencies]
-simple_logger = "5"

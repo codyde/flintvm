@@ -1,5 +1,6 @@
-//! Ethernet/IPv4 frame construction for the gateway's own replies (ARP is handled
-//! by smoltcp; UDP and ICMP replies are built here).
+//! Ethernet/IPv4 frame construction for the gateway's own packets: UDP and ICMP
+//! replies, and the gratuitous ARP announcements sent after startup. ARP
+//! resolution for smoltcp's own traffic is handled by smoltcp.
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
