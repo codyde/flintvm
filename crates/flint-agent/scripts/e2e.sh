@@ -101,6 +101,12 @@ say "PID 1 state (hostname, pid 1, mounts, lo)"
 "$CLIENT" --uds "$VSOCK" exec -- sh -c \
   'echo "pid1=$(cat /proc/1/comm) host=$(hostname)"; grep -E " /(dev|proc|sys|run|tmp) " /proc/mounts | cut -d" " -f2,3; ip -o link show lo 2>/dev/null || cat /sys/class/net/lo/operstate'
 
+say "configure hostname at runtime"
+"$CLIENT" --uds "$VSOCK" configure --hostname demo2
+HOST_NOW=$("$CLIENT" --uds "$VSOCK" exec -- hostname)
+[ "$HOST_NOW" = demo2 ] || die "configure hostname gave $HOST_NOW"
+ok "configure set hostname to demo2"
+
 say "exec uname -a"
 "$CLIENT" --uds "$VSOCK" exec -- uname -a
 

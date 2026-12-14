@@ -75,31 +75,46 @@ pub fn run(
 
     let mut pumps = Vec::new();
     if let Some(fd) = spawned.stdout {
-        pumps.push(pump(out.clone(), fd, false));
+        match pump(out.clone(), fd, false) {
+            Ok(h) => pumps.push(h),
+            Err(e) => {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                return Err(e);
+            }
+        }
     }
     if let Some(fd) = spawned.stderr {
-        pumps.push(pump(out.clone(), fd, true));
+        match pump(out.clone(), fd, true) {
+            Ok(h) => pumps.push(h),
+            Err(e) => {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                return Err(e);
+            }
+        }
     }
 
     // Wake the poll loop as soon as the reaper delivers the exit status.
     let rx = spawned.exit;
     let mut pipe = [0i32; 2];
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
         return Err(io::Error::last_os_error());
     }
     // SAFETY: pipe2 returned two fresh, uniquely owned descriptors.
     let exit_r = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
     let exit_w = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
-    let waiter = thread::Builder::new()
-        .name("exec-wait".into())
-        .spawn(move || {
-            let status = rx.recv().ok();
-            let byte = 1u8;
-            unsafe {
-                libc::write(exit_w.as_raw_fd(), &byte as *const u8 as *const libc::c_void, 1)
-            };
-            status
-        })?;
+    let waiter = match thread::Builder::new().name("exec-wait".into()).spawn(move || {
+        let status = rx.recv().ok();
+        let byte = 1u8;
+        unsafe { libc::write(exit_w.as_raw_fd(), &byte as *const u8 as *const libc::c_void, 1) };
+        status
+    }) {
+        Ok(h) => h,
+        Err(e) => {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            return Err(e);
+        }
+    };
 
     let mut stdin = Some(spawned.stdin);
     let mut disconnected = false;
@@ -519,7 +534,7 @@ fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
 // Output pump
 // ---------------------------------------------------------------------------
 
-fn pump(out: Arc<Out>, fd: OwnedFd, is_stderr: bool) -> thread::JoinHandle<()> {
+fn pump(out: Arc<Out>, fd: OwnedFd, is_stderr: bool) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name(if is_stderr { "exec-stderr".into() } else { "exec-stdout".into() })
         .spawn(move || {
@@ -550,7 +565,6 @@ fn pump(out: Arc<Out>, fd: OwnedFd, is_stderr: bool) -> thread::JoinHandle<()> {
                 }
             }
         })
-        .expect("spawn output pump")
 }
 
 /// Write all bytes to `fd`, retrying EINTR and ignoring EPIPE/EIO (the child
