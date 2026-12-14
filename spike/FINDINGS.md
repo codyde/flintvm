@@ -50,3 +50,28 @@ concurrent restores while unlocked (the parallel run happened while locked).
 - VZ needs absolute file URLs, including for a save file that does not exist yet.
 - In zsh, `log` is a builtin; use `/usr/bin/log`.
 - `sudo` needs a password on the M1, so `pmset` cannot be changed; sleep is already 0 on AC.
+
+# Spike 1b: our own snapshots on Hypervisor.framework (no VZ)
+
+`hvf-probe/probe.c`: in-kernel GIC (`hv_gic_create`, macOS 15+), a five-instruction
+EL1 guest that increments a counter and HVCs. Save = vCPU GPRs/SIMD/25 EL1 sys regs/
+vtimer offset (1008 B) + `hv_gic_state_get_data` (126 KB) + raw guest memory.
+Restore = new process, `mmap(MAP_PRIVATE)` of the memory file, `hv_vm_map`, load
+vCPU state, `hv_gic_set_state`, run. All runs below with the **screen locked**.
+
+| Measurement | Result |
+|---|---|
+| Restore, 512 MiB guest, new process → first guest exit | 5–7 ms (+0.5 ms to run 500 iterations) |
+| Restore, 2 GiB guest | 13–20 ms |
+| Concurrent restores of one 512 MiB snapshot | 8 in 20 ms, 32 in 34 ms, 64 in 50 ms, 0 failures |
+| 32 concurrent restores of a 2 GiB snapshot | 33 ms, 0 failures |
+| 32 live 2 GiB clones | ~2.9 MB phys_footprint each; host free + page cache moved ~330 MB total |
+| Correctness | counter continues from the saved value; memory file unchanged (copy-on-write) |
+| Save, 2 GiB fully written | 2.8 s (naive full write; no dirty tracking) |
+
+Conclusion: the primitives for Firecracker-style lazy, copy-on-write snapshots
+exist in public Hypervisor.framework API on an M1 and do not involve the Secure
+Enclave. Not yet shown: a real Linux guest (virtio devices, timers, PSCI,
+multiple vCPUs) round-tripping through this format.
+
+Gotcha: macOS `write()` returns EINVAL for a single write of 2 GiB or more.
