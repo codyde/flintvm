@@ -119,10 +119,10 @@ impl ResolvedImage {
                 oci.architecture
             )));
         }
-        if let Some(os) = oci.os.as_deref() {
-            if os != "linux" {
-                return Err(Error::NoArm64(format!("{reference} (config os is {os:?})")));
-            }
+        if let Some(os) = oci.os.as_deref()
+            && os != "linux"
+        {
+            return Err(Error::NoArm64(format!("{reference} (config os is {os:?})")));
         }
         Ok(ResolvedImage {
             reference,

@@ -194,14 +194,15 @@ impl RegistryClient {
                     .read_to_vec()
                     .map_err(|e| Error::Registry(format!("reading manifest: {e}")))?;
                 let digest = sha256_prefixed(&body);
-                if let Some(expected) = header_digest {
-                    if expected.starts_with("sha256:") && expected != digest {
-                        return Err(Error::Digest {
-                            what: format!("manifest {}", reference.canonical()),
-                            expected,
-                            actual: digest,
-                        });
-                    }
+                if let Some(expected) = header_digest
+                    && expected.starts_with("sha256:")
+                    && expected != digest
+                {
+                    return Err(Error::Digest {
+                        what: format!("manifest {}", reference.canonical()),
+                        expected,
+                        actual: digest,
+                    });
                 }
                 return Ok((body, media_type, digest));
             }

@@ -258,10 +258,10 @@ fn extract_flattened(
         let xattrs = read_xattrs(&mut entry)?;
 
         if device.is_none() {
-            if let Some(parent) = Path::new(&rel).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(staging.join(parent))?;
-                }
+            if let Some(parent) = Path::new(&rel).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(staging.join(parent))?;
             }
             let unpacked = entry.unpack_in(staging)?;
             if !unpacked {

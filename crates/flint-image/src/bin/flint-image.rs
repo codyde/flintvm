@@ -333,11 +333,7 @@ impl Printer {
         match progress.phase {
             Phase::Downloading | Phase::Verifying => {
                 let width = 26;
-                let fraction = if progress.phase == Phase::Verifying {
-                    progress.overall_fraction()
-                } else {
-                    progress.overall_fraction()
-                };
+                let fraction = progress.overall_fraction();
                 let filled = (fraction * width as f32).round() as usize;
                 let bar = format!(
                     "{}{}",
@@ -451,8 +447,8 @@ fn print_list(images: &[Image]) {
         return;
     }
     println!(
-        "{:<48} {:>10} {:>10} {:>8}  {}",
-        "REFERENCE", "DISK", "ALLOC", "LAYERS", "AGE"
+        "{:<48} {:>10} {:>10} {:>8}  AGE",
+        "REFERENCE", "DISK", "ALLOC", "LAYERS"
     );
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

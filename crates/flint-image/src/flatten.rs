@@ -268,17 +268,18 @@ impl FsTree {
         let existing_is_dir = matches!(self.nodes.get(&path).map(|n| &n.kind), Some(NodeKind::Dir));
         let new_is_dir = matches!(kind, MetaKind::Dir);
 
-        if let Some(existing) = self.nodes.get_mut(&path) {
-            if existing_is_dir && new_is_dir {
-                // Directory merge: upper layer metadata wins, children stay.
-                existing.mode = mode;
-                existing.uid = uid;
-                existing.gid = gid;
-                existing.mtime = mtime;
-                existing.xattrs = xattrs;
-                existing.generation = generation;
-                return Ok(());
-            }
+        if existing_is_dir
+            && new_is_dir
+            && let Some(existing) = self.nodes.get_mut(&path)
+        {
+            // Directory merge: upper layer metadata wins, children stay.
+            existing.mode = mode;
+            existing.uid = uid;
+            existing.gid = gid;
+            existing.mtime = mtime;
+            existing.xattrs = xattrs;
+            existing.generation = generation;
+            return Ok(());
         }
         // Replacing a file, or a directory (which may have children) with
         // anything else: drop whatever used to live here.
@@ -446,13 +447,13 @@ fn emit_entry<W: Write>(
         data: limited.as_mut().map(|r| r as &mut dyn Read),
         size,
     })?;
-    if let Some(limited) = limited {
-        if limited.limit() != 0 {
-            return Err(Error::Other(format!(
-                "short read while archiving {path}: missing {} bytes",
-                limited.limit()
-            )));
-        }
+    if let Some(limited) = limited
+        && limited.limit() != 0
+    {
+        return Err(Error::Other(format!(
+            "short read while archiving {path}: missing {} bytes",
+            limited.limit()
+        )));
     }
     Ok(())
 }

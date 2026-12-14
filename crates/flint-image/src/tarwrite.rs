@@ -71,14 +71,11 @@ impl<W: Write> TarWriter<W> {
         let counter = self.counter;
 
         let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let long_path = entry.path.as_bytes().len() >= 100;
+        let long_path = entry.path.len() >= 100;
         if long_path {
             records.push((b"path".to_vec(), entry.path.as_bytes().to_vec()));
         }
-        let long_link = entry
-            .link
-            .map(|l| l.as_bytes().len() >= 100)
-            .unwrap_or(false);
+        let long_link = entry.link.map(|l| l.len() >= 100).unwrap_or(false);
         if long_link {
             records.push((
                 b"linkpath".to_vec(),

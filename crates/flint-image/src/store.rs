@@ -319,7 +319,6 @@ impl Store {
                     let client = &self.client;
                     let reference = &reference;
                     let blob_dir = &blob_dir;
-                    let resolved = resolved;
                     scope.spawn(move || {
                         loop {
                             if errors.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
