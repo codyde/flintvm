@@ -860,7 +860,37 @@ impl Daemon {
             }
         }
 
-        // Orphan sweep: VM directories without a state record, e.g. after a crash
+        // Orphan sweep A: processes. A crash or a wiped state directory can leave
+        // flint-vmm processes running with no record. Only touch processes whose
+        // --store lives under *our* data dir.
+        let records = self.store.list_vms()?;
+        for (pid, vm_id) in parse_vmm_procs(&ps_table(), &self.cfg.data_dir) {
+            let keep = records
+                .iter()
+                .find(|r| r.info.id == vm_id)
+                .is_some_and(|r| r.info.state.is_active() && r.info.pid == Some(pid));
+            if keep {
+                continue;
+            }
+            tracing::warn!(pid, vm = %vm_id, "killing orphaned flint-vmm");
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(750);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                    break;
+                }
+            }
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+
+        // Orphan sweep B: VM directories without a state record, e.g. after a crash
         // between spawn and commit. Kill a live flint-vmm, keep the directory.
         if let Ok(entries) = std::fs::read_dir(&self.cfg.vms_dir) {
             for entry in entries.flatten() {
@@ -912,6 +942,45 @@ impl Daemon {
     pub fn console_ready(&self, row: &VmRow) -> bool {
         console_ready(Path::new(&row.info.console_log))
     }
+}
+
+/// `ps -axo pid=,command=` output, or empty if ps is unavailable.
+fn ps_table() -> String {
+    match std::process::Command::new("ps").args(["-axo", "pid=,command="]).output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Extract (pid, vm id) for flint-vmm processes whose `--store` is under `data_dir`.
+fn parse_vmm_procs(table: &str, data_dir: &Path) -> Vec<(u32, String)> {
+    let needle = format!("{}/vms/", data_dir.display());
+    let mut out = Vec::new();
+    for line in table.lines() {
+        if !line.contains("flint-vmm") || !line.contains(&needle) {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(pid) = tokens.next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let mut store = None;
+        while let Some(tok) = tokens.next() {
+            if tok == "--store" {
+                store = tokens.next();
+                break;
+            }
+        }
+        let Some(store) = store else { continue };
+        if !store.starts_with(&needle) {
+            continue;
+        }
+        let Some(id) = Path::new(store).file_name().map(|f| f.to_string_lossy().to_string()) else {
+            continue;
+        };
+        out.push((pid, id));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1016,6 +1085,13 @@ mod tests {
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
         let missing = d.resolve_vm("nope").unwrap_err();
         assert_eq!(missing.status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn parses_only_our_vmm_processes() {
+        let table = "  101 /usr/local/bin/flint-vmm --store /tmp/other/vms/abc --name x\n  202 /Users/me/flint/work/cli/target/release/flint-vmm --store /Users/me/.flint/vms/deadbeef --name y /k /r\n  303 /usr/bin/sleep 10\n";
+        let got = parse_vmm_procs(table, Path::new("/Users/me/.flint"));
+        assert_eq!(got, vec![(202, "deadbeef".to_string())]);
     }
 
     #[tokio::test]
