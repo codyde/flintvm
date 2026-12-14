@@ -1,11 +1,24 @@
 # Production copy check · 14 December 2026
 
-Scope: `index.html` and `benchmarks/index.html`, including FAQ, selectors, metadata,
+Scope: `index.html` and `benchmarks/index.html`, including FAQ, fleet illustration, metadata,
 copy buttons and chart downloads. Counts are inventory rows, not individual data points.
 Each row covers the sentences, flags, numbers and output in that block. Repeated metadata,
 footers, chart labels and accessible versions share evidence. Changed means revised and
 checked against the cited evidence; removed records the old claim. Instructional step
 numbers and graph axes are presentation, not additional observations.
+
+## Fleet illustration and removals · v0.1.3
+
+This update supersedes the historical inventory and research notes below.
+
+| Area | Status | Current behavior |
+|---|---|---|
+| H04, B03 | removed | Dropped the requirements/version line from both install boxes. Requirements remain in the FAQ. |
+| H05 | removed | Dropped the sentence about the bare CLI’s three-command quickstart. |
+| G1, G8, G32, G64 | removed | Removed the size buttons and the entire dynamic measurement band, including its benchmark link. The navigation still links to Benchmarks. |
+| Meta / hero | changed | The illustrated array cycles 1 → 8 → 32 → 64 → 128 → 64 → 32 → 8 → 1. The count describes lit tiles, not benchmark results. The measured density test stops at 64 idle clones and parallel restore at 32 guests. |
+| Motion | changed | Static 64 for reduced motion. Pause off-screen or in a hidden tab. Reviewed desktop and mobile frames at 1, 32 and 128; checked counts, reverse wave and pause/resume in Chromium. |
+| H34 | changed | Retained the v0.1.3 confirmation requirement and explicit override from `main` (`fcf7c2b`). The earlier best-effort cleanup note below describes the previous release. |
 
 ## Research corrections · 14 December 2026
 
