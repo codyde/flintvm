@@ -276,6 +276,7 @@ class Bench:
         self.force = getattr(args, "force", False)
         self.dirty = False
         self.load_start = None
+        self.reseed = getattr(args, "reseed", False)
         self.vmm = Path(args.vmm).resolve()
         self.assets = Path(args.assets).resolve()
         self.work = Path(args.work).resolve()
@@ -340,7 +341,7 @@ class Bench:
             "kernel": self.kernel.name,
             "kernel_sha": run(["shasum", "-a", "256", str(self.kernel)])[1].split()[0][:16] if self.kernel.exists() else None,
             "os": osv.strip(),
-            "kernel": uname.strip(),
+            "uname": uname.strip(),
             "chip": chip.strip(),
             "ncpu": int(nproc.strip() or 0),
             "mem_gib": round(int(total.strip() or 0) / 2**30, 1),
@@ -420,6 +421,13 @@ class Bench:
         args = [str(self.vmm)]
         if restore:
             args += ["--restore", restore, "--store", str(self.store)]
+            # The daemon disables the VMM's vmid reseed on restore and delivers
+            # entropy through the agent `sync` op instead. Measurements follow that
+            # production path: with the reseed enabled, the FIRST clone after an
+            # idle period sporadically takes 0.5-1 s to answer (the reseed
+            # connection contends with the readiness probe; see docs/benchmarks.md).
+            if not self.reseed:
+                args += ["--no-reseed"]
         else:
             args += [
                 "--mem", str(self.mem_mib),
@@ -636,7 +644,7 @@ def bench_restore(b, n):
     return section, payload
 
 
-def bench_fork(b, sizes):
+def bench_fork(b, sizes, reps=3):
     section = "fork"
     print(f"\n== fork fan-out, N={sizes}")
     if not b.wait_quiet(section):
@@ -645,53 +653,56 @@ def bench_fork(b, sizes):
         return section, {"error": "snapshot failed"}
     results = []
     for n in sizes:
-        print(f"  N={n}: spawning")
-        mem_before = vm_stat()
-        t0 = time.monotonic()
-        procs = [b.start(f"fork-{n}-{k}", restore="bench") for k in range(n)]
-        replied, lock = {}, threading.Lock()
-        deadline = time.monotonic() + 60.0
+        print(f"  N={n}: spawning" + (f" x{reps}" if reps > 1 else ""))
+        walls = []
+        footprints = []
+        conc_failed = 0
+        for rep in range(reps):
+            t0 = time.monotonic()
+            procs = [b.start(f"fork-{n}-{rep}-{k}", restore="bench") for k in range(n)]
+            replied, lock = {}, threading.Lock()
+            deadline = time.monotonic() + 60.0
 
-        def wait_clone(p):
-            try:
-                t, _ = wait_ping(p._flint["vsock"], deadline)
-                with lock:
-                    replied[p.pid] = (t - t0) * 1000.0
-            except (TimeoutError, OSError, EOFError, ValueError):
-                pass
+            def wait_clone(p):
+                try:
+                    t, _ = wait_ping(p._flint["vsock"], deadline)
+                    with lock:
+                        replied[p.pid] = (t - t0) * 1000.0
+                except (TimeoutError, OSError, EOFError, ValueError):
+                    pass
 
-        threads = [threading.Thread(target=wait_clone, args=(p,), daemon=True) for p in procs]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join(timeout=max(0.1, deadline - time.monotonic()))
-        wall = (max(replied.values()) if replied else None)
-        footprints = [phys_footprint_mib(p.pid) for p in procs if p.pid in replied]
-        footprints = [f for f in footprints if f]
-        mem_after = vm_stat()
-        for p in procs:
-            b.stop(p)
+            threads = [threading.Thread(target=wait_clone, args=(p,), daemon=True) for p in procs]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=max(0.1, deadline - time.monotonic()))
+            wall = (max(replied.values()) if replied else None)
+            rep_fp = [phys_footprint_mib(p.pid) for p in procs if p.pid in replied]
+            footprints += [f for f in rep_fp if f]
+            conc_failed += len(procs) - len(replied)
+            for p in procs:
+                b.stop(p)
+            if wall:
+                walls.append(wall)
+            print(f"    rep {rep}: {len(replied)}/{n} replied in {wall and round(wall,1)} ms")
         rec = {
-            "n": n, "replied": len(replied), "failed": len(procs) - len(replied),
-            "wall_ms": round(wall, 1) if wall else None,
-            "start_to_last_reply_ms": round(wall, 1) if wall else None,
-            "spawn_ms": round((max(replied.values()) - min(replied.values())) if replied else 0, 1),
+            "n": n, "reps": reps, "replied": reps * n - conc_failed, "failed": conc_failed,
+            "wall_ms": round(statistics.median(walls), 1) if walls else None,
+            "wall_ms_all": [round(w, 1) for w in walls],
+            "wall_ms_min": round(min(walls), 1) if walls else None,
+            "wall_ms_max": round(max(walls), 1) if walls else None,
             "footprint_mib": {
                 "p50": percentiles(footprints).get("p50"),
                 "max": max(footprints) if footprints else None,
             } if footprints else {},
-            "mem_delta": {
-                "free_mib": round(mem_before["free_mib"] - mem_after["free_mib"], 1),
-                "available_mib": round(mem_before["available_mib"] - mem_after["available_mib"], 1),
-            },
             "loadavg": loadavg(), "pressure": pressure_level(),
         }
-        print(f"    replied {rec['replied']}/{n} in {wall and round(wall,1)} ms  "
+        print(f"    N={n}: median {rec['wall_ms']} ms  range {rec['wall_ms_all']}  "
               f"footprint p50={rec['footprint_mib'].get('p50')} MiB")
         if rec["failed"]:
             b.fail(section, f"N={n}: {rec['failed']} clones did not reply")
         results.append(rec)
-    return section, {"sizes": sizes, "results": results, "loadavg": loadavg(),
+    return section, {"sizes": sizes, "reps": reps, "results": results, "loadavg": loadavg(),
                      "other_vmms": other_vmms(b.spawned)}
 
 
@@ -1074,6 +1085,9 @@ def main():
     ap.add_argument("--soak4-rounds", type=int, default=4)
     ap.add_argument("--soak4-concurrent", type=int, default=16)
     ap.add_argument("--fork", default="1,2,4,8,16,32")
+    ap.add_argument("--fork-reps", type=int, default=3)
+    ap.add_argument("--reseed", action="store_true",
+                    help="let the VMM push a vmid reseed on restore (default: off, like flintd)")
     ap.add_argument("--max-clones", type=int, default=64)
     ap.add_argument("--rebuild", action="store_true", help="rebuild agent/rootfs")
     ap.add_argument("--max-load", type=float, default=8.0,
@@ -1107,7 +1121,7 @@ def main():
             name, payload = bench_restore(b, args.n_restore)
             b.save(name, payload)
         elif args.command == "fork":
-            name, payload = bench_fork(b, [int(x) for x in args.fork.split(",")])
+            name, payload = bench_fork(b, [int(x) for x in args.fork.split(",")], args.fork_reps)
             b.save(name, payload)
         elif args.command == "density":
             name, payload = bench_density(b, args.max_clones)
@@ -1127,7 +1141,7 @@ def main():
                 b.save(name, payload)
             name, payload = bench_restore(b, args.n_restore)
             b.save(name, payload)
-            name, payload = bench_fork(b, [int(x) for x in args.fork.split(",")])
+            name, payload = bench_fork(b, [int(x) for x in args.fork.split(",")], args.fork_reps)
             b.save(name, payload)
             name, payload = bench_density(b, args.max_clones)
             b.save(name, payload)
