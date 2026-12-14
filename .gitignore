@@ -2,3 +2,4 @@ target/
 spike/assets/
 *.vzvmsave
 vmstore/
+dist/
