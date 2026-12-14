@@ -508,6 +508,13 @@ impl VcpuManager {
                     gic_err = Some(e);
                 }
             }
+            if gic_err.is_none() {
+                // The saved GIC state replaced the distributor, dropping any SPI a
+                // device raised while the restore was being set up. Re-apply those
+                // lines now, before any vCPU runs, or the first host request after
+                // a restore waits for the guest's next unrelated interrupt.
+                self.bus.reassert_irqs();
+            }
             if gic_err.is_none()
                 && let Some(hook) = &self.post_restore_hook
             {
