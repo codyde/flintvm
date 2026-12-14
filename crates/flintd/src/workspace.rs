@@ -143,6 +143,20 @@ pub fn pack_repo(repo: &Path) -> Result<Vec<u8>, String> {
 /// does not grow the agent's exec stdin buffer (the agent writes each chunk to
 /// disk as it arrives).
 pub fn unpack_repo_streaming(uds: &Path, repo: &Path) -> Result<(), String> {
+    // Create the private file as the image USER. The agent's write_file
+    // truncates in place, preserving ownership even though PID 1 is root.
+    let temp = guest_run(
+        uds,
+        vec!["mktemp".into(), "/tmp/flint-repo.XXXXXXXX".into()],
+        None,
+        None,
+    )
+    .map_err(|e| format!("guest mktemp: {e}"))?;
+    let guest_tar = std::str::from_utf8(&temp.stdout).unwrap_or("").trim();
+    if !temp.success() || !guest_tar.starts_with("/tmp/flint-repo.") || guest_tar[5..].contains('/')
+    {
+        return Err("cannot create private repo archive in guest /tmp (requires mktemp)".into());
+    }
     let files = run_git(
         repo,
         &["ls-files", "--cached", "--others", "--exclude-standard"],
@@ -176,7 +190,6 @@ pub fn unpack_repo_streaming(uds: &Path, repo: &Path) -> Result<(), String> {
         }
     };
     let mut stdout = tar.stdout.take().expect("tar stdout");
-    let guest_tar = "/root/.flint-repo.tar";
     let mut host_done = false;
     let result = (|| -> Result<(), String> {
         let mut client = guest_connect(uds).map_err(|e| format!("guest agent: {e}"))?;
@@ -218,7 +231,8 @@ pub fn unpack_repo_streaming(uds: &Path, repo: &Path) -> Result<(), String> {
             .run(
                 vec![
                     "tar".into(),
-                    "-xf".into(),
+                    // Ignore host UIDs, including when extracting as root.
+                    "-xof".into(),
                     guest_tar.into(),
                     "-C".into(),
                     "/work".into(),
@@ -305,7 +319,7 @@ pub fn setup_guest_repo(
         return Ok(None);
     }
     let gv = guest_run(uds, vec!["git".into(), "--version".into()], None, None)
-        .map_err(|e| format!("guest agent: {e}"))?;
+        .map_err(|e| format!("cannot run git in the guest ({e}); try --image agent"))?;
     if !gv.success() {
         return Err(
             "workspace --repo needs git in the guest image (use --image agent, or an image with git)"
@@ -316,15 +330,6 @@ pub fn setup_guest_repo(
         "copy" => {
             let repo = host_repo.ok_or_else(|| "missing host repo path".to_string())?;
             unpack_repo_streaming(uds, repo)?;
-            // The tar carries the host uid; git refuses a repo owned by a
-            // different uid ("dubious ownership"). Everything in the guest
-            // belongs to root.
-            let _ = guest_run(
-                uds,
-                vec!["chown".into(), "-R".into(), "0:0".into(), "/work".into()],
-                None,
-                None,
-            );
             let r = guest_run(
                 uds,
                 vec![

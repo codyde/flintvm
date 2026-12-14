@@ -532,6 +532,19 @@ impl Ctx {
 }
 
 fn main() {
+    if std::env::args_os().len() == 1 {
+        println!(
+            "Get started with flint
+
+  flint doctor                       Check this Mac
+  flint run                          Open a Linux shell (exit to leave)
+  flint workspace create demo --image agent --repo .
+                                     Copy the current Git repo into a workspace
+
+For all commands: flint --help"
+        );
+        return;
+    }
     let cli = Cli::parse();
     let code = match run(cli) {
         Ok(code) => code,

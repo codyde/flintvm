@@ -202,7 +202,9 @@ pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
         return ctx.by_json(&resp);
     }
     if !ctx.quiet {
-        let what = if resp.pulled {
+        let what = if args.image == "agent" {
+            "ready"
+        } else if resp.pulled {
             "pulled"
         } else {
             "already available"
@@ -219,21 +221,64 @@ pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
     Ok(0)
 }
 
+pub fn pull_missing(ctx: &Ctx, image: Option<&str>) -> Result<(), CliError> {
+    let image = match image {
+        Some(image) => image.to_owned(),
+        None => {
+            ctx.client
+                .info()
+                .map_err(CliError::from_client)?
+                .default_image
+        }
+    };
+    if !ctx.json {
+        ctx.ui.status(&ctx.ui.dim(&format!(
+            "First use: downloading {image} and preparing its Linux disk. Later runs use the local copy."
+        )));
+    }
+    pull_into(ctx, &image)?;
+    Ok(())
+}
+
 /// Pull with live progress (used by `flint pull` and by `flint run` auto-pull).
 pub fn pull_into(ctx: &Ctx, image: &str) -> Result<flint_api::PullImageResponse, CliError> {
     use std::io::IsTerminal;
-    let tty = std::io::stderr().is_terminal() && !ctx.quiet && !ctx.json;
+    let agent = image == "agent";
+    let tty = !agent && std::io::stderr().is_terminal() && !ctx.quiet && !ctx.json;
     let mut last_phase = String::new();
+    let mut last_step = None;
+    let start = Instant::now();
     let resp = ctx
         .client
         .pull_image_stream(image, |p| {
-            if tty {
+            if ctx.quiet || ctx.json {
+                return;
+            }
+            if agent {
+                // The daemon serializes first-use builds and emits no events
+                // for cache hits. Each step starts with its description, then
+                // streams package logs under the same index.
+                if last_step.is_none() {
+                    eprintln!("One-time agent build: about 2–3 minutes and ~3 GB on disk. Later workspaces reuse it.");
+                }
+                if last_step == Some(p.layer_index) {
+                    return;
+                }
+                last_step = Some(p.layer_index);
+                let msg = p.message.as_deref().unwrap_or_default();
+                if p.layer_index == 0 {
+                    eprintln!("Preparing the Ubuntu base image…");
+                } else if msg.starts_with("RUN ") {
+                    let label = agent_step(msg);
+                    eprintln!("[{}/{} · {}s] {label}", p.layer_index, p.layer_count, start.elapsed().as_secs());
+                } else if p.layer_index == p.layer_count {
+                    eprintln!("Saving the agent image…");
+                }
+            } else if tty {
                 render_progress(&p);
             } else if p.phase != last_phase {
                 last_phase = p.phase.clone();
-                if let Some(msg) = &p.message
-                    && !ctx.quiet
-                {
+                if let Some(msg) = &p.message {
                     eprintln!("{}: {msg}", p.phase);
                 }
             }
@@ -252,29 +297,47 @@ pub fn pull_into(ctx: &Ctx, image: &str) -> Result<flint_api::PullImageResponse,
     Ok(resp)
 }
 
+fn agent_step(msg: &str) -> &str {
+    if msg.starts_with("RUN apt-get ") {
+        "Installing Git, compilers, Python and Go"
+    } else if msg.contains("deb.nodesource.com") {
+        "Installing Node.js"
+    } else if msg.starts_with("RUN python3 -m pip ") {
+        "Installing uv"
+    } else if msg.contains("docker.tgz") {
+        "Installing the Docker CLI"
+    } else if msg.starts_with("RUN npm install ") {
+        "Installing pnpm, Claude Code, Codex and opencode"
+    } else if msg.starts_with("RUN useradd ") {
+        "Creating the agent user and /work"
+    } else {
+        msg
+    }
+}
+
 fn render_progress(p: &flint_api::ImageProgress) {
     use std::io::Write;
     let width = 26usize;
-    let frac = if p.overall_total > 0 {
-        (p.overall_done as f64 / p.overall_total as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    if p.overall_total == 0 {
+        eprint!(
+            "\r\x1b[2K{}: {}",
+            p.phase,
+            p.message.as_deref().unwrap_or_default()
+        );
+        let _ = std::io::stderr().flush();
+        return;
+    }
+    let frac = (p.overall_done as f64 / p.overall_total as f64).clamp(0.0, 1.0);
     let filled = (frac * width as f64).round() as usize;
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
-    let size = if p.overall_total > 0 {
-        format!(
-            "{} / {}",
-            crate::cmd_exec::human_bytes(p.overall_done),
-            crate::cmd_exec::human_bytes(p.overall_total)
-        )
-    } else {
-        p.message.clone().unwrap_or_default()
-    };
+    let size = format!(
+        "{} / {}",
+        crate::cmd_exec::human_bytes(p.overall_done),
+        crate::cmd_exec::human_bytes(p.overall_total)
+    );
     let detail = p
         .message
         .as_deref()
-        .filter(|_| p.overall_total > 0)
         .map(|m| format!("  {m}"))
         .unwrap_or_default();
     eprint!(

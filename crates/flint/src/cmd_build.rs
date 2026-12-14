@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use flint_api::{BuildImageRequest, BuildImageResponse, BuildProgress, ImageInfo};
+use flint_api::{BuildImageRequest, BuildImageResponse, BuildProgress};
 
 use crate::Ctx;
 use crate::error::CliError;
@@ -62,35 +62,6 @@ pub fn build(ctx: &Ctx, args: crate::BuildArgs) -> Result<i32, CliError> {
         );
     }
     Ok(0)
-}
-
-/// The bundled agent Flintfile: prefer the copy next to the binary
-/// (`<exe>/../share/flint/Flintfile`), fall back to the embedded one.
-fn bundled_agent_recipe() -> String {
-    flint_api::find_asset("Flintfile")
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_else(|| include_str!("../../../images/agent/Flintfile").to_string())
-}
-
-/// Build the bundled `agent` image if it is not already registered.
-pub fn build_agent(ctx: &Ctx) -> Result<ImageInfo, CliError> {
-    if let Ok(images) = ctx.client.list_images()
-        && let Some(image) = images.into_iter().find(|i| i.reference == "agent")
-    {
-        return Ok(image);
-    }
-    let req = BuildImageRequest {
-        tag: "agent".into(),
-        recipe: bundled_agent_recipe(),
-        context_dir: None,
-        labels: std::collections::BTreeMap::from([("flint.builtin".into(), "agent".into())]),
-        no_cache: false,
-        cpus: None,
-        mem_mib: None,
-        disk_size_bytes: None,
-    };
-    let resp = submit(ctx, &req)?;
-    Ok(resp.image)
 }
 
 fn submit(ctx: &Ctx, req: &BuildImageRequest) -> Result<BuildImageResponse, CliError> {
@@ -164,18 +135,8 @@ fn parse_size_bytes(value: &str) -> Result<u64, String> {
 /// Used by `flint run agent` to show first-use build progress before creating
 /// the VM. The daemon also materialises `agent` lazily for other API clients.
 pub fn ensure_agent_for_run(ctx: &Ctx, image: &str) -> Result<(), CliError> {
-    if image != "agent" {
-        return Ok(());
+    if image == "agent" {
+        crate::cmd_system::pull_into(ctx, image)?;
     }
-    if let Ok(images) = ctx.client.list_images()
-        && images.iter().any(|i| i.reference == "agent")
-    {
-        return Ok(());
-    }
-    if !ctx.quiet {
-        ctx.ui
-            .status(&ctx.ui.dim("agent image is not built yet; building it now"));
-    }
-    build_agent(ctx)?;
     Ok(())
 }
