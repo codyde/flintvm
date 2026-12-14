@@ -8,8 +8,13 @@ members = [
     "crates/vmnet",
     "crates/sandbox",
     "crates/flint-vmm",
+    "crates/flint-api",
+    "crates/flint-client",
+    "crates/flintd",
+    "crates/flint",
 ]
 
 [workspace.package]
+version = "0.1.0"
 license = "Apache-2.0"
 edition = "2024"

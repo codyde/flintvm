@@ -1,0 +1,420 @@
+//! SQLite state. One file, `~/.flint/state.db`, holding VM records, snapshots
+//! and images. All access is synchronous under a mutex; the daemon never awaits
+//! while holding it.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use flint_api::*;
+use rusqlite::{Connection, OptionalExtension, params};
+
+#[derive(Debug)]
+pub struct StoreError(pub String);
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError(format!("state db: {e}"))
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// A VM record as persisted: the API view plus launch details.
+#[derive(Debug, Clone)]
+pub struct VmRow {
+    pub info: VmInfo,
+    /// Extra kernel cmdline appended to the VMM default (init=..., hostname).
+    pub cmdline_extra: String,
+}
+
+pub struct StateStore {
+    conn: Mutex<Connection>,
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS vms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    image TEXT NOT NULL,
+    state TEXT NOT NULL,
+    cpus INTEGER NOT NULL,
+    mem_mib INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    started_at_ms INTEGER,
+    stopped_at_ms INTEGER,
+    pid INTEGER,
+    exit_code INTEGER,
+    boot_ms INTEGER,
+    parent TEXT,
+    labels TEXT NOT NULL DEFAULT '{}',
+    env TEXT NOT NULL DEFAULT '{}',
+    ports TEXT NOT NULL DEFAULT '[]',
+    cmd TEXT NOT NULL DEFAULT '[]',
+    kernel TEXT NOT NULL,
+    rootfs TEXT NOT NULL,
+    vm_dir TEXT NOT NULL,
+    console_log TEXT NOT NULL,
+    agent INTEGER NOT NULL DEFAULT 0,
+    cmdline_extra TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    vm_id TEXT NOT NULL,
+    vm_name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    parent TEXT,
+    size_bytes INTEGER NOT NULL,
+    mem_mib INTEGER NOT NULL,
+    cpus INTEGER NOT NULL,
+    image TEXT NOT NULL,
+    UNIQUE(vm_id, name)
+);
+CREATE TABLE IF NOT EXISTS images (
+    reference TEXT PRIMARY KEY,
+    id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    kernel TEXT NOT NULL,
+    rootfs TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    labels TEXT NOT NULL DEFAULT '{}'
+);
+"#;
+
+impl StateStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StoreError(format!("create {}: {e}", parent.display())))?;
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn open_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn insert_vm(&self, row: &VmRow) -> Result<()> {
+        let i = &row.info;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
+                stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
+                vm_dir,console_log,agent,cmdline_extra)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+            params![
+                i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
+                i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
+                serde_json::to_string(&i.labels).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
+                i.kernel, i.rootfs, i.vm_dir, i.console_log, i.agent as i64, row.cmdline_extra,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_vm(&self, row: &VmRow) -> Result<()> {
+        let i = &row.info;
+        self.conn.lock().unwrap().execute(
+            "UPDATE vms SET name=?2,image=?3,state=?4,cpus=?5,mem_mib=?6,started_at_ms=?7,
+                stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
+                ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,agent=?21,
+                cmdline_extra=?22 WHERE id=?1",
+            params![
+                i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.started_at_ms,
+                i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
+                serde_json::to_string(&i.labels).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
+                i.kernel, i.rootfs, i.vm_dir, i.console_log, i.agent as i64, row.cmdline_extra,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_vm(&self, id: &str) -> Result<Option<VmRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row("SELECT * FROM vms WHERE id = ?1", [id], map_vm)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_vm_by_name(&self, name: &str) -> Result<Option<VmRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row("SELECT * FROM vms WHERE name = ?1", [name], map_vm)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_vms(&self) -> Result<Vec<VmRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM vms ORDER BY created_at_ms ASC")?;
+        let rows = stmt.query_map([], map_vm)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_vm(&self, id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM vms WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn used_mem_mib(&self) -> Result<u64> {
+        let states = ["creating", "starting", "running", "paused"];
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(SUM(mem_mib),0) FROM vms WHERE state IN ('creating','starting','running','paused')",
+        )?;
+        let _ = states;
+        let total: i64 = stmt.query_row([], |r| r.get(0))?;
+        Ok(total.max(0) as u64)
+    }
+
+    // -- snapshots ---------------------------------------------------------
+
+    pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
+                mem_mib,cpus,image) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
+                s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_snapshot(&self, id: &str) -> Result<Option<SnapshotInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row("SELECT * FROM snapshots WHERE id=?1", [id], map_snapshot)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_snapshot_by_name(&self, vm_id: &str, name: &str) -> Result<Option<SnapshotInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT * FROM snapshots WHERE vm_id=?1 AND name=?2",
+                [vm_id, name],
+                map_snapshot,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_snapshots(&self, vm: Option<&str>) -> Result<Vec<SnapshotInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let (sql, arg) = match vm {
+            Some(v) => (
+                "SELECT * FROM snapshots WHERE vm_id=?1 OR vm_name=?1 ORDER BY created_at_ms DESC",
+                Some(v),
+            ),
+            None => ("SELECT * FROM snapshots ORDER BY created_at_ms DESC", None),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = match arg {
+            Some(a) => stmt.query_map([a], map_snapshot)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            None => stmt.query_map([], map_snapshot)?.collect::<std::result::Result<Vec<_>, _>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn delete_snapshot(&self, id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM snapshots WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    // -- images ------------------------------------------------------------
+
+    pub fn upsert_image(&self, img: &ImageInfo) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO images (reference,id,size_bytes,kernel,rootfs,created_at_ms,labels)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(reference) DO UPDATE SET id=?2,size_bytes=?3,kernel=?4,rootfs=?5,
+                created_at_ms=?6,labels=?7",
+            params![
+                img.reference,
+                img.id,
+                img.size_bytes as i64,
+                img.kernel,
+                img.rootfs,
+                img.created_at_ms,
+                serde_json::to_string(&img.labels).unwrap_or_else(|_| "{}".into()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_images(&self) -> Result<Vec<ImageInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM images ORDER BY reference ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ImageInfo {
+                reference: r.get("reference")?,
+                id: r.get("id")?,
+                size_bytes: r.get::<_, i64>("size_bytes")?.max(0) as u64,
+                kernel: r.get("kernel")?,
+                rootfs: r.get("rootfs")?,
+                created_at_ms: r.get("created_at_ms")?,
+                labels: json_map(r.get::<_, String>("labels")?),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_image(&self, reference: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM images WHERE reference=?1", [reference])?;
+        Ok(())
+    }
+}
+
+fn json_map(s: String) -> std::collections::BTreeMap<String, String> {
+    serde_json::from_str(&s).unwrap_or_default()
+}
+
+fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
+    let state: String = r.get("state")?;
+    let ports: String = r.get("ports")?;
+    let cmd: String = r.get("cmd")?;
+    Ok(VmRow {
+        info: VmInfo {
+            id: r.get("id")?,
+            name: r.get("name")?,
+            image: r.get("image")?,
+            state: state.parse().unwrap_or(VmState::Error),
+            cpus: r.get("cpus")?,
+            mem_mib: r.get::<_, i64>("mem_mib")?.max(0) as u64,
+            created_at_ms: r.get("created_at_ms")?,
+            started_at_ms: r.get("started_at_ms")?,
+            stopped_at_ms: r.get("stopped_at_ms")?,
+            pid: r.get::<_, Option<i64>>("pid")?.map(|p| p as u32),
+            exit_code: r.get("exit_code")?,
+            boot_ms: r.get::<_, Option<i64>>("boot_ms")?.map(|b| b as u64),
+            parent: r.get("parent")?,
+            labels: json_map(r.get("labels")?),
+            env: json_map(r.get("env")?),
+            ports: serde_json::from_str(&ports).unwrap_or_default(),
+            cmd: serde_json::from_str(&cmd).unwrap_or_default(),
+            kernel: r.get("kernel")?,
+            rootfs: r.get("rootfs")?,
+            vm_dir: r.get("vm_dir")?,
+            console_log: r.get("console_log")?,
+            agent: r.get::<_, i64>("agent")? != 0,
+        },
+        cmdline_extra: r.get("cmdline_extra")?,
+    })
+}
+
+fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
+    Ok(SnapshotInfo {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        vm_id: r.get("vm_id")?,
+        vm_name: r.get("vm_name")?,
+        created_at_ms: r.get("created_at_ms")?,
+        path: r.get("path")?,
+        kind: r.get("kind")?,
+        parent: r.get("parent")?,
+        size_bytes: r.get::<_, i64>("size_bytes")?.max(0) as u64,
+        mem_mib: r.get::<_, i64>("mem_mib")?.max(0) as u64,
+        cpus: r.get::<_, i64>("cpus")?.max(0) as u32,
+        image: r.get("image")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, mem: u64, state: VmState) -> VmRow {
+        VmRow {
+            info: VmInfo {
+                id: name.to_string(),
+                name: name.to_string(),
+                image: "alpine".into(),
+                state,
+                cpus: 2,
+                mem_mib: mem,
+                created_at_ms: 1,
+                started_at_ms: None,
+                stopped_at_ms: None,
+                pid: None,
+                exit_code: None,
+                boot_ms: None,
+                parent: None,
+                labels: [("lane".into(), "cli".into())].into(),
+                env: [("K".into(), "V".into())].into(),
+                ports: vec![PortMapping { host: 8080, guest: 80, protocol: None }],
+                cmd: vec!["echo".into(), "hi".into()],
+                kernel: "/k".into(),
+                rootfs: "/r".into(),
+                vm_dir: "/v".into(),
+                console_log: "/c".into(),
+                agent: false,
+            },
+            cmdline_extra: "init=/sbin/flint-init".into(),
+        }
+    }
+
+    #[test]
+    fn round_trip_and_budget_sum() {
+        let s = StateStore::open_memory().unwrap();
+        s.insert_vm(&row("a", 512, VmState::Running)).unwrap();
+        s.insert_vm(&row("b", 256, VmState::Stopped)).unwrap();
+        let mut r = s.get_vm("a").unwrap().unwrap();
+        assert_eq!(r.info.env["K"], "V");
+        assert_eq!(r.info.cmd, vec!["echo", "hi"]);
+        assert_eq!(r.cmdline_extra, "init=/sbin/flint-init");
+        assert_eq!(s.used_mem_mib().unwrap(), 512);
+        r.info.state = VmState::Stopped;
+        s.update_vm(&r).unwrap();
+        assert_eq!(s.used_mem_mib().unwrap(), 0);
+        assert_eq!(s.list_vms().unwrap().len(), 2);
+        assert_eq!(s.get_vm_by_name("b").unwrap().unwrap().info.mem_mib, 256);
+        s.delete_vm("a").unwrap();
+        assert!(s.get_vm("a").unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_uniqueness_per_vm() {
+        let s = StateStore::open_memory().unwrap();
+        let snap = SnapshotInfo {
+            id: "s1".into(),
+            name: "base".into(),
+            vm_id: "vm1".into(),
+            vm_name: "one".into(),
+            created_at_ms: 5,
+            path: "/p".into(),
+            kind: "full".into(),
+            parent: None,
+            size_bytes: 10,
+            mem_mib: 512,
+            cpus: 2,
+            image: "alpine".into(),
+        };
+        s.insert_snapshot(&snap).unwrap();
+        assert!(s.insert_snapshot(&snap).is_err(), "duplicate name must fail");
+        assert_eq!(s.list_snapshots(Some("vm1")).unwrap().len(), 1);
+        assert_eq!(s.get_snapshot_by_name("vm1", "base").unwrap().unwrap().id, "s1");
+    }
+}

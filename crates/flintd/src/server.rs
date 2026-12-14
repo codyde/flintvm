@@ -1,0 +1,100 @@
+//! Unix-socket HTTP server and daemon entry point.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::serve::Listener;
+use tokio::net::UnixListener;
+
+use crate::config::Config;
+use crate::error::DResult;
+use crate::manager::Daemon;
+
+struct SocketListener {
+    inner: UnixListener,
+    path: PathBuf,
+}
+
+impl Listener for SocketListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = PathBuf;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, _)) => return (stream, self.path.clone()),
+                Err(e) => {
+                    // EMFILE and friends: back off instead of spinning.
+                    tracing::warn!("accept on unix socket failed: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.path.clone())
+    }
+}
+
+/// Run the daemon until it is asked to stop.
+pub async fn serve(cfg: Config) -> DResult<()> {
+    let daemon = Daemon::new(cfg.clone())?;
+    daemon.reconcile().await?;
+
+    // Refuse to double-start; clear a stale socket left by a crash.
+    if cfg.socket.exists() {
+        match tokio::net::UnixStream::connect(&cfg.socket).await {
+            Ok(_) => {
+                return Err(crate::error::DaemonError::conflict(format!(
+                    "flintd is already listening on {}",
+                    cfg.socket.display()
+                )));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&cfg.socket);
+            }
+        }
+    }
+    if let Some(dir) = cfg.socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let listener = UnixListener::bind(&cfg.socket)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600));
+    }
+    let pid_file = cfg.data_dir.join("flintd.pid");
+    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        backend = daemon.backend.name(),
+        socket = %cfg.socket.display(),
+        "flintd listening"
+    );
+
+    let app = crate::api::router(Arc::clone(&daemon));
+    let shutdown_daemon = Arc::clone(&daemon);
+    let shutdown = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = shutdown_daemon.wait_for_shutdown() => tracing::info!("shutdown requested via API"),
+            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested via SIGINT"),
+            _ = async {
+                if let Some(sig) = term.as_mut() {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => tracing::info!("shutdown requested via SIGTERM"),
+        }
+    };
+
+    let listener = SocketListener { inner: listener, path: cfg.socket.clone() };
+    let result = axum::serve(listener, app).with_graceful_shutdown(shutdown).await;
+    let _ = std::fs::remove_file(&cfg.socket);
+    let _ = std::fs::remove_file(&pid_file);
+    result.map_err(|e| crate::error::DaemonError::internal(format!("server error: {e}")))?;
+    Ok(())
+}

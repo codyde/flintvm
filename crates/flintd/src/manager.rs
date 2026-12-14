@@ -1,0 +1,997 @@
+//! The daemon core: VM lifecycle, admission control, snapshots/forks, state
+//! reconciliation and the event bus. HTTP handlers are a thin shell over this.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use flint_api::*;
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
+
+use crate::agent::AgentClient;
+use crate::backend::{StartSpec, VmmBackend, console_ready};
+use crate::config::Config;
+use crate::error::{DResult, DaemonError};
+use crate::images::{ImageStore, LocalImageStore};
+use crate::store::{StateStore, VmRow};
+use crate::{fsutil, names};
+
+pub struct Daemon {
+    pub cfg: Config,
+    pub store: Arc<StateStore>,
+    pub backend: Arc<dyn VmmBackend>,
+    pub images: Arc<dyn ImageStore>,
+    pub events: broadcast::Sender<Event>,
+    pub started: Instant,
+    seq: AtomicU64,
+    locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    shutdown: Notify,
+}
+
+impl Daemon {
+    pub fn new(cfg: Config) -> DResult<Arc<Self>> {
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        std::fs::create_dir_all(&cfg.vms_dir)?;
+        std::fs::create_dir_all(&cfg.log_dir)?;
+        if let Some(dir) = cfg.socket.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let store = Arc::new(StateStore::open(&cfg.db_path)?);
+        let backend: Arc<dyn VmmBackend> = match cfg.backend {
+            crate::config::BackendKind::Fake => Arc::new(crate::backend::fake::FakeBackend::new(
+                cfg.fake_boot_ms,
+            )),
+            crate::config::BackendKind::Process => {
+                Arc::new(crate::backend::process::ProcessBackend::new(&cfg))
+            }
+        };
+        let images: Arc<dyn ImageStore> = Arc::new(LocalImageStore::new(&cfg));
+        let (events, _) = broadcast::channel(512);
+        Ok(Arc::new(Self {
+            cfg,
+            store,
+            backend,
+            images,
+            events,
+            started: Instant::now(),
+            seq: AtomicU64::new(1),
+            locks: Mutex::new(HashMap::new()),
+            shutdown: Notify::new(),
+        }))
+    }
+
+    // -- events ------------------------------------------------------------
+
+    fn emit(&self, kind: &str, info: Option<&VmInfo>, state: Option<VmState>, message: Option<String>) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let ev = Event {
+            seq,
+            at_ms: now_ms(),
+            kind: kind.to_string(),
+            vm_id: info.map(|i| i.id.clone()),
+            vm_name: info.map(|i| i.name.clone()),
+            state,
+            message,
+        };
+        let _ = self.events.send(ev);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    // -- lookup ------------------------------------------------------------
+
+    pub fn resolve_vm(&self, key: &str) -> DResult<VmRow> {
+        if let Some(r) = self.store.get_vm(key)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.store.get_vm_by_name(key)? {
+            return Ok(r);
+        }
+        let all = self.store.list_vms()?;
+        let matches: Vec<VmRow> = all
+            .into_iter()
+            .filter(|r| r.info.id.starts_with(key) || r.info.name.starts_with(key))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.into_iter().next().unwrap()),
+            0 => Err(DaemonError::not_found(
+                format!("no VM matching {key:?}"),
+                "run `flint ls` to see VMs (`flint run` creates one)",
+            )),
+            n => Err(DaemonError::conflict(format!(
+                "{key:?} matches {n} VMs; be more specific"
+            ))
+            .with_hint("use the full name or id from `flint ls`")),
+        }
+    }
+
+    pub fn resolve_snapshot(&self, key: &str) -> DResult<SnapshotInfo> {
+        if let Some(s) = self.store.get_snapshot(key)? {
+            return Ok(s);
+        }
+        if let Some((vm, name)) = key.split_once('/') {
+            if let Some(row) = self.store.get_vm_by_name(vm)? {
+                if let Some(s) = self.store.get_snapshot_by_name(&row.info.id, name)? {
+                    return Ok(s);
+                }
+            }
+        }
+        let all = self.store.list_snapshots(None)?;
+        let matches: Vec<SnapshotInfo> = all
+            .into_iter()
+            .filter(|s| s.name == key || s.id.starts_with(key))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.into_iter().next().unwrap()),
+            0 => Err(DaemonError::not_found(
+                format!("no snapshot matching {key:?}"),
+                "run `flint snapshots ls` (or `flint snapshot NAME`) to create one",
+            )),
+            n => Err(DaemonError::conflict(format!(
+                "{key:?} matches {n} snapshots; use VM_NAME/SNAP_NAME"
+            ))),
+        }
+    }
+
+    fn lock_for(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock().unwrap();
+        locks
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn unique_name(&self, requested: Option<String>) -> DResult<String> {
+        if let Some(name) = requested {
+            if !names::valid_name(&name) {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid name {name:?}: use lowercase letters, digits, '.', '_' or '-' (max 63 chars)"
+                ))
+                .with_hint("for example `--name web-1`"));
+            }
+            if self.store.get_vm_by_name(&name)?.is_some() {
+                return Err(DaemonError::conflict(format!("a VM named {name:?} already exists"))
+                    .with_hint(format!("choose another name or remove it: `flint rm {name}`")));
+            }
+            return Ok(name);
+        }
+        for _ in 0..64 {
+            let candidate = names::generate();
+            if self.store.get_vm_by_name(&candidate)?.is_none() {
+                return Ok(candidate);
+            }
+        }
+        Err(DaemonError::internal("could not generate a unique VM name"))
+    }
+
+    fn unique_id(&self) -> String {
+        for _ in 0..64 {
+            let id = names::new_id();
+            if self.store.get_vm(&id).ok().flatten().is_none() {
+                return id;
+            }
+        }
+        names::new_id()
+    }
+
+    // -- admission ---------------------------------------------------------
+
+    pub fn check_admission(&self, mem_mib: u64) -> DResult<()> {
+        let free = self.cfg.budget_mib.saturating_sub(self.store.used_mem_mib()?);
+        if mem_mib > free {
+            return Err(DaemonError::conflict(format!(
+                "not enough VM memory: this VM wants {} but only {} of the {} budget is free",
+                format_mib(mem_mib),
+                format_mib(free),
+                format_mib(self.cfg.budget_mib)
+            ))
+            .with_hint(
+                "stop a VM (`flint ls`, `flint stop NAME`) or raise the budget: `flint daemon config set vm_budget 12g`",
+            ));
+        }
+        Ok(())
+    }
+
+    // -- create / start / stop --------------------------------------------
+
+    pub async fn create_vm(self: &Arc<Self>, req: CreateVmRequest) -> DResult<VmInfo> {
+        if let Some(parent) = &req.parent {
+            let snap = self.resolve_snapshot(parent)?;
+            return self
+                .create_from_snapshot(&snap, req.name.clone(), req.cpus, req.mem_mib, req.start)
+                .await;
+        }
+        let image_ref = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
+        let image = self.images.resolve(&image_ref).await?;
+        let name = self.unique_name(req.name.clone())?;
+        let cpus = req
+            .cpus
+            .unwrap_or(DEFAULT_CPUS)
+            .clamp(1, self.cfg.host.cpus.max(1));
+        let mem_mib = req.mem_mib.unwrap_or(DEFAULT_MEM_MIB);
+        if mem_mib < 64 {
+            return Err(DaemonError::bad_request("memory must be at least 64 MiB")
+                .with_hint("try `--mem 512m` (the default is 512 MiB)"));
+        }
+        if mem_mib > 65_536 {
+            return Err(DaemonError::bad_request("memory must be at most 64 GiB"));
+        }
+        if req.cpus.unwrap_or(DEFAULT_CPUS) > 8 {
+            return Err(DaemonError::bad_request("flint VMs support at most 8 vCPUs"));
+        }
+        let id = self.unique_id();
+        let dir = self.cfg.vm_dir(&id);
+        std::fs::create_dir_all(dir.join("snapshots"))?;
+        let console_log = dir.join("console.log");
+        std::fs::File::create(&console_log)?;
+        let disk = dir.join("disk.img");
+        fsutil::clone_file(&image.rootfs, &disk).map_err(|e| {
+            DaemonError::internal(format!(
+                "could not clone the image rootfs {}: {e}",
+                image.rootfs.display()
+            ))
+            .with_hint("check free disk space with `flint doctor`")
+        })?;
+
+        let init = std::env::var("FLINT_INIT").unwrap_or_else(|_| "/sbin/flint-init".into());
+        let cmdline_extra = format!("init={init} flint.hostname={name}");
+        let info = VmInfo {
+            id: id.clone(),
+            name,
+            image: image.info.reference.clone(),
+            state: VmState::Stopped,
+            cpus,
+            mem_mib,
+            created_at_ms: now_ms(),
+            started_at_ms: None,
+            stopped_at_ms: None,
+            pid: None,
+            exit_code: None,
+            boot_ms: None,
+            parent: None,
+            labels: req.labels.clone(),
+            env: req.env.clone(),
+            ports: req.ports.clone(),
+            cmd: req.cmd.clone(),
+            kernel: image.kernel.display().to_string(),
+            rootfs: disk.display().to_string(),
+            vm_dir: dir.display().to_string(),
+            console_log: console_log.display().to_string(),
+            agent: false,
+        };
+        let row = VmRow { info, cmdline_extra };
+        self.store.insert_vm(&row)?;
+        self.emit("vm.created", Some(&row.info), Some(row.info.state), None);
+
+        if req.start.unwrap_or(true) {
+            self.start_vm(&id).await
+        } else {
+            Ok(row.info)
+        }
+    }
+
+    async fn create_from_snapshot(
+        self: &Arc<Self>,
+        snap: &SnapshotInfo,
+        requested_name: Option<String>,
+        cpus: Option<u32>,
+        mem_mib: Option<u64>,
+        start: Option<bool>,
+    ) -> DResult<VmInfo> {
+        let name = self.unique_name(requested_name)?;
+        let cpus = cpus.unwrap_or(snap.cpus).clamp(1, self.cfg.host.cpus.max(1));
+        let mem_mib = mem_mib.unwrap_or(snap.mem_mib);
+        let id = self.unique_id();
+        let dir = self.cfg.vm_dir(&id);
+        std::fs::create_dir_all(dir.join("snapshots"))?;
+
+        // Copy the snapshot and every ancestor into this VM's store: restore
+        // resolves a chain of full + diff layers inside one store.
+        let mut chain: Vec<SnapshotInfo> = vec![snap.clone()];
+        let mut cursor = snap.clone();
+        while let Some(parent_name) = cursor.parent.clone() {
+            let Some(parent) = self.store.get_snapshot_by_name(&cursor.vm_id, &parent_name)? else {
+                return Err(DaemonError::internal(format!(
+                    "snapshot chain for {:?} is incomplete: parent {parent_name:?} is missing",
+                    snap.name
+                ))
+                .with_hint("remove the broken snapshot and take a new one"));
+            };
+            chain.push(parent.clone());
+            cursor = parent;
+        }
+        for layer in chain.iter().rev() {
+            let src = PathBuf::from(&layer.path);
+            let dst = dir.join("snapshots").join(&layer.name);
+            fsutil::clone_dir(&src, &dst).map_err(|e| {
+                DaemonError::internal(format!("could not copy snapshot layer {}: {e}", src.display()))
+            })?;
+        }
+        let console_log = dir.join("console.log");
+        std::fs::File::create(&console_log)?;
+
+        let info = VmInfo {
+            id: id.clone(),
+            name,
+            image: snap.image.clone(),
+            state: VmState::Stopped,
+            cpus,
+            mem_mib,
+            created_at_ms: now_ms(),
+            started_at_ms: None,
+            stopped_at_ms: None,
+            pid: None,
+            exit_code: None,
+            boot_ms: None,
+            parent: Some(snap.id.clone()),
+            labels: [("forked-from".to_string(), format!("{}/{}", snap.vm_name, snap.name))].into(),
+            env: BTreeMap::new(),
+            ports: Vec::new(),
+            cmd: Vec::new(),
+            kernel: snap.path.clone(),
+            rootfs: snap.path.clone(),
+            vm_dir: dir.display().to_string(),
+            console_log: console_log.display().to_string(),
+            agent: false,
+        };
+        // Restores take their command line from the snapshot, not from us.
+        let row = VmRow { info, cmdline_extra: String::new() };
+        self.store.insert_vm(&row)?;
+        self.emit(
+            "vm.created",
+            Some(&row.info),
+            Some(row.info.state),
+            Some(format!("forked from snapshot {}", snap.name)),
+        );
+        if start.unwrap_or(true) {
+            self.start_vm(&id).await
+        } else {
+            Ok(row.info)
+        }
+    }
+
+    pub async fn start_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+        match row.info.state {
+            VmState::Running => return Ok(row.info),
+            VmState::Paused => {
+                return Err(DaemonError::conflict(format!("VM {} is paused", row.info.name))
+                    .with_hint(format!("resume it: `flint resume {}`", row.info.name)))
+            }
+            VmState::Starting | VmState::Creating => {
+                return Err(DaemonError::conflict(format!("VM {} is already starting", row.info.name)))
+            }
+            _ => {}
+        }
+        self.check_admission(row.info.mem_mib)?;
+        let spec = self.spec_for(&row)?;
+        row.info.state = VmState::Starting;
+        row.info.pid = None;
+        row.info.exit_code = None;
+        row.info.boot_ms = None;
+        row.info.agent = false;
+        row.info.started_at_ms = Some(now_ms());
+        row.info.stopped_at_ms = None;
+        self.store.update_vm(&row)?;
+        self.emit("vm.state", Some(&row.info), Some(VmState::Starting), None);
+
+        let pid = match self.backend.start(&spec).await {
+            Ok(pid) => pid,
+            Err(e) => {
+                row.info.state = VmState::Error;
+                let _ = self.store.update_vm(&row);
+                self.emit("vm.state", Some(&row.info), Some(VmState::Error), Some(e.body.error.clone()));
+                return Err(e);
+            }
+        };
+        row.info.pid = Some(pid);
+        self.store.update_vm(&row)?;
+
+        match self.backend.wait_ready(&spec, pid).await {
+            Ok(ready) => {
+                row.info.state = VmState::Running;
+                row.info.boot_ms = Some(ready.boot_ms);
+                row.info.agent = ready.agent;
+                self.store.update_vm(&row)?;
+                self.emit(
+                    "vm.state",
+                    Some(&row.info),
+                    Some(VmState::Running),
+                    Some(format!("ready in {} ms", ready.boot_ms)),
+                );
+                self.spawn_monitor(spec, pid);
+                Ok(row.info)
+            }
+            Err(e) => {
+                let _ = self.backend.stop(&spec, pid).await;
+                row.info.state = VmState::Error;
+                row.info.pid = None;
+                self.store.update_vm(&row)?;
+                self.emit("vm.state", Some(&row.info), Some(VmState::Error), Some(e.body.error.clone()));
+                Err(e)
+            }
+        }
+    }
+
+    fn spawn_monitor(self: &Arc<Self>, spec: StartSpec, pid: u32) {
+        let d = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !d.backend.is_alive(&spec, pid).await {
+                    break;
+                }
+            }
+            let code = d.backend.exit_code(pid).await;
+            if let Ok(Some(mut row)) = d.store.get_vm(&spec.vm_id) {
+                if row.info.state.is_active() {
+                    row.info.state = VmState::Stopped;
+                    row.info.stopped_at_ms = Some(now_ms());
+                    row.info.pid = None;
+                    row.info.exit_code = code;
+                    let _ = d.store.update_vm(&row);
+                    d.backend.cleanup(&spec);
+                    let message = match code {
+                        Some(c) => format!("guest exited with code {c}"),
+                        None => "guest stopped".to_string(),
+                    };
+                    d.emit("vm.state", Some(&row.info), Some(VmState::Stopped), Some(message));
+                }
+            }
+        });
+    }
+
+    pub async fn stop_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+        if !row.info.state.is_active() {
+            return Ok(row.info);
+        }
+        let spec = self.spec_for(&row)?;
+        let pid = row.info.pid.unwrap_or(0);
+        self.backend.stop(&spec, pid).await?;
+        row.info.state = VmState::Stopped;
+        row.info.stopped_at_ms = Some(now_ms());
+        row.info.pid = None;
+        row.info.exit_code = self.backend.exit_code(pid).await;
+        self.store.update_vm(&row)?;
+        self.emit("vm.state", Some(&row.info), Some(VmState::Stopped), Some("stopped by user".into()));
+        Ok(row.info)
+    }
+
+    pub async fn pause_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self.store.get_vm(&id)?.ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+        match row.info.state {
+            VmState::Running => {}
+            VmState::Paused => return Ok(row.info),
+            other => {
+                return Err(DaemonError::conflict(format!("cannot pause a {other} VM"))
+                    .with_hint(format!("start it first: `flint start {}`", row.info.name)))
+            }
+        }
+        let spec = self.spec_for(&row)?;
+        self.backend.pause(&spec, row.info.pid.unwrap_or(0)).await?;
+        row.info.state = VmState::Paused;
+        self.store.update_vm(&row)?;
+        self.emit("vm.state", Some(&row.info), Some(VmState::Paused), None);
+        Ok(row.info)
+    }
+
+    pub async fn resume_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self.store.get_vm(&id)?.ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+        match row.info.state {
+            VmState::Paused => {}
+            VmState::Running => return Ok(row.info),
+            other => {
+                return Err(DaemonError::conflict(format!("cannot resume a {other} VM"))
+                    .with_hint(format!("start it: `flint start {}`", row.info.name)))
+            }
+        }
+        let spec = self.spec_for(&row)?;
+        self.backend.resume(&spec, row.info.pid.unwrap_or(0)).await?;
+        row.info.state = VmState::Running;
+        self.store.update_vm(&row)?;
+        self.emit("vm.state", Some(&row.info), Some(VmState::Running), Some("resumed".into()));
+        Ok(row.info)
+    }
+
+    pub async fn remove_vm(self: &Arc<Self>, key: &str, force: bool) -> DResult<()> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+        if row.info.state.is_active() {
+            if !force {
+                return Err(DaemonError::conflict(format!(
+                    "VM {} is {}; stop it before removing",
+                    row.info.name, row.info.state
+                ))
+                .with_hint(format!(
+                    "run `flint stop {}` first, or force it: `flint rm -f {}`",
+                    row.info.name, row.info.name
+                )));
+            }
+            let spec = self.spec_for(&row)?;
+            self.backend.stop(&spec, row.info.pid.unwrap_or(0)).await?;
+        }
+        for snap in self.store.list_snapshots(Some(&id))? {
+            self.store.delete_snapshot(&snap.id)?;
+            let _ = std::fs::remove_dir_all(&snap.path);
+        }
+        let dir = PathBuf::from(&row.info.vm_dir);
+        if let Some(spec) = self.spec_for(&row).ok() {
+            self.backend.cleanup(&spec);
+        }
+        if dir.starts_with(&self.cfg.vms_dir) {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        self.store.delete_vm(&id)?;
+        self.locks.lock().unwrap().remove(&id);
+        self.emit("vm.removed", Some(&row.info), None, None);
+        Ok(())
+    }
+
+    // -- snapshots / forks -------------------------------------------------
+
+    pub async fn snapshot_vm(self: &Arc<Self>, key: &str, name: Option<String>, prefix: &str) -> DResult<SnapshotInfo> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+        if row.info.state != VmState::Running {
+            return Err(DaemonError::conflict(format!(
+                "VM {} is {}; snapshots need a running VM",
+                row.info.name, row.info.state
+            ))
+            .with_hint(format!("start it: `flint start {}`", row.info.name)));
+        }
+        let snap_name = match name {
+            Some(n) => {
+                if n.is_empty() || n.len() > 63 || n.contains('/') {
+                    return Err(DaemonError::bad_request("invalid snapshot name")
+                        .with_hint("use letters, digits, '.', '_' or '-'"));
+                }
+                if self.store.get_snapshot_by_name(&id, &n)?.is_some() {
+                    return Err(DaemonError::conflict(format!("snapshot {n:?} already exists on this VM"))
+                        .with_hint("pick another name, or omit --name for a generated one"));
+                }
+                n
+            }
+            None => {
+                let mut candidate = names::generate();
+                for _ in 0..64 {
+                    if self.store.get_snapshot_by_name(&id, &candidate)?.is_none() {
+                        break;
+                    }
+                    candidate = names::generate();
+                }
+                candidate
+            }
+        };
+        let spec = self.spec_for(&row)?;
+        if !prefix.is_empty() {
+            tracing::debug!("snapshot prefix {prefix:?}");
+        }
+        let outcome = self.backend.snapshot(&spec, &snap_name).await?;
+        let size = fsutil::dir_size(&outcome.path);
+        let snap = SnapshotInfo {
+            id: names::new_id(),
+            name: snap_name,
+            vm_id: id.clone(),
+            vm_name: row.info.name.clone(),
+            created_at_ms: now_ms(),
+            path: outcome.path.display().to_string(),
+            kind: outcome.kind,
+            parent: outcome.parent,
+            size_bytes: size,
+            mem_mib: row.info.mem_mib,
+            cpus: row.info.cpus,
+            image: row.info.image.clone(),
+        };
+        self.store.insert_snapshot(&snap)?;
+        self.emit(
+            "snapshot.created",
+            Some(&row.info),
+            None,
+            Some(format!("snapshot {} in {} ms", snap.name, outcome.ms)),
+        );
+        Ok(snap)
+    }
+
+    pub async fn fork_snapshot(self: &Arc<Self>, source: &str, req: ForkRequest) -> DResult<Vec<VmInfo>> {
+        let count = req.count.unwrap_or(1).clamp(1, 32);
+        if req.name.is_some() && count > 1 {
+            return Err(DaemonError::bad_request("--name only makes sense with a single fork"));
+        }
+        let snap = match self.resolve_snapshot(source) {
+            Ok(s) => s,
+            Err(e) if e.status == axum::http::StatusCode::NOT_FOUND => {
+                // `flint fork VM` forks its latest snapshot.
+                let row = self.resolve_vm(source)?;
+                let snaps = self.store.list_snapshots(Some(&row.info.id))?;
+                match snaps.into_iter().next() {
+                    Some(s) => s,
+                    None => {
+                        return Err(DaemonError::conflict(format!(
+                            "VM {} has no snapshots to fork from",
+                            row.info.name
+                        ))
+                        .with_hint(format!("take one first: `flint snapshot {}`", row.info.name)))
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let info = self
+                .create_from_snapshot(&snap, req.name.clone(), None, None, req.start)
+                .await?;
+            out.push(info);
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_snapshot(&self, key: &str) -> DResult<()> {
+        let snap = self.resolve_snapshot(key)?;
+        let path = PathBuf::from(&snap.path);
+        if path.starts_with(&self.cfg.vms_dir) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+        self.store.delete_snapshot(&snap.id)?;
+        self.emit(
+            "snapshot.removed",
+            None,
+            None,
+            Some(format!("snapshot {}/{} removed", snap.vm_name, snap.name)),
+        );
+        Ok(())
+    }
+
+    // -- runtime plumbing --------------------------------------------------
+
+    pub fn spec_for(&self, row: &VmRow) -> DResult<StartSpec> {
+        let info = &row.info;
+        let dir = PathBuf::from(&info.vm_dir);
+        let restore = match &info.parent {
+            Some(snap_id) => {
+                let snap = self.store.get_snapshot(snap_id)?.ok_or_else(|| {
+                    DaemonError::conflict(format!(
+                        "VM {} was forked from a snapshot that no longer exists",
+                        info.name
+                    ))
+                    .with_hint("remove the VM and fork again from a fresh snapshot")
+                })?;
+                Some(snap.name)
+            }
+            None => None,
+        };
+        Ok(StartSpec {
+            vm_id: info.id.clone(),
+            name: info.name.clone(),
+            image: info.image.clone(),
+            kernel: PathBuf::from(&info.kernel),
+            rootfs: PathBuf::from(&info.rootfs),
+            cpus: info.cpus,
+            mem_mib: info.mem_mib,
+            cmdline: row.cmdline_extra.clone(),
+            vm_dir: dir.clone(),
+            store: dir,
+            vsock_uds: PathBuf::from(&info.vm_dir).join("vsock.sock"),
+            control_sock: PathBuf::from(&info.vm_dir).join("control.sock"),
+            console_log: PathBuf::from(&info.console_log),
+            restore,
+            env: info.env.clone(),
+            ports: info.ports.clone(),
+            boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
+        })
+    }
+
+    pub fn require_running(&self, row: &VmRow) -> DResult<()> {
+        match row.info.state {
+            VmState::Running => Ok(()),
+            VmState::Paused => Err(DaemonError::conflict(format!("VM {} is paused", row.info.name))
+                .with_hint(format!("resume it: `flint resume {}`", row.info.name))),
+            other => Err(DaemonError::conflict(format!(
+                "VM {} is {other}, not running",
+                row.info.name
+            ))
+            .with_hint(format!("start it: `flint start {}`", row.info.name))),
+        }
+    }
+
+    pub async fn agent_conn(&self, row: &VmRow, port: u32) -> DResult<AgentClient> {
+        let spec = self.spec_for(row)?;
+        let stream = self.backend.connect_agent(&spec, port).await.map_err(|e| {
+            DaemonError::unavailable(
+                format!("cannot reach the guest agent: {e}"),
+                "is the VM still booting? `flint logs NAME` shows the console; `flint exec` needs a guest image with flint-agent",
+            )
+        })?;
+        Ok(AgentClient::new(stream))
+    }
+
+    pub fn info(&self) -> Info {
+        let used = self.store.used_mem_mib().unwrap_or(0);
+        let mut capabilities = vec![
+            "exec".to_string(),
+            "shell".to_string(),
+            "logs".to_string(),
+            "events".to_string(),
+            "snapshots".to_string(),
+            "forks".to_string(),
+            "files".to_string(),
+            "pause".to_string(),
+            "streaming-exec".to_string(),
+        ];
+        capabilities.push(if self.backend.name() == "fake" { "fake-vmm".into() } else { "hvf".into() });
+        capabilities.push(format!("{}-images", self.images.kind()));
+        Info {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            api_version: API_VERSION.to_string(),
+            vmm: VmmInfo {
+                backend: self.backend.name().to_string(),
+                version: self.backend.version(),
+                path: self.backend.path(),
+            },
+            host: self.cfg.host.to_api(),
+            capabilities,
+            data_dir: self.cfg.data_dir.display().to_string(),
+            socket: self.cfg.socket.display().to_string(),
+            budget_mib: self.cfg.budget_mib,
+            used_mib: used,
+            uptime_s: self.started.elapsed().as_secs(),
+            pid: std::process::id(),
+            default_image: self.cfg.image.clone(),
+        }
+    }
+
+    /// Reconcile persisted state with reality at startup.
+    pub async fn reconcile(self: &Arc<Self>) -> DResult<()> {
+        let rows = self.store.list_vms()?;
+        let mut known = HashSet::new();
+        let mut changes = 0;
+        for row in rows {
+            let id = row.info.id.clone();
+            known.insert(id.clone());
+            let spec = self.spec_for(&row).ok();
+            if row.info.state.is_active() {
+                let alive = match (row.info.pid, &spec) {
+                    (Some(pid), Some(spec)) => self.backend.is_alive(spec, pid).await,
+                    _ => false,
+                };
+                if alive {
+                    let pid = row.info.pid.unwrap();
+                    if row.info.state != VmState::Running {
+                        let mut row = row.clone();
+                        row.info.state = VmState::Running;
+                        self.store.update_vm(&row)?;
+                        self.emit("vm.state", Some(&row.info), Some(VmState::Running), Some("adopted after restart".into()));
+                    }
+                    if let Some(spec) = spec {
+                        tracing::info!(vm = %row.info.name, "adopted running VM");
+                        self.spawn_monitor(spec, pid);
+                    }
+                } else {
+                    let mut row = row.clone();
+                    row.info.state = VmState::Stopped;
+                    row.info.pid = None;
+                    row.info.stopped_at_ms = Some(now_ms());
+                    self.store.update_vm(&row)?;
+                    if let Some(spec) = &spec {
+                        self.backend.cleanup(spec);
+                    }
+                    changes += 1;
+                    self.emit(
+                        "vm.state",
+                        Some(&row.info),
+                        Some(VmState::Stopped),
+                        Some("reconciled: VM process was gone".into()),
+                    );
+                }
+            } else if let Some(spec) = &spec {
+                self.backend.cleanup(spec);
+            }
+        }
+
+        // Orphan sweep: VM directories without a state record, e.g. after a crash
+        // between spawn and commit. Kill a live flint-vmm, keep the directory.
+        if let Ok(entries) = std::fs::read_dir(&self.cfg.vms_dir) {
+            for entry in entries.flatten() {
+                let id = entry.file_name().to_string_lossy().to_string();
+                if known.contains(&id) {
+                    continue;
+                }
+                let dir = entry.path();
+                let pid_file = dir.join("pid");
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        if crate::backend::process::pid_alive(pid)
+                            && crate::backend::process::pid_is_flint_vmm(pid)
+                        {
+                            tracing::warn!(pid, "killing orphaned flint-vmm from a removed VM");
+                            unsafe {
+                                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                            }
+                        }
+                    }
+                }
+                tracing::warn!(dir = %dir.display(), "orphaned VM directory with no state record");
+            }
+        }
+        tracing::info!(reconciled = changes, "state reconciled");
+        Ok(())
+    }
+
+    pub async fn wait_for_shutdown(&self) {
+        self.shutdown.notified().await;
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.notify_waiters();
+    }
+
+    /// True when the console log exists and mentions readiness (used by tests).
+    pub fn console_ready(&self, row: &VmRow) -> bool {
+        console_ready(Path::new(&row.info.console_log))
+    }
+}
+
+/// Parse a user-supplied memory size, mapping errors into a 400.
+pub fn parse_mem(input: &str) -> DResult<u64> {
+    parse_size_mib(input).map_err(|e| DaemonError::bad_request(e).with_hint("examples: 512m, 1g, 2048"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(dir: &Path) -> Config {
+        let mut cfg = Config::resolve(true, Some(dir.to_path_buf()));
+        cfg.fake_boot_ms = 1;
+        cfg.kernel = Some(dir.join("kernel"));
+        cfg.rootfs = Some(dir.join("rootfs"));
+        cfg.boot_timeout = Duration::from_secs(5);
+        std::fs::write(dir.join("kernel"), b"k").unwrap();
+        std::fs::write(dir.join("rootfs"), vec![0u8; 8192]).unwrap();
+        cfg
+    }
+
+    fn daemon(dir: &Path) -> Arc<Daemon> {
+        Daemon::new(config(dir)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_start_exec_snapshot_fork_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d
+            .create_vm(CreateVmRequest::default())
+            .await
+            .expect("create");
+        assert_eq!(vm.state, VmState::Running);
+        assert!(vm.boot_ms.is_some());
+        let row = d.resolve_vm(&vm.name).unwrap();
+        assert!(d.console_ready(&row));
+
+        let mut out = Vec::new();
+        let conn = d.agent_conn(&row, 5252).await.unwrap();
+        let mut code = None;
+        crate::agent::exec(
+            conn,
+            &ExecRequest { argv: vec!["echo".into(), "hi".into()], ..Default::default() },
+            |e| match e {
+                ExecEvent::Stdout(b) => out.extend_from_slice(&b),
+                ExecEvent::Exit { code: c, .. } => code = c,
+                _ => {}
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, b"hi\n");
+        assert_eq!(code, Some(0));
+
+        let snap = d.snapshot_vm(&vm.name, Some("base".into()), "").await.unwrap();
+        assert_eq!(snap.kind, "full");
+        assert!(Path::new(&snap.path).join("manifest.json").exists());
+
+        let forks = d
+            .fork_snapshot("base", ForkRequest { count: Some(2), ..Default::default() })
+            .await
+            .unwrap();
+        assert_eq!(forks.len(), 2);
+        assert!(forks.iter().all(|f| f.state == VmState::Running));
+        assert!(forks.iter().all(|f| f.parent.as_deref() == Some(snap.id.as_str())));
+
+        d.stop_vm(&vm.name).await.unwrap();
+        assert_eq!(d.resolve_vm(&vm.name).unwrap().info.state, VmState::Stopped);
+        d.start_vm(&vm.name).await.unwrap();
+        assert_eq!(d.resolve_vm(&vm.name).unwrap().info.state, VmState::Running);
+
+        d.remove_vm(&vm.name, true).await.unwrap();
+        assert!(d.resolve_vm(&vm.name).is_err());
+    }
+
+    #[tokio::test]
+    async fn admission_control_refuses_over_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.budget_mib = 1024;
+        let d = Daemon::new(cfg).unwrap();
+        d.create_vm(CreateVmRequest { mem_mib: Some(700), ..Default::default() })
+            .await
+            .unwrap();
+        let err = d
+            .create_vm(CreateVmRequest { mem_mib: Some(700), ..Default::default() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(err.body.error.contains("not enough VM memory"));
+        assert!(err.body.hint.unwrap().contains("vm_budget"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_and_missing_vms() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        d.create_vm(CreateVmRequest { name: Some("web".into()), start: Some(false), ..Default::default() })
+            .await
+            .unwrap();
+        let err = d
+            .create_vm(CreateVmRequest { name: Some("web".into()), start: Some(false), ..Default::default() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        let missing = d.resolve_vm("nope").unwrap_err();
+        assert_eq!(missing.status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn reconcile_marks_vanished_vms_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d
+            .create_vm(CreateVmRequest { start: Some(false), ..Default::default() })
+            .await
+            .unwrap();
+        let mut row = d.resolve_vm(&vm.id).unwrap();
+        row.info.state = VmState::Running; // pretend it was running
+        row.info.pid = Some(std::process::id());
+        d.store.update_vm(&row).unwrap();
+        d.reconcile().await.unwrap();
+        assert_eq!(d.resolve_vm(&vm.id).unwrap().info.state, VmState::Stopped);
+    }
+}
