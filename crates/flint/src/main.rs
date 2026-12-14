@@ -157,6 +157,9 @@ pub struct RunArgs {
     /// allow:<domains|cidrs|port:N> — e.g. allow:github.com,pypi.org.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
+    /// Share a host directory into the guest: HOST:GUEST[:ro] (repeatable).
+    #[arg(short = 'v', long = "volume", value_name = "HOST:GUEST[:ro]")]
+    pub volumes: Vec<String>,
     /// Boot in the background and print the VM name.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -367,6 +370,10 @@ pub struct ForkArgs {
     /// Print a per-clone phase breakdown.
     #[arg(long)]
     pub timings: bool,
+    /// Allow forking a snapshot that has writable host shares (clones will
+    /// write the same host directory).
+    #[arg(long)]
+    pub allow_shared_writes: bool,
 }
 
 #[derive(Args, Debug)]

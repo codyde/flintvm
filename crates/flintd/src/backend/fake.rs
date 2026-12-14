@@ -840,6 +840,7 @@ mod tests {
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
             net: Some("none".into()),
+            volumes: vec![],
             boot_timeout_ms: 5_000,
             expect_agent: true,
             secrets: None,

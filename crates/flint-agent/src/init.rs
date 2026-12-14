@@ -13,6 +13,14 @@ use std::time::Duration;
 
 use flint_proto::AGENT_VERSION;
 
+/// One virtio-fs mount requested by `flint.mounts=TAG:/guest/path[:ro]`.
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub struct MountSpec {
+    pub tag: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
 /// Parsed `flint.*` kernel cmdline arguments (PROTOCOL.md §1).
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct BootConfig {
@@ -20,6 +28,27 @@ pub struct BootConfig {
     pub ip: Option<String>,
     pub gateway: Option<String>,
     pub dns: Vec<String>,
+    pub mounts: Vec<MountSpec>,
+}
+
+fn parse_mounts(value: &str, out: &mut Vec<MountSpec>) {
+    for spec in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((tag, rest)) = spec.split_once(':') else {
+            continue;
+        };
+        let (target, read_only) = match rest.strip_suffix(":ro") {
+            Some(t) => (t, true),
+            None => (rest, false),
+        };
+        if tag.is_empty() || !target.starts_with('/') {
+            continue;
+        }
+        out.push(MountSpec {
+            tag: tag.to_string(),
+            target: target.to_string(),
+            read_only,
+        });
+    }
 }
 
 /// Parse `flint.hostname=`, `flint.ip=`, `flint.gw=` and `flint.dns=` tokens.
@@ -42,6 +71,7 @@ pub fn parse_cmdline(cmdline: &str) -> BootConfig {
                     .map(str::to_string)
                     .collect()
             }
+            "flint.mounts" => parse_mounts(value, &mut cfg.mounts),
             _ => {}
         }
     }
@@ -178,6 +208,54 @@ pub fn set_hostname(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Mount each virtio-fs share named by `flint.mounts=`. The virtio-fs driver is
+/// built into the kernel, but the device may probe after PID 1 starts, so retry
+/// briefly on ENODEV/ENOENT/EINVAL.
+pub fn apply_mounts(mounts: &[MountSpec]) {
+    for m in mounts {
+        if let Err(e) = std::fs::create_dir_all(&m.target) {
+            console(&format!("mount {} on {}: mkdir: {e}", m.tag, m.target));
+            continue;
+        }
+        let flags = if m.read_only {
+            libc::MS_RDONLY as libc::c_ulong
+        } else {
+            0
+        };
+        let mut attempt = 0;
+        loop {
+            match mount(&m.tag, &m.target, "virtiofs", flags, None) {
+                Ok(()) => {
+                    console(&format!(
+                        "mounted virtiofs {} on {}{}",
+                        m.tag,
+                        m.target,
+                        if m.read_only { " (ro)" } else { "" }
+                    ));
+                    break;
+                }
+                Err(e)
+                    if attempt < 40
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENODEV) | Some(libc::ENOENT) | Some(libc::EINVAL)
+                        ) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    console(&format!(
+                        "mount virtiofs {} on {}: {e}",
+                        m.tag, m.target
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// PID 1 boot sequence. Safe to call when not PID 1 (skips mounts/reboot).
 pub fn boot(is_init: bool) {
     unsafe { libc::umask(0o022) };
@@ -188,6 +266,7 @@ pub fn boot(is_init: bool) {
 
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let cfg = parse_cmdline(&cmdline);
+    apply_mounts(&cfg.mounts);
     if let Some(h) = &cfg.hostname {
         if let Err(e) = set_hostname(h) {
             console(&format!("set hostname {h}: {e}"));
@@ -528,6 +607,21 @@ mod tests {
             start.elapsed() < Duration::from_millis(500),
             "exit delivery took {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn parses_mounts() {
+        let cfg = parse_cmdline(
+            "console=ttyS0 flint.mounts=work:/work,src:/src:ro,ro2:/ro:ro",
+        );
+        assert_eq!(
+            cfg.mounts,
+            vec![
+                MountSpec { tag: "work".into(), target: "/work".into(), read_only: false },
+                MountSpec { tag: "src".into(), target: "/src".into(), read_only: true },
+                MountSpec { tag: "ro2".into(), target: "/ro".into(), read_only: true },
+            ]
         );
     }
 
