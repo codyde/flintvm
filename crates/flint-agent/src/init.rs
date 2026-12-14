@@ -213,7 +213,7 @@ pub fn boot(is_init: bool) {
                     if attempt < 30
                         && matches!(
                             e.raw_os_error(),
-                            Some(libc::ENODEV) | Some(libc::ENOENT) | Some(libc::EADDRNOTAVAIL)
+                            Some(libc::ENODEV) | Some(libc::EADDRNOTAVAIL)
                         ) =>
                 {
                     attempt += 1;

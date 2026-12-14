@@ -67,7 +67,7 @@ pub(crate) async fn vsock_connect(
 }
 
 /// Everything a backend needs to boot or restore one VM.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StartSpec {
     pub vm_id: String,
     pub name: String,

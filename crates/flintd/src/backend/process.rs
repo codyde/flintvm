@@ -220,6 +220,51 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     }
 }
 
+/// The complete `flint-vmm` argument list for a boot or restore. Kept separate
+/// from `start` so tests can assert device wiring (notably `--net user`) without
+/// spawning a VM.
+fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
+    use std::ffi::OsString;
+    let mut a: Vec<OsString> = Vec::new();
+    if let Some(restore) = &spec.restore {
+        a.push("--restore".into());
+        a.push(OsString::from(restore));
+        a.push("--store".into());
+        a.push(spec.store.clone().into_os_string());
+        a.push("--name".into());
+        a.push(OsString::from(&spec.name));
+        if let Some(id) = spec.clone_id {
+            a.push("--clone-id".into());
+            a.push(id.to_string().into());
+        }
+    } else {
+        a.push("--mem".into());
+        a.push(spec.mem_mib.to_string().into());
+        a.push("--smp".into());
+        a.push(spec.cpus.to_string().into());
+        a.push("--store".into());
+        a.push(spec.store.clone().into_os_string());
+        a.push("--name".into());
+        a.push(OsString::from(&spec.name));
+        a.push("--append".into());
+        a.push(OsString::from(&spec.cmdline));
+    }
+    a.push("--control-sock".into());
+    a.push(spec.control_sock.clone().into_os_string());
+    a.push("--vsock-uds".into());
+    a.push(spec.vsock_uds.clone().into_os_string());
+    a.push("--console-log".into());
+    a.push(spec.console_log.clone().into_os_string());
+    for arg in net_args(spec)? {
+        a.push(OsString::from(arg));
+    }
+    if spec.restore.is_none() {
+        a.push(spec.kernel.clone().into_os_string());
+        a.push(spec.rootfs.clone().into_os_string());
+    }
+    Ok(a)
+}
+
 #[async_trait]
 impl VmmBackend for ProcessBackend {
     fn name(&self) -> &'static str {
@@ -270,38 +315,7 @@ impl VmmBackend for ProcessBackend {
         }
 
         let mut cmd = Command::new(&bin);
-        if let Some(restore) = &spec.restore {
-            cmd.arg("--restore")
-                .arg(restore)
-                .arg("--store")
-                .arg(&spec.store)
-                .arg("--name")
-                .arg(&spec.name);
-            if let Some(id) = spec.clone_id {
-                cmd.arg("--clone-id").arg(id.to_string());
-            }
-        } else {
-            cmd.arg("--mem")
-                .arg(spec.mem_mib.to_string())
-                .arg("--smp")
-                .arg(spec.cpus.to_string())
-                .arg("--store")
-                .arg(&spec.store)
-                .arg("--name")
-                .arg(&spec.name)
-                .arg("--append")
-                .arg(&spec.cmdline);
-        }
-        cmd.arg("--control-sock")
-            .arg(&spec.control_sock)
-            .arg("--vsock-uds")
-            .arg(&spec.vsock_uds)
-            .arg("--console-log")
-            .arg(&spec.console_log);
-        cmd.args(net_args(spec)?);
-        if spec.restore.is_none() {
-            cmd.arg(&spec.kernel).arg(&spec.rootfs);
-        }
+        cmd.args(vmm_args(spec)?);
         let vmm_log = std::fs::File::create(&spec.vmm_log)?;
         let vmm_err = vmm_log.try_clone()?;
         cmd.stdin(Stdio::null())
@@ -690,4 +704,44 @@ fn atomic_counter() -> AtomicU32 {
 #[allow(dead_code)]
 fn tail(path: &Path) -> String {
     tail_of(path, 4096)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_create_passes_net_user() {
+        let spec = StartSpec {
+            name: "imported".into(),
+            image: "hatchway-base".into(),
+            net: Some("user".into()),
+            ports: vec![flint_api::PortMapping {
+                host: 2222,
+                guest: 22,
+                protocol: None,
+            }],
+            ..Default::default()
+        };
+        let got: Vec<String> = vmm_args(&spec)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+    }
+
+    #[test]
+    fn explicit_net_none_is_passed_through() {
+        let spec = StartSpec {
+            net: Some("none".into()),
+            ..Default::default()
+        };
+        let got: Vec<String> = vmm_args(&spec)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(got.windows(2).any(|w| w == ["--net", "none"]));
+    }
 }

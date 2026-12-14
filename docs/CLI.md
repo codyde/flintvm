@@ -168,6 +168,10 @@ macOS 15+ on Apple silicon and a signed `flint-vmm`.
 
 ## Known limits
 
+- `POST /v1/vms` and `flint run` share one network default: the daemon config's
+  `net` (`user` out of the box). Imported disks get the same virtio-net device as
+  OCI images; an imported disk keeps its baked `/sbin/flint-agent`, so rebuild it
+  with a current agent to pick up guest-side fixes.
 - Guest port forwards (`-p`) are implemented in flintd with a vsock TCP forwarder
   (`127.0.0.1:HOST` → guest port), not the VMM's NAT port mappings; both work, the
   forwarder is what `flint run -p` uses. Forks start without forwards so restores

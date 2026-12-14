@@ -25,6 +25,8 @@ fn start_daemon(dir: &Path, budget_mib: Option<u64>) -> (PathBuf, JoinHandle<()>
     cfg.socket = dir.join("flintd.sock");
     cfg.fake_boot_ms = 5;
     cfg.boot_timeout = Duration::from_secs(5);
+    // The production default; make the API-default test independent of FLINT_NET.
+    cfg.net = "user".into();
     if let Some(b) = budget_mib {
         cfg.budget_mib = b;
     }
@@ -60,6 +62,34 @@ fn exec_capture(client: &Client, vm: &str, argv: &[&str]) -> (Vec<u8>, Vec<u8>, 
         })
         .unwrap();
     (out, err, status.code())
+}
+
+#[test]
+fn api_create_defaults_to_net_user_like_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    let vm = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("api-net".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        vm.net.as_deref(),
+        Some("user"),
+        "an API create without `net` must get the same default as `flint run`"
+    );
+    let off = c
+        .create_vm(&CreateVmRequest {
+            name: Some("api-nonet".into()),
+            net: Some("none".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(off.net.as_deref(), Some("none"));
+    stop_daemon(&socket, handle);
 }
 
 #[test]
