@@ -258,7 +258,7 @@ fn add_entropy(bytes: &[u8]) -> std::io::Result<()> {
                 let rc = unsafe {
                     libc::ioctl(
                         f.as_raw_fd(),
-                        RNDADDENTROPY,
+                        RNDADDENTROPY as _,
                         info.as_ptr() as *const libc::c_void,
                     )
                 };

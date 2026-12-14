@@ -127,7 +127,9 @@ fn ctl_socket() -> io::Result<OwnedFd> {
 }
 
 fn ifreq_ioctl(sock: &OwnedFd, request: libc::c_ulong, ifr: &mut IfReq) -> io::Result<()> {
-    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), request, ifr as *mut IfReq) };
+    // On musl the request argument is c_int, on glibc c_ulong; let inference
+    // pick the right width. All requests used here fit in 31 bits.
+    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), request as _, ifr as *mut IfReq) };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
