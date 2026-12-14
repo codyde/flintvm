@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flint_image::{BuildOptions, Image, Phase, Progress, Store, default_store_dir, human_bytes};
+use flint_image::registry::sha256_file;
+use flint_image::{
+    BuildOptions, Image, KernelAsset, Phase, Progress, Store, default_kernel_dir,
+    default_store_dir, fetch_kernel, human_bytes, install_from_file,
+};
 
 fn main() {
     if let Err(error) = run() {
@@ -36,6 +40,10 @@ COMMANDS:
                        Clone the base disk to a writable per-VM disk
   path <REFERENCE>     Print the image's root disk path
 
+  kernel fetch        Download/install the pinned guest kernel
+  kernel path         Print the cached kernel path
+  kernel ls           List cached kernels
+
 OPTIONS:
   --store DIR          Image store root (default ~/.flint/images, $FLINT_IMAGE_STORE)
   --agent PATH         Agent binary to inject (default $FLINT_AGENT or
@@ -43,6 +51,10 @@ OPTIONS:
   --size SIZE          Explicit sparse disk size, e.g. 2G, 1536M
   --no-tar             Do not keep the flattened rootfs.tar
   --threads N          Parallel layer downloads (default 4)
+  --kernel-dir DIR     Kernel cache (default ~/.flint/kernels, $FLINT_KERNEL_DIR)
+  --from PATH          kernel fetch: install a locally built Image
+  --kernel-url URL     Override the pinned kernel URL
+  --kernel-sha256 HEX  Override the pinned kernel sha256
   --json               Machine-readable output
 
 EXAMPLES:
@@ -50,6 +62,8 @@ EXAMPLES:
   flint-image pull python:3.12-slim --size 4G
   flint-image ls
   flint-image clone docker.io/library/alpine:3.21 /tmp/vm-alpine.ext4
+  flint-image kernel fetch --from images/kernel/out/flint-kernel-6.18.67-arm64
+  flint-image kernel fetch          # download the pinned release asset
 "
 }
 
@@ -62,6 +76,10 @@ struct Cli {
     size: Option<u64>,
     keep_tar: bool,
     threads: Option<usize>,
+    from: Option<PathBuf>,
+    kernel_dir: Option<PathBuf>,
+    kernel_url: Option<String>,
+    kernel_sha256: Option<String>,
     json: bool,
 }
 
@@ -98,6 +116,20 @@ fn run() -> Result<(), String> {
                 );
             }
             "--no-tar" => cli.keep_tar = false,
+            "--from" => {
+                cli.from = Some(PathBuf::from(args.next().ok_or("--from needs a path")?));
+            }
+            "--kernel-dir" => {
+                cli.kernel_dir = Some(PathBuf::from(
+                    args.next().ok_or("--kernel-dir needs a directory")?,
+                ));
+            }
+            "--kernel-url" => {
+                cli.kernel_url = Some(args.next().ok_or("--kernel-url needs a URL")?);
+            }
+            "--kernel-sha256" => {
+                cli.kernel_sha256 = Some(args.next().ok_or("--kernel-sha256 needs a digest")?);
+            }
             "--json" => cli.json = true,
             "-V" | "--version" => {
                 println!("flint-image {}", env!("CARGO_PKG_VERSION"));
@@ -124,6 +156,125 @@ fn run() -> Result<(), String> {
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
 
     match command.as_str() {
+        "kernel" => {
+            let sub = cli.positional.first().ok_or_else(|| {
+                format!("kernel needs a subcommand (fetch|path|ls)\n\n{}", usage())
+            })?;
+            let mut asset = KernelAsset::from_env();
+            if let Some(url) = &cli.kernel_url {
+                asset.url = url.clone();
+            }
+            if let Some(sha) = &cli.kernel_sha256 {
+                asset.sha256 = sha.trim().to_ascii_lowercase();
+            }
+            let dir = cli.kernel_dir.clone().unwrap_or_else(default_kernel_dir);
+            match sub.as_str() {
+                "fetch" => {
+                    let path = if let Some(from) = &cli.from {
+                        install_from_file(&asset, from, &dir)
+                    } else {
+                        let last = Mutex::new(-1i32);
+                        let callback = |done: u64, total: u64| {
+                            if cli.json {
+                                return;
+                            }
+                            let percent =
+                                done.saturating_mul(100).checked_div(total).unwrap_or(0) as i32;
+                            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                            if percent >= *last + 10 {
+                                *last = percent;
+                                eprintln!(
+                                    "kernel  {:>3}%  {}/{}",
+                                    percent,
+                                    human_bytes(done),
+                                    if total == 0 {
+                                        "?".to_string()
+                                    } else {
+                                        human_bytes(total)
+                                    }
+                                );
+                            }
+                        };
+                        let cb: Option<&(dyn Fn(u64, u64) + Send + Sync)> =
+                            if cli.json { None } else { Some(&callback) };
+                        fetch_kernel(&asset, &dir, cb)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "version": asset.version,
+                                "path": path,
+                                "sha256": asset.sha256,
+                            })
+                        );
+                    } else {
+                        println!("kernel {} -> {}", asset.version, display_path(&path));
+                        println!("sha256 {}", asset.sha256);
+                    }
+                }
+                "path" => {
+                    let path = dir.join(&asset.file_name);
+                    if path.is_file() {
+                        println!("{}", display_path(&path));
+                    } else {
+                        return Err(format!(
+                            "kernel {} is not cached; run `flint-image kernel fetch`",
+                            asset.version
+                        ));
+                    }
+                }
+                "ls" => {
+                    let entries = match std::fs::read_dir(&dir) {
+                        Ok(entries) => entries,
+                        Err(_) => {
+                            println!("no kernels in {}", display_path(&dir));
+                            return Ok(());
+                        }
+                    };
+                    let mut files: Vec<PathBuf> = entries
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_file())
+                        .collect();
+                    files.sort();
+                    if files.is_empty() {
+                        println!("no kernels in {}", display_path(&dir));
+                        return Ok(());
+                    }
+                    println!("{:<44} {:>10}  {:<14}  SHA256", "FILE", "SIZE", "STATE");
+                    for file in files {
+                        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                        let name = file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let digest = sha256_file(&file).unwrap_or_default();
+                        let state = if name == asset.file_name {
+                            if digest == format!("sha256:{}", asset.sha256) {
+                                "pinned"
+                            } else {
+                                "sha-mismatch"
+                            }
+                        } else {
+                            "other"
+                        };
+                        println!(
+                            "{:<44} {:>10}  {:<14}  {}",
+                            name,
+                            human_bytes(size),
+                            state,
+                            digest.strip_prefix("sha256:").unwrap_or(&digest)
+                        );
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown kernel subcommand {other:?} (fetch|path|ls)"
+                    ));
+                }
+            }
+        }
         "pull" | "build" => {
             let reference = cli
                 .positional
