@@ -23,6 +23,8 @@ DHCP=${DHCP:-1}           # 0: static-only guest + --no-net-dhcp
 RUST_LOG=${RUST_LOG:-flint_vmm=info}
 MKE2FS=/opt/homebrew/opt/e2fsprogs/sbin/mke2fs
 VM=$ROOT/target/release/flint-vmm
+KERNEL=${KERNEL:-$ASSETS/vmlinux-flint}
+[ -f "$KERNEL" ] || KERNEL=$ASSETS/vmlinux
 WORK=$(mktemp -d /tmp/flint-net-smoke.XXXXXX)
 HTTP_PID=""
 VM_PID=""
@@ -37,7 +39,7 @@ trap cleanup EXIT
 [ -x "$MKE2FS" ] || { echo "missing $MKE2FS"; exit 1; }
 
 echo "== assets =="
-ls -l "$ASSETS/vmlinux" "$ASSETS/alpine.tgz"
+ls -l "$KERNEL" "$ASSETS/alpine.tgz"
 
 # --- host file server: a tiny file for latency, 50 MiB for throughput ----------
 mkdir -p "$WORK/www"
@@ -182,7 +184,7 @@ else
   RUST_LOG="$RUST_LOG" "$VM" --net --port "$FWD_PORT:8080" --smp 2 --mem "$MEM_MIB" \
       --store "$WORK/vmstore" --control-sock "$WORK/ctl.sock" \
       --append "init=/sbin/flint-init" $EXTRA \
-      "$ASSETS/vmlinux" "$WORK/rootfs.ext4" >"$LOG" 2>&1 &
+      "$KERNEL" "$WORK/rootfs.ext4" >"$LOG" 2>&1 &
 fi
 VM_PID=$!
 
@@ -214,7 +216,7 @@ if [ "$RESTORE" = 1 ]; then
   VM_PID=""
   LOG=$WORK/console-restored.log
   "$VM" --restore net1 --store "$WORK/vmstore" --net --port "$FWD_PORT:8080" \
-        --smp 2 --mem "$MEM_MIB" $EXTRA "$ASSETS/vmlinux" "$WORK/rootfs.ext4" \
+        --smp 2 --mem "$MEM_MIB" $EXTRA "$KERNEL" "$WORK/rootfs.ext4" \
         >"$LOG" 2>&1 &
   VM_PID=$!
   for i in $(seq 1 600); do

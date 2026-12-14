@@ -53,7 +53,12 @@ mod tests {
             width: 4,
             height: 2,
             stride: 16,
-            dirty: DirtyRect { x: 0, y: 0, w: 4, h: 2 },
+            dirty: DirtyRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 2,
+            },
             pixels: Arc::new(Mutex::new(vec![0u8; 4 * 2 * 4])),
         }
     }
@@ -76,12 +81,32 @@ mod tests {
     #[test]
     fn dirty_rect_equality() {
         assert_eq!(
-            DirtyRect { x: 1, y: 2, w: 3, h: 4 },
-            DirtyRect { x: 1, y: 2, w: 3, h: 4 }
+            DirtyRect {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4
+            },
+            DirtyRect {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4
+            }
         );
         assert_ne!(
-            DirtyRect { x: 0, y: 0, w: 1, h: 1 },
-            DirtyRect { x: 0, y: 0, w: 2, h: 1 }
+            DirtyRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1
+            },
+            DirtyRect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 1
+            }
         );
     }
 }

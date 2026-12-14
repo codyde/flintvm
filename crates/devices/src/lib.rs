@@ -12,8 +12,8 @@
 pub mod boot_timer;
 pub mod bus;
 pub mod device;
+pub mod display;
 pub mod fuzz;
 pub mod rtc;
 pub mod serial;
 pub mod virtio;
-pub mod display;

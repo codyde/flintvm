@@ -49,8 +49,18 @@ impl GuestRam {
 
     /// Like `new`, but every successful write is reported to `dirty` so device
     /// (DMA) writes are captured by dirty tracking. `None` disables marking.
-    pub fn with_dirty(ptr: *mut u8, len: usize, base: u64, dirty: Option<Arc<dyn DirtySink>>) -> Self {
-        Self { ptr, len, base, dirty }
+    pub fn with_dirty(
+        ptr: *mut u8,
+        len: usize,
+        base: u64,
+        dirty: Option<Arc<dyn DirtySink>>,
+    ) -> Self {
+        Self {
+            ptr,
+            len,
+            base,
+            dirty,
+        }
     }
 
     fn offset(&self, gpa: u64, n: usize) -> Option<usize> {
@@ -71,7 +81,9 @@ impl GuestRam {
             Some(off) => {
                 // SAFETY: bounds checked by `offset`; disjoint-by-protocol (see
                 // module doc) — no other thread touches this buffer region concurrently.
-                unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(off), out.as_mut_ptr(), out.len()) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.ptr.add(off), out.as_mut_ptr(), out.len())
+                };
                 true
             }
             None => false,
@@ -83,7 +95,9 @@ impl GuestRam {
             Some(off) => {
                 // SAFETY: bounds checked by `offset`; disjoint-by-protocol (see
                 // module doc) — no other thread touches this buffer region concurrently.
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len()) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len())
+                };
                 if let Some(d) = &self.dirty {
                     d.mark_dirty(gpa, data.len());
                 }
@@ -156,7 +170,12 @@ mod tests {
     fn write_slice_marks_dirty_on_success() {
         let mut backing = vec![0u8; 0x1000];
         let sink = Arc::new(RecordingSink::default());
-        let m = GuestRam::with_dirty(backing.as_mut_ptr(), backing.len(), 0x4000_0000, Some(sink.clone()));
+        let m = GuestRam::with_dirty(
+            backing.as_mut_ptr(),
+            backing.len(),
+            0x4000_0000,
+            Some(sink.clone()),
+        );
         assert!(m.write_slice(0x4000_0020, &[1, 2, 3, 4]));
         assert!(m.write_u32(0x4000_0040, 0xdead_beef)); // delegates to write_slice
         let calls = sink.0.lock().unwrap().clone();
@@ -167,7 +186,12 @@ mod tests {
     fn failed_write_does_not_mark() {
         let mut backing = vec![0u8; 0x100];
         let sink = Arc::new(RecordingSink::default());
-        let m = GuestRam::with_dirty(backing.as_mut_ptr(), backing.len(), 0x4000_0000, Some(sink.clone()));
+        let m = GuestRam::with_dirty(
+            backing.as_mut_ptr(),
+            backing.len(),
+            0x4000_0000,
+            Some(sink.clone()),
+        );
         assert!(!m.write_u32(0x4000_00fe, 0)); // crosses the end -> rejected
         assert!(sink.0.lock().unwrap().is_empty());
     }
@@ -209,15 +233,21 @@ mod tests {
     fn madvise_free_bounds() {
         let len = 0x4000usize;
         let ptr = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
-                       libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0)
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
         };
         assert_ne!(ptr, libc::MAP_FAILED);
         let base = 0x4000_0000u64;
         let mem = GuestRam::new(ptr as *mut u8, len, base);
 
-        assert!(mem.madvise_free(base, 0x1000));            // in range
-        assert!(!mem.madvise_free(base - 0x1000, 0x1000));  // below base
+        assert!(mem.madvise_free(base, 0x1000)); // in range
+        assert!(!mem.madvise_free(base - 0x1000, 0x1000)); // below base
         assert!(!mem.madvise_free(base + len as u64, 0x1000)); // past end
 
         unsafe { libc::munmap(ptr, len) };

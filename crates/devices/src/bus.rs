@@ -25,7 +25,12 @@ pub enum BusError {
 impl std::fmt::Display for BusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BusError::Overlap { base, len, existing_base, existing_len } => write!(
+            BusError::Overlap {
+                base,
+                len,
+                existing_base,
+                existing_len,
+            } => write!(
                 f,
                 "MMIO range [{base:#x}, {:#x}) overlaps registered [{existing_base:#x}, {:#x})",
                 base.saturating_add(*len),
@@ -51,7 +56,9 @@ pub struct Bus {
 
 impl Bus {
     pub fn new() -> Self {
-        Self { devices: Vec::new() }
+        Self {
+            devices: Vec::new(),
+        }
     }
 
     pub fn register(
@@ -62,9 +69,11 @@ impl Bus {
     ) -> Result<(), BusError> {
         // Two half-open ranges [a, a+alen) and [b, b+blen) overlap iff
         // a < b+blen and b < a+alen.
-        if let Some((existing_base, existing_len, _)) = self.devices.iter().find(|(b, blen, _)| {
-            base < b.saturating_add(*blen) && *b < base.saturating_add(len)
-        }) {
+        if let Some((existing_base, existing_len, _)) = self
+            .devices
+            .iter()
+            .find(|(b, blen, _)| base < b.saturating_add(*blen) && *b < base.saturating_add(len))
+        {
             return Err(BusError::Overlap {
                 base,
                 len,
@@ -123,12 +132,18 @@ mod tests {
         let mut bus = Bus::new();
         bus.register(0x1000, 0x100, rec.clone()).unwrap();
         bus.write(0x1004, &[0xab]);
-        assert_eq!(rec.lock().unwrap().last_write, Some((0x1000, 0x4, vec![0xab])));
+        assert_eq!(
+            rec.lock().unwrap().last_write,
+            Some((0x1000, 0x4, vec![0xab]))
+        );
     }
 
     #[test]
     fn read_routes_with_offset() {
-        let rec = Arc::new(Mutex::new(Recorder { read_val: 0x5a, ..Default::default() }));
+        let rec = Arc::new(Mutex::new(Recorder {
+            read_val: 0x5a,
+            ..Default::default()
+        }));
         let mut bus = Bus::new();
         bus.register(0x2000, 0x10, rec.clone()).unwrap();
         let mut buf = [0u8; 1];
@@ -155,7 +170,12 @@ mod tests {
         let err = bus.register(0x1080, 0x40, b).unwrap_err();
         assert_eq!(
             err,
-            BusError::Overlap { base: 0x1080, len: 0x40, existing_base: 0x1000, existing_len: 0x100 }
+            BusError::Overlap {
+                base: 0x1080,
+                len: 0x40,
+                existing_base: 0x1000,
+                existing_len: 0x100
+            }
         );
     }
 

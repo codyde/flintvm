@@ -45,7 +45,13 @@ pub struct Connection {
 
 impl Connection {
     /// Wrap an already-connected host stream (set non-blocking by the caller).
-    pub fn new(guest_port: u32, host_port: u32, host: UnixStream, peer_buf_alloc: u32, peer_fwd_cnt: u32) -> Connection {
+    pub fn new(
+        guest_port: u32,
+        host_port: u32,
+        host: UnixStream,
+        peer_buf_alloc: u32,
+        peer_fwd_cnt: u32,
+    ) -> Connection {
         Connection {
             guest_port,
             host_port,
@@ -281,9 +287,15 @@ mod tests {
         conn.enqueue_tx(b"early");
         let mut buf = [0u8; 5];
         app.set_nonblocking(true).unwrap();
-        assert!(app.read(&mut buf).is_err(), "no bytes forwarded while LocalInit");
+        assert!(
+            app.read(&mut buf).is_err(),
+            "no bytes forwarded while LocalInit"
+        );
         app.write_all(b"hi").unwrap();
-        assert!(conn.read_host().is_none(), "no host->guest read while LocalInit");
+        assert!(
+            conn.read_host().is_none(),
+            "no host->guest read while LocalInit"
+        );
 
         // After confirmation the buffered tx flushes and reads work.
         conn.confirm_established(64 * 1024, 0);
