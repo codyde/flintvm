@@ -1,0 +1,27 @@
+[package]
+name = "flint-net"
+version = "0.1.0"
+edition = "2024"
+description = "Userspace (slirp-style) guest networking for flint: no root, no daemons"
+license = "Apache-2.0"
+
+[lib]
+name = "flint_net"
+path = "src/lib.rs"
+
+[dependencies]
+flint-devices = { package = "flint-devices", path = "../devices" }
+libc = "0.2"
+log = "0.4"
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "alloc",
+    "log",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-udp",
+] }
+
+[dev-dependencies]
+simple_logger = "5"

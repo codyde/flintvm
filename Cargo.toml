@@ -6,6 +6,7 @@ members = [
     "crates/devices",
     "crates/vmm",
     "crates/vmnet",
+    "crates/flint-net",
     "crates/sandbox",
     "crates/flint-vmm",
 ]
