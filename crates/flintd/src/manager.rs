@@ -2156,19 +2156,12 @@ impl Daemon {
             }
         }
         let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
-        let vm_net = match net_policy.as_str() {
-            "full" => "user".to_string(),
-            "none" => "none".to_string(),
-            other if other.starts_with("allow:") && other.len() > "allow:".len() => {
-                "user".to_string()
-            }
-            other => {
-                return Err(DaemonError::bad_request(format!(
-                    "unknown workspace net policy {other:?}"
-                ))
-                .with_hint("use --net full, --net none, or --net allow:domain1,domain2"));
-            }
-        };
+        // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
+        // JSON/@file. The VM's `net` carries the policy straight through to
+        // the VMM's `--net-policy`.
+        let vm_net = self
+            .normalize_net(Some(net_policy.clone()))?
+            .unwrap_or_else(|| net_policy.clone());
 
         // Resolve the repo before creating the VM so labels carry its identity.
         let mut repo_mode = "none".to_string();

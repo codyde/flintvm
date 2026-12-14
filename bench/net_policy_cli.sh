@@ -64,6 +64,17 @@ ck "dev preset allows pypi.org DNS" "1" "$([ "$n" -ge 1 ] && echo 1 || echo 0)"
 $F net policy pol '{"mode":"allow","allow":{"cidrs":["10.0.2.2/32"]}}' --json >/tmp/cli-pol3.log 2>&1
 ckc "JSON policy accepted" '"mode": "allow"' "$(cat /tmp/cli-pol3.log)"
 
+# Workspaces share the same --net grammar (the CLI lane's workspace create).
+$F workspace create wsnet --image nettest --net dev >/tmp/cli-ws.log 2>&1
+ckc "workspace create --net dev" "wsnet" "$(cat /tmp/cli-ws.log)"
+n=$($F workspace exec wsnet -- sh -c 'nslookup pypi.org 2>&1' | grep -c "Address:")
+ck "workspace dev allows pypi.org DNS" "1" "$([ "$n" -ge 1 ] && echo 1 || echo 0)"
+m=$($F workspace inspect wsnet --json | grep -c '"net": "dev"')
+ck "workspace records the policy" "1" "$([ "$m" -ge 1 ] && echo 1 || echo 0)"
+out=$($F workspace create wsbad --image nettest --net bogus 2>&1 | head -1)
+ckc "workspace rejects an unknown policy" "unknown network mode" "$out"
+$F workspace rm wsnet >/dev/null 2>&1
+
 $F rm -f pol >/dev/null 2>&1
 $F daemon stop >/dev/null 2>&1
 rm -rf "$FLINT_DATA_DIR"
