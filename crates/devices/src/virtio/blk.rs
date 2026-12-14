@@ -189,11 +189,7 @@ impl VirtioDevice for VirtioBlk {
         DEVICE_ID_BLK
     }
     fn device_features(&self, sel: u32) -> u32 {
-        if sel == 0 {
-            VIRTIO_BLK_F_FLUSH
-        } else {
-            0
-        }
+        if sel == 0 { VIRTIO_BLK_F_FLUSH } else { 0 }
     }
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         // virtio-blk config: bytes 0..8 = capacity in sectors (u64 LE).
