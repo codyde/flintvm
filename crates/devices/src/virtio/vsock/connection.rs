@@ -9,8 +9,15 @@ use std::os::unix::net::UnixStream;
 /// Our advertised RX buffer capacity (bytes the guest may send us before waiting
 /// for a credit update). Also bounds a single host->guest read.
 pub const BUF_ALLOC: u32 = 64 * 1024;
-/// Max payload per host->guest RW packet (fits a typical guest RX descriptor).
-pub const READ_CHUNK: usize = 4096;
+/// Max payload per host->guest RW packet.
+///
+/// The Linux virtio-vsock driver posts one 4 KiB page per RX descriptor and
+/// carves an skb out of it, so the writable area is `SKB_WITH_OVERHEAD(4096)`
+/// = 3776 bytes on arm64 (320 bytes of `skb_shared_info`). A packet must fit
+/// entirely in one descriptor (the driver treats each used buffer as one
+/// complete packet), otherwise the device truncates it and the byte stream
+/// desynchronises. 3000 leaves room for the 44-byte vsock header with margin.
+pub const READ_CHUNK: usize = 3000;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ConnState {
@@ -30,6 +37,9 @@ pub struct Connection {
     rx_cnt: Wrapping<u32>,
     fwd_cnt: Wrapping<u32>,
     txbuf: VecDeque<u8>,
+    /// The guest sent OP_SHUTDOWN: stop accepting data, finish flushing
+    /// guest->host bytes, then close (never discard buffered payload).
+    peer_shutdown: bool,
 }
 
 impl Connection {
@@ -45,6 +55,7 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            peer_shutdown: false,
         }
     }
 
@@ -62,6 +73,7 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            peer_shutdown: false,
         }
     }
 
@@ -126,12 +138,34 @@ impl Connection {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
+                Err(e) => {
+                    log::warn!(
+                        "vsock: host write failed, closing {}/{}: {e}",
+                        self.guest_port,
+                        self.host_port
+                    );
                     self.state = ConnState::Closed;
                     return;
                 }
             }
         }
+        // Access to the guest is over, but the host may not have read all of
+        // the last burst yet: only now is it safe to close the host socket.
+        if self.peer_shutdown {
+            self.state = ConnState::Closed;
+        }
+    }
+
+    /// The guest closed its end (OP_SHUTDOWN). Flush whatever is still queued
+    /// for the host before the connection goes away, otherwise the tail of a
+    /// large response is lost and the host sees a truncated stream.
+    pub fn shutdown_from_guest(&mut self) {
+        if self.state != ConnState::Established {
+            self.state = ConnState::Closed;
+            return;
+        }
+        self.peer_shutdown = true;
+        self.flush_tx();
     }
 
     /// Read up to `min(peer_free, READ_CHUNK)` bytes of host->guest data. Returns
@@ -249,5 +283,27 @@ mod tests {
         let mut buf = [0u8; 8];
         app.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"OK 1100\n");
+    }
+
+    #[test]
+    fn guest_shutdown_flushes_before_closing() {
+        let (mut conn, mut app) = pair();
+        conn.enqueue_tx(b"tail");
+        assert_eq!(conn.state(), ConnState::Established);
+        conn.shutdown_from_guest();
+        assert_eq!(conn.state(), ConnState::Closed);
+        let mut buf = [0u8; 4];
+        app.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"tail");
+    }
+
+    #[test]
+    fn host_to_guest_packets_fit_one_guest_rx_buffer() {
+        // Linux arm64 posts SKB_WITH_OVERHEAD(4096) = 3776 writable bytes per
+        // RX descriptor and treats each used buffer as one whole packet
+        // (44-byte header + payload). Anything larger is truncated and
+        // corrupts the stream, so READ_CHUNK must leave room for the header.
+        const ARM64_SKB_DATA: usize = 3776;
+        assert!(READ_CHUNK + 44 <= ARM64_SKB_DATA, "READ_CHUNK={READ_CHUNK}");
     }
 }

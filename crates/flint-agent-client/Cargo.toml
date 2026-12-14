@@ -1,0 +1,14 @@
+[package]
+name = "flint-agent-client"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Host-side client for the flint guest agent over a Firecracker-style vsock UDS"
+publish = false
+
+[[bin]]
+name = "flint-agent-client"
+path = "src/bin/flint-agent-client.rs"
+
+[dependencies]
+flint-proto = { path = "../flint-proto" }
