@@ -253,6 +253,23 @@ had Command Line Tools installed; no separate vanilla macOS image tested.
 
 ## Verification and release handoff
 
+Final release rebuild (25,900 KiB): **32 passed, 0 failed** and the full
+fresh-home smoke test exited 0. `flint run` reported 2.00 s total cold,
+221 ms warm. Selected output:
+
+```text
+flint workspace create demo --image agent --repo .  0.03s user 0.02s system 0% cpu 2:25.00 total
+uid=1001(agent) gid=1001(agent) groups=1001(agent)
+forked 1 VM from workspace demo in 174 ms · secrets cleared
+✓ pulled trial → branch result (8f42d4ca622f) in <home>/repo
+✓ trial  removed
+✓ demo  removed
+✓ agent  ready · 12.00 GiB logical · 0 ms
+flint pull agent  0.00s user 0.00s system 70% cpu 0.005 total
+PASS: agent fork → diff → branch
+✓ flintd stopped
+```
+
 * A separate fully cold `flint workspace create demo --image agent --repo .`
   took `2:34.48 total`, including image creation and checkout. `trial`
   forked in 191 ms. Pull returned `✓ pulled trial → branch result
