@@ -92,10 +92,10 @@ verify: verified 9da433b04da5
 flatten: layer 1/1
 extract: 527 entries, 9.0 MiB content, 2.0 GiB disk
 metadata: restored ownership/xattrs for 527 entries
-done: image ready in 1462 ms
-✓ eager-toucan  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 228 ms
-Linux eager-toucan 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
-eager-toucan removed · total 1.99 s
+done: image ready in 1567 ms
+✓ brave-ibex  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 158 ms
+Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
+brave-ibex removed in the background · total 1.76 s
 ```
 
 The VM is removed when the command exits. Without `--`, `flint run` opens an

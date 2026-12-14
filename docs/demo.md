@@ -63,28 +63,28 @@ flint rm -f $(flint ls --json | python3 -c 'import json,sys; print(" ".join(v["n
 
 ```console
 $ flint run alpine -- uname -a
-✓ cosmic-jaguar  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 161 ms
-Linux cosmic-jaguar 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
-cosmic-jaguar removed in the background · total 1.76 s
+✓ brave-ibex  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 158 ms
+Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
+brave-ibex removed in the background · total 1.76 s
 
 $ flint snapshot app --name clean
-✓ app  snapshot clean saved in 62 ms · 2.50 GiB logical
+✓ app  snapshot clean saved in 140 ms · 2.50 GiB logical
 
 $ flint fork clean -n 8
 NAME          STATE    BOOT
-lunar-condor  running  117 ms
-velvet-coral  running  115 ms
-witty-seal    running  584 ms
-noble-salmon  running  118 ms
-gentle-heron  running  116 ms
-zesty-coral   running  113 ms
-sandy-salmon  running  590 ms
-rugged-whale  running  596 ms
-forked 8 VMs from clean in 629 ms
+hidden-tapir  running  568 ms
+wild-falcon   running  569 ms
+spry-orca     running  574 ms
+fancy-finch   running  577 ms
+silent-wren   running  573 ms
+witty-lynx    running  574 ms
+rosy-whale    running   85 ms
+solar-marlin  running  569 ms
+forked 8 VMs from clean in 604 ms
 ```
 
 Fork times vary with host load (the official quiet-window run shows ~110–130 ms
-for 8 VMs); the first run above included the 1566 ms image pull.
+for 8 VMs); the first run above included the 1567 ms image pull.
 `flint ls --json` is the machine-readable form used above.
 
 ## Optional beats (if you have time)

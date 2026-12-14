@@ -45,29 +45,29 @@ boot and gigabytes of disk. flint closes the gap:
 $ flint run alpine -- uname -a
 image alpine is not local; pulling it
 ...
-done: image ready in 1566 ms
-✓ cosmic-jaguar  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 161 ms
-Linux cosmic-jaguar 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
-cosmic-jaguar removed in the background · total 1.76 s
+done: image ready in 1567 ms
+✓ brave-ibex  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 158 ms
+Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
+brave-ibex removed in the background · total 1.76 s
 
 $ flint run -d --name app alpine
 ✓ app  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 148 ms
 app
 
 $ flint snapshot app --name clean
-✓ app  snapshot clean saved in 62 ms · 2.50 GiB logical
+✓ app  snapshot clean saved in 140 ms · 2.50 GiB logical
 
 $ flint fork clean -n 8
 NAME          STATE    BOOT
-lunar-condor  running  117 ms
-velvet-coral  running  115 ms
-witty-seal    running  584 ms
-noble-salmon  running  118 ms
-gentle-heron  running  116 ms
-zesty-coral   running  113 ms
-sandy-salmon  running  590 ms
-rugged-whale  running  596 ms
-forked 8 VMs from clean in 629 ms
+hidden-tapir  running  568 ms
+wild-falcon   running  569 ms
+spry-orca     running  574 ms
+fancy-finch   running  577 ms
+silent-wren   running  573 ms
+witty-lynx    running  574 ms
+rosy-whale    running   85 ms
+solar-marlin  running  569 ms
+forked 8 VMs from clean in 604 ms
 ```
 
 Real output from the 1.0.0 build on an M1 Pro / macOS 27.2.1 (shared testbed).
@@ -236,10 +236,10 @@ runs. Known outliers are listed in [docs/benchmarks.md](docs/benchmarks.md): the
 first restore after the snapshot's memory file leaves the page cache costs
 0.2–1.2 s, and about one restore in 500 shows a ~1 s first reply (open item).
 
-First-run experience on 1.0.0, measured end to end: `install.sh` **0.30 s**,
-then `flint run alpine -- uname -a` **2.44 s** including the 1.57 s image pull;
-the guest itself booted in 161 ms. Warm `flint run alpine -- echo hi` was
-155–170 ms end to end in five consecutive runs.
+First-run experience on 1.0.0, measured end to end: `install.sh` **0.43 s**,
+then `flint run alpine -- uname -a` **2.38 s** including the 1.57 s image pull;
+the guest itself booted in 158 ms. Warm `flint run alpine -- echo hi` was
+164–187 ms end to end in three consecutive runs.
 
 ## How flint compares
 
