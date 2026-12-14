@@ -32,14 +32,14 @@ Tactile controls and illustrated step markers make the guide approachable for a 
 The Linux guest is a miniature landscape sitting on the VMM and Apple silicon.
 Orange marks the layers and actions, while the field-guide typography carries the onboarding story.
 
-### 7. [Fleet harbor](7/index.html)
+### 7. [Fleet in a box](7/index.html)
 
-A compact silver Mac holds a harbor of sailboats, one per guest. Change the fleet size
-to compare cold boot, CLI fork, raw restore fan-out and idle memory on a quiet M1 Pro.
+An exploded Mac mini reveals an eight-by-eight array of VM chips. Switch between
+one boot, eight CLI forks, 32 parallel restores and 64 idle guests on a quiet M1 Pro.
 
 ## Benchmark studies
 
-[Alpine field guide](1/benchmarks/index.html) · [Silicon stack](3/benchmarks/index.html) · [Alpine silicon](6/benchmarks/index.html) · [Fleet harbor](7/benchmarks/index.html)
+[Alpine field guide](1/benchmarks/index.html) · [Silicon stack](3/benchmarks/index.html) · [Alpine silicon](6/benchmarks/index.html) · [Fleet in a box](7/benchmarks/index.html)
 
 The charts embed measurements from [the December 14 run](../../bench/results/2026-12-14.json).
 The source notes distinguish that suite from separate networking, workspace, storage and release measurements.

@@ -852,17 +852,16 @@
           ><div class="intro"
             ><h2>Your first workspace in 60 seconds</h2
             ><p
-              >With flint installed and images cached. Allow a few extra minutes for the first agent build.
-              Output shown in excerpts.</p
+              >With images cached. Allow a few extra minutes for the first agent build.</p
             ></div
           ><div class="rows"
             ><article
               ><div
-                ><h3><b>1</b>Check your Mac</h3
-                ><p>Run the installer above, then add the printed PATH line to your shell.</p></div
+                ><h3><b>1</b>Install flint</h3
+                ><p>Run this in Terminal, then add the PATH line printed by the installer to your shell.</p></div
               ><div
                 ><div class="cmd"
-                  ><code>flint doctor</code><button aria-label="Copy flint doctor"
+                  ><code>curl -fsSL https://flint-build.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
                     ><svg
                       width="19"
                       height="19"
@@ -873,14 +872,12 @@
                     >
                       <rect x="8" y="8" width="13" height="13" rx="2" />
                       <path d="M15 5V3H3V15H5" /></svg></button></div
-                ><pre aria-label="Sample output excerpt">
-✓ macOS                   27.2.1 (needs 15+)
-✓ Apple silicon           Apple M1 Pro</pre>
+                >
               </div></article
             ><article
               ><div
                 ><h3><b>2</b>Boot Linux</h3
-                ><p>The first run pulls Alpine. The VM exits after the command finishes.</p></div
+                ><p>The first run pulls Alpine. Look for <code>aarch64 Linux</code> in the output. If something looks off, run <code>flint doctor</code>.</p></div
               ><div
                 ><div class="cmd"
                   ><code>flint run alpine -- uname -a</code><button aria-label="Copy flint run alpine -- uname -a"
