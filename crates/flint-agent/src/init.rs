@@ -1,0 +1,354 @@
+//! PID 1 duties: mounts, hostname, early network, zombie reaping, console
+//! logging and poweroff. Everything here is best-effort: a missing mount or a
+//! failed interface must never stop the agent from answering on vsock.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::io::Write;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use flint_proto::AGENT_VERSION;
+
+/// Parsed `flint.*` kernel cmdline arguments (PROTOCOL.md §1).
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub struct BootConfig {
+    pub hostname: Option<String>,
+    pub ip: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
+}
+
+impl BootConfig {
+    pub fn any_net(&self) -> bool {
+        self.ip.is_some()
+    }
+}
+
+/// Parse `flint.hostname=`, `flint.ip=`, `flint.gw=` and `flint.dns=` tokens.
+/// Unknown tokens and duplicates for a key (last wins) are tolerated.
+pub fn parse_cmdline(cmdline: &str) -> BootConfig {
+    let mut cfg = BootConfig::default();
+    for tok in cmdline.split_whitespace() {
+        let Some((key, value)) = tok.split_once('=') else { continue };
+        match key {
+            "flint.hostname" => cfg.hostname = Some(value.to_string()),
+            "flint.ip" => cfg.ip = Some(value.to_string()),
+            "flint.gw" => cfg.gateway = Some(value.to_string()),
+            "flint.dns" => {
+                cfg.dns = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Monotonic milliseconds since boot (the clock `ping` reports).
+pub fn uptime_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}
+
+/// Append a line to the guest console (or /dev/kmsg if there is no console).
+pub fn console(msg: &str) {
+    let line = format!("flint-agent: {msg}\n");
+    for path in ["/dev/console", "/dev/kmsg"] {
+        let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) else {
+            continue;
+        };
+        if f.write_all(line.as_bytes()).is_ok() {
+            let _ = f.flush();
+            return;
+        }
+    }
+}
+
+fn announce_ready() {
+    let line = format!("FLINT_AGENT_READY v={AGENT_VERSION} uptime_ms={}", uptime_ms());
+    console(&line);
+}
+
+fn mount(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(target);
+    let c = |s: &str| CString::new(s).unwrap_or_default();
+    let data = data.map(c);
+    let rc = unsafe {
+        libc::mount(
+            c(source).as_ptr(),
+            c(target).as_ptr(),
+            c(fstype).as_ptr(),
+            flags,
+            data.as_ref()
+                .map(|d| d.as_ptr() as *const libc::c_void)
+                .unwrap_or(std::ptr::null()),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let e = std::io::Error::last_os_error();
+        // A second boot path (or a kernel that pre-mounted /) is not fatal.
+        if e.raw_os_error() == Some(libc::EBUSY) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+}
+
+fn symlink_if_missing(target: &str, link: &str) {
+    if std::fs::symlink_metadata(link).is_err() {
+        let _ = std::os::unix::fs::symlink(target, link);
+    }
+}
+
+/// Mount the standard virtual filesystems. Called once, before the vsock
+/// listener opens, so /dev/console and /dev/ptmx exist for everything after.
+pub fn mount_basics() {
+    let _ = mount("devtmpfs", "/dev", "devtmpfs", 0, None);
+    let _ = mount("proc", "/proc", "proc", 0, None);
+    let _ = mount("sysfs", "/sys", "sysfs", 0, None);
+    match mount("devpts", "/dev/pts", "devpts", 0, Some("mode=0620,gid=5,ptmxmode=0666")) {
+        Ok(()) => {}
+        Err(e) => console(&format!("mount /dev/pts: {e}")),
+    }
+    let _ = mount("tmpfs", "/run", "tmpfs", 0, Some("mode=0755"));
+    let _ = mount("tmpfs", "/tmp", "tmpfs", 0, Some("mode=1777"));
+    let _ = mount("tmpfs", "/dev/shm", "tmpfs", 0, Some("mode=1777"));
+
+    // devtmpfs usually provides /dev/ptmx, but busybox/minimal images may not.
+    symlink_if_missing("pts/ptmx", "/dev/ptmx");
+    symlink_if_missing("/proc/self/fd", "/dev/fd");
+    symlink_if_missing("/proc/self/fd/0", "/dev/stdin");
+    symlink_if_missing("/proc/self/fd/1", "/dev/stdout");
+    symlink_if_missing("/proc/self/fd/2", "/dev/stderr");
+}
+
+pub fn set_hostname(name: &str) -> std::io::Result<()> {
+    let c = CString::new(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let rc = unsafe { libc::sethostname(c.as_ptr(), name.len()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Keep /etc/hostname in sync for tools that read it.
+    let _ = std::fs::write("/etc/hostname", format!("{name}\n"));
+    Ok(())
+}
+
+/// PID 1 boot sequence. Safe to call when not PID 1 (skips mounts/reboot).
+pub fn boot(is_init: bool) {
+    unsafe { libc::umask(0o022) };
+
+    if is_init {
+        mount_basics();
+    }
+
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let cfg = parse_cmdline(&cmdline);
+    if let Some(h) = &cfg.hostname {
+        if let Err(e) = set_hostname(h) {
+            console(&format!("set hostname {h}: {e}"));
+        }
+    }
+
+    // lo is always configured; eth0 only when the host supplied flint.ip.
+    if let Err(e) = crate::net::iface_up("lo") {
+        console(&format!("bring up lo: {e}"));
+    }
+    if let Some(cidr) = &cfg.ip {
+        match crate::net::configure_from_cidr(
+            "eth0",
+            cidr,
+            cfg.gateway.as_deref(),
+            &cfg.dns,
+        ) {
+            Ok(()) => console(&format!("eth0 up ({cidr})")),
+            Err(e) => console(&format!("configure eth0 ({cidr}): {e}")),
+        }
+    }
+}
+
+pub fn announce_readiness() {
+    announce_ready();
+}
+
+// ---------------------------------------------------------------------------
+// Zombie reaping and child exit delivery
+// ---------------------------------------------------------------------------
+
+type ExitSender = mpsc::Sender<i32>;
+
+fn children() -> &'static Mutex<HashMap<libc::pid_t, ExitSender>> {
+    static CHILDREN: OnceLock<Mutex<HashMap<libc::pid_t, ExitSender>>> = OnceLock::new();
+    CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Fork a child that runs `child` and (if it returns) exits 127.
+///
+/// The parent registers the pid *before* releasing the registry lock, so the
+/// reaper can never consume an exit status before the caller can wait for it.
+/// The child closure must not allocate or lock: it runs between fork and exec.
+pub fn fork_registered<F>(child: F) -> std::io::Result<(libc::pid_t, mpsc::Receiver<i32>)>
+where
+    F: FnOnce(),
+{
+    let mut map = children().lock().unwrap_or_else(|e| e.into_inner());
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        child();
+        unsafe { libc::_exit(127) };
+    }
+    if pid < 0 {
+        let e = std::io::Error::last_os_error();
+        drop(map);
+        return Err(e);
+    }
+    let (tx, rx) = mpsc::channel();
+    map.insert(pid, tx);
+    drop(map);
+    Ok((pid, rx))
+}
+
+/// Reap every child. Exit waiters registered through `fork_registered` get one
+/// status each; orphans (grandchildren reparented to PID 1) are reaped here and
+/// dropped. Runs on its own thread forever.
+pub fn spawn_reaper() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        thread::Builder::new()
+            .name("reaper".into())
+            .spawn(|| {
+                loop {
+                    let mut status: libc::c_int = 0;
+                    let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+                    if pid > 0 {
+                        let tx = children()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(status);
+                        }
+                    } else {
+                        let e = std::io::Error::last_os_error();
+                        match e.raw_os_error() {
+                            Some(libc::EINTR) => continue,
+                            // No children right now: poll slowly (waitpid has no
+                            // "wait for next child" mode that suits a thread).
+                            _ => thread::sleep(Duration::from_millis(25)),
+                        }
+                    }
+                }
+            })
+            .expect("spawn reaper");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------
+
+static SHUTDOWN_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
+    let fd = SHUTDOWN_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
+    }
+}
+
+/// Install SIGTERM/SIGINT handlers and a thread that powers off when signalled.
+pub fn install_shutdown_handler() {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        console(&format!("shutdown pipe: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    // SAFETY: the handler only writes one byte to a pipe created above.
+    SHUTDOWN_FD.store(write_fd, Ordering::Relaxed);
+    unsafe {
+        libc::signal(libc::SIGTERM, on_shutdown_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_shutdown_signal as *const () as libc::sighandler_t);
+    }
+    let _ = thread::Builder::new().name("shutdown".into()).spawn(move || {
+        let mut byte = 0u8;
+        loop {
+            let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+            if n == 1 {
+                break;
+            }
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        poweroff(false);
+    });
+}
+
+/// `sync` then power off (or reboot). Never returns (unless reboot is denied,
+/// e.g. when the agent is not PID 1, in which case the process exits).
+pub fn poweroff(reboot: bool) -> ! {
+    console(if reboot { "reboot requested" } else { "poweroff requested" });
+    unsafe { libc::sync() };
+    let cmd = if reboot {
+        libc::LINUX_REBOOT_CMD_RESTART
+    } else {
+        libc::LINUX_REBOOT_CMD_POWER_OFF
+    };
+    unsafe { libc::reboot(cmd) };
+    let e = std::io::Error::last_os_error();
+    console(&format!("reboot syscall failed: {e}"));
+    std::process::exit(if reboot { 1 } else { 0 });
+}
+
+// ---------------------------------------------------------------------------
+// Small fd helpers shared with exec
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flint_cmdline_args() {
+        let cfg = parse_cmdline(
+            "console=ttyS0 root=/dev/vda flint.hostname=demo flint.ip=10.0.0.2/24 \
+             flint.gw=10.0.0.1 flint.dns=1.1.1.1,8.8.8.8 flint.other=x",
+        );
+        assert_eq!(cfg.hostname.as_deref(), Some("demo"));
+        assert_eq!(cfg.ip.as_deref(), Some("10.0.0.2/24"));
+        assert_eq!(cfg.gateway.as_deref(), Some("10.0.0.1"));
+        assert_eq!(cfg.dns, ["1.1.1.1", "8.8.8.8"]);
+        assert!(cfg.any_net());
+    }
+
+    #[test]
+    fn cmdline_without_flint_args_is_empty() {
+        assert_eq!(parse_cmdline("console=ttyS0 root=/dev/vda rw"), BootConfig::default());
+        assert_eq!(parse_cmdline(""), BootConfig::default());
+    }
+
+    #[test]
+    fn dns_list_tolerates_empty_entries() {
+        let cfg = parse_cmdline("flint.dns=,9.9.9.9,");
+        assert_eq!(cfg.dns, ["9.9.9.9"]);
+    }
+}

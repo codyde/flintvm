@@ -1,0 +1,158 @@
+#!/bin/bash
+# End-to-end test for flint-agent on an Apple silicon host.
+#
+#   crates/flint-agent/scripts/e2e.sh
+#
+# Builds the static guest agent and the host client, puts the agent at
+# /sbin/flint-agent in a fresh Alpine 256 MiB ext4 image, boots it with
+# flint-vmm and exercises every protocol op. Prints a PASS/FAIL line per check
+# and exits non-zero on the first failure.
+#
+# Overrides: FLINT_ASSETS, FLINT_VMM, WORK, KEEP=1 (do not delete WORK).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+FLINT_ASSETS=${FLINT_ASSETS:-$HOME/flint/assets}
+WORK=${WORK:-$HOME/flint/work/agent/e2e}
+VMM=${FLINT_VMM:-$HOME/flint/work/main/target/release/flint-vmm}
+MKE2FS=${MKE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/mke2fs}
+CLIENT=$ROOT/target/release/flint-agent-client
+AGENT=$ROOT/crates/flint-agent/target/aarch64-unknown-linux-musl/release/flint-agent
+IMG=$WORK/alpine-agent.ext4
+VSOCK=$WORK/v.sock
+CONTROL=$WORK/c.sock
+NAME=a1
+
+say() { printf '\n== %s\n' "$*"; }
+ok() { printf 'PASS  %s\n' "$*"; }
+die() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = Darwin ] || die "run this on the macOS testbed"
+[ -f "$FLINT_ASSETS/vmlinux" ] || die "missing $FLINT_ASSETS/vmlinux"
+[ -f "$FLINT_ASSETS/alpine.tgz" ] || die "missing $FLINT_ASSETS/alpine.tgz"
+[ -x "$MKE2FS" ] || die "missing $MKE2FS"
+mkdir -p "$WORK"
+rm -f "$VSOCK" "$CONTROL"
+VMM_PID=
+cleanup() {
+  if [ -n "${VMM_PID:-}" ] && kill -0 "$VMM_PID" 2>/dev/null; then
+    kill "$VMM_PID" 2>/dev/null || true
+    wait "$VMM_PID" 2>/dev/null || true
+  fi
+  [ "${KEEP:-0}" = 1 ] || rm -rf "$WORK/rootfs" "$WORK/big.bin" "$WORK/copy.bin" \
+    "$WORK/out.txt" "$WORK/err.txt"
+}
+trap cleanup EXIT
+
+say "build guest agent (aarch64-musl, static)"
+(cd "$ROOT/crates/flint-agent" && cargo build -q -j 4 --release --target aarch64-unknown-linux-musl)
+[ -x "$AGENT" ] || die "agent binary missing"
+file "$AGENT" | sed "s|$ROOT/||" | sed 's/^/      /'
+
+say "build host client"
+(cd "$ROOT" && cargo build -q -j 4 --release -p flint-agent-client)
+
+if [ ! -x "$VMM" ]; then
+  say "build flint-vmm from this worktree"
+  (cd "$ROOT" && cargo build -q -j 4 --release -p flint-vmm-bin)
+  codesign -s - -f --entitlements "$ROOT/flint.entitlements" \
+    "$ROOT/target/release/flint-vmm" >/dev/null
+  VMM=$ROOT/target/release/flint-vmm
+fi
+say "VMM: $(basename "$VMM")"
+
+say "build 256 MiB rootfs with /sbin/flint-agent"
+rm -rf "$WORK/rootfs"
+mkdir -p "$WORK/rootfs"
+tar -xzf "$FLINT_ASSETS/alpine.tgz" -C "$WORK/rootfs"
+install -m 0755 "$AGENT" "$WORK/rootfs/sbin/flint-agent"
+rm -f "$IMG"
+"$MKE2FS" -q -F -t ext4 -d "$WORK/rootfs" "$IMG" 256M
+printf '      image %s MiB\n' "$(( $(stat -f%z "$IMG") / 1048576 ))"
+ok "image built"
+
+say "boot VM (init=/sbin/flint-agent)"
+"$VMM" --mem 512 --store "$WORK/vmstore" --name "$NAME" \
+  --vsock-uds "$VSOCK" --control-sock "$CONTROL" \
+  --append "init=/sbin/flint-agent flint.hostname=demo" \
+  "$FLINT_ASSETS/vmlinux" "$IMG" </dev/null >"$WORK/vmm.log" 2>&1 &
+VMM_PID=$!
+trap cleanup EXIT
+
+READY=
+for _ in $(seq 1 150); do
+  if grep -q FLINT_AGENT_READY "$WORK/vmm.log" 2>/dev/null; then READY=$(grep FLINT_AGENT_READY "$WORK/vmm.log" | tail -1); break; fi
+  if ! kill -0 "$VMM_PID" 2>/dev/null; then echo "--- vmm.log"; tail -40 "$WORK/vmm.log"; die "VMM exited during boot"; fi
+  sleep 0.2
+done
+[ -n "$READY" ] || { echo "--- vmm.log"; tail -40 "$WORK/vmm.log"; die "no FLINT_AGENT_READY line"; }
+ok "guest announced: $READY"
+
+say "ping"
+for _ in $(seq 1 100); do
+  if "$CLIENT" --uds "$VSOCK" ping 2>/dev/null; then break; fi
+  sleep 0.1
+done
+"$CLIENT" --uds "$VSOCK" ping | tee "$WORK/ping.txt" | grep -q 'version=0.1.0' || die "ping"
+ok "ping answered on vsock 5252"
+
+say "PID 1 state (hostname, pid 1, mounts, lo)"
+"$CLIENT" --uds "$VSOCK" exec -- sh -c \
+  'echo "pid1=$(cat /proc/1/comm) host=$(hostname)"; grep -E " /(dev|proc|sys|run|tmp) " /proc/mounts | cut -d" " -f2,3; ip -o link show lo 2>/dev/null || cat /sys/class/net/lo/operstate'
+
+say "exec uname -a"
+"$CLIENT" --uds "$VSOCK" exec -- uname -a
+
+say "exec streams and exit code"
+set +e
+"$CLIENT" --uds "$VSOCK" exec -- sh -c 'echo out; echo err >&2; exit 3' \
+  >"$WORK/out.txt" 2>"$WORK/err.txt"
+CODE=$?
+set -e
+cat "$WORK/out.txt" "$WORK/err.txt" | sed 's/^/      /'
+[ "$CODE" = 3 ] || die "expected exit 3, got $CODE"
+[ "$(cat "$WORK/out.txt")" = out ] || die "stdout not separated: $(cat "$WORK/out.txt")"
+[ "$(cat "$WORK/err.txt")" = err ] || die "stderr not separated: $(cat "$WORK/err.txt")"
+ok "exit code 3 propagated, stdout/stderr separated"
+
+say "PTY exec of tty"
+PTY_OUT=$("$CLIENT" --uds "$VSOCK" exec --tty --rows 30 --cols 100 -- tty)
+echo "      $PTY_OUT"
+case "$PTY_OUT" in *"/dev/pts/"*) ok "PTY allocated" ;; *) die "no PTY: $PTY_OUT" ;; esac
+
+say "5 MiB write_file/read_file round trip"
+dd if=/dev/urandom of="$WORK/big.bin" bs=1048576 count=5 2>/dev/null
+"$CLIENT" --uds "$VSOCK" put "$WORK/big.bin" /tmp/big.bin
+"$CLIENT" --uds "$VSOCK" get /tmp/big.bin "$WORK/copy.bin"
+HOST_SHA=$(shasum -a 256 "$WORK/big.bin" | cut -d' ' -f1)
+COPY_SHA=$(shasum -a 256 "$WORK/copy.bin" | cut -d' ' -f1)
+GUEST_SHA=$("$CLIENT" --uds "$VSOCK" exec -- sha256sum /tmp/big.bin | cut -d' ' -f1)
+echo "      host  $HOST_SHA"
+echo "      copy  $COPY_SHA"
+echo "      guest $GUEST_SHA"
+[ "$HOST_SHA" = "$COPY_SHA" ] || die "downloaded copy differs from original"
+[ "$HOST_SHA" = "$GUEST_SHA" ] || die "guest digest differs from host"
+ok "5 MiB sha256 matches on host copy and inside the guest"
+
+say "sync (clock + entropy)"
+"$CLIENT" --uds "$VSOCK" sync
+"$CLIENT" --uds "$VSOCK" exec -- date -u '+guest clock: %Y-%m-%dT%H:%M:%SZ'
+ok "sync accepted"
+
+say "exec round-trip latency (p50 over 50 runs of true)"
+"$CLIENT" --uds "$VSOCK" bench --runs 50 --cmd true | tee "$WORK/bench.txt"
+
+say "shutdown"
+"$CLIENT" --uds "$VSOCK" shutdown || true
+for _ in $(seq 1 100); do
+  kill -0 "$VMM_PID" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$VMM_PID" 2>/dev/null; then
+  die "VMM still running 10s after shutdown"
+fi
+VMM_PID=
+ok "guest powered off and flint-vmm exited"
+
+say "done"
+echo "all checks passed"
