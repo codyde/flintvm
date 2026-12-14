@@ -22,7 +22,7 @@ class Flint < Formula
 
   def install
     bin.install "bin/flint", "bin/flintd", "bin/flint-vmm"
-    (share/"flint").install "share/flint/vmlinux", "share/flint/flint-agent"
+    (share/"flint").install Dir["share/flint/*"]
     doc.install "LICENSE", "NOTICE", "README.md"
     (prefix/"flint.entitlements").write <<~XML
       <?xml version="1.0" encoding="UTF-8"?>

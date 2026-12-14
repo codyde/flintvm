@@ -9,6 +9,7 @@
 #   flint-<version>-darwin-arm64/
 #     bin/{flint,flintd,flint-vmm}
 #     share/flint/{vmlinux,flint-agent,Flintfile,presets.json}
+#     share/flint/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE,e2fsprogs-*.tar.xz,build-e2fsprogs.sh}
 #     LICENSE  NOTICE  README.md
 #
 # and dist/flint-<version>-darwin-arm64.tar.gz.sha256. It does not tag, push or
@@ -167,6 +168,8 @@ install -m 0755 "$AGENT" "$STAGE/share/flint/flint-agent"
 install -m 0644 images/agent/Flintfile "$STAGE/share/flint/Flintfile"
 install -m 0644 crates/flint-net/presets.json "$STAGE/share/flint/presets.json"
 install -m 0644 LICENSE NOTICE README.md "$STAGE/"
+note "building standalone ext4 tools and including corresponding source"
+JOBS="${JOBS:-3}" bash scripts/build-e2fsprogs.sh "$STAGE/share/flint"
 
 # --- sign ------------------------------------------------------------------
 
@@ -213,5 +216,5 @@ echo
 echo "Contents:"
 tar -tzf "$TARBALL" | sed 's/^/  /'
 echo
-echo "Next: upload both files to the GitHub release, then:"
+echo "Publish the matching kernel source bundle alongside the release (see images/kernel/SOURCE.md)."
 echo "  gh release upload v$VERSION \"$TARBALL\" \"$TARBALL.sha256\""

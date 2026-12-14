@@ -44,11 +44,17 @@ pub struct ToolPaths {
 }
 
 impl ToolPaths {
-    /// Locate e2fsprogs, preferring Homebrew's keg (which is not on PATH by
-    /// default: Homebrew does not link sbin binaries).
+    /// Explicit overrides win. Release installs use their own tools; only
+    /// source builds and older layouts should need system discovery.
     pub fn discover() -> Result<Self> {
         let mke2fs = std::env::var_os("FLINT_MKE2FS")
             .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let dir = exe.parent()?.parent()?.join("share/flint");
+                let tool = dir.join("mke2fs");
+                is_executable(&tool).then_some(tool)
+            })
             .or_else(|| {
                 [
                     "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs",
@@ -65,10 +71,7 @@ impl ToolPaths {
             })
             .or_else(|| find_in_path("mke2fs"))
             .ok_or_else(|| {
-                Error::Other(
-                    "mke2fs not found. Install e2fsprogs (`brew install e2fsprogs`) or set FLINT_MKE2FS"
-                        .into(),
-                )
+                Error::Other("mke2fs not found. Reinstall flint or set FLINT_MKE2FS".into())
             })?;
 
         let debugfs = std::env::var_os("FLINT_DEBUGFS")
@@ -85,6 +88,14 @@ impl ToolPaths {
                 ))
             })?;
 
+        for tool in [&mke2fs, &debugfs] {
+            if !is_executable(tool) {
+                return Err(Error::Other(format!(
+                    "{} is missing or not executable",
+                    tool.display()
+                )));
+            }
+        }
         Ok(ToolPaths { mke2fs, debugfs })
     }
 }
@@ -191,6 +202,10 @@ pub fn build_ext4(
 
 fn run_mke2fs(mke2fs: &Path, staging: Option<&Path>, disk: &Path) -> Result<()> {
     let mut command = Command::new(mke2fs);
+    let config = mke2fs.with_file_name("mke2fs.conf");
+    if config.is_file() && std::env::var_os("MKE2FS_CONFIG").is_none() {
+        command.env("MKE2FS_CONFIG", config);
+    }
     command.args([
         "-t",
         "ext4",

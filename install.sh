@@ -18,6 +18,7 @@
 #                        `v<version>/<tarball>[.sha256]` (default below); set it
 #                        to `github` to use GitHub releases of FLINT_REPO instead
 #   FLINT_ALLOW_UNVERIFIED=1  accept a tarball with no .sha256 (not recommended)
+#   FLINT_NO_MODIFY_PATH=1   skip shell setup (automatic for ~/.flint only)
 #
 # What it does: checks macOS 15+ on arm64, downloads the tarball, verifies its
 # sha256, installs into <prefix>/bin + <prefix>/share/flint, keeps flint-vmm's
@@ -29,12 +30,13 @@ VERSION="${FLINT_VERSION:-}"
 PREFIX="${FLINT_PREFIX:-$HOME/.flint}"
 FROM="${FLINT_INSTALL_FROM:-}"
 ALLOW_UNVERIFIED="${FLINT_ALLOW_UNVERIFIED:-0}"
+NO_PATH="${FLINT_NO_MODIFY_PATH:-0}"
 RELEASE_BASE="${FLINT_RELEASE_BASE:-}"
 DIST_URL="${FLINT_DIST_URL-https://flint-build.hatchway.run/dist}"
 [ "$DIST_URL" = "github" ] && DIST_URL=""
 
 usage() {
-  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^set -eu$/{ /^set -eu$/!p; }' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Options (in addition to the environment above):
@@ -42,6 +44,7 @@ Options (in addition to the environment above):
   --prefix DIR         same as FLINT_PREFIX
   --from PATH|URL      same as FLINT_INSTALL_FROM
   --repo OWNER/NAME    same as FLINT_REPO
+  --no-modify-path     leave shell startup files alone
   -h, --help           this help
 EOF
 }
@@ -61,6 +64,7 @@ note() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --no-modify-path) NO_PATH=1; shift ;;
     --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
     --version=*) VERSION="${1#*=}"; shift ;;
     --prefix) PREFIX="${2:?--prefix needs a directory}"; shift 2 ;;
@@ -189,7 +193,7 @@ case "$FROM" in
     ;;
 esac
 
-[ -n "$TARBALL" ] && [ -f "$TARBALL" ] || die "no tarball to install"
+[ -f "$TARBALL" ] || die "no tarball to install"
 
 # --- verify ----------------------------------------------------------------
 
@@ -268,6 +272,10 @@ for extra in "$SRC"/share/flint/*; do
   [ -f "$extra" ] || continue
   case "$(basename "$extra")" in
     vmlinux|flint-agent) continue ;;
+    mke2fs|debugfs)
+      install -m 0755 "$extra" "$SHARE_DIR/$(basename "$extra")"
+      xattr -d com.apple.quarantine "$SHARE_DIR/$(basename "$extra")" 2>/dev/null || true
+      continue ;;
   esac
   install -m 0644 "$extra" "$SHARE_DIR/$(basename "$extra")"
 done
@@ -323,33 +331,38 @@ case "$PREFIX" in
   "$HOME"/*) DISPLAY_PREFIX="~/${PREFIX#"$HOME"/}" ;;
 esac
 echo "flint ${VERSION:-unknown} installed in $DISPLAY_PREFIX"
+NEXT="flint doctor"
+# shellcheck disable=SC2016  # Expand HOME and PATH in the user's shell.
 if [ "$NEED_PATH" = 1 ]; then
   SHELL_NAME="$(basename "${SHELL:-/bin/zsh}")"
+  LINE='case ":$PATH:" in *":$HOME/.flint/bin:"*) ;; *) export PATH="$HOME/.flint/bin:$PATH" ;; esac'
+  RC=""
   case "$SHELL_NAME" in
-    zsh)  RC="$HOME/.zshrc" ;;
-    bash) RC="$HOME/.bash_profile" ;;
-    fish) RC="$HOME/.config/fish/config.fish" ;;
-    *)    RC="" ;;
+    zsh) RC="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash)
+      RC="$HOME/.bash_profile"
+      for profile in .bash_profile .bash_login .profile; do
+        if [ -f "$HOME/$profile" ]; then RC="$HOME/$profile"; break; fi
+      done ;;
+    fish)
+      RC="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+      LINE='fish_add_path --path "$HOME/.flint/bin"' ;;
   esac
-  echo
-  echo "Add it to your PATH:"
-  if [ -n "$RC" ]; then
-    case "$SHELL_NAME" in
-      fish) echo "  echo 'set -gx PATH $BIN_DIR \$PATH' >> $RC" ;;
-      *)    echo "  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> $RC" ;;
-    esac
-    echo "  source $RC"
+  if [ "$PREFIX" = "$HOME/.flint" ] && [ "$NO_PATH" != 1 ] && [ -n "$RC" ]; then
+    if ! grep -Fqx "$LINE" "$RC" 2>/dev/null; then
+      note "Adding ~/.flint/bin to PATH in $RC for new terminals (--no-modify-path to skip)"
+      if ! mkdir -p "$(dirname "$RC")" || ! printf '\n# flint\n%s\n' "$LINE" >> "$RC"; then
+        warn "could not update $RC; add $BIN_DIR to PATH manually"
+      fi
+    fi
   else
-    echo "  export PATH=\"$BIN_DIR:\$PATH\""
+    note "Shell files unchanged. Add $BIN_DIR to PATH for future terminals."
   fi
-  echo
-  echo "Or use the full path for now: $BIN_DIR/flint doctor"
+  if [ "$PREFIX" = "$HOME/.flint" ]; then
+    NEXT='export PATH="$HOME/.flint/bin:$PATH" && flint doctor'
+    if [ "$SHELL_NAME" = fish ]; then NEXT='fish_add_path --path "$HOME/.flint/bin"; and flint doctor'; fi
+  else
+    NEXT="'$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")/flint' doctor"
+  fi
 fi
-echo
-echo "Next:"
-echo "  flint doctor                       # check this Mac"
-echo "  flint run alpine -- uname -a       # first run pulls alpine, then boots (p50 151 ms, 2 vCPU)"
-echo
-echo "Later boots reuse the local image; no network needed after the first pull."
-echo "Docs: https://flint-build.hatchway.run/landing/"
-echo "Uninstall: rm -f \"$BIN_DIR\"/{flint,flintd,flint-vmm}; rm -rf \"$SHARE_DIR\" \"$DOC_DIR\""
+printf '\nNext (in this terminal):\n  %s\n' "$NEXT"

@@ -29,3 +29,10 @@ there are no local source patches. The build scripts and kernel config in
 images/kernel are licensed under the Apache License, Version 2.0 like flint.
 Any published kernel Image must be accompanied by the corresponding source
 (upstream tarball) and this config.
+
+The macOS release includes separate mke2fs and debugfs programs from
+e2fsprogs 1.47.3, distributed under GPL version 2. See share/flint/
+e2fsprogs-NOTICE for the license and library exceptions. Corresponding
+source, including library licenses, is in e2fsprogs-1.47.3.tar.xz next to
+build-e2fsprogs.sh in the same directory. Run the script with bash and an
+output directory to rebuild. Keep these files together when redistributing.
