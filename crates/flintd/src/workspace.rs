@@ -223,6 +223,15 @@ pub fn setup_guest_repo(
                     String::from_utf8_lossy(&r.stderr).trim()
                 ));
             }
+            // The tar carries the host uid; git refuses a repo owned by a
+            // different uid ("dubious ownership"). Everything in the guest
+            // belongs to root.
+            let _ = guest_run(
+                uds,
+                vec!["chown".into(), "-R".into(), "0:0".into(), "/work".into()],
+                None,
+                None,
+            );
             let r = guest_run(
                 uds,
                 vec![

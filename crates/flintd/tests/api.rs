@@ -209,7 +209,10 @@ fn workspaces_lifecycle_secrets_fork_remove() {
         )
         .unwrap();
     assert_eq!(kept.vms.len(), 1);
-    assert_eq!(kept.vms[0].labels.get("flint.secrets").map(String::as_str), Some("keep"));
+    assert_eq!(
+        kept.vms[0].labels.get("flint.secrets").map(String::as_str),
+        Some("keep")
+    );
     let (out, _, code) = exec_capture(&c, "kept", &["printenv", "API_KEY"]);
     assert_eq!(String::from_utf8_lossy(&out), "s3cret\n");
     assert_eq!(code, 0);

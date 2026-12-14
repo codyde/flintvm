@@ -2252,6 +2252,16 @@ impl Daemon {
                 row.info.cpus
             )));
         }
+        if cold {
+            // A cold resume boots the filesystem from what actually reached the
+            // disk. Flush the guest's page cache/journal first, or files created
+            // just before the stop can be missing after the cold boot.
+            let uds = self.cfg.run_dir.join(&row.info.id).join("vsock.sock");
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::workspace::guest_run(&uds, vec!["sync".into()], None, None)
+            })
+            .await;
+        }
         let old_state = w.state_snapshot.clone();
         let prefix = if cold { "ws-cold" } else { "ws-state" };
         let snap_name = self.unique_internal_snapshot_name(&row.info.id, prefix);

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use clap::{Args, Subcommand};
 use flint_api::{
-    WorkspaceCreateRequest, WorkspaceForkRequest, WorkspaceMount, WorkspacePullRequest, format_age,
-    format_mib, format_ms, parse_size_mib,
+    VmState, WorkspaceCreateRequest, WorkspaceForkRequest, WorkspaceMount, WorkspacePullRequest,
+    format_age, format_mib, format_ms, parse_size_mib,
 };
 
 use crate::Ctx;
@@ -532,15 +532,11 @@ pub fn run(ctx: &Ctx, args: WorkspaceArgs) -> Result<i32, CliError> {
         WorkspaceCmd::Ls => ls(ctx),
         WorkspaceCmd::Inspect(a) => inspect(ctx, a),
         WorkspaceCmd::Shell(a) => {
-            ctx.client
-                .start_workspace(&a.name)
-                .map_err(CliError::from_client)?;
+            wake_target(ctx, &a.name)?;
             crate::cmd_exec::shell(ctx, a)
         }
         WorkspaceCmd::Exec(a) => {
-            ctx.client
-                .start_workspace(&a.name)
-                .map_err(CliError::from_client)?;
+            wake_target(ctx, &a.name)?;
             crate::cmd_exec::exec(ctx, a)
         }
         WorkspaceCmd::Stop(a) => stop(ctx, a),
@@ -549,6 +545,30 @@ pub fn run(ctx: &Ctx, args: WorkspaceArgs) -> Result<i32, CliError> {
         WorkspaceCmd::Fork(a) => fork(ctx, a),
         WorkspaceCmd::Diff(a) => diff(ctx, a),
         WorkspaceCmd::Pull(a) => pull(ctx, a),
+    }
+}
+
+/// Start/resume a workspace, or (for a fork / plain VM) resume/start the VM
+/// so `workspace exec` works on `workspace fork` clones too.
+fn wake_target(ctx: &Ctx, name: &str) -> Result<(), CliError> {
+    match ctx.client.start_workspace(name) {
+        Ok(_) => Ok(()),
+        Err(e) if e.status() == Some(404) => {
+            let vm = ctx.client.get_vm(name).map_err(CliError::from_client)?;
+            match vm.state {
+                VmState::Running => Ok(()),
+                VmState::Paused => {
+                    ctx.client.resume_vm(name).map_err(CliError::from_client)?;
+                    Ok(())
+                }
+                VmState::Stopped => {
+                    ctx.client.start_vm(name).map_err(CliError::from_client)?;
+                    Ok(())
+                }
+                _ => Err(CliError::from_client(e)),
+            }
+        }
+        Err(e) => Err(CliError::from_client(e)),
     }
 }
 
