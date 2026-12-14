@@ -187,14 +187,36 @@ pub fn boot(is_init: bool) {
         console(&format!("bring up lo: {e}"));
     }
     if let Some(cidr) = &cfg.ip {
-        match crate::net::configure_from_cidr(
-            "eth0",
-            cidr,
-            cfg.gateway.as_deref(),
-            &cfg.dns,
-        ) {
-            Ok(()) => console(&format!("eth0 up ({cidr})")),
-            Err(e) => console(&format!("configure eth0 ({cidr}): {e}")),
+        // The virtio-net device may probe after PID 1 starts (the cmdline says
+        // a NIC is expected), so retry ENODEV briefly instead of leaving the
+        // guest without a network because of an init-order race.
+        let mut attempt = 0;
+        loop {
+            match crate::net::configure_from_cidr(
+                "eth0",
+                cidr,
+                cfg.gateway.as_deref(),
+                &cfg.dns,
+            ) {
+                Ok(()) => {
+                    console(&format!("eth0 up ({cidr})"));
+                    break;
+                }
+                Err(e)
+                    if attempt < 30
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENODEV) | Some(libc::ENOENT) | Some(libc::EADDRNOTAVAIL)
+                        ) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => {
+                    console(&format!("configure eth0 ({cidr}): {e}"));
+                    break;
+                }
+            }
         }
     }
 }

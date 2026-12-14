@@ -161,11 +161,21 @@ pub fn configure(name: &str, ip: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>
 
     let mut ifr = IfReq::new(name)?;
     ifr.set_sockaddr_in(ip);
-    ifreq_ioctl(&sock, SIOCSIFADDR, &mut ifr)?;
+    // EEXIST = the address is already configured (a second configure call, or
+    // a network stack that came up first). That is success, not a failure.
+    match ifreq_ioctl(&sock, SIOCSIFADDR, &mut ifr) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(e) => return Err(e),
+    }
 
     let mut ifr = IfReq::new(name)?;
     ifr.set_sockaddr_in(netmask(prefix));
-    ifreq_ioctl(&sock, SIOCSIFNETMASK, &mut ifr)?;
+    match ifreq_ioctl(&sock, SIOCSIFNETMASK, &mut ifr) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(e) => return Err(e),
+    }
 
     let mut ifr = IfReq::new(name)?;
     ifreq_ioctl(&sock, SIOCGIFFLAGS, &mut ifr)?;
@@ -349,7 +359,9 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
             let at = off + mem::size_of::<NlMsgHdr>();
             if at + 4 <= n {
                 let err = i32::from_ne_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]]);
-                if err == 0 {
+                // 0 = ack; -EEXIST = the route is already there (a second
+                // configure, or the net stack installed it first).
+                if err == 0 || -err == libc::EEXIST {
                     return Ok(());
                 }
                 return Err(io::Error::from_raw_os_error(-err));
