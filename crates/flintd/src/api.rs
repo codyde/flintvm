@@ -374,8 +374,14 @@ async fn logs_vm(
     let d2 = Arc::clone(&d);
     let vm_id = row.info.id.clone();
     let prefix = futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
-    let body_stream = futures_util::stream::unfold((file, d2, vm_id), |(mut file, d, vm_id)| async move {
+    let shutdown = d.shutdown_rx();
+    let body_stream = futures_util::stream::unfold((file, d2, vm_id), move |(mut file, d, vm_id)| {
+        let mut shutdown = shutdown.clone();
+        async move {
         loop {
+            if *shutdown.borrow() {
+                return None;
+            }
             let mut buf = vec![0u8; 16 * 1024];
             match file.read(&mut buf).await {
                 Ok(0) => {
@@ -389,7 +395,10 @@ async fn logs_vm(
                     if !active {
                         return None;
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        _ = shutdown.changed() => return None,
+                    }
                 }
                 Ok(n) => {
                     buf.truncate(n);
@@ -397,6 +406,7 @@ async fn logs_vm(
                 }
                 Err(_) => return None,
             }
+        }
         }
     });
     let stream = prefix.chain(body_stream);
@@ -537,15 +547,24 @@ async fn delete_image(
 
 async fn events(State(d): State<Arc<Daemon>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = d.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev).unwrap_or_default();
-                    return Some((Ok(SseEvent::default().data(data)), rx));
+    let shutdown = d.shutdown_rx();
+    let stream = futures_util::stream::unfold((rx, shutdown), move |(mut rx, mut shutdown)| {
+        async move {
+            loop {
+                if *shutdown.borrow() {
+                    return None;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev).unwrap_or_default();
+                            return Some((Ok(SseEvent::default().data(data)), (rx, shutdown)));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    },
+                    _ = shutdown.changed() => return None,
+                }
             }
         }
     });

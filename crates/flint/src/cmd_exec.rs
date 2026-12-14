@@ -177,7 +177,10 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
 
 fn remote_side(arg: &str) -> Option<(String, String)> {
     // A remote side is `name:/path` where the name is a VM name, so the prefix
-    // must not look like an absolute or relative filesystem path.
+    // must not look like an absolute path, a relative path or a URL scheme.
+    if arg.contains("://") {
+        return None;
+    }
     let (name, path) = arg.split_once(':')?;
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {
         return None;

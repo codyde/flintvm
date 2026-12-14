@@ -1,4 +1,8 @@
-//! Host fingerprint and versions for `GET /v1/info` and `flint doctor`.
+//! Host fingerprint for `GET /v1/info` and `flint doctor`.
+//!
+//! Read through `libc`/sysctl rather than spawning `sw_vers`/`sysctl`: these
+//! values are needed at daemon startup, and a launched daemon must not depend on
+//! the behaviour of subprocesses in its launchd environment.
 
 #[derive(Debug, Clone, Default)]
 pub struct HostInfo {
@@ -23,37 +27,85 @@ impl HostInfo {
     }
 }
 
-fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(cmd).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::CString;
+
+    fn sysctl_raw(name: &str) -> Option<Vec<u8>> {
+        let cname = CString::new(name).ok()?;
+        let mut size: libc::size_t = 0;
+        // SAFETY: standard sysctlbyname size probe.
+        let rc = unsafe {
+            libc::sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: buf has exactly `size` bytes, as reported by the probe.
+        let rc = unsafe {
+            libc::sysctlbyname(cname.as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(size);
+        Some(buf)
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+
+    pub fn sysctl_string(name: &str) -> Option<String> {
+        let raw = sysctl_raw(name)?;
+        let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+        let text = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub fn sysctl_u64(name: &str) -> Option<u64> {
+        let raw = sysctl_raw(name)?;
+        match raw.len() {
+            8 => Some(u64::from_ne_bytes(raw[..8].try_into().ok()?)),
+            4 => Some(u32::from_ne_bytes(raw[..4].try_into().ok()?) as u64),
+            _ => None,
+        }
+    }
+
+    /// `ProductVersion` from the system version plist (no subprocess, no plist crate).
+    pub fn macos_version() -> String {
+        let path = "/System/Library/CoreServices/SystemVersion.plist";
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return String::new();
+        };
+        let Some(pos) = text.find("<key>ProductVersion</key>") else {
+            return String::new();
+        };
+        let rest = &text[pos..];
+        let Some(open) = rest.find("<string>") else { return String::new() };
+        let rest = &rest[open + "<string>".len()..];
+        let Some(close) = rest.find("</string>") else { return String::new() };
+        rest[..close].trim().to_string()
+    }
 }
 
 pub fn detect() -> HostInfo {
     let arch = std::env::consts::ARCH.to_string();
-    if cfg!(target_os = "macos") {
-        let os_version = run("sw_vers", &["-productVersion"]).unwrap_or_default();
-        let chip = run("sysctl", &["-n", "machdep.cpu.brand_string"])
-            .or_else(|| run("sysctl", &["-n", "hw.model"]))
+    #[cfg(target_os = "macos")]
+    {
+        let cpus = mac::sysctl_u64("hw.ncpu").unwrap_or(0) as u32;
+        let mem_mib = mac::sysctl_u64("hw.memsize").unwrap_or(0) / (1024 * 1024);
+        let chip = mac::sysctl_string("machdep.cpu.brand_string")
+            .or_else(|| mac::sysctl_string("hw.model"))
             .unwrap_or_default();
-        let mem_bytes = run("sysctl", &["-n", "hw.memsize"])
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let cpus = run("sysctl", &["-n", "hw.ncpu"])
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
         HostInfo {
             os: "macOS".into(),
-            os_version,
+            os_version: mac::macos_version(),
             chip,
             arch,
             cpus,
-            mem_mib: mem_bytes / (1024 * 1024),
+            mem_mib,
         }
-    } else {
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         let os_version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
@@ -86,8 +138,13 @@ mod tests {
     #[test]
     fn detect_has_plausible_values() {
         let h = super::detect();
-        assert!(h.cpus >= 1);
-        assert!(h.mem_mib > 0);
+        assert!(h.cpus >= 1, "cpus: {}", h.cpus);
+        assert!(h.mem_mib > 0, "mem: {}", h.mem_mib);
         assert!(!h.arch.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(h.os_version.starts_with("1") || h.os_version.starts_with("2"), "{}", h.os_version);
+            assert!(!h.chip.is_empty(), "chip missing");
+        }
     }
 }

@@ -208,6 +208,9 @@ pub struct SnapshotInfo {
     pub mem_mib: u64,
     pub cpus: u32,
     pub image: String,
+    /// The source VM had a working guest agent when snapshotted.
+    #[serde(default)]
+    pub agent: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

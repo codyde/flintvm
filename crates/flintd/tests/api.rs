@@ -201,6 +201,9 @@ fn admission_control_and_validation() {
     assert!(msg.contains("not enough VM memory"), "{msg}");
     assert!(err.hint().unwrap().contains("vm_budget"));
 
+    // A refused create leaves no record behind.
+    assert_eq!(c.list_vms().unwrap().len(), 1);
+
     // Stopped VMs do not hold budget.
     let vm = c.list_vms().unwrap().into_iter().next().unwrap();
     c.stop_vm(&vm.name).unwrap();

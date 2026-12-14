@@ -237,8 +237,7 @@ mod tests {
     #[test]
     fn table_aligns_ignoring_colour() {
         let ui = Ui { color: true, quiet: false };
-        let mut t = Table::new(&["NAME", "STATE", "MEM"]);
-        t.right_align(&[2]);
+        let mut t = Table::new(&["NAME", "STATE", "MEM"]).right_align(&[2]);
         t.row(vec![ui.green("brave-otter"), "running".into(), "512 MiB".into()]);
         t.row(vec!["owl".into(), "paused".into(), "1.5 GiB".into()]);
         let out = t.render();

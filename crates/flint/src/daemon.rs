@@ -198,8 +198,6 @@ pub fn plist(bin: &Path, socket: &Path, log: &Path) -> String {
         <key>SuccessfulExit</key>
         <false/>
     </dict>
-    <key>ProcessType</key>
-    <string>Background</string>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>

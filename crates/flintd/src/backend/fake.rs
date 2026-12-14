@@ -601,6 +601,7 @@ mod tests {
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
             boot_timeout_ms: 5_000,
+            expect_agent: false,
         }
     }
 
@@ -618,7 +619,7 @@ mod tests {
         let pong = c.ping().await.unwrap();
         assert_eq!(pong["kind"], "pong");
 
-        let mut c = fake_agent(&b, &spec).await.unwrap();
+        let c = fake_agent(&b, &spec).await.unwrap();
         let mut out = Vec::new();
         agent::exec(
             c,
@@ -646,7 +647,7 @@ mod tests {
         let spec = spec(dir.path());
         let b = FakeBackend::new(0);
         b.start(&spec).await.unwrap();
-        let mut c = fake_agent(&b, &spec).await.unwrap();
+        let c = fake_agent(&b, &spec).await.unwrap();
         let mut out = Vec::new();
         let mut code = None;
         agent::exec(
@@ -670,9 +671,9 @@ mod tests {
         assert_eq!(code, Some(9));
         assert!(String::from_utf8_lossy(&out).contains("out"));
 
-        let mut c = fake_agent(&b, &spec).await.unwrap();
+        let c = fake_agent(&b, &spec).await.unwrap();
         agent::write_file(c, "/tmp/hello.txt", 0o644, b"hey").await.unwrap();
-        let mut c = fake_agent(&b, &spec).await.unwrap();
+        let c = fake_agent(&b, &spec).await.unwrap();
         let data = agent::read_file(c, "/tmp/hello.txt").await.unwrap();
         assert_eq!(data, b"hey");
     }

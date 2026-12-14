@@ -1,5 +1,6 @@
 //! Unix-socket HTTP server and daemon entry point.
 
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -76,6 +77,7 @@ pub async fn serve(cfg: Config) -> DResult<()> {
 
     let app = crate::api::router(Arc::clone(&daemon));
     let shutdown_daemon = Arc::clone(&daemon);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown = async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
@@ -89,17 +91,26 @@ pub async fn serve(cfg: Config) -> DResult<()> {
                 }
             } => tracing::info!("shutdown requested via SIGTERM"),
         }
+        let _ = shutdown_tx.send(true);
     };
 
     let listener = SocketListener { inner: listener, path: cfg.socket.clone() };
-    let served = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-    // Streaming clients (SSE, tail -f) hold connections open; don't let them
-    // delay a restart forever. 3 s is generous for in-flight requests.
-    let result = match tokio::time::timeout(std::time::Duration::from_secs(3), served).await {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::warn!("graceful shutdown timed out; dropping streaming connections");
-            Ok(())
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .into_future();
+    tokio::pin!(served);
+    // Wait for the shutdown signal, then drain for at most 3 s. Streaming
+    // handlers end on their own when they see the flag; this is a backstop.
+    let result = tokio::select! {
+        r = &mut served => r,
+        _ = shutdown_rx.wait_for(|v| *v) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), &mut served).await {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::warn!("graceful shutdown timed out; dropping streaming connections");
+                    Ok(())
+                }
+            }
         }
     };
     let _ = std::fs::remove_file(&cfg.socket);

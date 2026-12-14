@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, console_ready, tail_of};
+use super::{Marker, Ready, SnapshotOutcome, StartSpec, VmmBackend, console_marker, tail_of};
 use crate::agent::{self, BoxStream};
 use crate::config::Config;
 use crate::control;
@@ -181,7 +181,11 @@ impl VmmBackend for ProcessBackend {
     async fn wait_ready(&self, spec: &StartSpec, pid: u32) -> DResult<Ready> {
         let started = Instant::now();
         let timeout = Duration::from_millis(spec.boot_timeout_ms.max(1_000));
-        let mut marker_seen: Option<Instant> = None;
+        // Do not ping while the guest is still booting: each attempt occupies a
+        // vsock handshake slot and this VMM services its listener on a 200 ms
+        // tick. The console marker is cheap and authoritative for "init is up";
+        // only then do we ask the agent, once, with a generous timeout.
+        let mut next_probe = started;
         loop {
             if !self.is_alive(spec, pid).await {
                 let tail = tail_of(&spec.console_log, 4096);
@@ -196,48 +200,84 @@ impl VmmBackend for ProcessBackend {
                     format!("last console output:\n{}", tail.trim_end())
                 }));
             }
-            // The agent is authoritative when it answers.
-            if agent::ping(&spec.vsock_uds, 5252, Duration::from_millis(300)).await.is_ok() {
-                return Ok(Ready {
-                    boot_ms: started.elapsed().as_millis() as u64,
-                    agent: true,
-                    pid,
-                });
-            }
-            // Otherwise fall back to the console marker from a bootstrap init. A
-            // real agent writes FLINT_AGENT_READY just before it listens, so give
-            // its port a moment; a bootstrap init answers on 1024 instead.
-            if console_ready(&spec.console_log) {
-                let first = *marker_seen.get_or_insert_with(Instant::now);
-                if agent::ping(&spec.vsock_uds, 1024, Duration::from_millis(300)).await.is_ok() {
+
+            if spec.restore.is_some() {
+                // A restore does not re-run init, so there is no marker. The VMM
+                // answers on its control socket once the guest is resumed.
+                if control::request(
+                    &spec.control_sock,
+                    &json!({"op": "info"}),
+                    Duration::from_millis(400),
+                )
+                .await
+                .is_ok()
+                {
+                    if !spec.expect_agent {
+                        return Ok(Ready {
+                            boot_ms: started.elapsed().as_millis() as u64,
+                            agent: false,
+                            pid,
+                        });
+                    }
+                    // expect_agent: fall through and confirm the agent once.
+                } else {
+                    if started.elapsed() > timeout {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+            } else if let Some(marker) = console_marker(&spec.console_log) {
+                if marker == Marker::Bootstrap {
+                    // The spike init's listener is up as soon as it prints.
+                    tracing::info!(boot_ms = started.elapsed().as_millis() as u64, "guest ready (bootstrap init)");
                     return Ok(Ready {
                         boot_ms: started.elapsed().as_millis() as u64,
                         agent: false,
                         pid,
                     });
                 }
-                if first.elapsed() > Duration::from_millis(1500) {
+            } else if started.elapsed() < Duration::from_millis(800) {
+                // No marker yet; give init a moment before falling back to the
+                // agent port (for images that print nothing).
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+
+            if Instant::now() >= next_probe {
+                if agent::ping(&spec.vsock_uds, 5252, Duration::from_millis(1500))
+                    .await
+                    .is_ok()
+                {
+                    tracing::info!(boot_ms = started.elapsed().as_millis() as u64, "guest ready (agent)");
                     return Ok(Ready {
                         boot_ms: started.elapsed().as_millis() as u64,
-                        agent: false,
+                        agent: true,
                         pid,
                     });
                 }
+                next_probe = Instant::now() + Duration::from_millis(250);
             }
+
             if started.elapsed() > timeout {
-                let tail = tail_of(&spec.console_log, 4096);
-                return Err(DaemonError::internal(format!(
-                    "guest did not become ready within {} ms",
-                    timeout.as_millis()
-                ))
-                .with_hint(format!(
-                    "the VM is still running; inspect it with `flint logs {}`{}",
-                    spec.name,
-                    if tail.trim().is_empty() { String::new() } else { format!(" — last output:\n{}", tail.trim_end()) }
-                )));
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let tail = tail_of(&spec.console_log, 4096);
+        Err(DaemonError::internal(format!(
+            "guest did not become ready within {} ms",
+            timeout.as_millis()
+        ))
+        .with_hint(format!(
+            "the VM is still running; inspect it with `flint logs {}`{}",
+            spec.name,
+            if tail.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — last output:\n{}", tail.trim_end())
+            }
+        )))
     }
 
     async fn stop(&self, spec: &StartSpec, pid: u32) -> DResult<()> {

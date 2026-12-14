@@ -25,6 +25,11 @@ impl CliError {
     }
 
     pub fn from_client(e: ClientError) -> Self {
+        // The API already carries a human message and (usually) a hint; do not
+        // decorate it with the HTTP status, which only the daemon cares about.
+        if let ClientError::Status { body, .. } = &e {
+            return Self { message: body.error.clone(), hint: body.hint.clone(), exit: 1 };
+        }
         let hint = e.hint().map(str::to_string).or_else(|| {
             e.status().map(|_| "run `flint info` to check the daemon".to_string())
         });

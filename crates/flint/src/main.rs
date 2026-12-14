@@ -112,9 +112,9 @@ pub enum Cmd {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Image to boot (default: alpine).
-    #[arg(value_name = "IMAGE", default_value = "alpine")]
-    pub image: String,
+    /// Image to boot (default: the daemon's default image, alpine).
+    #[arg(value_name = "IMAGE")]
+    pub image: Option<String>,
     /// Command to run; without it you get a shell.
     #[arg(last = true, value_name = "CMD", num_args = 0.., allow_hyphen_values = true)]
     pub cmd: Vec<String>,
@@ -142,6 +142,9 @@ pub struct RunArgs {
     /// Allocate a TTY for the command.
     #[arg(short = 't', long)]
     pub tty: bool,
+    /// Boot in the background and print the VM name.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -445,7 +448,7 @@ mod tests {
         let cli = Cli::try_parse_from(["flint", "run"]).unwrap();
         match cli.cmd {
             Cmd::Run(a) => {
-                assert_eq!(a.image, "alpine");
+                assert!(a.image.is_none());
                 assert!(a.cmd.is_empty());
                 assert!(!a.keep);
             }
@@ -454,7 +457,7 @@ mod tests {
         let cli = Cli::try_parse_from(["flint", "run", "alpine", "--", "uname", "-a"]).unwrap();
         match cli.cmd {
             Cmd::Run(a) => {
-                assert_eq!(a.image, "alpine");
+                assert_eq!(a.image.as_deref(), Some("alpine"));
                 assert_eq!(a.cmd, vec!["uname", "-a"]);
             }
             _ => panic!("expected run"),
@@ -462,7 +465,7 @@ mod tests {
         let cli = Cli::try_parse_from(["flint", "run", "--", "echo", "hi"]).unwrap();
         match cli.cmd {
             Cmd::Run(a) => {
-                assert_eq!(a.image, "alpine");
+                assert!(a.image.is_none());
                 assert_eq!(a.cmd, vec!["echo", "hi"]);
             }
             _ => panic!("expected run"),

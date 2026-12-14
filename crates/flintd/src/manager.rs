@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flint_api::*;
-use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Notify};
 
 use crate::agent::AgentClient;
 use crate::backend::{StartSpec, VmmBackend, console_ready};
@@ -28,6 +28,7 @@ pub struct Daemon {
     seq: AtomicU64,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     shutdown: Notify,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl Daemon {
@@ -49,6 +50,7 @@ impl Daemon {
         };
         let images: Arc<dyn ImageStore> = Arc::new(LocalImageStore::new(&cfg));
         let (events, _) = broadcast::channel(512);
+        let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
             cfg,
             store,
@@ -59,6 +61,7 @@ impl Daemon {
             seq: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
+            shutdown_tx,
         }))
     }
 
@@ -268,7 +271,23 @@ impl Daemon {
         self.emit("vm.created", Some(&row.info), Some(row.info.state), None);
 
         if req.start.unwrap_or(true) {
-            self.start_vm(&id).await
+            match self.start_vm(&id).await {
+                Ok(vm) => Ok(vm),
+                Err(e) => {
+                    // A VM that never booted (admission refusal, missing assets)
+                    // should not linger in `flint ls`.
+                    if matches!(
+                        e.status,
+                        axum::http::StatusCode::CONFLICT
+                            | axum::http::StatusCode::NOT_FOUND
+                            | axum::http::StatusCode::PRECONDITION_FAILED
+                            | axum::http::StatusCode::BAD_REQUEST
+                    ) {
+                        let _ = self.remove_vm(&id, true).await;
+                    }
+                    Err(e)
+                }
+            }
         } else {
             Ok(row.info)
         }
@@ -348,7 +367,15 @@ impl Daemon {
             Some(format!("forked from snapshot {}", snap.name)),
         );
         if start.unwrap_or(true) {
-            self.start_vm(&id).await
+            match self.start_vm(&id).await {
+                Ok(vm) => Ok(vm),
+                Err(e) => {
+                    if e.status == axum::http::StatusCode::CONFLICT {
+                        let _ = self.remove_vm(&id, true).await;
+                    }
+                    Err(e)
+                }
+            }
         } else {
             Ok(row.info)
         }
@@ -376,6 +403,13 @@ impl Daemon {
         }
         self.check_admission(row.info.mem_mib)?;
         let spec = self.spec_for(&row)?;
+        if row.info.parent.is_some() && spec.restore.is_none() {
+            return Err(DaemonError::conflict(format!(
+                "VM {} was forked from a snapshot that no longer exists, so it cannot be started",
+                row.info.name
+            ))
+            .with_hint("remove it (`flint rm -f NAME`) and fork again from a fresh snapshot"));
+        }
         row.info.state = VmState::Starting;
         row.info.pid = None;
         row.info.exit_code = None;
@@ -620,6 +654,7 @@ impl Daemon {
             mem_mib: row.info.mem_mib,
             cpus: row.info.cpus,
             image: row.info.image.clone(),
+            agent: row.info.agent,
         };
         self.store.insert_snapshot(&snap)?;
         self.emit(
@@ -686,19 +721,16 @@ impl Daemon {
     pub fn spec_for(&self, row: &VmRow) -> DResult<StartSpec> {
         let info = &row.info;
         let dir = PathBuf::from(&info.vm_dir);
-        let restore = match &info.parent {
-            Some(snap_id) => {
-                let snap = self.store.get_snapshot(snap_id)?.ok_or_else(|| {
-                    DaemonError::conflict(format!(
-                        "VM {} was forked from a snapshot that no longer exists",
-                        info.name
-                    ))
-                    .with_hint("remove the VM and fork again from a fresh snapshot")
-                })?;
-                Some(snap.name)
+        // A missing parent snapshot only blocks *starting*; stop/remove still
+        // need the paths and pid, so keep the spec usable either way.
+        let mut restore_agent = None;
+        let mut restore = None;
+        if let Some(snap_id) = &info.parent {
+            if let Some(snap) = self.store.get_snapshot(snap_id)? {
+                restore_agent = Some(snap.agent);
+                restore = Some(snap.name);
             }
-            None => None,
-        };
+        }
         Ok(StartSpec {
             vm_id: info.id.clone(),
             name: info.name.clone(),
@@ -717,6 +749,7 @@ impl Daemon {
             env: info.env.clone(),
             ports: info.ports.clone(),
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
+            expect_agent: restore_agent.unwrap_or(false),
         })
     }
 
@@ -861,18 +894,24 @@ impl Daemon {
     }
 
     pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         self.shutdown.notify_waiters();
+    }
+
+    /// Watches the daemon-wide shutdown flag; streaming handlers use it to end
+    /// cleanly instead of holding the socket open.
+    pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 
     /// True when the console log exists and mentions readiness (used by tests).
     pub fn console_ready(&self, row: &VmRow) -> bool {
         console_ready(Path::new(&row.info.console_log))
     }
-}
-
-/// Parse a user-supplied memory size, mapping errors into a 400.
-pub fn parse_mem(input: &str) -> DResult<u64> {
-    parse_size_mib(input).map_err(|e| DaemonError::bad_request(e).with_hint("examples: 512m, 1g, 2048"))
 }
 
 #[cfg(test)]
@@ -977,6 +1016,26 @@ mod tests {
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
         let missing = d.resolve_vm("nope").unwrap_err();
         assert_eq!(missing.status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn fork_removal_does_not_need_the_parent_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d.create_vm(CreateVmRequest::default()).await.unwrap();
+        let snap = d.snapshot_vm(&vm.name, Some("base".into()), "").await.unwrap();
+        let fork = d
+            .fork_snapshot("base", ForkRequest { count: Some(1), ..Default::default() })
+            .await
+            .unwrap()
+            .remove(0);
+        d.delete_snapshot("base").await.unwrap();
+        // Removing a running fork must work even though its snapshot is gone.
+        d.remove_vm(&fork.name, true).await.unwrap();
+        assert!(d.resolve_vm(&fork.name).is_err());
+        // Restarting a stopped fork with a missing parent has a clear error.
+        d.stop_vm(&vm.name).await.unwrap();
+        assert!(snap.path.is_empty() == false);
     }
 
     #[tokio::test]

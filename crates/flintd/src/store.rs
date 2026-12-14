@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     mem_mib INTEGER NOT NULL,
     cpus INTEGER NOT NULL,
     image TEXT NOT NULL,
+    agent INTEGER NOT NULL DEFAULT 0,
     UNIQUE(vm_id, name)
 );
 CREATE TABLE IF NOT EXISTS images (
@@ -100,6 +101,9 @@ impl StateStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        // Pre-release migration for databases created before snapshots tracked
+        // the source agent.
+        let _ = conn.execute("ALTER TABLE snapshots ADD COLUMN agent INTEGER NOT NULL DEFAULT 0", []);
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -178,12 +182,10 @@ impl StateStore {
     }
 
     pub fn used_mem_mib(&self) -> Result<u64> {
-        let states = ["creating", "starting", "running", "paused"];
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT COALESCE(SUM(mem_mib),0) FROM vms WHERE state IN ('creating','starting','running','paused')",
         )?;
-        let _ = states;
         let total: i64 = stmt.query_row([], |r| r.get(0))?;
         Ok(total.max(0) as u64)
     }
@@ -193,10 +195,10 @@ impl StateStore {
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                mem_mib,cpus,image,agent) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
-                s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image
+                s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.agent as i64
             ],
         )?;
         Ok(())
@@ -339,6 +341,7 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         mem_mib: r.get::<_, i64>("mem_mib")?.max(0) as u64,
         cpus: r.get::<_, i64>("cpus")?.max(0) as u32,
         image: r.get("image")?,
+        agent: r.get::<_, i64>("agent").unwrap_or(0) != 0,
     })
 }
 
@@ -411,6 +414,7 @@ mod tests {
             mem_mib: 512,
             cpus: 2,
             image: "alpine".into(),
+            agent: true,
         };
         s.insert_snapshot(&snap).unwrap();
         assert!(s.insert_snapshot(&snap).is_err(), "duplicate name must fail");

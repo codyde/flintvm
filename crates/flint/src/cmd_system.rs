@@ -195,10 +195,13 @@ fn status(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 format_uptime(info.uptime_s),
                 crate::cmd_vm::shorten(&info.socket)
             ));
+            let vmm = match &info.vmm.version {
+                Some(v) => format!("{} {v}", info.vmm.backend),
+                None => info.vmm.backend.clone(),
+            };
             ctx.ui.say(&format!(
-                "  {} {} · {} of {} memory in use",
-                info.vmm.backend,
-                info.vmm.version.clone().unwrap_or_default(),
+                "  {} · {} of {} memory in use",
+                vmm,
                 format_mib(info.used_mib),
                 format_mib(info.budget_mib)
             ));
@@ -229,6 +232,20 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 "{} flintd already running (pid {})",
                 ctx.ui.dim("●"),
                 info.pid
+            ));
+        }
+        return Ok(0);
+    }
+    // If a launchd agent is installed, let launchd own the process.
+    if daemon::launch_agent_path().exists() && try_launchd_start(socket) {
+        let info = flint_client::wait_for_daemon(socket, Duration::from_secs(10))
+            .map_err(CliError::from_client)?;
+        if !ctx.quiet {
+            ctx.ui.say(&format!(
+                "{} flintd started by launchd  pid {} · {}",
+                ctx.ui.green("✓"),
+                info.pid,
+                crate::cmd_vm::shorten(&info.socket)
             ));
         }
         return Ok(0);
@@ -265,6 +282,15 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 crate::cmd_vm::shorten(&daemon::log_path().display().to_string())
             ))),
     }
+}
+
+fn try_launchd_start(socket: &std::path::Path) -> bool {
+    let uid = unsafe { libc::getuid() };
+    let _ = socket;
+    let _ = std::process::Command::new("launchctl")
+        .args(["kickstart", "-k", &format!("gui/{uid}/com.flint.flintd")])
+        .output();
+    flint_client::wait_for_daemon(socket, Duration::from_secs(8)).is_ok()
 }
 
 fn stop(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
@@ -304,6 +330,12 @@ fn stop_inner(socket: &std::path::Path) -> Result<bool, CliError> {
 }
 
 fn install(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
+    // Hand the running daemon over to launchd instead of leaving two processes
+    // fighting over the socket.
+    if daemon::connect_if_running(socket).is_some() {
+        let _ = stop_inner(socket);
+        daemon::wait_down(socket, Duration::from_secs(5));
+    }
     let path = daemon::install_agent(socket, &ctx.ui)?;
     match flint_client::wait_for_daemon(socket, Duration::from_secs(10)) {
         Ok(info) => {

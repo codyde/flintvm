@@ -271,6 +271,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     } else {
         let ui = &ctx.ui;
         println!("{}", ui.bold("flint doctor"));
+        let name_width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
         for c in &checks {
             let (mark, name) = if c.ok {
                 (ui.green("✓"), ui.bold(c.name))
@@ -279,8 +280,8 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
             } else {
                 (ui.red("✗"), ui.bold(c.name))
             };
-            let padded = format!("{name}");
-            println!("{mark} {padded}  {}", c.detail);
+            let pad = " ".repeat(name_width.saturating_sub(c.name.len()));
+            println!("{mark} {name}{pad}  {}", c.detail);
             if let Some(fix) = &c.fix {
                 for line in fix.lines() {
                     println!("    {} {line}", ui.yellow("fix:"));

@@ -28,8 +28,12 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     let env = crate::parse_kv(&args.env)?;
     let labels = crate::parse_kv(&args.labels)?;
 
+    if args.detach && !args.cmd.is_empty() {
+        return Err(CliError::new("--detach cannot run a command")
+            .hint("use `flint run -d` to boot, then `flint exec NAME -- CMD`"));
+    }
     let req = CreateVmRequest {
-        image: Some(args.image.clone()),
+        image: args.image.clone(),
         name: args.name.clone(),
         cpus: args.cpus,
         mem_mib,
@@ -44,7 +48,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     };
 
     let t0 = Instant::now();
-    let spinner = Spinner::start(&format!("booting {}", args.image), &ctx.ui);
+    let spinner = Spinner::start("booting VM", &ctx.ui);
     let vm = ctx
         .client
         .create_vm(&req)
@@ -54,6 +58,27 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         .unwrap_or_else(|| t0.elapsed().as_millis() as u64);
     spinner.stop();
     banner(ctx, &vm, boot_ms);
+
+    if args.detach {
+        if !ctx.quiet && !ctx.json {
+            println!("{}", vm.name);
+        }
+        if ctx.json {
+            return ctx.by_json(&vm);
+        }
+        return Ok(0);
+    }
+
+    if !vm.agent {
+        return Err(CliError::new(format!(
+            "{} booted, but this image has no guest agent, so flint cannot attach a shell or exec",
+            vm.name
+        ))
+        .hint(format!(
+            "the VM is running: `flint logs {}`, `flint snapshot {}`, `flint stop {}`; boot without attaching with `flint run -d`",
+            vm.name, vm.name, vm.name
+        )));
+    }
 
     let shell = default_shell();
     let interactive = args.cmd.is_empty();

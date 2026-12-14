@@ -42,6 +42,9 @@ pub struct StartSpec {
     pub ports: Vec<flint_api::PortMapping>,
     /// How long to wait for the guest before declaring boot failure.
     pub boot_timeout_ms: u64,
+    /// Restores of an agent-image snapshot must see the agent answer; bootstrap
+    /// images (spike init) do not have one.
+    pub expect_agent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,8 +137,27 @@ pub(crate) fn tail_of(path: &std::path::Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
-/// Does the console show a readiness marker from a guest init?
-pub(crate) fn console_ready(path: &std::path::Path) -> bool {
+/// Which init is up, according to its console marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marker {
+    /// `FLINT_AGENT_READY`: a real agent; ping port 5252 to confirm.
+    Agent,
+    /// `FLINT_READY`: a bootstrap init (spike image); no exec support.
+    Bootstrap,
+}
+
+pub(crate) fn console_marker(path: &std::path::Path) -> Option<Marker> {
     let text = tail_of(path, 64 * 1024);
-    text.contains("FLINT_AGENT_READY") || text.contains("FLINT_READY")
+    if text.contains("FLINT_AGENT_READY") {
+        Some(Marker::Agent)
+    } else if text.contains("FLINT_READY") {
+        Some(Marker::Bootstrap)
+    } else {
+        None
+    }
+}
+
+/// Does the console show any readiness marker?
+pub(crate) fn console_ready(path: &std::path::Path) -> bool {
+    console_marker(path).is_some()
 }
