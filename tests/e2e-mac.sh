@@ -140,7 +140,13 @@ begin "labels filter"
 count=$("$FLINT" ls --json --filter label=suite=e2e 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 if [ "$count" = "5" ]; then pass "label filter (5 VMs)"; else fail "label filter" "got $count, want 5"; fi
 
-# 7. raw connect to the agent (5252) and ping ------------------------------
+# 7. a fork got its own hostname from the combined restore sync ------------
+begin "fork hostname"
+clone=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(next(v["name"] for v in json.load(sys.stdin) if v["name"].startswith("e2e-")))')
+got=$("$FLINT" exec "$clone" -- hostname 2>/dev/null)
+if [ "$got" = "$clone" ]; then pass "fork hostname ($clone)"; else fail "fork hostname" "got '$got', want '$clone'"; fi
+
+# 8. raw connect to the agent (5252) and ping ------------------------------
 begin "connect 5252 + ping"
 if python3 - "$FLINT" <<'PY'
 import json, os, select, struct, subprocess, sys, time
@@ -176,7 +182,7 @@ if event.get("kind") != "pong":
 PY
 then pass "raw vsock connect + agent ping"; else fail "raw vsock connect + ping"; fi
 
-# 8. snapshot list/inspect, prune no-op -----------------------------------
+# 9. snapshot list/inspect, prune no-op -----------------------------------
 begin "snapshot metadata"
 if "$FLINT" snapshots ls --json 2>/dev/null | python3 -c '
 import json,sys
@@ -189,7 +195,7 @@ else
   fail "snapshot labels + inspect"
 fi
 
-# 9. import a prebuilt disk (round-trip through the store) -----------------
+# 10. import a prebuilt disk (round-trip through the store) ----------------
 begin "images import"
 MKE2FS=$(command -v mke2fs 2>/dev/null || true)
 [ -n "$MKE2FS" ] || MKE2FS=$(ls /opt/homebrew/opt/e2fsprogs/sbin/mke2fs 2>/dev/null || true)
@@ -206,7 +212,7 @@ else
   fail "images import"
 fi
 
-# 10. clean up -------------------------------------------------------------
+# 11. clean up -------------------------------------------------------------
 begin "rm all"
 names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin)))')
 if "$FLINT" rm -f $names >/dev/null 2>&1 &&

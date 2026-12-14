@@ -1110,8 +1110,16 @@ impl Daemon {
                 }
             }
         }
+        if let Some(err) = first_error {
+            // All-or-nothing: a fork that produced fewer clones than asked for
+            // is surprising to script against, so undo the ones that worked.
+            for vm in &out {
+                let _ = self.remove_vm(&vm.id, true).await;
+            }
+            return Err(err);
+        }
         if out.is_empty() {
-            return Err(first_error.unwrap_or_else(|| DaemonError::internal("fork failed")));
+            return Err(DaemonError::internal("fork failed"));
         }
         Ok(ForkResponse { vms: out, timings })
     }
