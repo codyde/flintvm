@@ -173,18 +173,20 @@ async fn connect_vm(
         })?;
     let port = q.port;
     let spec = d.spec_for(&row)?;
-    let backend = Arc::clone(&d.backend);
+    // Connect before acknowledging the upgrade so a refused port is a real
+    // HTTP error the client can print.
+    let mut guest = d.backend.connect_guest(&spec, port).await.map_err(|e| {
+        DaemonError::unavailable(
+            format!("cannot connect to guest port {port} on VM {}: {e}", row.info.name),
+            "check that a service is listening on that guest vsock port (5252 is flint-agent); this is vsock, not TCP — publish TCP services with `flint run -p HOST:GUEST`",
+        )
+    })?;
     let name = row.info.name.clone();
     tokio::spawn(async move {
         match on_upgrade.await {
             Ok(upgraded) => {
                 let mut io = hyper_util::rt::TokioIo::new(upgraded);
-                match backend.connect_guest(&spec, port).await {
-                    Ok(mut guest) => {
-                        let _ = tokio::io::copy_bidirectional(&mut io, &mut guest).await;
-                    }
-                    Err(e) => tracing::debug!(vm = %name, port, "guest connect failed: {e}"),
-                }
+                let _ = tokio::io::copy_bidirectional(&mut io, &mut guest).await;
             }
             Err(e) => tracing::debug!(vm = %name, "connect upgrade failed: {e}"),
         }

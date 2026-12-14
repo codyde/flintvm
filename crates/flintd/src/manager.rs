@@ -1079,6 +1079,17 @@ impl Daemon {
                     continue;
                 };
                 let vm_id = vm.file_name().to_string_lossy().to_string();
+                // Forks keep a copy of their parent's snapshot chain in their
+                // store so restores work; those directories are not orphans.
+                if self
+                    .store
+                    .get_vm(&vm_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.info.parent.is_some())
+                {
+                    continue;
+                }
                 for entry in entries.flatten() {
                     if !entry.path().is_dir() {
                         continue;

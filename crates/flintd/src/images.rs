@@ -282,7 +282,6 @@ impl OciImageStore {
     fn api_image(&self, img: &flint_image::Image) -> Result<ImageInfo, DaemonError> {
         let mut labels = img.meta.config.labels.clone();
         labels.insert("requested".into(), img.meta.requested.clone());
-        labels.insert("digest".into(), img.meta.digest.clone());
         labels.insert("arch".into(), img.meta.architecture.clone());
         if let Some(a) = &img.meta.agent {
             labels.insert("agent".into(), short_id(&a.sha256));
@@ -417,7 +416,6 @@ impl ImageStore for OciImageStore {
             let info = {
                 let mut labels = image.meta.config.labels.clone();
                 labels.insert("requested".into(), image.meta.requested.clone());
-                labels.insert("digest".into(), image.meta.digest.clone());
                 labels.insert("arch".into(), image.meta.architecture.clone());
                 ImageInfo {
                     reference: image.meta.reference.clone(),
