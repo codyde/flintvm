@@ -244,6 +244,31 @@ else
   fail "imported disk + network"
 fi
 
+# 10c. disk persistence across stop + import --------------------------------
+# Regression for the 1 MiB descriptor cap: large writes (4 MiB virtio-blk bios)
+# were rejected with IOERR, so data files became holes and disks imported from
+# a stopped VM were corrupt (python3 SIGSEGV, torn apt lists).
+begin "disk persistence stop + import"
+if "$FLINT" exec e2e -- sh -c 'mkdir -p /root/diag && for i in 1 2 3 4; do dd if=/dev/urandom of=/root/diag/f$i bs=1M count=16 status=none || exit 1; done && cd /root/diag && sha256sum f1 f2 f3 f4 > SUMS && sync' >/dev/null 2>&1; then
+  "$FLINT" stop e2e >/dev/null 2>&1
+  disk=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print([v["rootfs"] for v in json.load(sys.stdin) if v["name"]=="e2e"][0])' 2>/dev/null)
+  if [ -n "$disk" ] && "$FLINT" images import e2e-persist "$disk" >/dev/null 2>&1 &&
+     "$FLINT" run -d --name e2e-persist-run e2e-persist >/dev/null 2>&1; then
+    sleep 0.6
+    if "$FLINT" exec e2e-persist-run -- sh -c 'cd /root/diag && sha256sum -c SUMS' >/dev/null 2>&1; then
+      pass "data survives stop + import (4x16 MiB files verified)"
+    else
+      fail "data survives stop + import" "sha256sum -c failed in imported VM"
+    fi
+    "$FLINT" rm -f e2e-persist-run >/dev/null 2>&1
+  else
+    fail "data survives stop + import" "import or boot failed"
+  fi
+else
+  fail "data survives stop + import" "could not write test data in guest"
+fi
+
+# 11. clean up -------------------------------------------------------------
 # 11. workspaces -----------------------------------------------------------
 # Build a git-capable image once (alpine + apk add git) and import its disk, so
 # the workspace repo steps work in the isolated image store.
@@ -359,16 +384,18 @@ else
   fail "workspace diff + pull" "$(echo "${out:-$diff}" | tail -1)"
 fi
 
-begin "workspace cold stop/start"
-"$FLINT" workspace exec e2ews -- sh -c 'echo cold-kept > /work/cold.txt' >/dev/null 2>&1
+begin "workspace cold stop/start + big file checksum"
+"$FLINT" workspace exec e2ews -- sh -c 'echo cold-kept > /work/cold.txt && dd if=/dev/urandom of=/work/big.bin bs=1M count=32 status=none && (cd /work && sha256sum big.bin > big.sha)' >/dev/null 2>&1
 "$FLINT" workspace stop e2ews --cold >/dev/null 2>&1 &&
   "$FLINT" workspace start e2ews >/dev/null 2>&1
 cold_file=$("$FLINT" workspace exec e2ews -- cat /work/cold.txt 2>/dev/null)
 cold_secret=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
-if [ "$cold_file" = "cold-kept" ] && [ "$cold_secret" = "s3cret" ]; then
-  pass "workspace --cold keeps disk, drops memory, re-injects secrets"
+big_ok=$("$FLINT" workspace exec e2ews -- sh -c 'cd /work && sha256sum -c big.sha' 2>/dev/null)
+if [ "$cold_file" = "cold-kept" ] && [ "$cold_secret" = "s3cret" ] &&
+   echo "$big_ok" | grep -q "big.bin: OK"; then
+  pass "workspace --cold keeps disk (32 MiB checksum), drops memory, re-injects secrets"
 else
-  fail "workspace cold stop/start" "file=$cold_file secret=$cold_secret"
+  fail "workspace cold stop/start" "file=$cold_file secret=$cold_secret big=$big_ok"
 fi
 
 begin "workspace idle auto-pause"
