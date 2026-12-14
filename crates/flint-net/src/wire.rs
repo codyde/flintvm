@@ -3,8 +3,9 @@
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, Icmpv4Packet, Icmpv4Repr, IpAddress,
-    IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+    Icmpv4Packet, Icmpv4Repr, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket,
+    UdpRepr,
 };
 
 /// Ethernet header length.
@@ -144,6 +145,31 @@ pub fn icmp_echo_reply_frame(
     ))
 }
 
+/// Broadcast ARP announcement: "who has `target_ip`? tell `sender_ip`".
+///
+/// Linux's ARP input path refreshes the cache entry for the *sender* of any
+/// received ARP packet, so announcing our gateway/DNS addresses this way repairs
+/// a guest that still has an old gateway MAC after a snapshot restore.
+pub fn arp_announce(eth_src: [u8; 6], sender_ip: Ipv4Address, target_ip: Ipv4Address) -> Vec<u8> {
+    let repr = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Request,
+        source_hardware_addr: EthernetAddress(eth_src),
+        source_protocol_addr: sender_ip,
+        target_hardware_addr: EthernetAddress([0; 6]),
+        target_protocol_addr: target_ip,
+    };
+    let mut buf = vec![0xAAu8; ETH_HDR_LEN + repr.buffer_len()];
+    {
+        let mut frame = EthernetFrame::new_unchecked(&mut buf);
+        frame.set_src_addr(EthernetAddress(eth_src));
+        frame.set_dst_addr(EthernetAddress::BROADCAST);
+        frame.set_ethertype(EthernetProtocol::Arp);
+        let mut arp = ArpPacket::new_unchecked(frame.payload_mut());
+        repr.emit(&mut arp);
+    }
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +245,30 @@ mod tests {
                 assert_eq!((ident, seq_no, data), (7, 3, &b"ping-payload"[..]));
             }
             _ => panic!("not an echo reply"),
+        }
+    }
+
+    #[test]
+    fn arp_announcement_parses_back() {
+        let f = arp_announce(HOST_MAC, ip(10, 0, 2, 3), ip(10, 0, 2, 15));
+        let eth = parse_ethernet(&f).expect("ethernet");
+        assert_eq!(eth.dst, [0xff; 6]);
+        assert_eq!(eth.src, HOST_MAC);
+        assert_eq!(eth.ethertype, EthernetProtocol::Arp);
+        match ArpRepr::parse(&ArpPacket::new_checked(eth.payload).unwrap()).unwrap() {
+            ArpRepr::EthernetIpv4 {
+                operation,
+                source_hardware_addr,
+                source_protocol_addr,
+                target_protocol_addr,
+                ..
+            } => {
+                assert_eq!(operation, ArpOperation::Request);
+                assert_eq!(source_hardware_addr, EthernetAddress(HOST_MAC));
+                assert_eq!(source_protocol_addr, ip(10, 0, 2, 3));
+                assert_eq!(target_protocol_addr, ip(10, 0, 2, 15));
+            }
+            _ => panic!("unexpected ARP variant"),
         }
     }
 

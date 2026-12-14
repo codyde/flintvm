@@ -588,7 +588,8 @@ fn two_concurrent_connections_to_one_port() {
             for (i, h) in [a, b].into_iter().enumerate() {
                 let s = guest.sockets.get_mut::<tcp::Socket>(h);
                 if s.may_send() && s.can_send() && !sent[i] {
-                    s.send_slice(if i == 0 { b"aaaa" } else { b"bbbb" }).unwrap();
+                    s.send_slice(if i == 0 { b"aaaa" } else { b"bbbb" })
+                        .unwrap();
                     sent[i] = true;
                 }
                 if s.can_recv() {

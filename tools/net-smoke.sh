@@ -17,6 +17,7 @@ HTTP_PORT=${HTTP_PORT:-18000}
 FWD_PORT=${FWD_PORT:-18080}
 MEM_MIB=${MEM_MIB:-512}
 EXTRA=${EXTRA:-}          # extra VMM flags, e.g. --no-sandbox for diagnosis
+RESTORE=${RESTORE:-0}     # 1: also test snapshot -> restore -> networking
 RUST_LOG=${RUST_LOG:-flint_vmm=info}
 MKE2FS=/opt/homebrew/opt/e2fsprogs/sbin/mke2fs
 VM=$ROOT/target/release/flint-vmm
@@ -138,6 +139,14 @@ echo "--- listeners:"; netstat -ltn 2>&1 | head -8
 echo "PORTFORWARD_READY"
 i=0
 while [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
+# Phase 2 runs after a possible snapshot/restore, which resumes inside the wait.
+echo "PHASE2_START"
+echo "--- arp table after restore:"; cat /proc/net/arp
+echo "--- resolv.conf: $(cat /etc/resolv.conf | tr '\n' ' ')"
+nslookup example.com 2>&1 | tail -6
+nslookup example.com >/dev/null 2>&1 && echo "PHASE2_DNS_OK" || echo "PHASE2_DNS_FAIL"
+wget -qO /dev/null "http://10.0.2.2:__HTTP_PORT__/tiny.txt" && echo "PHASE2_HTTP_OK" || echo "PHASE2_HTTP_FAIL"
+nslookup example.com 2>&1 | grep -q "Name:.*example.com" && echo "PHASE2_RESOLVES" || true
 echo "=== flint-net guest done ==="
 sync
 poweroff -f
@@ -153,7 +162,8 @@ echo "== rootfs: $(du -h "$WORK/rootfs.ext4" | cut -f1) =="
 codesign -s - -f --entitlements "$ROOT/flint.entitlements" "$VM"
 LOG=$WORK/console.log
 RUST_LOG="$RUST_LOG" "$VM" --net --port "$FWD_PORT:8080" --smp 2 --mem "$MEM_MIB" \
-      --store "$WORK/vmstore" --append "init=/sbin/flint-init" $EXTRA \
+      --store "$WORK/vmstore" --control-sock "$WORK/ctl.sock" \
+      --append "init=/sbin/flint-init" $EXTRA \
       "$ASSETS/vmlinux" "$WORK/rootfs.ext4" >"$LOG" 2>&1 &
 VM_PID=$!
 
@@ -174,6 +184,30 @@ for i in $(seq 1 20); do
   sleep 0.5
 done
 [ -n "$FORWARD_OK" ] && echo "PORTFORWARD_OK" || echo "PORTFORWARD_FAILED"
+
+if [ "$RESTORE" = 1 ]; then
+  echo "--- snapshot -> restore -> networking"
+  printf '{"action":"snapshot","name":"net1"}\n' | nc -U "$WORK/ctl.sock" -w 3
+  sleep 0.5
+  ls "$WORK/vmstore/snapshots" 2>/dev/null || echo "no snapshot dir"
+  kill "$VM_PID" 2>/dev/null || true
+  wait "$VM_PID" 2>/dev/null || true
+  VM_PID=""
+  LOG=$WORK/console-restored.log
+  "$VM" --restore net1 --store "$WORK/vmstore" --net --port "$FWD_PORT:8080" \
+        --smp 2 --mem "$MEM_MIB" $EXTRA "$ASSETS/vmlinux" "$WORK/rootfs.ext4" \
+        >"$LOG" 2>&1 &
+  VM_PID=$!
+  for i in $(seq 1 600); do
+    grep -q "PHASE2_" "$LOG" 2>/dev/null && break
+    kill -0 "$VM_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  grep -E "PHASE2_" "$LOG" || echo "PHASE2_MISSING"
+  echo "--- restored-guest forward check"
+  curl -s --max-time 5 "http://127.0.0.1:$FWD_PORT/hello.txt" || echo "restored forward failed"
+  echo
+fi
 
 # Watchdog: the guest should power itself off; do not hang the harness.
 deadline=$((SECONDS + 150))

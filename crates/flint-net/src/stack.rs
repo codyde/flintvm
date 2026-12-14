@@ -331,6 +331,14 @@ pub struct NetStack {
     next_sport: u16,
     t0: Instant,
     last_report: Option<Instant>,
+    /// The guest's MAC as last seen on the wire. Normally the configured one, but
+    /// after a snapshot restore the device state (and MAC) resume while this stack
+    /// is new, so replies must follow the frames rather than the config.
+    learned_guest_mac: Option<[u8; 6]>,
+    /// When to (re)broadcast gratuitous ARP for our addresses. A restored guest
+    /// may hold a stale gateway MAC from before the snapshot; a few announcements
+    /// after startup (spanning the link bounce) repair it.
+    announce_at: Vec<Instant>,
 }
 
 impl NetStack {
@@ -409,6 +417,11 @@ impl NetStack {
             next_sport: 40_000,
             t0: Instant::now(),
             last_report: None,
+            learned_guest_mac: None,
+            announce_at: [0u64, 300, 1000, 2000, 3500]
+                .into_iter()
+                .map(|ms| Instant::now() + Duration::from_millis(ms))
+                .collect(),
         })
     }
 
@@ -465,6 +478,7 @@ impl NetStack {
     }
 
     fn on_ipv4(&mut self, frame: &[u8], payload: &[u8], guest_mac: [u8; 6]) {
+        self.learned_guest_mac = Some(guest_mac);
         let Some((ip, l4)) = wire::parse_ipv4(payload) else {
             self.stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return;
@@ -508,6 +522,7 @@ impl NetStack {
             &ChecksumCapabilities::default(),
         );
         if parsed.is_err() {
+            log::debug!("udp: bad checksum from {}", ip.src_addr);
             self.stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -597,6 +612,11 @@ impl NetStack {
                 Err(e) => log::debug!("udp send to {real} failed: {e}"),
             }
         }
+    }
+
+    /// The guest's MAC to address replies to.
+    fn guest_mac(&self) -> [u8; 6] {
+        self.learned_guest_mac.unwrap_or(self.cfg.guest_mac)
     }
 
     /// Where a guest-visible destination maps on the host.
@@ -1096,6 +1116,7 @@ impl NetStack {
         let mut buf = vec![0u8; 65_535];
         let mut out: Vec<Vec<u8>> = Vec::new();
         let resolvers = self.resolvers.clone();
+        let guest_mac = self.guest_mac();
         for flow in &mut self.flows {
             loop {
                 match flow.host.recv_from(&mut buf) {
@@ -1113,7 +1134,7 @@ impl NetStack {
                         // The reply appears to come from the virtual destination.
                         out.push(wire::udp_frame(
                             self.cfg.host_mac,
-                            self.cfg.guest_mac,
+                            guest_mac,
                             *flow.virt.ip(),
                             flow.virt.port(),
                             *flow.guest.ip(),
@@ -1137,8 +1158,26 @@ impl NetStack {
         }
     }
 
-    /// Timers: DNS retries and housekeeping.
+    /// Timers: ARP announcements, DNS retries and housekeeping.
     fn tick(&mut self) {
+        let wall = Instant::now();
+        let mut due = false;
+        while self.announce_at.first().is_some_and(|t| *t <= wall) {
+            self.announce_at.remove(0);
+            due = true;
+        }
+        if due {
+            let (host_mac, guest_ip, gateway, dns) = (
+                self.cfg.host_mac,
+                self.cfg.guest_ip,
+                self.cfg.gateway_ip,
+                self.cfg.dns_ip,
+            );
+            let gw = wire::arp_announce(host_mac, v4(gateway), v4(guest_ip));
+            let dn = wire::arp_announce(host_mac, v4(dns), v4(guest_ip));
+            self.tx_frame(gw);
+            self.tx_frame(dn);
+        }
         let now = Instant::now();
         // Slow debug heartbeat: connection states are the fastest way to see a
         // failed host connect or a guest that never answers a forward.
@@ -1362,6 +1401,39 @@ mod tests {
         for bad in ["8080", "8080:", ":80", "0:80", "8080:0", "x:80", "a:b:c:d"] {
             assert!(PortForward::parse(bad).is_err(), "{bad} should not parse");
         }
+    }
+
+    #[test]
+    fn replies_follow_the_senders_mac() {
+        // After a snapshot restore the guest keeps its saved MAC while this stack
+        // is new; replies must use the MAC on the wire, not NetConfig.
+        let cfg = NetConfig::new([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let mut stack = NetStack::new(cfg, Arc::new(NetStats::default())).unwrap();
+        let real_guest_mac = [0x02, 0, 0, 0, 0, 0x99];
+        // A DHCP DISCOVER from that MAC (broadcast, port 68 -> 67).
+        let mut bootp = vec![0u8; 240];
+        bootp[0] = 1;
+        bootp[1] = 1;
+        bootp[2] = 6;
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp.extend_from_slice(&[53, 1, 1, 255]);
+        let frame = wire::udp_frame(
+            real_guest_mac,
+            [0xff; 6],
+            Ipv4Addr::UNSPECIFIED,
+            68,
+            Ipv4Addr::BROADCAST,
+            67,
+            &bootp,
+        );
+        stack.on_guest_frame(&frame);
+        let out = stack.drive();
+        let reply = out
+            .iter()
+            .find_map(|f| wire::parse_ethernet(f).filter(|e| e.ethertype == EthernetProtocol::Ipv4))
+            .expect("DHCP reply");
+        assert_eq!(reply.dst, real_guest_mac);
+        assert_eq!(stack.guest_mac(), real_guest_mac);
     }
 
     #[test]

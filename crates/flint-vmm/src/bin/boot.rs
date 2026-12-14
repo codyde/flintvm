@@ -1045,8 +1045,11 @@ fn main() {
         process::exit(2);
     }
     let user_net_cfg = if matches!(net_mode, NetMode::User) {
-        let guest_mac = flint_net::generate_mac().expect("urandom");
-        let host_mac = flint_net::generate_mac().expect("urandom");
+        // Stable MACs, not random: the userspace subnet is private to this VM, so
+        // uniqueness buys nothing, and a restored or forked guest keeps its ARP
+        // cache pointing at the same gateway MAC across a snapshot.
+        let guest_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x15];
+        let host_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
         let mut cfg = NetConfig::new(guest_mac, host_mac);
         cfg.forwards = net_forwards.clone();
         cfg.dhcp = net_dhcp;
