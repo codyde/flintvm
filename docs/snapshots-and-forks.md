@@ -1,0 +1,141 @@
+# Snapshots and forks
+
+Snapshots are why flint exists. A container runtime can checkpoint a process
+tree, but it cannot save a kernel's CPU state, and most macOS VM tools cannot
+save a VM while the screen is locked. flint saves the whole machine — vCPUs,
+GIC, guest RAM and disk — to plain files, and restores it in milliseconds.
+
+## Why not Virtualization.framework
+
+Apple's Virtualization.framework has `saveMachineStateToURL:` and
+`restoreMachineStateFromURL:`. They work, but the saved state is encrypted with
+a key managed by the Secure Enclave and tied to the logged-in session. Restoring
+requires an unlocked screen and the right key material, which rules out the two
+places snapshots are most useful:
+
+- **CI and servers**, where nobody is logged in at the console, and
+- **a laptop with the lid closed or the screen locked**, where a background job
+  should still be able to restore a warm VM.
+
+flint drives Hypervisor.framework directly instead. We capture the vCPU
+registers, GIC state and guest RAM ourselves and write them as ordinary files
+that the VMM can map back. No Secure Enclave involvement, no unlocked-screen
+requirement, and snapshots can be copied, diffed and garbage-collected like any
+other data.
+
+## What a snapshot contains
+
+A snapshot is a directory:
+
+```
+~/.flint/vms/<id>/snapshots/clean/
+  vmstate.json    magic "ignition-snapshot-v3", version, vCPU checkpoints, devices
+  memory.bin      guest RAM (full snapshot) or packed dirty pages (diff layer)
+  dirty.idx       page indices for a diff layer (absent on the base)
+  gic.bin         GIC distributor/redistributor state
+  disk.img        APFS clone of the VM's writable disk
+  manifest.json   name, memory size, vCPU count, full|diff, parent
+```
+
+The guest is paused for the rendezvous, the state is written into a `.tmp`
+directory, and the directory is renamed into place. A crash mid-snapshot leaves
+`<name>.tmp`, never a half-written snapshot that `--restore` would read.
+
+`vmstate.json` includes one `VcpuCheckpoint` per online core (MPIDR + `VcpuState`)
+and typed device records. Restore fails early if the snapshot's magic or version
+does not match the VMM binary.
+
+A full snapshot's memory file is the guest RAM size. A diff snapshot records
+only pages dirtied since its parent, which keeps periodic checkpoints cheap.
+Diff layers form an immutable parent chain resolved by `manifest.json`.
+
+## Restore, fast
+
+Restore does not re-run the boot path:
+
+1. Map the disk clone and the memory file. Memory is mapped
+   **`MAP_PRIVATE`**, so the file stays clean and many VMs can share its pages.
+2. Create the VM and GIC, rebuild devices from the device records, and map the
+   guest RAM at the addresses the snapshot expects.
+3. Restore each vCPU's registers and the GIC state at the reset barrier.
+4. Let the agent reseed the guest clock and RNG (`sync` op), and re-establish
+   vsock/net connections.
+
+On an M1 Pro, mapping and resuming takes **~6 ms**; the p50 time from "start
+restore" to "guest answers the agent" is **~28 ms**, including the vsock round
+trip. That is why `flint fork` feels instant: most of the work is page-table
+setup, not booting Linux.
+
+## Forking
+
+`flint fork SOURCE -n N`:
+
+- takes a snapshot (if `SOURCE` is a running VM) or reuses a named snapshot,
+- creates N VM records with their own ids, names and writable disks,
+- boots each `flint-vmm --restore …` against the same snapshot directory.
+
+Guest RAM is shared copy-on-write through the `MAP_PRIVATE` mapping. A clone
+only consumes memory for pages it writes; the rest point at the same physical
+pages as the snapshot. Disk images are APFS `clonefile(2)` clones, so they too
+start out sharing blocks.
+
+Measured on the M1 Pro testbed:
+
+| Measurement | Result |
+|---|---|
+| Snapshot a 256 MiB VM | ~77–112 ms (memory + disk clone); the 512 MiB image on disk dominates the bytes |
+| Fork 3 clones from a snapshot | ~131 ms total; each clone's boot banner ~38–42 ms |
+| Fork 4 VMs (VMM-level batch) | 124 ms |
+| 32 live clones of a 2 GiB guest | ~3 MB of private memory each in the probe (clean pages shared) |
+| Restore → guest reply | ~6 ms to resume, p50 28 ms to a reply |
+
+Numbers vary with host load, disk state and image size. The CLI banner includes
+daemon and APFS clone work; VMM-level numbers are lower.
+
+## Using it
+
+```sh
+flint run -d --name base -m 256m alpine   # keep a warm VM
+flint snapshot base --name clean          # ~100 ms
+flint snapshots ls                        # VM NAME KIND MEM SIZE AGE ID
+flint fork clean -n 4                     # 4 running clones
+flint exec <clone> -- make test
+flint rm -f <clone>
+flint snapshots rm base/clean
+```
+
+`flint fork SOURCE --no-start` creates clones without booting them. A clone can
+itself be snapshotted, producing a diff layer whose parent is the snapshot it
+was restored from (as long as that parent is immutable).
+
+> **Alpha note:** the VMM restore path above is measured and works, but the
+> current integration build's post-restore `configure`/`sync` exchange with the
+> agent can fail, leaving CLI forks in the `error` state. See
+> [dx-review.md](dx-review.md) for the exact failure and status.
+
+## Semantics and limitations
+
+- **Host-specific by design.** Snapshots contain CPU and device state for this
+  VMM build and this Mac. Restoring on a different macOS build or chip is not
+  supported; a host fingerprint check is planned. Treat snapshots as a fast
+  local checkpoint, not a portable image format.
+- **Size is RAM + disk.** A 256 MiB VM snapshots to ~512 MiB on disk because the
+  256 MiB root disk is cloned alongside the 256 MiB memory file. APFS clones
+  share blocks until something writes, but a snapshot keeps its disk pinned.
+- **Snapshots are plaintext.** `memory.bin` can contain keys, tokens and
+  customer data; `disk.img` contains the guest filesystem. Protect `~/.flint`
+  like you protect a VM disk. There is no encryption at rest yet.
+- **Entropy and time.** The agent reseeds the kernel RNG and sets the clock on
+  restore. If the guest cannot be reached, the VMM logs a warning and continues;
+  the clone shares the restored CRNG state until the kernel reseeds on its own.
+- **Identity.** Clones keep the snapshot's hostname and machine identity. Use
+  `flint exec` to change them, or bake a different identity into the image.
+- **Networking.** A restored VM reconnects its virtio-net queues and bounces the
+  carrier so the guest's network manager sees a link event. Port forwards are
+  re-established by the VMM.
+- **Display state** (when a GUI is attached) is captured at the scanout size it
+  was created with; a base snapshot must be restored at that resolution.
+
+The snapshot format is versioned (`ignition-snapshot-v3`). We will bump it when
+the layout changes; restoring an older snapshot then fails with a clear error
+and the VM cold-boots instead.

@@ -1,0 +1,209 @@
+#!/bin/bash
+# Build a flint release tarball for Apple silicon macOS.
+#
+#   scripts/release.sh --kernel ~/flint/assets/vmlinux
+#   scripts/release.sh --kernel /path/to/Image --version 0.1.0
+#
+# Produces dist/flint-<version>-darwin-arm64.tar.gz with:
+#
+#   flint-<version>-darwin-arm64/
+#     bin/{flint,flintd,flint-vmm}
+#     share/flint/{vmlinux,flint-agent}
+#     LICENSE  NOTICE  README.md
+#
+# and dist/flint-<version>-darwin-arm64.tar.gz.sha256. It does not tag, push or
+# publish anything; attach the tarball to the GitHub release yourself.
+#
+# The kernel is a prebuilt, uncompressed arm64 Linux `Image` (Linux 6.1 in the
+# testbed). The guest agent is cross-compiled here for aarch64-unknown-linux-musl
+# and must be statically linked.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+OUT="$ROOT/dist"
+KERNEL="${FLINT_KERNEL:-}"
+VERSION="${VERSION:-}"
+JOBS="${JOBS:-}"
+ALLOW_ANY_KERNEL=0
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+
+Options:
+  --kernel PATH        arm64 Linux Image to ship (default: $FLINT_KERNEL, then
+                       ~/flint/assets/vmlinux, then dist/vmlinux)
+  --version VERSION    release version, e.g. 0.1.0 (default: VERSION env, the
+                       nearest git tag, the workspace Cargo version, 0.1.0)
+  --out DIR            output directory (default: dist)
+  --jobs N             cargo build parallelism (default: cargo's choice)
+  --allow-any-kernel   skip the arm64 Image magic check (not recommended)
+  -h, --help           this help
+EOF
+}
+
+die() { echo "release: $*" >&2; exit 1; }
+note() { echo "==> $*"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kernel) KERNEL="${2:?--kernel needs a path}"; shift 2 ;;
+    --kernel=*) KERNEL="${1#*=}"; shift ;;
+    --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
+    --version=*) VERSION="${1#*=}"; shift ;;
+    --out) OUT="${2:?--out needs a directory}"; shift 2 ;;
+    --out=*) OUT="${1#*=}"; shift ;;
+    --jobs) JOBS="${2:?--jobs needs a number}"; shift 2 ;;
+    --jobs=*) JOBS="${1#*=}"; shift ;;
+    --allow-any-kernel) ALLOW_ANY_KERNEL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1 (try --help)" ;;
+  esac
+done
+
+# --- host checks -----------------------------------------------------------
+
+[ "$(uname -s)" = Darwin ] || die "release tarballs are built on macOS (this is $(uname -s))"
+[ "$(uname -m)" = arm64 ] || die "release tarballs are built on Apple silicon (this is $(uname -m))"
+MACOS="$(sw_vers -productVersion)"
+MACOS_MAJOR="${MACOS%%.*}"
+[ "$MACOS_MAJOR" -ge 15 ] || die "macOS 15 or newer is required (this is $MACOS)"
+
+for tool in cargo codesign shasum tar install; do
+  command -v "$tool" >/dev/null || die "$tool not found on PATH"
+done
+
+# --- version ---------------------------------------------------------------
+
+if [ -z "$VERSION" ]; then
+  VERSION="$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+fi
+if [ -z "$VERSION" ]; then
+  VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+fi
+if [ -z "$VERSION" ]; then
+  VERSION="$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+fi
+VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION#v}"
+case "$VERSION" in
+  *[!0-9A-Za-z.+-]*) die "version $VERSION contains characters that are not safe in a filename" ;;
+esac
+GIT_DESC="$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
+NAME="flint-$VERSION-darwin-arm64"
+
+# --- kernel ----------------------------------------------------------------
+
+if [ -z "$KERNEL" ]; then
+  for candidate in "$HOME/flint/assets/vmlinux" "$ROOT/dist/vmlinux"; do
+    if [ -f "$candidate" ]; then KERNEL="$candidate"; break; fi
+  done
+fi
+[ -n "$KERNEL" ] || die "no kernel given: pass --kernel /path/to/arm64/Image (or set FLINT_KERNEL)"
+[ -f "$KERNEL" ] || die "kernel not found: $KERNEL"
+KERNEL_SIZE="$(stat -f%z "$KERNEL")"
+[ "$KERNEL_SIZE" -gt 1048576 ] || die "kernel $KERNEL is only $KERNEL_SIZE bytes; that is not a Linux Image"
+MAGIC="$(od -An -tx1 -j 56 -N 4 "$KERNEL" | tr -d ' \n')"
+if [ "$MAGIC" != "41524d64" ] && [ "$ALLOW_ANY_KERNEL" -ne 1 ]; then
+  die "kernel $KERNEL does not look like an uncompressed arm64 Linux Image (expected 'ARM\\x64' at offset 56, got $MAGIC)
+       hint: use the uncompressed Image, not vmlinuz/Image.gz (gunzip it first), or pass --allow-any-kernel"
+fi
+
+# --- build -----------------------------------------------------------------
+
+BUILD_ARGS=(--release)
+[ -n "$JOBS" ] && BUILD_ARGS+=(-j "$JOBS")
+
+note "building flint, flintd and flint-vmm ($VERSION)"
+cargo build "${BUILD_ARGS[@]}" -p flint -p flintd -p flint-vmm-bin
+
+for bin in flint flintd flint-vmm; do
+  [ -x "target/release/$bin" ] || die "target/release/$bin is missing after the build"
+done
+
+note "building flint-agent (aarch64-unknown-linux-musl)"
+if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-musl; then
+  die "the aarch64-unknown-linux-musl target is not installed
+       fix: rustup target add aarch64-unknown-linux-musl"
+fi
+[ -d crates/flint-agent ] || die "crates/flint-agent is missing; the agent crate must be in this tree"
+(
+  cd crates/flint-agent
+  cargo build --release --target aarch64-unknown-linux-musl
+)
+AGENT="crates/flint-agent/target/aarch64-unknown-linux-musl/release/flint-agent"
+[ -x "$AGENT" ] || die "guest agent was not built at $AGENT"
+if command -v file >/dev/null; then
+  AGENT_DESC="$(file -b "$AGENT")"
+  case "$AGENT_DESC" in
+    *"ELF 64-bit"*aarch64*|*"ELF 64-bit"*ARM*) ;;
+    *) die "guest agent is not an aarch64 ELF: $AGENT_DESC" ;;
+  esac
+  case "$AGENT_DESC" in
+    *"statically linked"*|*"static-pie linked"*) ;;
+    *) note "warning: guest agent does not look statically linked: $AGENT_DESC" ;;
+  esac
+fi
+
+# --- stage -----------------------------------------------------------------
+
+STAGE="$OUT/$NAME"
+note "staging $STAGE"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/bin" "$STAGE/share/flint"
+install -m 0755 target/release/flint "$STAGE/bin/flint"
+install -m 0755 target/release/flintd "$STAGE/bin/flintd"
+install -m 0755 target/release/flint-vmm "$STAGE/bin/flint-vmm"
+install -m 0644 "$KERNEL" "$STAGE/share/flint/vmlinux"
+install -m 0755 "$AGENT" "$STAGE/share/flint/flint-agent"
+install -m 0644 LICENSE NOTICE README.md "$STAGE/"
+
+# --- sign ------------------------------------------------------------------
+
+note "codesigning flint-vmm with flint.entitlements"
+[ -f flint.entitlements ] || die "flint.entitlements is missing"
+codesign -s - -f --entitlements flint.entitlements "$STAGE/bin/flint-vmm"
+
+# Verify the signature and the entitlement, not just that codesign exited 0.
+codesign --verify --strict --verbose=2 "$STAGE/bin/flint-vmm"
+ENTITLEMENTS="$(codesign -d --entitlements - "$STAGE/bin/flint-vmm" 2>/dev/null || true)"
+case "$ENTITLEMENTS" in
+  *com.apple.security.hypervisor*) ;;
+  *) die "signed flint-vmm has no com.apple.security.hypervisor entitlement" ;;
+esac
+ARCHS="$(lipo -archs "$STAGE/bin/flint-vmm" 2>/dev/null || true)"
+case "$ARCHS" in
+  *arm64*) ;;
+  *) die "flint-vmm is not an arm64 binary (lipo says: ${ARCHS:-unknown})" ;;
+esac
+
+# --- archive ---------------------------------------------------------------
+
+TARBALL="$OUT/$NAME.tar.gz"
+note "writing $TARBALL"
+rm -f "$TARBALL" "$TARBALL.sha256"
+# COPYFILE_DISABLE stops bsdtar from adding AppleDouble ._ entries.
+COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$OUT" "$NAME"
+(
+  cd "$OUT"
+  shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+)
+
+# --- report ----------------------------------------------------------------
+
+SIZE="$(stat -f%z "$TARBALL")"
+SHA="$(cut -d' ' -f1 "$TARBALL.sha256")"
+echo
+echo "flint $VERSION ($GIT_DESC)"
+echo "  tarball  $TARBALL"
+echo "  sha256   $SHA"
+echo "  size     $((SIZE / 1024)) KiB"
+echo "  kernel   $KERNEL ($((KERNEL_SIZE / 1024)) KiB)"
+echo
+echo "Contents:"
+tar -tzf "$TARBALL" | sed 's/^/  /'
+echo
+echo "Next: upload both files to the GitHub release, then:"
+echo "  gh release upload v$VERSION \"$TARBALL\" \"$TARBALL.sha256\""

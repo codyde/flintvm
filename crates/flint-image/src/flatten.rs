@@ -244,13 +244,15 @@ impl FsTree {
             } = meta;
             match kind {
                 MetaKind::Opaque => {
-                    self.remove_lower_children(&path, generation);
+                    let dir = self.resolve_path(&path);
+                    self.remove_lower_children(&dir, generation);
                 }
                 MetaKind::Whiteout(name) => {
-                    let target = if path.is_empty() {
+                    let parent = self.resolve_path(&path);
+                    let target = if parent.is_empty() {
                         name
                     } else {
-                        format!("{}/{}", path, name)
+                        format!("{parent}/{name}")
                     };
                     self.remove_lower_subtree(&target, generation);
                 }
@@ -284,6 +286,17 @@ impl FsTree {
             }
             return Ok(());
         }
+
+        // Overlayfs resolves symlinks in parent directories: a layer adding
+        // `sbin/foo` when `/sbin -> usr/sbin` writes `usr/sbin/foo`. Resolve
+        // the parent against the *existing* tree before creating anything.
+        let path = match path.rsplit_once('/') {
+            Some((parent, base)) => match self.resolve_path(parent) {
+                resolved if resolved.is_empty() => base.to_string(),
+                resolved => format!("{resolved}/{base}"),
+            },
+            None => path,
+        };
 
         // Make sure every ancestor exists as a directory.
         let mut prefix = String::new();
@@ -376,7 +389,7 @@ impl FsTree {
 
     /// Resolve a hardlink target to a visible regular file.
     fn resolve_hardlink(&self, link: &str) -> Option<String> {
-        let mut target = normalize_link_target(link)?;
+        let mut target = self.resolve_path(&normalize_link_target(link)?);
         for _ in 0..32 {
             match self.nodes.get(&target).map(|n| &n.kind) {
                 Some(NodeKind::Regular(_)) => return Some(target),
@@ -1084,6 +1097,51 @@ mod tests {
             }
         }
         assert!(found, "long path missing from flattened tar");
+    }
+
+    #[test]
+    fn layer_writes_follow_symlinked_directories() {
+        let t = tree(vec![
+            vec![
+                dir("usr"),
+                dir("usr/sbin"),
+                MetaEntry {
+                    path: "sbin".into(),
+                    kind: MetaKind::Symlink("usr/sbin".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    xattrs: Vec::new(),
+                },
+            ],
+            vec![file("sbin/foo")],
+        ]);
+        assert!(t.nodes.contains_key("usr/sbin/foo"));
+        assert!(!t.nodes.contains_key("sbin/foo"));
+        assert!(t.is_symlink("sbin"));
+    }
+
+    #[test]
+    fn whiteouts_follow_symlinked_directories() {
+        let t = tree(vec![
+            vec![
+                dir("usr"),
+                dir("usr/sbin"),
+                file("usr/sbin/foo"),
+                MetaEntry {
+                    path: "sbin".into(),
+                    kind: MetaKind::Symlink("/usr/sbin".into()),
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    xattrs: Vec::new(),
+                },
+            ],
+            vec![whiteout("sbin", "foo")],
+        ]);
+        assert!(!t.nodes.contains_key("usr/sbin/foo"));
     }
 
     #[test]
