@@ -7,7 +7,7 @@ shared Linux VM — with Firecracker-class boot times, millisecond-scale snapsho
 restores, and copy-on-write forks. `flint run alpine` should feel like
 `docker run`, except `uname -a` says `aarch64 Linux` and the VM is yours.
 
-> **Status: 1.0.1.** Apple silicon and macOS 15+ only. Built for
+> **Status: 0.1.1.** Apple silicon and macOS 15+ only. Built for
 > trusted workloads — there is no security boundary between guest and Mac yet.
 > See [Status and limitations](#status-and-limitations).
 
@@ -38,6 +38,16 @@ boot and gigabytes of disk. flint closes the gap:
 - **Docker inside the VM.** The pinned kernel has cgroup v2 and nftables NAT, so
   a plain `dockerd` starts in a guest (no flags, no privileged helper on the
   host).
+- **Agent workspaces.** Persistent microVMs with a repo under `/work`, warm
+  snapshot stop/resume (~20–50 ms), parallel forks, managed secrets, ports,
+  idle auto-pause, GC, git diff/pull, an MCP server, and a built-in `agent`
+  image (Ubuntu 24.04 + git, Python/uv, Node/pnpm, Go, Docker CLI and coding
+  agent CLIs) built on first use.
+- **Live host mounts.** virtio-fs shares bring a Mac directory into the guest
+  (read-write or read-only) with changes visible on both sides and state
+  surviving snapshot restore.
+- **Egress policy.** Per-VM network allowlists with `dev`/`llm` presets, DNS
+  name filtering and an audit log.
 
 ## Ten-second demo
 
@@ -70,7 +80,7 @@ solar-marlin  running  569 ms
 forked 8 VMs from clean in 604 ms
 ```
 
-Real output from the 1.0.1 build on an M1 Pro / macOS 27.2.1 (shared testbed).
+Real output from the 0.1.1 build on an M1 Pro / macOS 27.2.1 (shared testbed).
 The official benchmark run — cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU),
 `flint run alpine -- echo hi` p50 ~200 ms, fork 8 ~110–130 ms, 64 idle clones
 in 393 MiB, 714 MiB/s network — is in [docs/benchmarks.md](docs/benchmarks.md).
@@ -120,14 +130,16 @@ The release tarball has this layout:
 ```
 flint-<version>-darwin-arm64/
   bin/{flint,flintd,flint-vmm}
-  share/flint/{vmlinux,flint-agent}
+  share/flint/{vmlinux,flint-agent,Flintfile,presets.json}
   LICENSE  NOTICE  README.md
 ```
 
 `flint` finds `flintd` and `flint-vmm` next to itself and guest assets at
 `<exe>/../share/flint` (or `$FLINT_ASSETS`), falling back to
-`~/.flint/assets`. Images are pulled from OCI registries at runtime and cached
-in `~/.flint/images`.
+`~/.flint/assets`. That directory also ships the bundled agent `Flintfile` and
+the network policy presets (`presets.json`; both also have embedded fallbacks).
+Images are pulled from OCI registries at runtime and cached in
+`~/.flint/images`.
 
 ## Quickstart
 
@@ -150,6 +162,19 @@ flint snapshot web --name clean    # ≤2 vCPU VMs (see limits)
 flint fork clean -n 8              # 8 running clones, parallel restore
 flint snapshots ls
 flint stop web && flint rm web
+
+# Agent workspaces (persistent microVMs for coding agents)
+flint run agent                                         # builds the bundled agent image on first use
+flint workspace create demo --image agent --repo .      # clone mode: isolated /work copy
+flint workspace exec demo -- sh -c 'cd /work && git status'
+flint workspace fork demo -n 4 --name-prefix task-      # parallel attempts
+flint workspace diff task-… && flint workspace pull task-… --branch attempt-1
+flint workspace stop demo && flint workspace start demo # warm snapshot / ~ms resume
+flint workspace create web --image agent --mount .:/work  # live edit via virtio-fs
+flint workspace secrets set demo ANTHROPIC_API_KEY=…    # 0600, delivered over vsock
+flint mcp                                               # stdio MCP server for agents
+flint build -f Flintfile -t myimage                     # build an image in a throwaway VM
+flint net policy web dev                                # egress allowlist at runtime
 ```
 
 `flint run` auto-pulls a missing image (progress on stderr; `-q` silences it).
@@ -235,7 +260,7 @@ and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
 | 4-vCPU soak | 200 sequential + 4×16 concurrent restores, **0 failures** | p50 18.4 ms; every clone pinged |
 | Guest network throughput | **556–714 MiB/s** | userspace NAT, 50 MiB download |
 | Guest network latency | **0.7 ms** per tiny GET | 100 sequential requests |
-| `flint run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 1.0.1 |
+| `flint run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 0.1.1 |
 | Exec round trip | 0.66 ms p50 | vsock |
 | Agent ping | 0.24 ms p50 | vsock |
 
@@ -244,10 +269,18 @@ runs. Known outliers are listed in [docs/benchmarks.md](docs/benchmarks.md): the
 first restore after the snapshot's memory file leaves the page cache costs
 0.2–1.2 s, and about one restore in 500 shows a ~1 s first reply (open item).
 
-First-run experience on 1.0.1, measured end to end: `install.sh` **0.43 s**,
+First-run experience on 0.1.1, measured end to end: `install.sh` **0.43 s**,
 then `flint run alpine -- uname -a` **2.38 s** including the 1.57 s image pull;
 the guest itself booted in 158 ms. Warm `flint run alpine -- echo hi` was
 164–187 ms end to end in three consecutive runs.
+
+Workspace and host-share numbers (measured on the M1 Pro; details in
+[docs/workspaces.md](docs/workspaces.md) and [docs/virtio-fs.md](docs/virtio-fs.md)):
+warm workspace resume 26–50 ms, 4 workspace forks in 158 ms (secrets cleared),
+2,000 serial file creates 532 ms on a live virtio-fs mount vs 27 ms in clone
+mode, large sequential virtio-fs I/O 1–2 GiB/s write+fsync and 5+ GiB/s read;
+the built-in `agent` image builds on first use in ~2m10s–2m44s and is 12 GiB
+sparse (~3.0 GB allocated).
 
 ## How flint compares
 
@@ -265,18 +298,32 @@ where the snapshots come from.
 
 ## Status and limitations
 
-flint 1.0 is usable today, with deliberate limits:
+flint 0.1 is usable today, with deliberate limits:
 
 - **Apple silicon + macOS 15+.** No Intel Macs, no Linux host. The VMM uses the
   in-kernel GICv3 API added in macOS 15.
 - **ARM64 Linux guests only.** x86-64 images do not run; there is no emulation.
 - **Trusted workloads only.** The guest is not yet a security boundary against
   the host. Do not run untrusted code in flint.
-- **Snapshots are limited to VMs with at most 2 vCPUs in 1.0.** A 4-vCPU VM is
-  refused with a hint. The 4-vCPU restore soak passes (200 sequential + 4×16
+- **Snapshots are limited to VMs with at most 2 vCPUs in 0.1.** A 4-vCPU VM is
+  refused with a hint; workspaces inherit the same limit because warm stop and
+  fork use snapshots. The 4-vCPU restore soak passes (200 sequential + 4×16
   concurrent restores, zero failures), but the CLI guard stays for this release.
 - **Userspace networking is IPv4-only.** Port forwards bind host loopback; there
-  is no bridged LAN mode without `socket_vmnet`.
+  is no bridged LAN mode without `socket_vmnet`. Egress policy (`--net dev|llm|
+  allow:…`) filters domains/CIDRs/ports; host LAN, link-local and cloud-metadata
+  ranges are blocked even in `full` unless explicitly allowed.
+- **Live virtio-fs mounts trade metadata speed for immediacy.** 2,000 serial
+  file creates take 532 ms on a live mount vs 27 ms in clone mode; use clone
+  mode (`--repo`) or a cache mount for `node_modules`/build caches. Writable
+  shares refuse forks unless `--allow-shared-writes`; read-only shares fork
+  freely.
+- **The built-in `agent` image builds on first use** (~2–3 min, needs network)
+  and is cached as `agent`; it contains the CLIs (Claude Code, Codex, opencode)
+  but no credentials — supply keys via workspace secrets.
+- **Workspace secrets** live in a 0600 file outside the VM disk, are delivered
+  over vsock and mirrored in `/run/secrets`; snapshots clear them, but snapshots
+  themselves are plaintext at rest.
 - **Restore outliers.** About one restore in 500 shows a ~1 s first reply
   (under investigation; medians are unaffected), and the first restore after
   the snapshot's memory file leaves the page cache takes 0.2–1.2 s.
@@ -302,8 +349,10 @@ flint 1.0 is usable today, with deliberate limits:
 - [Getting started](docs/getting-started.md)
 - [Architecture](docs/architecture.md)
 - [Snapshots and forks](docs/snapshots-and-forks.md)
+- [Agent workspaces](docs/workspaces.md)
+- [Host directory sharing (virtio-fs)](docs/virtio-fs.md)
 - [CLI and daemon reference](docs/CLI.md)
-- [Networking](docs/NETWORKING.md)
+- [Networking and egress policy](docs/NETWORKING.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Protocols](docs/PROTOCOL.md)
 - [FAQ](docs/faq.md)

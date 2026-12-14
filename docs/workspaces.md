@@ -5,10 +5,12 @@ checkout under `/work`, warm stop/resume and managed secrets. It is the unit an
 agent (or a person) uses to work on a repo in isolation: boot once, run the test
 suite, fork several attempts, pull the best result back as a git branch.
 
-Examples below are real output from an M1 Pro. They use a small git-capable
-Alpine image (`--image ws-git`) because the ready-made **agent image** and
-`flint build` are still landing from the Images lane; with that image, swap in
-`--image agent` (an Ubuntu image with git, Node, Python and common agent CLIs).
+Examples below are real output from an M1 Pro. Many use a small git-capable
+Alpine image (`--image ws-git`) to keep the captures fast; the built-in
+**`agent` image** works the same way (`--image agent`, or simply
+`flint run agent`). It is built from the bundled Flintfile on first use
+(~2m10s–2m44s, then cached) and contains Ubuntu 24.04 with git, Node 22,
+Python 3.12 + uv, Go, Docker CLI and the Claude Code, Codex and opencode CLIs.
 Any image with `git` and `tar` works for clone mode.
 
 ## Create a workspace from a repo
@@ -30,7 +32,7 @@ guest instead. The base commit is recorded for `diff`/`pull`. A 506 MiB repo
 (250 MiB file + 256 MiB `.git`) streams into the guest in ~3.7 s; the tar is
 streamed in 64 KiB frames, not buffered in memory.
 
-`--image`, `--cpus` (1–2 in 1.0), `--mem`, `--mount`, `--net`, `--env`,
+`--image`, `--cpus` (1–2 in 0.1), `--mem`, `--mount`, `--net`, `--env`,
 `--secret` and `--idle` are available on create. `--net` uses the same policy
 grammar as `flint run` (`full`, `none`, `dev`, `llm`, `allow:…`, JSON or
 `@file`) and is enforced by the userspace gateway.
@@ -307,11 +309,11 @@ files (`npm install`, `cargo fetch`, build caches), clone mode — or a cache mo
 for those directories — is ~20× faster for metadata; the host directory is still
 the simplest way to edit live.
 
-## What is not wired yet
+## Limits
 
-- `--image agent` resolves an image reference; the Images lane's agent image
-  and `flint build` are not merged yet. Use any image with git/tar meanwhile.
-- Workspaces are limited to 2 vCPUs in 1.0 because warm stop/fork use snapshots.
+- Workspaces are limited to 2 vCPUs in 0.1 because warm stop/fork use snapshots.
 - Memory/disk snapshots are plaintext. Secret scrubbing removes agent-held
   values and `/run/secrets` before a snapshot, but cannot scrub processes that
   were already running with secrets in their own memory.
+- `--image agent` needs network access on first use to build the image; after
+  that it is cached under the name `agent` (`flint pull agent` returns it).

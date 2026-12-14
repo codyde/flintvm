@@ -31,6 +31,15 @@ const DEFAULT_BUILD_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const BUILTIN_AGENT: &str = "agent";
 const AGENT_FLINTFILE: &str = include_str!("../../../images/agent/Flintfile");
 
+/// The bundled `agent` Flintfile: prefer `<exe>/../share/flint/Flintfile`
+/// (release tarball layout, `FLINT_ASSETS` or `~/.flint/assets`), falling back
+/// to the copy compiled into the daemon.
+fn agent_flintfile() -> String {
+    flint_api::find_asset("Flintfile")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_else(|| AGENT_FLINTFILE.to_string())
+}
+
 impl Daemon {
     /// Build `req.tag` from `req.recipe`. Runs in the daemon so built-in images
     /// can be materialised lazily by any API caller (including the workspace
@@ -328,7 +337,7 @@ impl Daemon {
             .build_image(
                 BuildImageRequest {
                     tag: BUILTIN_AGENT.into(),
-                    recipe: AGENT_FLINTFILE.into(),
+                    recipe: agent_flintfile(),
                     context_dir: None,
                     labels: BTreeMap::from([("flint.builtin".into(), BUILTIN_AGENT.into())]),
                     ..BuildImageRequest::default()

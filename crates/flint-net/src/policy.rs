@@ -142,12 +142,39 @@ fn valid_domain(d: &str) -> bool {
 
 // ---------------------------------------------------------------------- presets
 
-/// The preset table: the compiled-in `presets.json`, or `$FLINT_NET_PRESETS`.
-pub fn preset_items(name: &str) -> Option<Vec<String>> {
-    let value: Value = std::env::var("FLINT_NET_PRESETS")
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+/// Preset table from disk: `$FLINT_NET_PRESETS`, `$FLINT_ASSETS/presets.json`,
+/// `<exe>/../share/flint/presets.json` (release layout), `~/.flint/assets/`.
+fn disk_presets() -> Option<Value> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("FLINT_NET_PRESETS") {
+        candidates.push(std::path::PathBuf::from(p));
+    }
+    if let Some(dir) = std::env::var_os("FLINT_ASSETS").filter(|d| !d.is_empty()) {
+        candidates.push(std::path::PathBuf::from(dir).join("presets.json"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin) = exe.parent()
+        && let Some(prefix) = bin.parent()
+    {
+        candidates.push(prefix.join("share/flint/presets.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            std::path::PathBuf::from(home)
+                .join(".flint/assets")
+                .join("presets.json"),
+        );
+    }
+    candidates
+        .into_iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// The preset table: `$FLINT_NET_PRESETS`, the installed `presets.json`, or the
+/// compiled-in copy.
+pub fn preset_items(name: &str) -> Option<Vec<String>> {
+    let value: Value = disk_presets()
         .unwrap_or_else(|| serde_json::from_str(PRESETS_EMBEDDED).expect("embedded presets"));
     let obj = value.as_object()?;
     let get = |k: &str| -> Vec<String> {

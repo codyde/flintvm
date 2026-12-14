@@ -100,7 +100,7 @@ for 8 VMs); the first run above included the 1567 ms image pull.
 - "Instant" without the number; say "cold boot p50 122 ms (1 vCPU) / 151 ms
   (2 vCPU), restore → reply 18.9 ms p50, ~200 ms from the CLI, fork 8 in
   ~110–130 ms".
-- "Secure isolation" — 1.0 is for trusted workloads.
+- "Secure isolation" — 0.1 is for trusted workloads.
 - "Docker replacement" — it is a machine where Docker runs, not a container
   manager.
-- "Unlimited vCPUs" — 1.0 snapshots at most 2 vCPU VMs; the CLI enforces it.
+- "Unlimited vCPUs" — 0.1 snapshots at most 2 vCPU VMs; the CLI enforces it.

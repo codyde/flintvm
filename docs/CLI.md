@@ -88,7 +88,7 @@ never written into the image; they are runtime secrets.
 | `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
-| `snapshot NAME [--name S] [--label k=v]` | snapshot a running VM with at most 2 vCPUs (1.0 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels |
+| `snapshot NAME [--name S] [--label k=v]` | snapshot a running VM with at most 2 vCPUs (0.1 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
 | `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p HOST:GUEST] [--mount HOST:GUEST[:ro]] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace |
 | `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
@@ -281,7 +281,7 @@ flint workspace rm demo --force
 - **Forks:** `workspace fork` snapshots the workspace's current state (secrets
   scrubbed) and restores N clones in parallel; clones are regular VMs with
   `flint.workspace_src` / `flint.secrets` labels, so `workspace diff/exec/pull`
-  accept fork names. Workspaces support at most 2 vCPUs in 1.0 (snapshot limit).
+  accept fork names. Workspaces support at most 2 vCPUs in 0.1 (snapshot limit).
 - **Ports:** `-p HOST:GUEST` forwards are owned by the workspace VM: they are
   bound on create/start, closed on stop and re-bound on resume. A connection to
   a paused workspace's forward resumes it before the guest is contacted (the
@@ -314,10 +314,10 @@ flint workspace rm demo --force
 - **Network:** workspaces use the same policy grammar as `flint run` and it is
   enforced by the userspace gateway: `full`, `none`, `dev`, `llm`,
   `allow:<domains\|cidrs\|port:N>`, a JSON policy object or `@file`.
-- **Images:** `--image agent` is passed through as an image reference. The
-  Images lane's ready-made agent image / `flint build` is not in main yet; until
-  then use any image with `git` and `tar` for clone mode (e.g. an Ubuntu image
-  with git installed, or a prebuilt disk).
+- **Images:** `--image agent` and `flint run agent` build the bundled
+  `images/agent/Flintfile` on first use (~2–3 min, needs network) and cache it
+  as `agent`; `flint pull agent` returns it. Any image with `git` and `tar`
+  works for clone mode.
 
 ### MCP server
 
@@ -371,4 +371,4 @@ macOS 15+ on Apple silicon and a signed `flint-vmm`.
   exposed yet.
 - No TCP listener/bearer token yet (unix socket only).
 - `cp` needs `tar` in the guest for directories (busybox tar is enough).
-- Fork vCPUs/memory are fixed by the snapshot in 1.0 (mismatched overrides are refused).
+- Fork vCPUs/memory are fixed by the snapshot in 0.1 (mismatched overrides are refused).

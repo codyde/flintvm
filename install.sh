@@ -2,11 +2,11 @@
 # Install flint on Apple silicon macOS — no sudo, no package manager.
 #
 #   curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh -s -- --version 1.0.1
+#   curl -fsSL https://raw.githubusercontent.com/codyde/flint/main/install.sh | sh -s -- --version 0.1.1
 #
 # Installer for a local tarball (used by the release test):
 #
-#   FLINT_INSTALL_FROM=./dist/flint-1.0.1-darwin-arm64.tar.gz sh install.sh
+#   FLINT_INSTALL_FROM=./dist/flint-0.1.1-darwin-arm64.tar.gz sh install.sh
 #
 # Environment:
 #   FLINT_VERSION        version to install (default: the latest GitHub release)
@@ -244,6 +244,15 @@ for bin in flint flintd flint-vmm; do
 done
 install -m 0644 "$SRC/share/flint/vmlinux" "$SHARE_DIR/vmlinux"
 install -m 0755 "$SRC/share/flint/flint-agent" "$SHARE_DIR/flint-agent"
+# Extra runtime data shipped beside the binaries (bundled agent Flintfile,
+# net policy presets, ...). Optional for older tarballs.
+for extra in "$SRC"/share/flint/*; do
+  [ -f "$extra" ] || continue
+  case "$(basename "$extra")" in
+    vmlinux|flint-agent) continue ;;
+  esac
+  install -m 0644 "$extra" "$SHARE_DIR/$(basename "$extra")"
+done
 for doc in LICENSE NOTICE README.md; do
   if [ -f "$SRC/$doc" ]; then
     mkdir -p "$DOC_DIR"

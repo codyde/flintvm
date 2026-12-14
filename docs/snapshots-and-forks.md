@@ -120,7 +120,7 @@ was restored from (as long as that parent is immutable).
   VMM build and this Mac. Restoring on a different macOS build or chip is not
   supported; a host fingerprint check is planned. Treat snapshots as a fast
   local checkpoint, not a portable image format.
-- **At most 2 vCPUs in 1.0.** VMs with more than 2 actual vCPUs are refused with a
+- **At most 2 vCPUs in 0.1.** VMs with more than 2 actual vCPUs are refused with a
   hint (requested vCPUs are clamped to the host's core count at create, so a
   2-core CI runner cannot end up with a 3-vCPU VM);
   multi-vCPU restore is on the roadmap.

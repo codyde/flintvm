@@ -68,7 +68,7 @@ are much cheaper than their nominal memory.
 
 ### Is it secure enough for untrusted code?
 
-Not yet. The guest is not a security boundary against the host in 1.0, and the
+Not yet. The guest is not a security boundary against the host in 0.1, and the
 VMM has not been hardened or fuzzed to Firecracker's level. Run trusted
 workloads. The daemon API is a 0600 unix socket owned by your user. Snapshot
 files are plaintext and contain guest memory. See [SECURITY.md](../SECURITY.md).
@@ -117,7 +117,7 @@ local checkpoints. Exporting a disk image is a separate, future feature.
 
 Yes. `flint fork SNAPSHOT -n 4` restores clones in parallel, each with its own
 disk clone, MAC and clock/RNG reseed; 8 clones take ~110–130 ms via the CLI.
-Snapshots are limited to VMs with at most 2 vCPUs in 1.0, so a 4-vCPU VM is
+Snapshots are limited to VMs with at most 2 vCPUs in 0.1, so a 4-vCPU VM is
 refused with a hint (the 4-vCPU restore soak itself passes). Clones inherit the image's machine-id and SSH host keys;
 rotate them if that matters to you.
 

@@ -4,24 +4,142 @@ All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.1] - 2026-12-14
+## [0.1.1] - 2026-12-14
 
-**Data-loss fix: virtio-blk rejected descriptors > 1 MiB; large writes were
-lost. Everyone on 1.0.0 should upgrade.**
+First release. flint runs real ARM64 Linux microVMs on Apple silicon Macs:
+Firecracker-style VMs on Hypervisor.framework with fast boots, millisecond
+snapshot restores, copy-on-write forks, OCI images, userspace networking,
+virtio-fs host mounts, and agent workspaces.
 
-### Added
+**Platform:** Apple silicon (M1 or newer) and macOS 15+. Built for trusted
+workloads — there is no security boundary between guest and host yet.
 
-- **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
-  (also a JSON object or `@file`) filters guest egress in the userspace gateway:
-  DNS queries are checked by QNAME (denied names get an in-band `REFUSED`, allowed
-  answers' A records become allowed IPs for their TTL), denied TCP gets RST and
-  denied UDP gets ICMP administratively-prohibited, and host LAN / link-local /
-  cloud-metadata ranges are blocked even in `full` (use `--allow-lan` or an
-  explicit CIDR). Includes `dev`/`llm` presets, live updates and a bounded audit
-  log: `flint net policy NAME [SPEC]`, `flint net log NAME`, `net.denied` events,
-  `GET/POST /v1/vms/{key}/net`, `GET /v1/vms/{key}/net/log`.
+### VMM, kernel, and guest agent
 
-### Fixed
+- **VMM (`flint-vmm`)** — own Hypervisor.framework ARM64 VMM with in-kernel
+  GICv3, virtio-mmio block/net/vsock/rng/balloon, console, line-JSON control
+  socket, seatbelt sandbox profile, and `--help`/`--version`. One VMM process
+  per VM; `flintd` reads per-VM timing events.
+- **Snapshots and forks** — full CPU/GIC/RAM/disk snapshots written atomically;
+  restore maps guest RAM `MAP_PRIVATE` so clean pages are shared; parallel
+  forks restore in staggered waves with per-clone hostname, MAC, clock and RNG
+  reseed and one-operation restore sync; snapshot labels, fork name prefixes,
+  all-or-nothing forks, prune. Snapshots and forks of VMs with more than 2
+  vCPUs are refused by the CLI (the 4-vCPU restore soak passes).
+- **Guest kernel** — pinned Linux **6.18.67-flint** (no modules): virtio-blk/
+  net/vsock/rng/balloon/gpu/fs, cgroup v2, overlayfs, nftables NAT, so a plain
+  `dockerd` starts inside a guest. Reproducible build pinned by `kernel.env`,
+  with GPL-2.0 corresponding-source and metadata bundles.
+- **Guest agent** — static aarch64-musl PID 1 on vsock 5252: mounts `/proc`,
+  `/sys`, `/dev`, `/run`, `/tmp`, cgroups; configures hostname and networking
+  from the kernel cmdline; exec (pipe/PTY, resize, signals), file read/write,
+  `sync`, `configure`, `shutdown`; readiness push; capability handshake so old
+  images fail fast with a rebuild hint; virtio-fs mount support; secrets
+  mirrored into `/run/secrets`. `flint-agent --version` reports `0.1.1`.
+- **Measured on an M1 Pro** (512 MiB guests, gated quiet-window run unless
+  noted): cold boot p50 **122 ms** (1 vCPU) / **151 ms** (2 vCPU); restore →
+  first agent reply **18.9 ms** p50 (19.9 p90, n=50); fork fan-out 1/8/16/32
+  in **18.5/37/72/115 ms** (`flint fork -n 8` ~110–130 ms via the CLI);
+  64 of 64 idle 512 MiB clones in **395.5 MiB** total (~6.1 MiB each), idle
+  CPU 0.25% p50 / 1.4% max; snapshot **37–100 ms**; exec round trip 0.66 ms
+  p50, ping 0.24 ms p50; warm `flint run alpine -- echo hi` p50 ~200 ms;
+  500 boot + 500 restore soak and 200 + 4×16 4-vCPU restores with **0
+  failures** (~1,800 VM lifecycles).
+
+### Networking and egress policy
+
+- **Userspace IPv4 networking without sudo** — slirp-style NAT with DHCP, DNS
+  and ICMP next to virtio-net; host→guest `-p host:guest` forwards; no root
+  helper or kernel extension. Measured 0.7 ms per tiny GET and **556–714
+  MiB/s** for a 50 MiB download; `socket_vmnet` mode for a real LAN address.
+- **Egress policy** — `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
+  (also JSON or `@file`) enforced by the gateway: DNS QNAME checks (denied
+  names get in-band `REFUSED`, allowed A records feed the IP allowlist for
+  their TTL), denied TCP gets RST, denied UDP gets ICMP administratively
+  prohibited, and host LAN / link-local / cloud-metadata ranges are blocked
+  even in `full` unless `--allow-lan` or an explicit CIDR is given. Live
+  updates via `flint net policy NAME [SPEC]`, `flint net log NAME`,
+  `net.denied` events, `GET/POST /v1/vms/{key}/net` and `/net/log`. Presets
+  live in `crates/flint-net/presets.json` and are shipped in
+  `share/flint/presets.json` (with an embedded fallback).
+
+### Images, build, and the built-in agent image
+
+- **OCI images** — `linux/arm64` pull with resumable, digest-verified layers,
+  whiteout-aware flattening, ext4 build without sudo, APFS clone per VM, image
+  config preserved (entrypoint/cmd/env/workdir/user); image schema 3 with
+  automatic rebuild from cached layers, `flint pull --refresh`; `flint images
+  import NAME disk.ext4` for prebuilt arm64 ext4 disks; `images rm`.
+- **`flint build`** — build images from a small Flintfile (`FROM`, `RUN`,
+  `COPY`, `ENV`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `DISK`) in a throwaway
+  microVM with streamed step progress, whole-build recipe caching, and failure
+  cleanup.
+- **Built-in `agent` image** — `flint run agent` and `flint workspace create
+  --image agent` build `images/agent/Flintfile` on first use (~2m10s–2m44s on
+  the M1 Pro; 12 GiB sparse disk, ~3.0 GB allocated; cached rebuild 1 ms) and
+  cache it as `agent`: Ubuntu 24.04 with git/build tools, Python 3.12 + uv,
+  Node 22 + pnpm, Go, Docker CLI, and the Claude Code, Codex and opencode CLIs,
+  running as a non-root `agent` user in `/work`. The recipe ships at
+  `share/flint/Flintfile` (embedded fallback); no keys or credentials baked in.
+
+### Daemon and CLI
+
+- **`flintd`** — HTTP/1.1 + JSON API v1 on `~/.flint/flintd.sock` (0600),
+  SQLite state, lifecycle, image store, snapshot/fork management, workspaces,
+  secrets, SSE events, launchd install, CLI auto-start, orphan sweep/adoption
+  after restart, graceful stop via the agent, and per-VM short socket paths
+  under `/tmp/flint-<uid>/`.
+- **`flint` CLI** — `run`, `exec`, `shell`, `connect` (raw guest vsock), `cp`
+  (files and directories via streamed tar), `ls`/`ps` with label filters,
+  `inspect`, `logs` (guest and `--vmm`), `stop`/`start`/`rm`, `snapshot`,
+  `snapshots ls|inspect|rm|prune`, `fork`, `pull`, `images [import|rm]`,
+  `build`, `events`, `info`, `doctor`, `net policy|log`, `mcp`, `workspace
+  …`, `daemon status|start|stop|restart|install|uninstall|config`,
+  `completions`. Human output by default, `--json` on read commands. `flint
+  run` auto-pulls missing images (progress on stderr; `-q` silences it) and
+  runs the image's default command when none is given.
+
+### Workspaces (Epic 1)
+
+- **Persistent agent workspaces** — `flint workspace create NAME` creates a
+  named, persistent microVM with its own disk, a project under `/work`, warm
+  stop/resume (snapshot of memory+disk; resume ~20–50 ms; 26–40 ms captures in
+  the docs), and managed secrets.
+- **Clone mode and live edit mode** — `--repo PATH|URL` copies or clones a
+  repo into the guest (uncommitted changes included; base commit recorded),
+  or `--mount HOST:/work` shares the host directory with virtio-fs. `workspace
+  diff` shows the guest diff; `workspace pull --branch B` commits the guest tree
+  into a new branch in the host repo without touching the host working tree.
+- **Fork parallel attempts** — `workspace fork NAME -n N` checkpoints the
+  workspace and restores parallel clones (4 forks in 158 ms in the docs
+  capture), clearing secrets by default (`--keep-secrets` to retain); fork
+  guard for writable host mounts (`--allow-shared-writes` to override).
+- **Secrets** — stored 0600 outside the VM disk, delivered over vsock, exported
+  as default env for exec and mirrored as 0600 files in `/run/secrets`;
+  `workspace secrets set|unset|ls` update a running workspace live; listings
+  and events contain names only; secrets are cleared before snapshots.
+- **Ports, idle, GC, MCP** — `-p host:guest` forwards tied to a workspace are
+  bound on create/start, closed on stop, re-bound on resume, and a connection
+  to a forward transparently resumes an idle-paused workspace. `--idle` /
+  `FLINT_IDLE_PAUSE_SECS` auto-pause idle workspaces. `workspace ls --size`,
+  `workspace gc` (orphan `ws-fork-*` snapshots and stale secret dirs).
+  `flint mcp` is a stdio MCP server exposing workspace create/exec/read/write/
+  fork/diff/pull/rm tools.
+
+### Host directory sharing (virtio-fs)
+
+- **`--mount HOST:GUEST[:ro]`** — one or more shares, canonicalized and
+  persisted, present on create, cold start and warm restore; changes on either
+  side are visible immediately; open files and directory streams survive
+  snapshot/restore; host shares are validated before every start (friendly
+  error naming the path). Read-only shares fork freely; writable shares refuse
+  forks unless `--allow-shared-writes`.
+- **Measured**: large sequential I/O 1–2 GiB/s write+fsync and 5+ GiB/s direct
+  read from host page cache; metadata-heavy workloads pay one synchronous FUSE
+  round trip per operation — 2,000 serial file creates took 532 ms on a live
+  mount vs 27 ms in clone mode (~0.26 vs ~0.011 ms per file).
+
+### Fixed (found and fixed during pre-release testing)
 
 - **virtio-blk data loss.** The device rejected any request descriptor larger
   than 1 MiB with `VIRTIO_BLK_S_IOERR`, but Linux virtio-blk submits 4 MiB
@@ -29,135 +147,72 @@ lost. Everyone on 1.0.0 should upgrade.**
   extents ... potential data loss` and large files (packages, `python3`,
   imported images) became holes/zeros after `flint stop` + import/reboot. Fixed
   by copying descriptor data in bounded 1 MiB chunks (reads, writes and
-  GET_ID) instead of rejecting or pre-allocating the whole descriptor.
+  `GET_ID`) instead of rejecting or pre-allocating the whole descriptor.
 - **Guest sync now reaches the host.** `VIRTIO_BLK_F_FLUSH` is advertised, so
   guest `sync`/fsync sends `VIRTIO_BLK_T_FLUSH` and the VMM `fsync`s the disk
   (previously the handler existed but the feature was never offered). Includes
-  lane/blkflush (8dc3c7d) with attribution. The device also `sync_all`s on
-  drop.
-- **`flint stop` is graceful.** It asks the guest agent to sync and power off
-  first (falling back to the control stop/signals for dead or agent-less VMs),
-  so the guest page cache is flushed before the VMM exits. A regression step
-  in `tests/e2e-mac.sh` writes 4×16 MiB files, stops the VM, imports the disk,
-  boots it and verifies `sha256sum -c`.
+  lane/blkflush (8dc3c7d) with attribution; the device also `sync_all`s on drop.
+  `flint stop` now asks the guest agent to sync and power off first, falling
+  back to the control stop/signals, so guest page-cache data is flushed.
+- **Idle guests burning a host core.** The virtio-vsock event queue completed
+  every posted buffer with `len = 0`, causing a kernel-speed refill loop. Fixed.
+- **Restore latency.** Virtio devices now re-assert their IRQ lines after GIC
+  restore, taking restore → first reply from 225 ms to 18.9 ms p50; the vsock
+  transport is reset on restore so clones start with clean connections.
+- **Exec waits** use a threadless path (0.66 ms round trip p50); per-VM unix
+  sockets moved to short paths under `/tmp/flint-<uid>/` to stay under the
+  104-byte AF_UNIX limit; per-VM disk clones are writable while the image base
+  stays read-only; the client leaves no unconsumed bodies on bodyless
+  endpoints; failed VM creates remove half-created directories; concurrent fork
+  name reservation is atomic; multi-vCPU IRQ handling fixed.
+- **Data-integrity regression test.** `tests/e2e-mac.sh` writes 4×16 MiB files,
+  syncs, stops the VM, imports its disk, boots it and verifies `sha256sum -c`.
 
-## [1.0.0] - 2026-12-14
+### Benchmarks and docs
 
-First stable release. Apple silicon and macOS 15+ only, built for trusted
-workloads. See the limitations at the end.
-
-### Added
-
-- **CLI (`flint`)**: `run`, `exec`, `shell`, `cp` (files and directories),
-  `ls`/`ps`, `inspect`, `logs` (guest and VMM), `connect` (raw guest vsock),
-  `stop`/`start`/`rm`, `snapshot`, `snapshots ls|inspect|rm|prune`, `fork`,
-  `pull`, `images [import|rm]`, `events`, `info`, `doctor`, `daemon
-  status|start|stop|restart|install|uninstall|config`, `completions`.
-  Human output by default; `--json` on read commands; names/ids/prefixes
-  accepted; label filters (`--filter label=k=v`).
-- **Daemon (`flintd`)**: HTTP/1.1 + JSON API v1 on `~/.flint/flintd.sock`
-  (0600), SQLite state, lifecycle, image store, snapshot/fork management, SSE
-  events, launchd install, auto-start from the CLI, orphan sweep and adoption
-  after a daemon restart.
-- **VMM (`flint-vmm`)**: Hypervisor.framework ARM64 microVMs with in-kernel
-  GICv3, virtio-mmio block/net/vsock/rng/balloon, console, VMM control socket,
-  `--help`/`--version`, and a seatbelt sandbox profile.
-- **Snapshots and forks**: full CPU/GIC/RAM/disk snapshots, `MAP_PRIVATE`
-  copy-on-write restores, parallel forks with per-clone MAC and clock/RNG
-  reseed, snapshot labels, fork labels and name prefixes, prune.
-- **Images**: OCI `linux/arm64` pull with resumable digest-verified layers,
-  whiteout-aware flattening, ext4 build without sudo, APFS clone per VM,
-  `images import` for prebuilt ext4 disks, and image config/entrypoint
-  preservation.
-- **Guest networking**: userspace IPv4 NAT (slirp-style) with DHCP, DNS, ICMP
-  and host→guest forwards; no sudo, no helper daemon. `socket_vmnet` mode for a
-  real LAN address.
-- **Guest agent**: static aarch64-musl PID 1 that mounts the filesystem,
-  configures networking, serves exec (pipe/PTY), files, `sync`, `configure`,
-  `shutdown`, readiness pushes, and reseeds clock/RNG after restore.
-- **Guest kernel**: pinned Linux 6.18.67 flint build (no modules) with virtio,
-  cgroup v2 and nftables NAT, so plain `dockerd` starts in a guest. Reproducible
-  build script, config, and a GPL corresponding-source bundle.
-- **Packaging**: `scripts/release.sh` (signed tarball + sha256, agent built by
-  `scripts/build-agent.sh`), `install.sh` (curl-to-shell, no sudo, sha256
-  enforced, native `<prefix>/share/flint` assets), Homebrew formula for a future
-  tap, Linux/macOS CI, and a tag release workflow that builds the kernel on
-  Linux and the tarball on macOS.
-- **Docs**: README, getting started, architecture, snapshots/forks, FAQ, CLI and
-  API reference, networking guide, security policy, contributing (DCO), code of
-  conduct, benchmark methodology, a 60-second demo script, and a first-run DX
-  review.
-
-### Changed (since RC1)
-
-- **Fork is parallel and fast.** Fork reserves names before insert, copies
-  snapshot data in parallel, staggers clone starts, starts readiness timing
-  after the running event, and retries restore/ready tightly: `flint fork -n 8`
-  lands in ~110–130 ms via the CLI, and a failed clone makes the fork
-  all-or-nothing (no half-created VMs). Restore sync + hostname is one agent
-  operation.
-- **Faster warm starts.** Background cleanup and phase timings (`--timings`)
-  trim `flint run alpine -- echo hi` to ~200 ms p50; the first-run pull is
-  still cached after the first boot.
-- **`cp` streams directories raw.** Directory copies stream a tar over the
-  guest exec channel (no 2 MB JSON-frame limit), so trees of any size work.
-- **Restore latency fixed.** Virtio devices now re-assert their IRQ lines
-  after the GIC state is restored, taking restore → first agent reply from
-  225 ms to **18.9 ms p50** (n=50; p90 19.9 ms). The benchmark harness and the
-  official 2026-12-14 run (`docs/benchmarks.md`, `bench/results/`) are in tree:
-  cold boot 122 ms (1 vCPU) / 151 ms (2 vCPU) p50, fork fan-out 8/16/32 in
-  37/72/115 ms, 64/64 idle clones in 395.5 MiB, 556–714 MiB/s network, and
-  0 failures across ~1,800 VM lifecycles.
-- **Robustness.** Failed VM creates remove their half-created directories; a
-  race in concurrent name reservation is fixed; fork refuses mismatched
-  vCPU/memory overrides and snapshots refuse VMs with more than 2 actual vCPUs
-  (1.0 restore limit, even though the 4-vCPU restore soak passes).
-- **Tests/CI.** macOS-hosted and self-hosted HVF test gating; the flint-image
-  config test matches `/etc/flint/version`; CI is green; `tests/e2e-mac.sh`
-  covers restore hostname and 12 end-to-end steps; the Hypervisor.framework
-  job runs only when a runner is configured.
-- Guest assets are found natively at `<exe>/../share/flint` (or `$FLINT_ASSETS`),
-  then `~/.flint/assets`; release installs need no symlinks.
-- `flint run IMAGE` with no command runs the image's entrypoint/command, or a
-  shell when the image has none.
-- Version is 1.0.0 across `flint`, `flintd`, `flint-vmm`, the guest agent and
-  the Homebrew formula.
-
-### Fixed
-
-- Idle guests burning a host core: the virtio-vsock event queue completed every
-  posted buffer with `len = 0`, causing a kernel-speed refill loop. Fixed; idle
-  VM CPU is ~0.007%.
-- Vsock transport is reset on restore so forks get a clean connection state.
-- Exec uses a threadless wait path; exec round trip is sub-millisecond on the
-  testbed.
-- Client no longer leaves unconsumed bodies on bodyless endpoints (macOS DELETE
-  reset race).
-- Per-VM unix sockets live on short paths (`/tmp/flint-<uid>/`) to stay under
-  the 104-byte AF_UNIX limit for long data directories.
-- Image-store disk clones are writable per VM (the base stays read-only).
-
-### Security
-
-- No security boundary between guest and host is claimed in 1.0. Run trusted
-  workloads only. See [SECURITY.md](SECURITY.md).
+- **Benchmark harness and official run** — `bench/bench.py` (cold boot,
+  restore, fork fan-out, density, 1000-cycle soak, 4-vCPU soak, network) with a
+  publishable-window gate (load < 8, zero foreign VMMs), `bench/report.py`
+  HTML/feed reports, and the gated 2026-12-14 results with raw JSON in
+  `bench/results/`. Full tables, distributions and outliers in
+  `docs/benchmarks.md`.
+- **Documentation** — README, getting started, architecture, snapshots/forks,
+  workspaces, virtio-fs, CLI and API reference, networking, benchmarks, FAQ,
+  security policy, contributing (DCO), code of conduct, a 60-second demo
+  script, and a first-run DX review.
+- **Packaging and CI** — `scripts/release.sh` builds the signed macOS arm64
+  tarball (binaries + kernel + agent + `Flintfile` + `presets.json` in
+  `share/flint/`, verified signature/entitlement and sha256),
+  `crates/flint-agent/scripts/build-agent.sh` reproducible agent build,
+  `install.sh` (curl-to-shell, no sudo, sha256 enforced, asset checks),
+  Homebrew formula (`packaging/homebrew/flint.rb`), Linux/macOS CI with
+  supervised HVF runner gating, and a tag release workflow that builds the
+  kernel on Linux and the tarball on macOS.
 
 ### Known limitations
 
-- Apple silicon and macOS 15+ only; ARM64 Linux guests only (no x86 emulation).
-- The CLI refuses to snapshot or fork VMs with more than 2 vCPUs in 1.0 (the
-  4-vCPU restore soak passes 200 sequential + 4×16 concurrent restores, but
-  the CLI guard stays for this release).
-- Userspace networking is IPv4-only; port forwards are host-loopback only.
+- Apple silicon + macOS 15+ only; ARM64 Linux guests only (no x86-64
+  emulation, no Intel/Linux hosts).
+- Trusted workloads only: the guest is not yet a security boundary against the
+  host. Do not run untrusted code.
+- Snapshots and forks via the CLI are limited to VMs with at most 2 vCPUs in
+  this release (the 4-vCPU restore soak passes 200 sequential + 4×16 concurrent
+  restores, but the CLI guard stays).
 - Restore outliers: the first restore after the snapshot memory file leaves
   the page cache takes 0.2–1.2 s, and about one restore in 500 shows a ~1 s
   first reply (under investigation; medians are unaffected).
-- The daemon API is a unix socket; no TCP listener or bearer token yet.
-- Diff snapshots are implemented in the snapshot layer but not exposed by the
-  CLI; snapshots are full memory + disk images.
-- `cp` to a directory in the guest needs `tar` in the guest (busybox is enough).
-- Docker works with a plain `dockerd` inside the guest, but flint is not a
-  container runtime and does not manage images/containers for you.
+- Userspace networking is IPv4-only; `-p` forwards bind host loopback;
+  `socket_vmnet` needs its privileged daemon.
+- Snapshots are host- and VMM-build-specific (no host fingerprint check yet)
+  and plaintext at rest; secrets are scrubbed before snapshots but running
+  processes keep whatever was in their memory.
+- Live virtio-fs mounts are slower than clone mode for metadata-heavy
+  workloads (thousands of tiny files); use clone mode or a cache mount there.
+- Docker runs inside a guest with its own `dockerd`; flint is not a container
+  runtime and does not manage images, volumes or containers for you.
+- The daemon API is a unix socket (0600); no TCP listener or bearer token yet.
+  Diff snapshots are not exposed by the CLI.
+- The built-in `agent` image contains the CLIs but no credentials; bring your
+  own API keys via workspace secrets.
 
-[1.0.1]: https://github.com/codyde/flint/releases/tag/v1.0.1
-[1.0.0]: https://github.com/codyde/flint/releases/tag/v1.0.0
+[0.1.1]: https://github.com/codyde/flint/releases/tag/v0.1.1
