@@ -343,61 +343,63 @@ impl VmmBackend for ProcessBackend {
         };
 
         if let Some(restore) = &spec.restore {
-            // A restore resumes without re-running init. Wait for the VMM's
-            // `running` event, then a single agent op (`sync` with hostname)
-            // proves the agent is alive and reseeds clock/RNG.
+            // A restore resumes without re-running init. Wait briefly for the
+            // VMM to report `running` (it takes ~20 ms); connecting before the
+            // vsock device is live can leave a CONNECT waiting for the guest
+            // and cost a full attempt timeout. Then a single agent op (`sync`
+            // with hostname) proves readiness and reseeds clock/RNG.
             let mut running_ms = None;
-            let mut last_probe = started;
-            while Instant::now() < deadline {
+            let event_cap = started + Duration::from_millis(50);
+            while Instant::now() < event_cap {
                 if watch.has_event("running") {
                     running_ms = Some(started.elapsed().as_millis() as u64);
                     break;
                 }
-                let now = Instant::now();
-                // Fast path is the event (a few ms). Fall back to the control
-                // socket for logs without events; not worth probing earlier.
-                if now > started + Duration::from_millis(100)
-                    && now.duration_since(last_probe) > Duration::from_millis(25)
-                {
-                    last_probe = now;
-                    if control::request(
-                        &spec.control_sock,
-                        &json!({"op": "info"}),
-                        Duration::from_millis(20),
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        running_ms = Some(started.elapsed().as_millis() as u64);
-                        break;
-                    }
-                    if !self.is_alive(spec, pid).await {
-                        return Err(dead_error(self, format!("while restoring {restore}")));
-                    }
+                if !self.is_alive(spec, pid).await {
+                    return Err(dead_error(self, format!("while restoring {restore}")));
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            if running_ms.is_none() && !self.is_alive(spec, pid).await {
-                return Err(dead_error(self, format!("while restoring {restore}")));
-            }
-            let running_ms = running_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64);
-            let sync_start = Instant::now();
             let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
             let sync_deadline = Instant::now() + timeout;
-            let sync = tokio::task::spawn_blocking(move || {
+            let mut sync = tokio::task::spawn_blocking(move || {
                 #[allow(unused_assignments)]
                 let mut last: Option<std::io::Error> = None;
+                let mut attempt_no = 0u32;
                 loop {
+                    attempt_no += 1;
                     let attempt = (|| -> std::io::Result<()> {
-                        let mut c =
-                            AgentClient::connect_timeout(&uds, Duration::from_millis(1000))?;
-                        c.set_timeout(Some(Duration::from_secs(2)))?;
+                        // A restored guest can briefly not service its vsock
+                        // listener. Bound each attempt tightly and retry: a
+                        // long connect timeout turns a missed fast path into a
+                        // multi-second fork.
+                        let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(250))?;
+                        c.set_timeout(Some(Duration::from_millis(500)))?;
                         c.sync_with_hostname(Some(name.clone()))
                     })();
                     match attempt {
-                        Ok(()) => return Ok::<(), std::io::Error>(()),
-                        Err(e) => last = Some(e),
+                        Ok(()) => {
+                            if attempt_no > 1 {
+                                tracing::debug!(
+                                    vm = %name,
+                                    attempts = attempt_no,
+                                    "restore sync needed retries"
+                                );
+                            }
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        Err(e) => {
+                            if attempt_no <= 5 {
+                                tracing::debug!(
+                                    vm = %name,
+                                    attempt = attempt_no,
+                                    error = %e,
+                                    "restore sync not ready; retrying"
+                                );
+                            }
+                            last = Some(e);
+                        }
                     }
                     if Instant::now() >= sync_deadline {
                         return Err(last.unwrap_or_else(|| {
@@ -410,20 +412,37 @@ impl VmmBackend for ProcessBackend {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
-            tokio::time::timeout(timeout + Duration::from_secs(1), sync)
+            let wait = async {
+                loop {
+                    tokio::select! {
+                        r = &mut sync => {
+                            break r.map_err(|e| {
+                                DaemonError::internal(format!("agent sync task: {e}"))
+                            })
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                            if !self.is_alive(spec, pid).await {
+                                return Err(dead_error(self, format!("while restoring {restore}")));
+                            }
+                        }
+                    }
+                }
+            };
+            let joined = tokio::time::timeout(timeout + Duration::from_secs(1), wait)
                 .await
-                .map_err(|_| DaemonError::internal("agent sync timed out after restore"))?
-                .map_err(|e| DaemonError::internal(format!("agent sync task: {e}")))?
-                .map_err(|e| {
-                    DaemonError::internal(format!("agent sync failed after restore: {e}"))
-                        .with_hint(format!("inspect `flint logs {}`", spec.name))
-                })?;
+                .map_err(|_| DaemonError::internal("agent sync timed out after restore"))??;
+            joined.map_err(|e| {
+                DaemonError::internal(format!("agent sync failed after restore: {e}"))
+                    .with_hint(format!("inspect `flint logs {}`", spec.name))
+            })?;
+            let boot_ms = started.elapsed().as_millis() as u64;
+            let running_ms = running_ms.unwrap_or(boot_ms).min(boot_ms);
             return Ok(Ready {
-                boot_ms: started.elapsed().as_millis() as u64,
+                boot_ms,
                 agent: true,
                 pid,
                 vmm_running_ms: Some(running_ms),
-                agent_ready_ms: Some(sync_start.elapsed().as_millis() as u64),
+                agent_ready_ms: Some(boot_ms.saturating_sub(running_ms)),
             });
         }
 

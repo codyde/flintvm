@@ -121,6 +121,24 @@ else
   fail "cp file up and down"
 fi
 
+# 4b. directory copy both ways (tar over raw stdin; >2 MiB exercises streaming)
+begin "cp directory up/down"
+rm -rf "$TMP/tree" "$TMP/tree-back"
+mkdir -p "$TMP/tree/sub"
+printf 'tree file\n' > "$TMP/tree/a.txt"
+printf 'nested\n' > "$TMP/tree/sub/b.txt"
+dd if=/dev/zero of="$TMP/tree/sub/blob.bin" bs=1m count=3 2>/dev/null
+if "$FLINT" cp "$TMP/tree" e2e:/tmp/tree >/dev/null 2>&1 &&
+   [ "$("$FLINT" exec e2e -- sh -c 'wc -c < /tmp/tree/sub/blob.bin' 2>/dev/null | tr -d ' ')" = "3145728" ] &&
+   "$FLINT" cp e2e:/tmp/tree "$TMP/tree-back" >/dev/null 2>&1 &&
+   cmp -s "$TMP/tree/a.txt" "$TMP/tree-back/a.txt" &&
+   cmp -s "$TMP/tree/sub/b.txt" "$TMP/tree-back/sub/b.txt" &&
+   cmp -s "$TMP/tree/sub/blob.bin" "$TMP/tree-back/sub/blob.bin"; then
+  pass "cp directory up and down (3 MiB blob)"
+else
+  fail "cp directory up and down"
+fi
+
 # 5. snapshot + fork 4 -----------------------------------------------------
 begin "snapshot + fork"
 if "$FLINT" snapshot e2e --name warm --label stage=warm >/dev/null 2>&1 &&

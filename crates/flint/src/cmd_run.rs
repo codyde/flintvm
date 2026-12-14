@@ -239,7 +239,6 @@ fn exec_stream(
     }
     let req = ExecRequest {
         argv: argv.to_vec(),
-        stdin: stdin.map(|b| flint_api::b64_encode(&b)),
         image_exec: image_mode,
         cleanup: !keep,
         ..Default::default()
@@ -248,23 +247,25 @@ fn exec_stream(
     let mut err = std::io::stderr().lock();
     let mut broken_pipe = false;
     let mut agent_error: Option<String> = None;
-    let status = ctx
-        .client
-        .exec(&vm.name, &req, |ev| match ev {
-            flint_api::ExecEvent::Stdout(data) => {
-                if !broken_pipe && out.write_all(&data).is_err() {
-                    broken_pipe = true;
-                }
+    let mut on = |ev| match ev {
+        flint_api::ExecEvent::Stdout(data) => {
+            if !broken_pipe && out.write_all(&data).is_err() {
+                broken_pipe = true;
             }
-            flint_api::ExecEvent::Stderr(data) => {
-                if !broken_pipe && err.write_all(&data).is_err() {
-                    broken_pipe = true;
-                }
+        }
+        flint_api::ExecEvent::Stderr(data) => {
+            if !broken_pipe && err.write_all(&data).is_err() {
+                broken_pipe = true;
             }
-            flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
-            flint_api::ExecEvent::Exit { .. } => {}
-        })
-        .map_err(CliError::from_client)?;
+        }
+        flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
+        flint_api::ExecEvent::Exit { .. } => {}
+    };
+    let status = match stdin.as_deref() {
+        Some(bytes) => ctx.client.exec_with_stdin(&vm.name, &req, bytes, &mut on),
+        None => ctx.client.exec(&vm.name, &req, &mut on),
+    }
+    .map_err(CliError::from_client)?;
     let _ = out.flush();
     let _ = err.flush();
     if let Some(msg) = agent_error {

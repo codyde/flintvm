@@ -292,7 +292,7 @@ impl Client {
         &self,
         method: &str,
         path: &str,
-        body: Option<(&str, Vec<u8>)>,
+        body: Option<(&str, &[u8])>,
         extra: &[(&str, &str)],
     ) -> Result<(ResponseHead, BufReader<UnixStream>)> {
         let mut s = self.connect()?;
@@ -312,7 +312,7 @@ impl Client {
         req.push_str("\r\n");
         s.write_all(req.as_bytes())?;
         if let Some((_, body)) = body {
-            s.write_all(&body)?;
+            s.write_all(body)?;
         }
         s.flush()?;
         let mut reader = BufReader::new(s);
@@ -342,7 +342,7 @@ impl Client {
         body: &B,
     ) -> Result<T> {
         let bytes = serde_json::to_vec(body).expect("request body serialises");
-        let (head, reader) = self.open(method, path, Some(("application/json", bytes)), &[])?;
+        let (head, reader) = self.open(method, path, Some(("application/json", &bytes)), &[])?;
         let raw = ResponseBody::new(&head, reader).collect(&head)?;
         serde_json::from_slice(&raw).map_err(|e| {
             Error::Protocol(format!(
@@ -419,7 +419,7 @@ impl Client {
         let (head, reader) = self.open(
             "POST",
             "/v1/images/pull?stream=1",
-            Some(("application/json", body)),
+            Some(("application/json", &body)),
             &[],
         )?;
         let mut body = ResponseBody::new(&head, reader);
@@ -595,7 +595,7 @@ impl Client {
         let (head, reader) = self.open(
             "POST",
             &format!("/v1/vms/{}/connect?port={port}", percent(id)),
-            Some(("application/json", b"{}".to_vec())),
+            Some(("application/json", b"{}")),
             &[("Connection", "Upgrade"), ("Upgrade", "flint-connect")],
         )?;
         if head.status != 101 {
@@ -620,45 +620,41 @@ impl Client {
         &self,
         id: &str,
         req: &ExecRequest,
-        mut on_event: impl FnMut(ExecEvent),
+        on_event: impl FnMut(ExecEvent),
     ) -> Result<ExitStatus> {
         let bytes = serde_json::to_vec(req).expect("exec request serialises");
         let (head, reader) = self.open(
             "POST",
             &format!("/v1/vms/{}/exec", percent(id)),
-            Some(("application/json", bytes)),
+            Some(("application/json", &bytes)),
             &[("Accept", "application/x-ndjson")],
         )?;
-        let mut body = ResponseBody::new(&head, reader);
-        if !(200..300).contains(&head.status) {
-            let mut raw = Vec::new();
-            let _ = body.read_to_end(&mut raw);
-            return Err(error_from_body(head.status, &raw));
-        }
-        let mut buf = Vec::new();
-        let mut status = ExitStatus {
-            code: None,
-            signal: None,
-        };
-        loop {
-            buf.clear();
-            if read_line_bytes(&mut body, &mut buf)? == 0 {
-                break;
-            }
-            let line = String::from_utf8_lossy(&buf);
-            let line = line.trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            match decode_exec_event(line) {
-                Ok(ExecEvent::Exit { code, signal }) => {
-                    status = ExitStatus { code, signal };
-                }
-                Ok(ev) => on_event(ev),
-                Err(e) => return Err(Error::Protocol(e)),
-            }
-        }
-        Ok(status)
+        read_exec_stream(head, reader, on_event)
+    }
+
+    /// Like `exec`, but sends `stdin` as the raw request body instead of
+    /// embedding it base64 in the JSON request. Directories tarball through
+    /// this path: one JSON body hit axum's 2 MB limit and surfaced as a
+    /// confusing `Broken pipe`.
+    pub fn exec_with_stdin(
+        &self,
+        id: &str,
+        req: &ExecRequest,
+        stdin: &[u8],
+        on_event: impl FnMut(ExecEvent),
+    ) -> Result<ExitStatus> {
+        let meta = serde_json::to_vec(req).expect("exec request serialises");
+        let meta = flint_api::b64_encode(&meta);
+        let (head, reader) = self.open(
+            "POST",
+            &format!("/v1/vms/{}/exec?stdin=raw", percent(id)),
+            Some(("application/octet-stream", stdin)),
+            &[
+                ("Accept", "application/x-ndjson"),
+                ("X-Flint-Exec", meta.as_str()),
+            ],
+        )?;
+        read_exec_stream(head, reader, on_event)
     }
 
     /// Open an interactive shell (raw byte stream after the HTTP upgrade).
@@ -667,7 +663,7 @@ impl Client {
         let (head, reader) = self.open(
             "GET",
             &format!("/v1/vms/{}/shell", percent(id)),
-            Some(("application/json", bytes)),
+            Some(("application/json", &bytes)),
             &[("Connection", "Upgrade"), ("Upgrade", "flint-shell")],
         )?;
         if head.status != 101 {
@@ -780,7 +776,7 @@ impl Client {
                 percent(id),
                 percent(guest_path)
             ),
-            Some(("application/octet-stream", data.to_vec())),
+            Some(("application/octet-stream", data)),
             &[],
         )?;
         ResponseBody::new(&head, reader).collect(&head)?;
@@ -799,6 +795,43 @@ impl Client {
 }
 
 /// A raw, upgraded shell connection.
+fn read_exec_stream(
+    head: ResponseHead,
+    reader: BufReader<UnixStream>,
+    mut on_event: impl FnMut(ExecEvent),
+) -> Result<ExitStatus> {
+    let mut body = ResponseBody::new(&head, reader);
+    if !(200..300).contains(&head.status) {
+        let mut raw = Vec::new();
+        let _ = body.read_to_end(&mut raw);
+        return Err(error_from_body(head.status, &raw));
+    }
+    let mut buf = Vec::new();
+    let mut status = ExitStatus {
+        code: None,
+        signal: None,
+    };
+    loop {
+        buf.clear();
+        if read_line_bytes(&mut body, &mut buf)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        match decode_exec_event(line) {
+            Ok(ExecEvent::Exit { code, signal }) => {
+                status = ExitStatus { code, signal };
+            }
+            Ok(ev) => on_event(ev),
+            Err(e) => return Err(Error::Protocol(e)),
+        }
+    }
+    Ok(status)
+}
+
 pub struct ShellSession {
     inner: UnixStream,
 }

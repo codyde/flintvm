@@ -1805,6 +1805,12 @@ mod tests {
             })
             .await
             .unwrap();
+        // create clamps requested vCPUs to the host's core count, and small CI
+        // runners have 2-4 cores. Force the stored value so this test exercises
+        // the snapshot guard rather than the host's CPU count.
+        let mut row = d.resolve_vm(&vm.name).unwrap();
+        row.info.cpus = 3;
+        d.store.update_vm(&row).unwrap();
         let err = d
             .snapshot_vm(&vm.name, Some("s".into()), BTreeMap::new())
             .await
