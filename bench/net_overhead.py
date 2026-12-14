@@ -113,7 +113,7 @@ def main():
           f"{(allow_med / full_med - 1) * 100:+.1f}% median")
     print(f"tiny GET        : full {full_lat:.2f} ms, allow {allow_lat:.2f} ms "
           f"({allow_lat - full_lat:+.2f} ms)")
-    print(f"load {loadavg()[0]:.2f}, {foreign_vmms()} VMMs at the end")
+    print(f"load {loadavg():.2f}, {foreign_vmms()} VMMs at the end")
 
 
 if __name__ == "__main__":

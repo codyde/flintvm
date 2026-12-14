@@ -304,6 +304,29 @@ def main():
     finally:
         vm.stop()
 
+    # ------------------------------------------------------------------- full
+    vm = Vm("full", policy="full")
+    try:
+        code, out, err = vm.exec(["sh", "-c", "nslookup example.com 2>&1"])
+        text = out + err
+        check("full: DNS still resolves through the gateway", "Address" in text and "REFUSED" not in text,
+              text.strip().splitlines()[-1] if text.strip() else "no output")
+        code, out, err = vm.exec(["sh", "-c", "wget -qO- https://example.com | head -c 40"])
+        check("full: HTTPS fetch of a public name works", code == 0 and len(out) > 10, f"rc={code} {out!r}")
+        code, out, err = vm.exec(["sh", "-c", f"wget -qO- http://10.0.2.2:{http_port}/tiny.txt"])
+        check("full: gateway alias (host loopback) works", code == 0 and out.strip() == "tiny", f"rc={code} {out!r}")
+        code, out, err = vm.exec(["sh", "-c", "nc -w 2 192.168.1.1 80 </dev/null >/dev/null 2>&1; echo rc=$?"])
+        check("full: LAN range blocked by default", out.strip() == "rc=1", out.strip())
+        code, out, err = vm.exec(["sh", "-c", "nc -w 2 169.254.169.254 80 </dev/null >/dev/null 2>&1; echo rc=$?"])
+        check("full: metadata range blocked by default", out.strip() == "rc=1", out.strip())
+        log = vm.control({"op": "net_log", "limit": 30})
+        check("full: LAN denials are logged",
+              any(e["reason"] == "lan/metadata range blocked" for e in log.get("entries", [])))
+        check("full: normal connections are logged as allowed",
+              any(e["action"] == "allow" and e["proto"] == "tcp" for e in log.get("entries", [])))
+    finally:
+        vm.stop()
+
     # -------------------------------------------------------------- JSON + LAN
     vm = Vm("json", policy='{"mode":"full","allow_lan":true}')
     try:
