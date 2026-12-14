@@ -59,7 +59,7 @@ daemon reconciles state on startup and sweeps orphaned VMMs.
 | `crates/flint-api` | Serde types for the daemon API and CLI-facing models. |
 | `crates/flint-client` | Rust client for `flintd` (used by the CLI; public for third parties). |
 | `crates/flintd` | Daemon: API server, SQLite store, lifecycle, snapshots/forks, events, fake backend for tests. |
-| `crates/flint` | CLI: run/exec/shell/cp/ls/snapshot/fork/logs/doctor/daemon. |
+| `crates/flint` | CLI: run/exec/shell/connect/cp/ls/snapshot/fork/images/logs/doctor/daemon, labels and JSON. |
 | `crates/vmnet`, `sandbox` | Optional socket_vmnet integration and the VMM's seatbelt sandbox profile. |
 
 `images/kernel` holds the pinned guest kernel config and build script.
@@ -100,6 +100,8 @@ Writes are staged in `<name>.tmp` and renamed into place, so an interrupted
 snapshot never leaves a half-written directory. Restore maps `memory.bin` with
 `MAP_PRIVATE`, which is what makes forks share clean pages. Diff layers store
 only dirty pages (`dirty.idx` + packed pages) against an immutable parent.
+Restore emits a vsock transport reset so each clone starts with a clean agent
+connection. v0.1 snapshots VMs with 1–2 vCPUs; 4-vCPU snapshots are refused.
 Details and the numbers are in
 [snapshots-and-forks.md](snapshots-and-forks.md).
 
@@ -156,13 +158,18 @@ The image config (entrypoint, cmd, env, workdir, user) is stored in
 
 ## Networking
 
-The VMM embeds a userspace NAT in a thread next to virtio-net. The guest sees a
-normal Ethernet NIC at `10.0.2.15/24`, gateway/DNS at `10.0.2.2`/`10.0.2.3`,
-and host ports are forwarded to guest ports. Because it is ordinary host sockets
-owned by the VMM, there is no root daemon, no vmnet entitlement, and no
-network-extension. A DHCP server covers images that ignore the kernel cmdline.
-`socket_vmnet` mode exists for users who want a real LAN address and are willing
-to install its privileged daemon.
+The VMM embeds a userspace IPv4 NAT in a thread next to virtio-net. The guest
+sees a normal Ethernet NIC at `10.0.2.15/24`, gateway/DNS at
+`10.0.2.2`/`10.0.2.3`, and host ports are forwarded to guest ports. Because it
+is ordinary host sockets owned by the VMM, there is no root daemon, no vmnet
+entitlement, and no network-extension. A DHCP server covers images that ignore
+the kernel cmdline. Measured throughput is ~190–500 MB/s. `socket_vmnet` mode
+exists for users who want a real LAN address and are willing to install its
+privileged daemon; IPv6 is not implemented in the userspace stack.
+
+Because the guest kernel has cgroup v2, overlayfs and nftables NAT, a stock
+`docker:27-dind` image can run a plain `dockerd` inside a flint VM; Docker then
+uses the guest's userspace network.
 
 ## Testing
 
@@ -172,8 +179,11 @@ to install its privileged daemon.
 - Real boot/exec/snapshot/fork tests need Apple silicon and run on a self-hosted
   Mac. GitHub's hosted macOS runners are VMs without nested virtualization, so
   they cannot use Hypervisor.framework.
-- `crates/flint-agent/scripts/e2e.sh` builds a rootfs with the agent and
-  exercises every agent op over vsock, including a 5 MiB file round trip.
+- `tests/e2e-mac.sh` is the real end-to-end suite against a signed `flint-vmm`
+  and an installed or freshly built CLI: pull, run, exec, cp, labels, snapshot,
+  fork, connect/ping, images import and cleanup. `crates/flint-agent/scripts/e2e.sh`
+  additionally exercises every agent op over vsock, including a 5 MiB file
+  round trip.
 - CI runs fmt/clippy/pure-crate tests on Linux, builds and tests on macOS arm64,
   and gates VM tests behind the `hvf` runner label.
 

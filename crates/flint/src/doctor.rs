@@ -305,7 +305,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         None => checks.push(Check::fail(
             "flint-agent",
             "not found (needed to build images)",
-            "crates/flint-agent/scripts/build-agent.sh, then set FLINT_AGENT or copy dist/flint-agent-aarch64 to ~/.flint/assets/flint-agent",
+            "crates/flint-agent/scripts/build-agent.sh, then set FLINT_AGENT or install it at <prefix>/share/flint/flint-agent (or ~/.flint/assets/flint-agent)",
         )),
     }
 

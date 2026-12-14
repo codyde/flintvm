@@ -1,5 +1,14 @@
 # First-run DX review (v0.1, lane/cli @ bcc0abb)
 
+> **Status after RC1 (main @ 2e4c714).** This review is kept as the recorded
+> first-run pass. Both P0s are fixed: per-VM disk clones are writable, and forks
+> restore + reseed with a clean vsock transport (`tests/e2e-mac.sh` passes
+> 12/12 against installed RC binaries). `flint run` now auto-pulls, the repo URL
+> is correct, and `flint-vmm --help`/`--version` exist. Remaining items
+> (cp-directory error copy, VMM/log error extraction, size display) are tracked;
+> `cp` of a directory still reports `Broken pipe` in RC1. The RC install/doctor/e2e
+> evidence is in the round-2 report; `docs/benchmarks.md` owns performance.
+
 A hands-on pass over the install flow and every CLI command on the M1 Pro
 testbed (macOS 27.2.1), with a fresh `HOME`, a release tarball built by
 `scripts/release.sh`, and an image pulled from Docker Hub. The goal: find what a
@@ -265,20 +274,13 @@ pluralisation helper.
 
 ## Test-infrastructure note (not user-facing)
 
-On macOS, `cargo test --workspace` currently fails 8 tests that pass on Linux:
-
-- `crates/flintd`: `backend::fake::tests::fake_boot_and_real_agent_protocol`,
-  `backend::fake::tests::fake_file_round_trip`,
-  `manager::tests::create_start_exec_snapshot_fork_remove`.
-- `crates/flint/tests/cli.rs`: `run_executes_and_removes_the_vm`,
-  `run_propagates_the_command_exit_code`, `run_keep_ls_table_and_json`,
-  `exec_streams_stdout_stderr_and_exit_code`, `cp_uploads_and_downloads`
-  (the CLI reports `Broken pipe` after a fake boot).
-
-Both blocks appeared with the agent-client rework; they are the fake backend, not
-HVF. CI keeps the macOS test step advisory until they are fixed, while the build
-and the Linux pure-crate suite gate. The self-hosted `hvf` job runs the real
-agent e2e.
+As of main @ 2e4c714, `cargo test --workspace` on macOS fails one unit test
+that passes on Linux:
+`crates/flint-image` `store::tests::flint_config_files_follow_image_config`.
+Everything else (including the old flintd fake-backend and CLI e2e failures)
+now passes. CI keeps the macOS test step advisory until this one is fixed, while
+the build and the Linux pure-crate suite gate. The self-hosted `hvf` job runs
+`tests/e2e-mac.sh` plus the agent e2e.
 
 ## How this was tested
 

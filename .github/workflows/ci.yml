@@ -78,12 +78,12 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked
 
-      # Build is the gate. The full suite does not pass on macOS yet: the
-      # daemon's fake-backend tests (3 in flintd) and the CLI e2e tests (5 in
-      # flint) fail after the agent-client rework, while the same tests pass on
-      # Linux. Keep them visible, don't block until they are fixed; the
-      # self-hosted hvf job is the real VM gate. See docs/dx-review.md.
-      - name: Test workspace (advisory while the fake backend is fixed)
+      # Build is the gate. One flint-image unit test
+      # (store::tests::flint_config_files_follow_image_config) still fails on
+      # macOS while the rest of the workspace suite passes; keep it visible
+      # without blocking until it is fixed. The self-hosted hvf job runs the
+      # real VM/e2e gate.
+      - name: "Test workspace (advisory: one flint-image test fails on macOS)"
         continue-on-error: true
         run: cargo test --workspace --locked
 
