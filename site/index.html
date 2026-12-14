@@ -1,0 +1,1820 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>flint — Linux microVMs for coding agents on your Mac</title>
+    <meta name="description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
+    <link rel="canonical" href="https://flint.hatchway.run/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="theme-color" content="#ff5c23" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="flint" />
+    <meta property="og:title" content="flint — Linux microVMs for coding agents on your Mac" />
+    <meta property="og:description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
+    <meta property="og:url" content="https://flint.hatchway.run/" />
+    <meta property="og:image" content="https://flint.hatchway.run/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="A fleet of VMs in your Mac mini. An exploded view of 64 VM chips above a compact Mac." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="flint — Linux microVMs for coding agents on your Mac" />
+    <meta name="twitter:description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
+    <meta name="twitter:image" content="https://flint.hatchway.run/og.png" />
+    <meta name="twitter:image:alt" content="A fleet of VMs in your Mac mini. An exploded view of 64 VM chips above a compact Mac." />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        --mono: Menlo, Consolas, "Liberation Mono", monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+        --serif: Georgia, "Times New Roman", serif;
+        --width: 1160px;
+        --gap: clamp(52px, 6vw, 88px);
+        --heading: var(--sans);
+        --radius: 8px;
+        --code: var(--ink);
+        --btn: var(--ink);
+        --bt: var(--bg);
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font: 16px/1.5 var(--sans);
+        overflow-wrap: anywhere;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      pre {
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font: 600 clamp(36px, 4vw, 58px)/1.04 var(--heading);
+        letter-spacing: -0.055em;
+        text-wrap: balance;
+      }
+      h1 {
+        font-size: clamp(50px, 6vw, 90px);
+      }
+      h3,
+      summary {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+        line-height: 1.25;
+      }
+      p {
+        color: var(--muted);
+        max-width: 62ch;
+        text-wrap: pretty;
+      }
+      p:not(:first-child) {
+        margin-top: 12px;
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 4px;
+      }
+      header a,
+      footer a {
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      button,
+      summary {
+        cursor: pointer;
+      }
+      button {
+        color: inherit;
+        background: none;
+        border: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        font: 600 14px var(--sans);
+        min-height: 44px;
+        min-width: 44px;
+        flex-shrink: 0;
+        white-space: nowrap;
+        border-radius: var(--radius);
+      }
+      button:hover {
+        box-shadow: inset 0 0 0 2px currentColor;
+      }
+      button.done {
+        font-size: 20px;
+      }
+      button.done > * {
+        display: none;
+      }
+      button.done:after {
+        content: "✓";
+      }
+      :focus-visible {
+        outline: 3px solid currentColor;
+        outline-offset: 3px;
+        box-shadow: 0 0 0 4px var(--bg);
+      }
+      .wrap {
+        width: min(90%, var(--width));
+        margin: auto;
+      }
+      header,
+      nav,
+      .logo,
+      footer,
+      .cmd,
+      summary {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer,
+      summary {
+        justify-content: space-between;
+      }
+      header {
+        height: 92px;
+      }
+      nav,
+      footer {
+        gap: 32px;
+        font-size: 15px;
+        font-weight: 500;
+      }
+      .logo {
+        font: 750 34px/1 var(--sans);
+        letter-spacing: -0.065em;
+        gap: 4px;
+      }
+      .gh {
+        border: 1px solid;
+        padding: 9px 18px;
+        border-radius: 3px;
+      }
+      .lead {
+        font-size: clamp(18px, 1.55vw, 23px);
+        line-height: 1.4;
+        letter-spacing: -0.018em;
+        max-width: 48ch;
+      }
+      .hero .lead {
+        margin: 24px 0 32px;
+      }
+      code,
+      pre {
+        font: 0.9em/1.55 var(--mono);
+      }
+      .cmd {
+        background: var(--panel);
+        color: var(--code);
+        border-radius: var(--radius);
+        padding: 6px 8px 6px 20px;
+        gap: 12px;
+        text-align: left;
+        justify-content: space-between;
+      }
+      .cmd code {
+        font-size: 14px;
+        white-space: pre-wrap;
+        min-width: 0;
+        word-break: normal;
+      }
+      .install {
+        max-width: 842px;
+        padding: 10px 10px 10px 22px;
+      }
+      .install code {
+        word-break: break-all;
+        text-wrap: balance;
+      }
+      .install button {
+        background: var(--btn);
+        color: var(--bt);
+        padding: 0 18px;
+      }
+      .req {
+        font-size: 14px;
+        margin-top: 12px;
+      }
+      pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 12px 0 0 20px;
+      }
+      section {
+        padding: var(--gap) 0;
+        border-top: 1px solid var(--line);
+      }
+      .intro,
+      #how,
+      #faq,
+      #speed,
+      article {
+        display: grid;
+        grid-template-columns: 2fr 3fr;
+        gap: 6%;
+        align-items: start;
+      }
+      .intro {
+        grid-template-columns: 3fr 2fr;
+        align-items: center;
+        margin-bottom: 44px;
+      }
+      .intro p {
+        max-width: 38ch;
+      }
+      article + article {
+        border-top: 1px solid var(--line);
+        padding-top: 28px;
+        margin-top: 28px;
+      }
+      article b {
+        display: inline-grid;
+        place-items: center;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 1px solid;
+        font: 14px var(--mono);
+        margin-right: 12px;
+        vertical-align: 2px;
+      }
+      article p {
+        max-width: 42ch;
+      }
+      .branch {
+        width: min(100%, 300px);
+        color: var(--accent);
+        justify-self: end;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 32px;
+      }
+      .chart {
+        display: grid;
+        gap: 28px;
+        align-self: center;
+        font-variant-numeric: tabular-nums;
+      }
+      .chart strong {
+        float: right;
+      }
+      .chart i {
+        display: block;
+        margin-top: 10px;
+        background: var(--panel);
+        border-radius: var(--radius);
+      }
+      .chart i:before {
+        content: "";
+        display: block;
+        height: 16px;
+        width: var(--w);
+        background: var(--accent);
+        border-radius: inherit;
+        transform-origin: left;
+      }
+      summary {
+        list-style: none;
+        gap: 12px;
+        font-weight: 500;
+        padding: 20px 0;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary:after {
+        content: "+";
+      }
+      details[open] summary:after {
+        content: "−";
+      }
+      details {
+        border-bottom: 1px solid var(--line);
+      }
+      details p:not(:first-child) {
+        margin: 0 0 24px;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 44px 0;
+        flex-wrap: wrap;
+        font-size: 14px;
+      }
+      footer span {
+        margin-right: auto;
+      }
+      #status {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--ink);
+        color: var(--bg);
+        padding: 10px 20px;
+        border-radius: 8px;
+        z-index: 5;
+      }
+      #status:empty {
+        display: none;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .active i:before {
+          animation: bar 0.75s ease-out;
+        }
+        @keyframes bar {
+          from {
+            transform: scaleX(0);
+          }
+        }
+      }
+      @media (max-width: 900px) {
+        .notes {
+          grid-template-columns: 1fr;
+        }
+        nav {
+          gap: 16px;
+        }
+        .cmd code {
+          font-size: 13px;
+        }
+        footer span {
+          order: 4;
+          width: 100%;
+        }
+      }
+      @media (max-width: 740px) {
+        header {
+          height: 72px;
+        }
+        nav a:nth-child(2),
+        nav a:nth-child(3) {
+          display: none;
+        }
+        .gh {
+          padding: 7px 12px;
+        }
+        nav {
+          font-size: 14px;
+        }
+        .logo {
+          font-size: 29px;
+        }
+        .logo svg {
+          width: 29px;
+        }
+        .intro,
+        #how,
+        #faq,
+        #speed,
+        article {
+          grid-template-columns: 100%;
+          gap: 20px;
+        }
+        .intro {
+          margin-bottom: 32px;
+        }
+        .branch {
+          justify-self: start;
+          width: 190px;
+        }
+        .cmd {
+          padding: 8px 6px 8px 12px;
+          gap: 4px;
+        }
+        .install button {
+          padding: 0 10px;
+        }
+        .install button span {
+          display: none;
+        }
+        .req {
+          font-size: 13px;
+        }
+        pre {
+          padding-left: 8px;
+          font-size: 12px;
+        }
+        article pre {
+          white-space: pre-line;
+        }
+        footer {
+          gap: 16px;
+          justify-content: start;
+        }
+        footer .logo {
+          margin-right: auto;
+        }
+        h3,
+        summary {
+          font-size: 19px;
+        }
+        .hero .lead {
+          margin: 18px 0 24px;
+        }
+      }
+      nav a:nth-child(2) {
+        display: inline;
+      }
+      header nav a:first-child {
+        display: inline;
+      }
+      @media (max-width: 560px) {
+        header nav a:first-child {
+          display: none;
+        }
+      }
+      @media (max-width: 360px) {
+        nav {
+          gap: 8px;
+        }
+        .gh {
+          padding: 6px;
+        }
+      }
+      .install code {
+        word-break: normal;
+      }
+      #tools article p {
+        min-height: 0;
+      }
+      #tools .rows {
+        display: block;
+      }
+      #tools article {
+        display: grid;
+        align-items: center;
+      }
+      #tools article + article {
+        padding-top: 24px;
+        margin-top: 24px;
+      }
+      #tools article {
+        border-top-width: 1px;
+      }
+      @media (max-width: 740px) {
+        #tools article {
+          gap: 6px;
+        }
+      }
+      html {
+        --bg: #fffbf1;
+        --ink: #1b1916;
+        --muted: #574f46;
+        --line: #d2c9bb;
+        --panel: #f1ece1;
+        --accent: #ce4408;
+        --radius: 7px;
+        --width: 1250px;
+        --heading: Georgia, "Times New Roman", serif;
+      }
+      h1,
+      h2 {
+        font-weight: 400;
+        letter-spacing: -0.05em;
+      }
+      header {
+        border-bottom: 1px solid #1b191642;
+        position: relative;
+        z-index: 2;
+      }
+      .logo {
+        gap: 8px;
+        font-size: 37px;
+      }
+      .logo small {
+        font: 500 13px var(--mono);
+        padding: 4px 0 0 6px;
+        letter-spacing: 0;
+      }
+      .gh {
+        background: var(--ink);
+        color: var(--bg);
+        border: 0;
+        font-weight: 600;
+      }
+      .hero,
+      .mast {
+        margin-top: -92px;
+        padding-top: 92px;
+        background: #ff5c23;
+      }
+      .heroGrid {
+        display: grid;
+        grid-template-columns: 48% 52%;
+        align-items: center;
+        padding: 40px 0 60px;
+      }
+      .heroGrid h1 {
+        font-size: clamp(60px, 6.28vw, 97px);
+        line-height: 0.99;
+        letter-spacing: -0.055em;
+      }
+      .heroGrid .lead {
+        color: var(--ink);
+        max-width: 38ch;
+        font-size: clamp(19px, 1.58vw, 24px);
+        line-height: 1.42;
+      }
+      .install {
+        background: var(--ink);
+        color: #fff;
+        box-shadow: 0 5px 0 #1b191614;
+      }
+      .install button {
+        background: #ff803d;
+        color: #211c17;
+      }
+      .req {
+        font-weight: 500;
+        font-size: 15px;
+        margin-top: 18px;
+      }
+      .machine {
+        width: 100%;
+        display: block;
+      }
+      .fleet {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        min-width: 0;
+      }
+      .selector {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        font-size: 15px;
+        font-weight: 600;
+        margin-top: 0;
+      }
+      .switches {
+        display: flex;
+        background: #fffdf4;
+        border: 1px solid #241f1b;
+        border-radius: 3px;
+        padding: 3px;
+      }
+      .switches button {
+        padding: 0 15px;
+        min-height: 38px;
+        min-width: 50px;
+        border-radius: 26px;
+        font: 600 15px var(--sans);
+      }
+      .switches button[aria-pressed="true"] {
+        background: var(--ink);
+        color: white;
+      }
+
+      .log {
+        background: #1b1916;
+        color: #fffdf4;
+        position: relative;
+        overflow: hidden;
+      }
+
+      .log .wrap {
+        display: grid;
+        grid-template-columns: 36% 39% 19%;
+        gap: 3%;
+        align-items: center;
+        min-height: 188px;
+        padding-block: 36px;
+        position: relative;
+        z-index: 1;
+      }
+      .log h2 {
+        font-size: clamp(36px, 3.9vw, 57px);
+        color: #ff7337;
+        letter-spacing: -0.04em;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.1;
+      }
+      .log p {
+        color: #fffdf4;
+        font-size: 18px;
+        line-height: 1.5;
+        margin: 0;
+      }
+      .log a {
+        justify-self: end;
+        font-weight: 600;
+      }
+      .log small {
+        display: block;
+        font-size: 14px;
+        color: #e0dacf;
+        margin-top: 8px;
+      }
+      .wrap:has(> section) {
+        max-width: 1130px;
+      }
+      #start,
+      #flow {
+        border-top: 0;
+      }
+      .intro h2 {
+        max-width: 20ch;
+      }
+      article b {
+        border: 0;
+        background: #ff6429;
+        color: #241d15;
+        font-weight: 700;
+      }
+      .cmd:not(.install) {
+        border: 1px solid #e6dfd2;
+      }
+      #speed {
+        display: block;
+        padding: 48px;
+        background: #f3ece0;
+        border: 0;
+        border-radius: 3px;
+      }
+      #speed h2 {
+        margin-bottom: 32px;
+      }
+      .numbers {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 24px;
+      }
+      .numbers strong {
+        display: block;
+        font: 500 clamp(30px, 2.7vw, 42px)/1.2 var(--sans);
+        letter-spacing: -0.06em;
+      }
+      .numbers p {
+        margin-top: 8px;
+        line-height: 1.35;
+      }
+      .numbers div {
+        border-top: 2px solid #ff6326;
+        padding-top: 20px;
+      }
+      #speed > p {
+        margin-top: 28px;
+        max-width: none;
+        font-size: 15px;
+      }
+      #speed a {
+        font-weight: bold;
+        color: var(--ink);
+      }
+      #faq summary:after {
+        color: var(--accent);
+      }
+
+      .gh,
+      .cmd,
+      .cmd button,
+      .switches,
+      .switches button,
+      #speed,
+      article b {
+        border-radius: 3px;
+      }
+      .install button {
+        background: var(--bg);
+        color: var(--ink);
+      }
+      .install {
+        box-shadow: none;
+      }
+      .selector {
+        margin-top: 12px;
+      }
+      .switches {
+        border: 2px solid var(--ink);
+        background: transparent;
+      }
+      .switches button {
+        font-family: var(--mono);
+      }
+      .cell {
+        color: #ff631c;
+      }
+      .array[data-size="64"] .cell {
+        color: #ee581c;
+        opacity: 0.88;
+      }
+      .cell.off {
+        display: none;
+      }
+      .array:not([data-size="64"]) .cell[data-rank="0"] {
+        color: #ffd088;
+      }
+      #speed {
+        background: #1d1c19;
+        color: #fcf9ed;
+        --muted: #e9e5da;
+      }
+      #speed a {
+        color: #ff915d;
+      }
+      .numbers strong {
+        color: #ff884c;
+      }
+      .log:after {
+        content: "";
+        position: absolute;
+        inset: 0 0 0 auto;
+        width: 22%;
+        pointer-events: none;
+        background: repeating-linear-gradient(115deg, transparent 0 9px, #ff702629 9px 10px);
+        mask-image: linear-gradient(90deg, transparent, #000);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .array[data-size="64"] .cell {
+          animation: idle 0.65s var(--delay) ease-out backwards;
+        }
+        .array[data-size="1"] .cell {
+          animation: boot 0.42s ease-out backwards;
+        }
+        .array:is([data-size="8"], [data-size="32"]) .cell:not([data-rank="0"]) {
+          animation: fork 0.54s var(--delay) cubic-bezier(0.15, 0.7, 0.2, 1) backwards;
+        }
+        @keyframes boot {
+          from {
+            transform: scale(0.05);
+            opacity: 0;
+          }
+          to {
+            transform: none;
+          }
+        }
+        @keyframes fork {
+          from {
+            transform: translate(var(--dx), var(--dy)) scale(0.35);
+            opacity: 0;
+          }
+          to {
+            transform: none;
+            opacity: 1;
+          }
+        }
+        @keyframes idle {
+          from {
+            transform: translateY(-11px);
+            opacity: 0;
+          }
+          55% {
+            opacity: 1;
+            color: #ffb573;
+          }
+          to {
+            opacity: 0.88;
+          }
+        }
+      }
+
+      @media (max-width: 1050px) {
+        .heroGrid h1 {
+          font-size: 6.5vw;
+        }
+        .log p {
+          font-size: 16px;
+        }
+        .selector {
+          gap: 10px;
+        }
+        .switches button {
+          min-width: 44px;
+          padding: 0 10px;
+        }
+        .numbers {
+          grid-template-columns: 1fr 1fr;
+        }
+      }
+      @media (max-width: 740px) {
+        .hero,
+        .mast {
+          margin-top: -72px;
+          padding-top: 72px;
+        }
+        .logo {
+          font-size: 30px;
+          gap: 4px;
+        }
+        .logo small {
+          font-size: 11px;
+        }
+        .heroGrid {
+          grid-template-columns: 100%;
+          padding: 38px 0 26px;
+          gap: 20px;
+        }
+        .heroGrid h1 {
+          font-size: clamp(44px, 12.8vw, 76px);
+        }
+        .heroGrid .lead {
+          font-size: 18px;
+          margin: 16px 0 20px;
+        }
+        .req {
+          font-size: 13px;
+          line-height: 1.4;
+          margin-top: 12px;
+        }
+        .fleet {
+          width: min(100%, 460px);
+          margin: auto;
+        }
+        .selector {
+          font-size: 14px;
+        }
+        .switches button {
+          min-height: 40px;
+        }
+        .log .wrap {
+          display: block;
+          padding: 28px 0;
+        }
+        .log p {
+          margin: 12px 0;
+        }
+        .log small {
+          margin-top: 12px;
+        }
+        .log a {
+          display: inline-block;
+          padding: 6px 0;
+        }
+        .log:after {
+          width: 36%;
+        }
+        #speed {
+          padding: 28px 20px;
+        }
+        .numbers {
+          gap: 24px 14px;
+        }
+        .numbers strong {
+          font-size: clamp(23px, 6.3vw, 30px);
+        }
+        .numbers p,
+        #speed > p {
+          font-size: 14px;
+        }
+        .numbers div {
+          padding-top: 12px;
+        }
+        #speed h2 {
+          margin-bottom: 24px;
+        }
+      }
+      @media (max-width: 375px) {
+        .logo small {
+          display: none;
+        }
+        .selector {
+          gap: 6px;
+        }
+        .selector button {
+          min-width: 38px;
+        }
+        .selector {
+          font-size: 13px;
+        }
+      }
+      footer .license {
+        margin-right: 0;
+        order: 0;
+        width: auto;
+      }
+      #install {
+        scroll-margin-top: 20vh;
+      }
+      .install code {
+        overflow-wrap: anywhere;
+        text-wrap: pretty;
+      }
+      @media (max-width: 740px) {
+        .install code {
+          word-break: normal;
+          text-wrap: balance;
+        }
+      }
+      @media (min-width: 1100px) {
+        .install code {
+          font-size: 13px;
+        }
+      }
+      @media (max-width: 400px) {
+        .logo small {
+          display: none;
+        }
+      }
+      .install button {
+        padding-inline: 12px;
+      }
+      .install {
+        padding-left: 16px;
+        gap: 8px;
+      }
+      @media (min-width: 741px) {
+        .heroGrid {
+          padding: 24px 0 38px;
+        }
+        .log .wrap {
+          min-height: 158px;
+          padding-block: 28px;
+        }
+        .heroGrid .install code {
+          font-size: 13px;
+          letter-spacing: -0.15px;
+        }
+      }
+      @media (max-width: 740px) {
+        .install {
+          padding-left: 12px;
+        }
+        .install button {
+          padding-inline: 10px;
+        }
+      }
+      @media (min-width: 741px) {
+        .heroGrid {
+          padding: 16px 0 28px;
+        }
+        .machine {
+          max-height: 535px;
+        }
+        .log .wrap {
+          min-height: 146px;
+          padding-block: 24px;
+        }
+      }
+      @media (max-width: 740px) {
+        .numbers strong {
+          font-size: clamp(20px, 5.65vw, 30px);
+          white-space: nowrap;
+        }
+        .selector {
+          margin-top: 6px;
+        }
+      }
+      .cmd + .cmd { margin-top: 10px; }
+      .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+    </style></head
+  ><body id="top"
+    ><header class="wrap"
+      ><a class="logo" href="#top"
+        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flint<small>v0.1.2</small></a
+      ><nav
+        ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
+        ><a class="gh" href="#install">Install</a></nav
+      ></header
+    ><main
+      ><div class="hero"
+        ><div class="wrap heroGrid"
+          ><div
+            ><h1>A fleet of VMs<br />in your Mac mini.</h1
+            ><p class="lead"
+              >Give each coding agent its own Linux microVM. Fork a workspace, try ideas in parallel and pull
+              the best result back as a Git branch.</p
+            ><div id="install" class="cmd install"
+              ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+                ><svg
+                  width="19"
+                  height="19"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                >
+                  <rect x="8" y="8" width="13" height="13" rx="2" />
+                  <path d="M15 5V3H3V15H5" /></svg
+                ><span>Copy</span></button
+              ></div
+            ><div class="req">Apple silicon · macOS 15+ · No sudo<br />v0.1.2 preview · Check the installed version before continuing.</div></div
+          ><div class="fleet"
+            ><svg class="machine" viewBox="0 0 720 616" aria-hidden="true">
+        <defs>
+          <linearGradient id="case">
+            <stop stop-color="#95928f" />
+            <stop offset=".055" stop-color="#e0ded7" />
+            <stop offset=".435" stop-color="#cccac5" />
+            <stop offset=".48" stop-color="#f5f4ee" />
+            <stop offset=".525" stop-color="#a6a49f" />
+            <stop offset=".56" stop-color="#777570" />
+            <stop offset=".92" stop-color="#95938e" />
+            <stop offset="1" stop-color="#615f5a" />
+          </linearGradient>
+          <linearGradient id="face" x2=".3" y2="1">
+            <stop stop-color="#494843" />
+            <stop offset="1" stop-color="#252421" />
+          </linearGradient>
+          <linearGradient id="socket" x2=".2" y2="1">
+            <stop stop-color="#11110f" />
+            <stop offset="1" stop-color="#484742" />
+          </linearGradient>
+          <path
+            id="rim"
+            d="M55 232L316 104Q360 83 404 104L665 232Q718 258 665 284L404 414Q360 436 316 414L55 284Q2 258 55 232Z"
+          />
+          <pattern id="holes" width="7" height="7" patternUnits="userSpaceOnUse">
+            <circle cx="3" cy="3" r="1.35" fill="#171714" />
+          </pattern>
+          <g id="tile">
+            <path d="M-31 0V9L0 24 31 9V0" fill="#11110f" stroke="#080807" stroke-linejoin="round" stroke-width="2" />
+            <path d="M-30 1V8L0 23V15" fill="#595751" />
+            <path
+              d="M-31 0 0-15.5 31 0 0 15.5Z"
+              fill="url(#face)"
+              stroke="#77736c"
+              stroke-linejoin="round"
+              stroke-width="1.3"
+            />
+            <circle cx="-16" cy="0" r="3.1" fill="#191815" />
+          </g>
+          <g id="lit">
+            <path d="M-31 0V8L0 23 31 8V0" fill="#712407" />
+            <path d="M-31 0V8L0 23V15" fill="#c24410" />
+            <path
+              d="M-31 0 0-15.5 31 0 0 15.5Z"
+              fill="currentColor"
+              stroke="#ffa270"
+              stroke-width="1.3"
+              stroke-linejoin="round"
+            />
+            <circle cx="-16" cy="0" r="4.1" fill="#37231a" />
+            <circle cx="-16" cy="0" r="3" fill="#fff9d8" />
+            <path d="M2 9L20 0" stroke="#9c3613" stroke-width="1.5" />
+          </g>
+          <g id="fastener">
+            <ellipse rx="7" ry="4" fill="#c9c5b9" />
+            <path d="M-4-2 4 2M4-2-4 2" stroke="#292722" stroke-width="1.6" />
+          </g>
+        </defs>
+        <use href="#rim" transform="translate(0 173)" fill="#c83c09" />
+        <use href="#rim" transform="translate(40 210) scale(.89)" fill="#252420" stroke="#141310" stroke-width="4" />
+        <g transform="translate(0 43)">
+          <path
+            d="M29 258V375Q29 390 55 402L316 532Q360 554 404 532L665 402Q691 390 691 375V258Z"
+            fill="url(#case)"
+            stroke="#1b1915"
+            stroke-width="3"
+          />
+          <use href="#rim" fill="#eeece6" stroke="#201e19" stroke-width="3" />
+          <use
+            href="#rim"
+            transform="translate(18 13) scale(.95)"
+            fill="url(#socket)"
+            stroke="#898682"
+            stroke-width="2"
+          />
+          <use href="#rim" transform="translate(36 34) scale(.9)" fill="url(#holes)" />
+          <g transform="matrix(1 .5 0 1 65 354)">
+            <rect width="38" height="13" rx="6" fill="#151513" />
+            <rect x="53" width="38" height="13" rx="6" fill="#151513" />
+            <path d="M6 7h26M59 7h26" stroke="#827f78" stroke-width="3" />
+            <circle cx="114" cy="7" r="8" fill="#34332f" />
+            <circle cx="114" cy="7" r="5" fill="#090908" />
+            <circle cx="233" cy="6" r="5" fill="#fff" stroke="#aaa7a1" stroke-width="2" />
+          </g>
+          <g transform="matrix(1 -.5 0 1 433 464)">
+            <rect x="0" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="7" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="14" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="21" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="28" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="35" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="42" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="49" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="56" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="63" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="70" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="77" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="84" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="91" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="98" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="105" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="112" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="119" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="126" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="133" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="140" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="147" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="154" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="161" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="168" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="175" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="182" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="189" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="196" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+            <rect x="203" y="0" width="3.6" rx="1.8" height="35" fill="#24231f" />
+          </g>
+        </g>
+        <path d="M67 215V302M653 215V302M360 347V458" stroke="#171611" stroke-dasharray="6 5" stroke-width="2" />
+        <g transform="translate(0 -72)">
+          <path
+            d="M49 257V284Q49 297 69 307L326 434Q360 451 394 434L651 307Q671 297 671 284V257Z"
+            fill="#141310"
+            stroke="#13120f"
+            stroke-width="2"
+          />
+          <path fill="#383732" d="M50 264V283Q50 296 69 305L326 432Q337 438 360 441V404Z" />
+          <use
+            href="#rim"
+            transform="translate(21.6 15.5) scale(.94)"
+            fill="#141410"
+            stroke="#0c0c0b"
+            stroke-width="3"
+          />
+          <use href="#rim" transform="translate(29 21) scale(.92)" fill="none" stroke="#a6a19a" stroke-width="1.2" />
+          <use href="#rim" transform="translate(47 34) scale(.87)" fill="none" stroke="#eb7434" stroke-width="1.2" />
+          <use href="#fastener" x="360" y="116" />
+          <use href="#fastener" x="360" y="402" />
+          <use href="#fastener" x="74" y="258" />
+          <use href="#fastener" x="646" y="258" />
+          <g
+            transform="matrix(1 .5 0 1 81 305)"
+            fill="#fff8e6"
+            font-family="monospace"
+            font-size="14"
+            letter-spacing="2"
+          >
+            <text>FLINT / VM ARRAY</text>
+            <path stroke="#ff692d" stroke-width="3" d="M210 -5h26" />
+          </g>
+          <path stroke="#ffba81" stroke-width="3.5" d="M405 419.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M413 415.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M421 411.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M429 407.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M437 403.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M445 399.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M453 395.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M461 391.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M469 387.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M477 383.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M485 379.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M493 375.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M501 371.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M509 367.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M517 363.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M525 359.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M533 355.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M541 351.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M549 347.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M557 343.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M565 339.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M573 335.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M581 331.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M589 327.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M597 323.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M605 319.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M613 315.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M621 311.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M629 307.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M637 303.0v13" />
+          <path stroke="#ffba81" stroke-width="3.5" d="M645 299.0v13" />
+        </g>
+        <g class="array" data-size="64">
+          <g transform="translate(360 56)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="60" style="--dx: 0px; --dy: 102px; --delay: 387ms" />
+          </g>
+          <g transform="translate(326 73)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="52" style="--dx: 34px; --dy: 85px; --delay: 361ms" />
+          </g>
+          <g transform="translate(394 73)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="54" style="--dx: -34px; --dy: 85px; --delay: 367ms" />
+          </g>
+          <g transform="translate(360 90)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="34" style="--dx: 0px; --dy: 68px; --delay: 292ms" />
+          </g>
+          <g transform="translate(292 90)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="44" style="--dx: 68px; --dy: 68px; --delay: 332ms" />
+          </g>
+          <g transform="translate(428 90)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="46" style="--dx: -68px; --dy: 68px; --delay: 339ms" />
+          </g>
+          <g transform="translate(326 107)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="24" style="--dx: 34px; --dy: 51px; --delay: 245ms" />
+          </g>
+          <g transform="translate(394 107)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="26" style="--dx: -34px; --dy: 51px; --delay: 255ms" />
+          </g>
+          <g transform="translate(258 107)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="32" style="--dx: 102px; --dy: 51px; --delay: 283ms" />
+          </g>
+          <g transform="translate(462 107)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="36" style="--dx: -102px; --dy: 51px; --delay: 300ms" />
+          </g>
+          <g transform="translate(360 124)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="12" style="--dx: 0px; --dy: 34px; --delay: 173ms" />
+          </g>
+          <g transform="translate(292 124)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="16" style="--dx: 68px; --dy: 34px; --delay: 200ms" />
+          </g>
+          <g transform="translate(428 124)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="18" style="--dx: -68px; --dy: 34px; --delay: 212ms" />
+          </g>
+          <g transform="translate(224 124)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="33" style="--dx: 136px; --dy: 34px; --delay: 287ms" />
+          </g>
+          <g transform="translate(496 124)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="38" style="--dx: -136px; --dy: 34px; --delay: 308ms" />
+          </g>
+          <g transform="translate(326 141)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="4" style="--dx: 34px; --dy: 17px; --delay: 100ms" />
+          </g>
+          <g transform="translate(394 141)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="6" style="--dx: -34px; --dy: 17px; --delay: 122ms" />
+          </g>
+          <g transform="translate(258 141)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="17" style="--dx: 102px; --dy: 17px; --delay: 206ms" />
+          </g>
+          <g transform="translate(462 141)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="20" style="--dx: -102px; --dy: 17px; --delay: 224ms" />
+          </g>
+          <g transform="translate(190 141)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="45" style="--dx: 170px; --dy: 17px; --delay: 335ms" />
+          </g>
+          <g transform="translate(530 141)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="48" style="--dx: -170px; --dy: 17px; --delay: 346ms" />
+          </g>
+          <g transform="translate(360 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="0" style="--dx: 0px; --dy: 0px; --delay: 0ms" />
+          </g>
+          <g transform="translate(292 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="5" style="--dx: 68px; --dy: 0px; --delay: 112ms" />
+          </g>
+          <g transform="translate(428 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="8" style="--dx: -68px; --dy: 0px; --delay: 141ms" />
+          </g>
+          <g transform="translate(224 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="25" style="--dx: 136px; --dy: 0px; --delay: 250ms" />
+          </g>
+          <g transform="translate(496 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="28" style="--dx: -136px; --dy: 0px; --delay: 265ms" />
+          </g>
+          <g transform="translate(156 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="53" style="--dx: 204px; --dy: 0px; --delay: 364ms" />
+          </g>
+          <g transform="translate(564 158)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="56" style="--dx: -204px; --dy: 0px; --delay: 374ms" />
+          </g>
+          <g transform="translate(326 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="1" style="--dx: 34px; --dy: -17px; --delay: 50ms" />
+          </g>
+          <g transform="translate(394 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="2" style="--dx: -34px; --dy: -17px; --delay: 71ms" />
+          </g>
+          <g transform="translate(258 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="13" style="--dx: 102px; --dy: -17px; --delay: 180ms" />
+          </g>
+          <g transform="translate(462 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="14" style="--dx: -102px; --dy: -17px; --delay: 187ms" />
+          </g>
+          <g transform="translate(190 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="35" style="--dx: 170px; --dy: -17px; --delay: 296ms" />
+          </g>
+          <g transform="translate(530 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="40" style="--dx: -170px; --dy: -17px; --delay: 316ms" />
+          </g>
+          <g transform="translate(122 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="61" style="--dx: 238px; --dy: -17px; --delay: 391ms" />
+          </g>
+          <g transform="translate(598 175)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="62" style="--dx: -238px; --dy: -17px; --delay: 394ms" />
+          </g>
+          <g transform="translate(360 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="3" style="--dx: 0px; --dy: -34px; --delay: 87ms" />
+          </g>
+          <g transform="translate(292 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="7" style="--dx: 68px; --dy: -34px; --delay: 132ms" />
+          </g>
+          <g transform="translate(428 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="10" style="--dx: -68px; --dy: -34px; --delay: 158ms" />
+          </g>
+          <g transform="translate(224 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="27" style="--dx: 136px; --dy: -34px; --delay: 260ms" />
+          </g>
+          <g transform="translate(496 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="30" style="--dx: -136px; --dy: -34px; --delay: 274ms" />
+          </g>
+          <g transform="translate(156 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="55" style="--dx: 204px; --dy: -34px; --delay: 371ms" />
+          </g>
+          <g transform="translate(564 192)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="58" style="--dx: -204px; --dy: -34px; --delay: 381ms" />
+          </g>
+          <g transform="translate(326 209)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="9" style="--dx: 34px; --dy: -51px; --delay: 150ms" />
+          </g>
+          <g transform="translate(394 209)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="11" style="--dx: -34px; --dy: -51px; --delay: 166ms" />
+          </g>
+          <g transform="translate(258 209)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="19" style="--dx: 102px; --dy: -51px; --delay: 218ms" />
+          </g>
+          <g transform="translate(462 209)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="22" style="--dx: -102px; --dy: -51px; --delay: 235ms" />
+          </g>
+          <g transform="translate(190 209)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="47" style="--dx: 170px; --dy: -51px; --delay: 343ms" />
+          </g>
+          <g transform="translate(530 209)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="50" style="--dx: -170px; --dy: -51px; --delay: 354ms" />
+          </g>
+          <g transform="translate(360 226)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="15" style="--dx: 0px; --dy: -68px; --delay: 194ms" />
+          </g>
+          <g transform="translate(292 226)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="21" style="--dx: 68px; --dy: -68px; --delay: 229ms" />
+          </g>
+          <g transform="translate(428 226)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="23" style="--dx: -68px; --dy: -68px; --delay: 240ms" />
+          </g>
+          <g transform="translate(224 226)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="37" style="--dx: 136px; --dy: -68px; --delay: 304ms" />
+          </g>
+          <g transform="translate(496 226)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="42" style="--dx: -136px; --dy: -68px; --delay: 324ms" />
+          </g>
+          <g transform="translate(326 243)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="29" style="--dx: 34px; --dy: -85px; --delay: 269ms" />
+          </g>
+          <g transform="translate(394 243)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="31" style="--dx: -34px; --dy: -85px; --delay: 278ms" />
+          </g>
+          <g transform="translate(258 243)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="39" style="--dx: 102px; --dy: -85px; --delay: 312ms" />
+          </g>
+          <g transform="translate(462 243)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="43" style="--dx: -102px; --dy: -85px; --delay: 328ms" />
+          </g>
+          <g transform="translate(360 260)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="41" style="--dx: 0px; --dy: -102px; --delay: 320ms" />
+          </g>
+          <g transform="translate(292 260)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="49" style="--dx: 68px; --dy: -102px; --delay: 350ms" />
+          </g>
+          <g transform="translate(428 260)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="51" style="--dx: -68px; --dy: -102px; --delay: 357ms" />
+          </g>
+          <g transform="translate(326 277)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="57" style="--dx: 34px; --dy: -119px; --delay: 377ms" />
+          </g>
+          <g transform="translate(394 277)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="59" style="--dx: -34px; --dy: -119px; --delay: 384ms" />
+          </g>
+          <g transform="translate(360 294)">
+            <use href="#tile" />
+            <use href="#lit" class="cell" data-rank="63" style="--dx: 0px; --dy: -136px; --delay: 397ms" />
+          </g>
+        </g>
+      </svg><div class="selector"
+              ><span id="pick">Fleet size</span
+              ><div role="group" aria-labelledby="pick" class="switches"
+                ><button aria-label="Show 1 VM" aria-pressed="false">1</button
+                ><button aria-label="Show 8 VMs" aria-pressed="false">8</button
+                ><button aria-label="Show 32 VMs" aria-pressed="false">32</button
+                ><button aria-label="Show 64 VMs" aria-pressed="true">64</button></div
+              ></div
+            ></div
+          ></div
+        ></div
+      ><div class="log"
+        ><div class="wrap" aria-live="polite" aria-atomic="true"
+          ><div><h2 id="metric">395.5 MiB</h2><small>M1 Pro · 512 MiB per guest</small></div
+          ><p id="measure"
+            >64 idle Linux VMs, each with 512 MiB of RAM. Copy-on-write keeps the physical footprint near 6
+            MiB per VM.</p
+          ><a href="benchmarks/#density" id="view">View benchmarks →</a></div
+        ></div
+      ><div class="wrap"
+        ><section id="start"
+          ><div class="intro"
+            ><h2>Your first workspace</h2
+            ><p
+              >On v0.1.2, run <code>flint</code> without arguments for a three-command quickstart in your terminal.</p
+            ></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3><b>1</b>Install flint</h3
+                ><p>The installer downloads the latest public release. If it’s older than v0.1.2, these steps may differ and you may need Homebrew. The v0.1.2 installer adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div
+                >
+              </div></article
+            ><article
+              ><div
+                ><h3><b>2</b>Boot Linux</h3
+                ><p>You’ll need internet access to pull Alpine. Look for <code>aarch64 Linux</code>. If something looks off, run <code>flint doctor</code>.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint run alpine -- uname -a</code><button aria-label="Copy flint run alpine -- uname -a"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div
+                ><pre aria-label="Sample output excerpt">
+…
+Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
+…</pre>
+              </div></article
+            ><article
+              ><div
+                ><h3><b>3</b>Bring your repo</h3
+                ><p
+                  >On your Mac, start in a Git repo with at least one commit. flint copies it to <code>/work</code>. The one-time agent build needs internet access and about 3 GB of disk space. Allow about 2½ minutes on an M1 Pro. Progress updates appear between steps.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace create demo --image agent --repo . --net llm</code><button aria-label="Copy flint workspace create demo --image agent --repo . --net llm"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3><b>4</b>Open a shell</h3
+                ><p
+                  >The shell opens in <code>/work</code> as the agent user. Claude Code, Codex and opencode are installed. Bring your own login or API key. Type <code>exit</code> to return to your Mac before forking.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace shell demo</code><button aria-label="Copy flint workspace shell demo"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="speed"
+          ><h2>From one VM to a fleet</h2
+          ><div class="numbers"
+            ><div><strong>122 ms</strong><p>Cold boot to guest reply, 1 vCPU, p50</p></div
+            ><div><strong>18.9 ms</strong><p>Warm restore to guest reply, 2 vCPUs, p50</p></div
+            ><div><strong>~110–130 ms</strong><p>Fork 8 VMs through the CLI</p></div
+            ><div><strong>115.4 ms</strong><p>Restore 32 VMs in parallel, raw VMM, p50</p></div></div
+          ><p
+            >M1 Pro, 512 MiB per VM. Boot and restore: 50 runs each. Parallel restore: 3 runs. The CLI range comes from a separate test. Across 16 idle clones sampled for two seconds, median CPU use was 0.25%. <a href="benchmarks/">Explore the measurements →</a></p
+          ></section
+        ><section id="flow"
+          ><div class="intro"
+            ><h2>One repo, four attempts</h2
+            ><svg viewBox="0 0 300 90" class="branch" fill="none" stroke="currentColor" stroke-width="2">
+              <path
+                d="M5 45H45C90 45 70 9 115 9H208M45 45C90 45 70 33 115 33H208M45 45C90 45 70 81 115 81H208"
+                opacity=".38"
+              />
+              <path d="M5 45H45C90 45 70 57 115 57H208C248 57 220 45 290 45" />
+              <circle cx="6" cy="45" r="5" fill="currentColor" />
+              <circle cx="208" cy="9" r="5" fill="currentColor" />
+              <circle cx="208" cy="33" r="5" fill="currentColor" />
+              <circle cx="208" cy="57" r="5" fill="currentColor" />
+              <circle cx="208" cy="81" r="5" fill="currentColor" />
+              <circle cx="290" cy="45" r="5" fill="currentColor" /></svg></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3><b>1</b>Try four approaches</h3
+                ><p
+                  >Run these commands on your Mac in the same repo. Each fork starts with its own copy of the workspace. Pick one of the four names it prints.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace fork demo -n 4 --name-prefix task-</code><button aria-label="Copy flint workspace fork demo -n 4 --name-prefix task-"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3><b>2</b>Compare the changes</h3
+                ><p
+                  >Run the first command, paste your chosen fork name and press Return. Then copy the next block. This example creates a file in that fork and shows the diff against the starting commit.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>read -r trial</code><button aria-label="Copy fork name reader"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div>
+                <div class="cmd"
+                  ><code>flint workspace exec "$trial" -- sh -c 'cd /work &amp;&amp; echo hello &gt; flint-example.txt'
+flint workspace diff "$trial"</code><button aria-label="Copy edit and diff commands"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3><b>3</b>Keep the best one</h3
+                ><p>Stay in the same terminal. Pull the change into a new branch named <code>result-1</code>. Your current working tree stays untouched.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace pull "$trial" --branch result-1</code><button aria-label="Copy branch command"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="tools"
+          ><div class="intro"><h2>Inside the workspace</h2></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3>Prebuild the agent image</h3
+                ><p
+                  >You can build the agent image before creating a workspace. It includes Node.js, Python, uv and Git. If you followed the quickstart, this reuses the cached image.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint pull agent</code><button aria-label="Copy flint pull agent"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>Edit files live</h3
+                ><p
+                  >Share the current folder with Alpine through virtio-fs. Guest writes change your Mac’s files. On our test directory the non-root agent user could read the mount but couldn’t write to it.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace create web --image alpine --mount .:/work</code><button aria-label="Copy flint workspace create web --image alpine --mount .:/work"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>Connect an agent</h3
+                ><p
+                  >With Claude Code and flint on your Mac’s PATH, register <code>flint mcp</code> as a stdio server. Run this on the Mac, not in the guest.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>claude mcp add flint -- flint mcp</code><button aria-label="Copy claude mcp add flint -- flint mcp"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="how"
+          ><h2>How it works</h2
+          ><div class="notes"
+            ><div
+              ><h3>A VM per workspace</h3
+              ><p
+                >Each workspace has its own Linux kernel and disk. Apple’s Hypervisor.framework runs the VM
+                through flint’s Rust virtual machine monitor (VMM).</p
+              ></div
+            ><div
+              ><h3>Copy-on-write forks</h3
+              ><p
+                >flint ships its own kernel and guest agent. Forks start from a snapshot and share unchanged
+                memory pages until a guest writes to them.</p
+              ></div
+            ><div
+              ><h3>Network access</h3
+              ><p
+                >At creation, use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound access. For a custom list, try <code>--net allow:github.com,pypi.org</code>. See demo’s decisions with <code>flint net log demo</code>.</p
+              ></div
+            ><div
+              ><h3>Secret handling</h3
+              ><p
+                >Add <code>--secret KEY=@file</code> at creation to read a local file named <code>file</code> into the guest environment as <code>KEY</code>. Keep the file outside your repo. New commands in forks don’t inherit it by default. Running processes can retain secrets in memory.</p
+              ></div
+            ></div
+          ></section
+        ><section id="faq"
+          ><h2>FAQ</h2
+          ><div
+            ><details
+              ><summary>What do I need to install?</summary
+              ><p
+                >You need Apple silicon, macOS 15 or newer and internet access. The v0.1.2 download is about 25 MiB, plus images. It installs under <code>~/.flint</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
+              ></details
+            ><details
+              ><summary>Can my agent drive flint directly?</summary
+              ><p
+                >Yes. With <code>flint mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.2 test.</p
+              ></details
+            ><details
+              ><summary>Can I come back to a running process?</summary
+              ><p
+                >Run <code>flint workspace stop demo</code>, then <code>flint workspace start demo</code>. A warm resume kept our running process alive. To pause after 30 idle minutes, add <code>--idle 1800</code> when creating the workspace.</p
+              ></details
+            ><details
+              ><summary>Can I use Docker images?</summary
+              ><p
+                >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready.</p
+              ></details
+            ></div
+          ></section
+        ></div
+      ></main
+    ><div class="wrap"
+      ><footer
+        ><a href="#top" class="logo"
+          ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flint</a
+        ><span>With thanks to Firecracker, libkrun and ignition.</span
+        ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
+      ></div
+    ><div id="status" role="status"></div
+    ><script>
+      const statusBox = document.querySelector("#status");
+      let timer;
+      document.querySelectorAll(".cmd button").forEach(
+        (button) =>
+          (button.onclick = async () => {
+            const code = button.previousElementSibling;
+            try {
+              await navigator.clipboard.writeText(code.textContent);
+              button.classList.add("done");
+              setTimeout(() => button.classList.remove("done"), 1800);
+              statusBox.textContent = "Copied";
+            } catch {
+              const r = document.createRange();
+              r.selectNodeContents(code);
+              getSelection().removeAllRanges();
+              getSelection().addRange(r);
+              statusBox.textContent = "Selected. Press ⌘C to copy.";
+            }
+            clearTimeout(timer);
+            timer = setTimeout(() => (statusBox.textContent = ""), 2000);
+          }),
+      );
+      const readings = {
+        1: ["122 ms", "1 vCPU, cold boot to first guest reply. A 2-vCPU warm restore took 18.9 ms to first reply. Both are medians of 50 runs."],
+        8: ["~110\u2013130 ms", "8 VMs forked from a single snapshot through the CLI, including command-line overhead."],
+        32: [
+          "115.4 ms",
+          "32 parallel restores from one snapshot. Median of 3 runs to the last reply, raw VMM.",
+        ],
+        64: [
+          "395.5 MiB",
+          "64 idle Linux VMs, each with 512 MiB of RAM. Copy-on-write keeps the physical footprint near 6 MiB per VM.",
+        ],
+      };
+      const cells = document.querySelectorAll(".cell");
+      const picks = document.querySelectorAll(".switches button");
+      picks.forEach((button) =>
+        button.addEventListener("click", () => {
+          const n = Number(button.textContent);
+ document.querySelector(".array").dataset.size=String(n);
+          picks.forEach((other) => other.setAttribute("aria-pressed", String(button === other)));
+          cells.forEach((tile) => tile.classList.toggle("off", Number(tile.dataset.rank) >= n));
+          const [metric, description] = readings[n];
+          document.getElementById("metric").textContent = metric;
+          document.getElementById("measure").textContent = description;
+          document.getElementById("view").href =
+            "benchmarks/#" + (n === 1 ? "boot" : n === 64 ? "density" : "fork");
+        }),
+      );
+    </script></body
+  ></html
+>
