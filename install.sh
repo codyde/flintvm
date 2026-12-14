@@ -153,7 +153,7 @@ case "$FROM" in
     TARBALL="$TMP/$NAME.tar.gz"
     curl -fL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 \
       --progress-bar -o "$TARBALL" "$URL" || die "download failed: $URL
-       Does release v$VERSION exist? See https://github.com/$REPO/releases"
+       Does release v$VERSION exist? Check ${DIST_URL:-https://github.com/$REPO/releases}"
     SHA_FILE="$TMP/$NAME.tar.gz.sha256"
     curl -fL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 \
       -o "$SHA_FILE" "$URL.sha256" 2>/dev/null || SHA_FILE=""
@@ -351,5 +351,5 @@ echo "  flint doctor                       # check this Mac"
 echo "  flint run alpine -- uname -a       # first run pulls alpine, then boots (p50 151 ms, 2 vCPU)"
 echo
 echo "Later boots reuse the local image; no network needed after the first pull."
-echo "Docs: https://github.com/$REPO"
+echo "Docs: https://flint-build.hatchway.run/landing/"
 echo "Uninstall: rm -f \"$BIN_DIR\"/{flint,flintd,flint-vmm}; rm -rf \"$SHARE_DIR\" \"$DOC_DIR\""
