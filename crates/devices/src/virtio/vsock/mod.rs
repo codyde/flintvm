@@ -28,10 +28,19 @@ impl VsockDevice {
     fn handle_tx(&mut self, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
         let mut serviced = false;
         while let Some(chain) = vq.pop_avail(mem) {
-            if let Some(bytes) = chain.read(mem, VSOCK_HDR_SIZE + connection::BUF_ALLOC as usize)
-                && let Some(hdr) = VsockHeader::from_bytes(&bytes)
-            {
-                self.muxer.handle_tx(&hdr, &bytes[VSOCK_HDR_SIZE..]);
+            match chain.read(mem, VSOCK_HDR_SIZE + connection::BUF_ALLOC as usize) {
+                Some(bytes) => match VsockHeader::from_bytes(&bytes) {
+                    Some(hdr) => self.muxer.handle_tx(&hdr, &bytes[VSOCK_HDR_SIZE..]),
+                    None => log::warn!(
+                        "vsock: dropped TX chain with a short header ({} bytes)",
+                        bytes.len()
+                    ),
+                },
+                None => log::warn!(
+                    "vsock: dropped TX chain larger than {} bytes ({} descriptors)",
+                    VSOCK_HDR_SIZE + connection::BUF_ALLOC as usize,
+                    chain.descriptors.len()
+                ),
             }
             vq.push_used(mem, chain.head, 0);
             serviced = true;
@@ -77,6 +86,17 @@ impl VsockDevice {
             }
             let pkt = self.muxer.pop_rx().unwrap();
             let len = Self::write_rx(&chain, mem, &pkt);
+            // A packet must fit the chain's writable buffers: the guest driver
+            // treats each used buffer as one complete packet, so a short write
+            // would silently desynchronise the stream. READ_CHUNK guarantees it
+            // for 4 KiB driver buffers; shout if a guest ever posts less.
+            if (len as usize) < pkt.data.len() + 44 {
+                log::warn!(
+                    "vsock: dropped {} trailing bytes of a {}-byte packet (chain too small)",
+                    pkt.data.len() + 44 - len as usize,
+                    pkt.data.len() + 44
+                );
+            }
             vq.push_used(mem, chain.head, len);
             delivered = true;
         }
