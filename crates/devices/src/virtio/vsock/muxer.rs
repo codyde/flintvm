@@ -8,7 +8,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-use super::connection::{Connection, ConnState, BUF_ALLOC};
+use super::connection::{BUF_ALLOC, ConnState, Connection};
 use super::packet::*;
 
 /// A packet bound for the guest: header + optional payload.
@@ -87,12 +87,19 @@ impl Muxer {
         if let Some(conn) = self.conns.get_mut(&(guest_port, host_port)) {
             conn.mark_fwd_sent(fwd_cnt);
         }
-        self.rxq.push_back(RxPacket { hdr: Self::ctrl_hdr(op, guest_port, host_port, fwd_cnt), data: Vec::new() });
+        self.rxq.push_back(RxPacket {
+            hdr: Self::ctrl_hdr(op, guest_port, host_port, fwd_cnt),
+            data: Vec::new(),
+        });
     }
 
     /// Per-port host socket path: {uds_base}_{host_port} (same dir as uds_base).
     fn port_path(&self, host_port: u32) -> PathBuf {
-        let name = self.uds_base.file_name().and_then(|s| s.to_str()).unwrap_or("vsock");
+        let name = self
+            .uds_base
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vsock");
         self.uds_base.with_file_name(format!("{name}_{host_port}"))
     }
 
@@ -117,7 +124,13 @@ impl Muxer {
     /// Register an accepted host control client (caller set it non-blocking).
     pub fn accept_control(&mut self, stream: UnixStream) {
         let fd = stream.as_raw_fd();
-        self.ctrl_streams.insert(fd, ControlStream { stream, buf: Vec::new() });
+        self.ctrl_streams.insert(
+            fd,
+            ControlStream {
+                stream,
+                buf: Vec::new(),
+            },
+        );
     }
 
     /// Read all pending control clients (non-blocking). On a complete
@@ -133,13 +146,22 @@ impl Muxer {
                 let mut tmp = [0u8; 256];
                 loop {
                     match cs.stream.read(&mut tmp) {
-                        Ok(0) => { done = true; break; }
+                        Ok(0) => {
+                            done = true;
+                            break;
+                        }
                         Ok(n) => cs.buf.extend_from_slice(&tmp[..n]),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => { done = true; break; }
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
                     }
-                    if cs.buf.len() > 512 { done = true; break; } // runaway line guard
+                    if cs.buf.len() > 512 {
+                        done = true;
+                        break;
+                    } // runaway line guard
                 }
                 if let Some(pos) = cs.buf.iter().position(|&b| b == b'\n') {
                     let line = String::from_utf8_lossy(&cs.buf[..pos]).trim().to_string();
@@ -162,7 +184,10 @@ impl Muxer {
                     self.conns.insert((guest_port, host_port), conn);
                     // ctrl_hdr already sets src_cid=HOST, dst_cid=GUEST for the REQUEST.
                     let hdr = Self::ctrl_hdr(OP_REQUEST, guest_port, host_port, 0);
-                    self.rxq.push_back(RxPacket { hdr, data: Vec::new() });
+                    self.rxq.push_back(RxPacket {
+                        hdr,
+                        data: Vec::new(),
+                    });
                 }
             }
         }
@@ -181,7 +206,13 @@ impl Muxer {
                     Ok(s)
                 }) {
                     Ok(stream) => {
-                        let conn = Connection::new(guest_port, host_port, stream, hdr.buf_alloc, hdr.fwd_cnt);
+                        let conn = Connection::new(
+                            guest_port,
+                            host_port,
+                            stream,
+                            hdr.buf_alloc,
+                            hdr.fwd_cnt,
+                        );
                         let fwd = conn.fwd_cnt();
                         self.conns.insert(key, conn);
                         self.queue(OP_RESPONSE, guest_port, host_port, fwd);
@@ -330,8 +361,16 @@ mod tests {
 
     fn req(guest: u32, host: u32) -> VsockHeader {
         VsockHeader {
-            src_cid: VSOCK_GUEST_CID, dst_cid: VSOCK_CID_HOST, src_port: guest, dst_port: host,
-            len: 0, type_: VSOCK_TYPE_STREAM, op: OP_REQUEST, flags: 0, buf_alloc: 64 * 1024, fwd_cnt: 0,
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_CID_HOST,
+            src_port: guest,
+            dst_port: host,
+            len: 0,
+            type_: VSOCK_TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 64 * 1024,
+            fwd_cnt: 0,
         }
     }
 
@@ -483,7 +522,10 @@ mod tests {
         mux.poll_controls();
         let p1 = mux.pop_rx().unwrap();
         let p2 = mux.pop_rx().unwrap();
-        assert_ne!(p1.hdr.src_port, p2.hdr.src_port, "distinct ephemeral host ports");
+        assert_ne!(
+            p1.hdr.src_port, p2.hdr.src_port,
+            "distinct ephemeral host ports"
+        );
     }
 
     #[test]
@@ -587,8 +629,16 @@ mod tests {
 
     fn resp(guest: u32, host: u32) -> VsockHeader {
         VsockHeader {
-            src_cid: VSOCK_GUEST_CID, dst_cid: VSOCK_CID_HOST, src_port: guest, dst_port: host,
-            len: 0, type_: VSOCK_TYPE_STREAM, op: OP_RESPONSE, flags: 0, buf_alloc: 64 * 1024, fwd_cnt: 0,
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_CID_HOST,
+            src_port: guest,
+            dst_port: host,
+            len: 0,
+            type_: VSOCK_TYPE_STREAM,
+            op: OP_RESPONSE,
+            flags: 0,
+            buf_alloc: 64 * 1024,
+            fwd_cnt: 0,
         }
     }
 
@@ -620,7 +670,10 @@ mod tests {
         let base = std::env::temp_dir().join("ign-vsock-e2-pollset/vsock");
         let mut mux = Muxer::new(base);
         let (host, _client) = UnixStream::pair().unwrap();
-        let fd = { use std::os::unix::io::AsRawFd; host.as_raw_fd() };
+        let fd = {
+            use std::os::unix::io::AsRawFd;
+            host.as_raw_fd()
+        };
         host.set_nonblocking(true).unwrap();
         mux.accept_control(host);
         assert!(mux.poll_set().contains(&fd), "control fd is polled");

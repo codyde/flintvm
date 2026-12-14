@@ -73,21 +73,36 @@ pub struct VirtioInput {
 
 impl VirtioInput {
     pub fn keyboard() -> Self {
-        VirtioInput { flavor: Flavor::Keyboard, select: 0, subsel: 0 }
+        VirtioInput {
+            flavor: Flavor::Keyboard,
+            select: 0,
+            subsel: 0,
+        }
     }
     pub fn tablet(_width: u32, _height: u32) -> Self {
         // ponytail: dims no longer affect the device; signature kept so call sites in boot.rs don't churn
-        VirtioInput { flavor: Flavor::Tablet, select: 0, subsel: 0 }
+        VirtioInput {
+            flavor: Flavor::Tablet,
+            select: 0,
+            subsel: 0,
+        }
     }
 }
 
 impl VirtioInput {
     /// Write one `InputEvent` per available eventq buffer; push each used (len 8).
     /// Returns true if at least one event was delivered (caller raises the IRQ).
-    pub fn fill_events(&mut self, eventq: &mut Virtqueue, mem: &GuestRam, events: &[InputEvent]) -> bool {
+    pub fn fill_events(
+        &mut self,
+        eventq: &mut Virtqueue,
+        mem: &GuestRam,
+        events: &[InputEvent],
+    ) -> bool {
         let mut any = false;
         for ev in events {
-            let Some(chain) = eventq.pop_avail(mem) else { break };
+            let Some(chain) = eventq.pop_avail(mem) else {
+                break;
+            };
             let target = chain.descriptors.iter().find(|d| d.writable && d.len >= 8);
             if let Some(d) = target {
                 mem.write_slice(d.addr, &ev.to_le_bytes());
@@ -232,8 +247,14 @@ impl VirtioDevice for VirtioInput {
     }
 
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
-        self.select = v.get("select").and_then(|x| x.as_u64()).ok_or("input: missing select")? as u8;
-        self.subsel = v.get("subsel").and_then(|x| x.as_u64()).ok_or("input: missing subsel")? as u8;
+        self.select = v
+            .get("select")
+            .and_then(|x| x.as_u64())
+            .ok_or("input: missing select")? as u8;
+        self.subsel = v
+            .get("subsel")
+            .and_then(|x| x.as_u64())
+            .ok_or("input: missing subsel")? as u8;
         Ok(())
     }
 }
@@ -376,9 +397,15 @@ mod tests {
         let (size, u) = read_cfg(&tab, CFG_ABS_INFO, ABS_X as u8);
         assert_eq!(size, 20);
         assert_eq!(u32::from_le_bytes(u[0..4].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(u[4..8].try_into().unwrap()), TABLET_ABS_MAX);
+        assert_eq!(
+            u32::from_le_bytes(u[4..8].try_into().unwrap()),
+            TABLET_ABS_MAX
+        );
         let (_size, u) = read_cfg(&tab, CFG_ABS_INFO, ABS_Y as u8);
-        assert_eq!(u32::from_le_bytes(u[4..8].try_into().unwrap()), TABLET_ABS_MAX);
+        assert_eq!(
+            u32::from_le_bytes(u[4..8].try_into().unwrap()),
+            TABLET_ABS_MAX
+        );
     }
 
     #[test]
@@ -393,8 +420,16 @@ mod tests {
         m.write_u16(AVAIL + 6, 1);
         let mut vq = Virtqueue::new(8, DESC, AVAIL, USED);
         let evs = [
-            InputEvent { etype: EV_KEY, code: 30, value: 1 },
-            InputEvent { etype: EV_SYN, code: 0, value: 0 },
+            InputEvent {
+                etype: EV_KEY,
+                code: 30,
+                value: 1,
+            },
+            InputEvent {
+                etype: EV_SYN,
+                code: 0,
+                value: 0,
+            },
         ];
         assert!(kbd.fill_events(&mut vq, &m, &evs));
         assert_eq!(m.read_u16(BUF).unwrap(), EV_KEY);
@@ -425,8 +460,14 @@ mod tests {
         let (size_y, uy) = read_cfg(&tab, CFG_ABS_INFO, ABS_Y as u8);
         assert_eq!(size_x, 20);
         assert_eq!(size_y, 20);
-        assert_eq!(u32::from_le_bytes(ux[4..8].try_into().unwrap()), TABLET_ABS_MAX);
-        assert_eq!(u32::from_le_bytes(uy[4..8].try_into().unwrap()), TABLET_ABS_MAX);
+        assert_eq!(
+            u32::from_le_bytes(ux[4..8].try_into().unwrap()),
+            TABLET_ABS_MAX
+        );
+        assert_eq!(
+            u32::from_le_bytes(uy[4..8].try_into().unwrap()),
+            TABLET_ABS_MAX
+        );
     }
 
     #[test]
@@ -436,7 +477,11 @@ mod tests {
         let m = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
         m.write_u16(AVAIL + 2, 0);
         let mut vq = Virtqueue::new(8, DESC, AVAIL, USED);
-        let evs = [InputEvent { etype: EV_KEY, code: 30, value: 1 }];
+        let evs = [InputEvent {
+            etype: EV_KEY,
+            code: 30,
+            value: 1,
+        }];
         assert!(!kbd.fill_events(&mut vq, &m, &evs));
     }
 }

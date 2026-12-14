@@ -113,7 +113,9 @@ fn read_backing(sg: &[(u64, u32)], mem: &GuestRam, logical_start: u64, out: &mut
         let seg_end = seg_base.saturating_add(seg_len);
         // `logical_start`/`gpa` come from the guest; use checked math so a malformed
         // request degrades to zeroed pixels rather than a debug-build overflow panic.
-        let Some(cur) = logical_start.checked_add(out_off as u64) else { break };
+        let Some(cur) = logical_start.checked_add(out_off as u64) else {
+            break;
+        };
         if cur >= seg_base && cur < seg_end {
             let within = cur - seg_base; // offset into this segment
             let avail = (seg_len - within) as usize;
@@ -201,10 +203,17 @@ impl VirtioGpu {
             // row_logical is bounded by the (checked) buffer size; only the
             // guest-supplied `offset` can overflow, so guard that add.
             let row_logical = ((y as u64) * (r.width as u64) + rx as u64) * 4;
-            let Some(logical) = offset.checked_add(row_logical) else { continue };
+            let Some(logical) = offset.checked_add(row_logical) else {
+                continue;
+            };
             let host_off = ((y as usize) * (r.width as usize) + rx as usize) * 4;
             let row_bytes = (row_w as usize) * 4;
-            read_backing(&r.backing, mem, logical, &mut host[host_off..host_off + row_bytes]);
+            read_backing(
+                &r.backing,
+                mem,
+                logical,
+                &mut host[host_off..host_off + row_bytes],
+            );
         }
         resp_hdr(RESP_OK_NODATA, fence, ctx)
     }
@@ -228,13 +237,16 @@ impl VirtioGpu {
         else {
             return resp_hdr(RESP_ERR_UNSPEC, fence, ctx);
         };
-        self.resources.insert(id, Resource2D {
-            format,
-            width: w,
-            height: h,
-            backing: Vec::new(),
-            pixels: Arc::new(Mutex::new(vec![0u8; size])),
-        });
+        self.resources.insert(
+            id,
+            Resource2D {
+                format,
+                width: w,
+                height: h,
+                backing: Vec::new(),
+                pixels: Arc::new(Mutex::new(vec![0u8; size])),
+            },
+        );
         resp_hdr(RESP_OK_NODATA, fence, ctx)
     }
 
@@ -312,7 +324,8 @@ impl VirtioGpu {
         let rh = le32(body, 12);
         let id = le32(body, 16);
         // Only present the resource currently bound to the scanout (0 = none).
-        if id != 0 && id == self.scanout_res
+        if id != 0
+            && id == self.scanout_res
             && let Some(r) = self.resources.get(&id)
         {
             // Re-read the whole scanout from its guest backing before presenting.
@@ -330,7 +343,12 @@ impl VirtioGpu {
                 width: r.width,
                 height: r.height,
                 stride: r.width * 4,
-                dirty: DirtyRect { x: rx, y: ry, w: rw, h: rh },
+                dirty: DirtyRect {
+                    x: rx,
+                    y: ry,
+                    w: rw,
+                    h: rh,
+                },
                 pixels: r.pixels.clone(),
             };
             self.sink.present(frame);
@@ -387,37 +405,58 @@ impl VirtioDevice for VirtioGpu {
             .ok_or("gpu: missing resources")?;
         let mut resources = HashMap::new();
         for e in arr {
-            let id = e.get("id").and_then(|x| x.as_u64()).ok_or("gpu: resource missing id")? as u32;
-            let format =
-                e.get("format").and_then(|x| x.as_u64()).ok_or("gpu: resource missing format")? as u32;
-            let width =
-                e.get("width").and_then(|x| x.as_u64()).ok_or("gpu: resource missing width")? as u32;
-            let height =
-                e.get("height").and_then(|x| x.as_u64()).ok_or("gpu: resource missing height")? as u32;
+            let id = e
+                .get("id")
+                .and_then(|x| x.as_u64())
+                .ok_or("gpu: resource missing id")? as u32;
+            let format = e
+                .get("format")
+                .and_then(|x| x.as_u64())
+                .ok_or("gpu: resource missing format")? as u32;
+            let width = e
+                .get("width")
+                .and_then(|x| x.as_u64())
+                .ok_or("gpu: resource missing width")? as u32;
+            let height = e
+                .get("height")
+                .and_then(|x| x.as_u64())
+                .ok_or("gpu: resource missing height")? as u32;
             let size = (width as usize)
                 .checked_mul(height as usize)
                 .and_then(|n| n.checked_mul(4))
                 .filter(|&n| n <= MAX_RESOURCE_BYTES)
                 .ok_or("gpu: restored resource size invalid")?;
-            let backing_arr =
-                e.get("backing").and_then(|x| x.as_array()).ok_or("gpu: resource missing backing")?;
+            let backing_arr = e
+                .get("backing")
+                .and_then(|x| x.as_array())
+                .ok_or("gpu: resource missing backing")?;
             let mut backing = Vec::with_capacity(backing_arr.len());
             for b in backing_arr {
-                let gpa = b.get("gpa").and_then(|x| x.as_u64()).ok_or("gpu: backing missing gpa")?;
-                let len =
-                    b.get("len").and_then(|x| x.as_u64()).ok_or("gpu: backing missing len")? as u32;
+                let gpa = b
+                    .get("gpa")
+                    .and_then(|x| x.as_u64())
+                    .ok_or("gpu: backing missing gpa")?;
+                let len = b
+                    .get("len")
+                    .and_then(|x| x.as_u64())
+                    .ok_or("gpu: backing missing len")? as u32;
                 backing.push((gpa, len));
             }
-            resources.insert(id, Resource2D {
-                format,
-                width,
-                height,
-                backing,
-                pixels: Arc::new(Mutex::new(vec![0u8; size])),
-            });
+            resources.insert(
+                id,
+                Resource2D {
+                    format,
+                    width,
+                    height,
+                    backing,
+                    pixels: Arc::new(Mutex::new(vec![0u8; size])),
+                },
+            );
         }
-        let scanout_res =
-            v.get("scanout_res").and_then(|x| x.as_u64()).ok_or("gpu: missing scanout_res")? as u32;
+        let scanout_res = v
+            .get("scanout_res")
+            .and_then(|x| x.as_u64())
+            .ok_or("gpu: missing scanout_res")? as u32;
         if scanout_res != 0 && !resources.contains_key(&scanout_res) {
             return Err("gpu: scanout_res names a missing resource".to_string());
         }
@@ -430,7 +469,9 @@ impl VirtioDevice for VirtioGpu {
         if self.scanout_res == 0 {
             return;
         }
-        let Some(r) = self.resources.get(&self.scanout_res) else { return };
+        let Some(r) = self.resources.get(&self.scanout_res) else {
+            return;
+        };
         {
             let mut host = r.pixels.lock().unwrap();
             let len = host.len();
@@ -441,7 +482,12 @@ impl VirtioDevice for VirtioGpu {
             width: r.width,
             height: r.height,
             stride: r.width * 4,
-            dirty: DirtyRect { x: 0, y: 0, w: r.width, h: r.height },
+            dirty: DirtyRect {
+                x: 0,
+                y: 0,
+                w: r.width,
+                h: r.height,
+            },
             pixels: r.pixels.clone(),
         };
         self.sink.present(frame);
@@ -546,7 +592,7 @@ mod tests {
         let m = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
         m.write_slice(REQ, req);
         write_desc(&m, 0, REQ, req.len() as u32, 1, 1); // readable, ->1
-        write_desc(&m, 1, RESP, 4096, 2, 0);            // writable
+        write_desc(&m, 1, RESP, 4096, 2, 0); // writable
         m.write_u16(AVAIL + 2, 1); // avail.idx = 1
         m.write_u16(AVAIL + 4, 0); // ring[0] = desc 0
         let mut vq = Virtqueue::new(8, DESC, AVAIL, USED);
@@ -632,11 +678,23 @@ mod tests {
         assert_eq!(resp_type(&resp), RESP_OK_DISPLAY_INFO);
         assert_eq!(resp.len(), CTRL_HDR_LEN + 16 * 24);
         let e0 = CTRL_HDR_LEN;
-        assert_eq!(u32::from_le_bytes(resp[e0 + 8..e0 + 12].try_into().unwrap()), 1280);
-        assert_eq!(u32::from_le_bytes(resp[e0 + 12..e0 + 16].try_into().unwrap()), 800);
-        assert_eq!(u32::from_le_bytes(resp[e0 + 16..e0 + 20].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(resp[e0 + 8..e0 + 12].try_into().unwrap()),
+            1280
+        );
+        assert_eq!(
+            u32::from_le_bytes(resp[e0 + 12..e0 + 16].try_into().unwrap()),
+            800
+        );
+        assert_eq!(
+            u32::from_le_bytes(resp[e0 + 16..e0 + 20].try_into().unwrap()),
+            1
+        );
         let e1 = CTRL_HDR_LEN + 24;
-        assert_eq!(u32::from_le_bytes(resp[e1 + 16..e1 + 20].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(resp[e1 + 16..e1 + 20].try_into().unwrap()),
+            0
+        );
     }
 
     fn create_2d_req(id: u32, w: u32, h: u32) -> Vec<u8> {
@@ -670,9 +728,18 @@ mod tests {
     fn create_and_attach_backing() {
         let mut gpu = new_gpu();
         let mut backing = vec![0u8; 0x4000];
-        assert_eq!(resp_type(&submit(&mut gpu, &mut backing, &create_2d_req(1, 8, 4))), RESP_OK_NODATA);
-        assert_eq!(resp_type(&submit(&mut gpu, &mut backing,
-            &attach_backing_req(1, &[(0x1000, 64), (0x2000, 64)]))), RESP_OK_NODATA);
+        assert_eq!(
+            resp_type(&submit(&mut gpu, &mut backing, &create_2d_req(1, 8, 4))),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            resp_type(&submit(
+                &mut gpu,
+                &mut backing,
+                &attach_backing_req(1, &[(0x1000, 64), (0x2000, 64)])
+            )),
+            RESP_OK_NODATA
+        );
         let r = gpu.resources.get(&1).expect("resource 1 exists");
         assert_eq!((r.width, r.height), (8, 4));
         assert_eq!(r.pixels.lock().unwrap().len(), 8 * 4 * 4);
@@ -684,7 +751,11 @@ mod tests {
         let mut gpu = new_gpu();
         let mut backing = vec![0u8; 0x4000];
         // w*h*4 overflows usize → must be rejected, not wrapped to a tiny buffer.
-        let resp = submit(&mut gpu, &mut backing, &create_2d_req(1, 0x8000_0000, 0x8000_0000));
+        let resp = submit(
+            &mut gpu,
+            &mut backing,
+            &create_2d_req(1, 0x8000_0000, 0x8000_0000),
+        );
         assert_eq!(resp_type(&resp), RESP_ERR_UNSPEC);
         assert!(!gpu.resources.contains_key(&1));
     }
@@ -728,7 +799,10 @@ mod tests {
         let mut unref = hdr(RESOURCE_UNREF);
         unref.extend_from_slice(&1u32.to_le_bytes());
         unref.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(resp_type(&submit(&mut gpu, &mut backing, &unref)), RESP_OK_NODATA);
+        assert_eq!(
+            resp_type(&submit(&mut gpu, &mut backing, &unref)),
+            RESP_OK_NODATA
+        );
         assert!(!gpu.resources.contains_key(&1));
         assert_eq!(gpu.scanout_res, 0);
     }
@@ -738,7 +812,11 @@ mod tests {
         let mut gpu = new_gpu();
         let mut backing = vec![0u8; 0x8000];
         submit(&mut gpu, &mut backing, &create_2d_req(1, 4, 1));
-        submit(&mut gpu, &mut backing, &attach_backing_req(1, &[(BASE + 0x4000, 16)]));
+        submit(
+            &mut gpu,
+            &mut backing,
+            &attach_backing_req(1, &[(BASE + 0x4000, 16)]),
+        );
         let mut t = hdr(TRANSFER_TO_HOST_2D);
         t.extend_from_slice(&0u32.to_le_bytes()); // x
         t.extend_from_slice(&0u32.to_le_bytes()); // y
@@ -747,7 +825,10 @@ mod tests {
         t.extend_from_slice(&u64::MAX.to_le_bytes()); // offset: overflows if unchecked
         t.extend_from_slice(&1u32.to_le_bytes()); // resource_id
         t.extend_from_slice(&0u32.to_le_bytes()); // padding
-        assert_eq!(resp_type(&submit(&mut gpu, &mut backing, &t)), RESP_OK_NODATA);
+        assert_eq!(
+            resp_type(&submit(&mut gpu, &mut backing, &t)),
+            RESP_OK_NODATA
+        );
     }
 
     #[test]
@@ -756,7 +837,11 @@ mod tests {
         let mut backing = vec![0u8; 0x8000];
         submit(&mut gpu, &mut backing, &create_2d_req(1, 4, 1)); // 4x1 => 16 bytes
         // backing SG: seg A = 10 bytes @ 0x1000, seg B = 6 bytes @ 0x2000 (straddles).
-        submit(&mut gpu, &mut backing, &attach_backing_req(1, &[(BASE + 0x4000, 10), (BASE + 0x5000, 6)]));
+        submit(
+            &mut gpu,
+            &mut backing,
+            &attach_backing_req(1, &[(BASE + 0x4000, 10), (BASE + 0x5000, 6)]),
+        );
         let m = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
         let pat: Vec<u8> = (0..16u8).collect();
         m.write_slice(BASE + 0x4000, &pat[0..10]);
@@ -769,9 +854,16 @@ mod tests {
         t.extend_from_slice(&0u64.to_le_bytes()); // offset
         t.extend_from_slice(&1u32.to_le_bytes()); // resource_id
         t.extend_from_slice(&0u32.to_le_bytes()); // padding
-        assert_eq!(resp_type(&submit(&mut gpu, &mut backing, &t)), RESP_OK_NODATA);
+        assert_eq!(
+            resp_type(&submit(&mut gpu, &mut backing, &t)),
+            RESP_OK_NODATA
+        );
         let host = gpu.resources.get(&1).unwrap().pixels.lock().unwrap();
-        assert_eq!(&host[..], &pat[..], "fragmented backing must reassemble in order");
+        assert_eq!(
+            &host[..],
+            &pat[..],
+            "fragmented backing must reassemble in order"
+        );
     }
 
     #[derive(Clone)]
@@ -797,7 +889,10 @@ mod tests {
         let mut backing = vec![0u8; 0x4000];
         submit(&mut gpu, &mut backing, &create_2d_req(1, 8, 4));
         submit(&mut gpu, &mut backing, &set_scanout_req(0, 1));
-        assert_eq!(resp_type(&submit(&mut gpu, &mut backing, &flush_req(1))), RESP_OK_NODATA);
+        assert_eq!(
+            resp_type(&submit(&mut gpu, &mut backing, &flush_req(1))),
+            RESP_OK_NODATA
+        );
         let frames = captured.lock().unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].scanout_id, 0);
@@ -823,7 +918,11 @@ mod tests {
         let mut gpu = new_gpu();
         let mut backing = vec![0u8; 0x4000];
         submit(&mut gpu, &mut backing, &create_2d_req(7, 8, 4));
-        submit(&mut gpu, &mut backing, &attach_backing_req(7, &[(0x1000, 64), (0x2000, 64)]));
+        submit(
+            &mut gpu,
+            &mut backing,
+            &attach_backing_req(7, &[(0x1000, 64), (0x2000, 64)]),
+        );
         submit(&mut gpu, &mut backing, &set_scanout_req(0, 7));
         let saved = gpu.save();
 
@@ -878,7 +977,11 @@ mod tests {
         let mut gpu = VirtioGpu::new(1280, 800, Box::new(CapSink(captured.clone())));
         let mut backing = vec![0u8; 0x8000];
         submit(&mut gpu, &mut backing, &create_2d_req(1, 4, 1)); // 4x1 = 16 bytes
-        submit(&mut gpu, &mut backing, &attach_backing_req(1, &[(BASE + 0x4000, 16)]));
+        submit(
+            &mut gpu,
+            &mut backing,
+            &attach_backing_req(1, &[(BASE + 0x4000, 16)]),
+        );
         submit(&mut gpu, &mut backing, &set_scanout_req(0, 1));
         let m = GuestRam::new(backing.as_mut_ptr(), backing.len(), BASE);
         let pat: Vec<u8> = (0..16u8).collect();
@@ -889,7 +992,11 @@ mod tests {
         let frames = captured.lock().unwrap();
         assert_eq!(frames.len(), 1, "one frame presented");
         assert_eq!((frames[0].width, frames[0].height), (4, 1));
-        assert_eq!(&frames[0].pixels.lock().unwrap()[..], &pat[..], "scanout re-read from backing");
+        assert_eq!(
+            &frames[0].pixels.lock().unwrap()[..],
+            &pat[..],
+            "scanout re-read from backing"
+        );
     }
 
     #[test]

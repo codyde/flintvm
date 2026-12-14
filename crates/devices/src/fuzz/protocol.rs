@@ -44,7 +44,10 @@ mod tests {
     fn register_offsets_are_distinct_and_within_control_region() {
         let offsets = [reg::DOORBELL, reg::INPUT_LEN, reg::CRASH_CODE];
         for (i, a) in offsets.iter().enumerate() {
-            assert!(*a + 4 <= CONTROL_SIZE, "register {a:#x} must fit in control region");
+            assert!(
+                *a + 4 <= CONTROL_SIZE,
+                "register {a:#x} must fit in control region"
+            );
             for b in &offsets[i + 1..] {
                 assert_ne!(a, b, "register offsets must be distinct");
             }
@@ -68,8 +71,15 @@ mod tests {
         // guest at a 16 KiB-aligned GPA; its size must be 16 KiB-aligned so the
         // guest can /dev/mem-mmap it, and a power of two so the trace-pc callback
         // can mask the hashed PC with (DEFAULT_COV_SIZE - 1).
-        assert_eq!(DEFAULT_COV_SIZE % 0x4000, 0, "cov region must be 16 KiB-aligned");
-        assert!(DEFAULT_COV_SIZE.is_power_of_two(), "mask trick needs a power of two");
+        assert_eq!(
+            DEFAULT_COV_SIZE % 0x4000,
+            0,
+            "cov region must be 16 KiB-aligned"
+        );
+        assert!(
+            DEFAULT_COV_SIZE.is_power_of_two(),
+            "mask trick needs a power of two"
+        );
         assert!(DEFAULT_COV_SIZE >= 0x4000, "at least one guest page");
     }
 }

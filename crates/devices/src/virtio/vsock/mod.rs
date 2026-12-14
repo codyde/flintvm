@@ -22,7 +22,9 @@ pub struct VsockDevice {
 
 impl VsockDevice {
     pub fn new(uds_base: PathBuf) -> VsockDevice {
-        VsockDevice { muxer: Muxer::new(uds_base) }
+        VsockDevice {
+            muxer: Muxer::new(uds_base),
+        }
     }
 
     fn handle_tx(&mut self, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
@@ -88,7 +90,10 @@ impl VsockDevice {
         pkt.hdr.len = take as u32;
         let mut tail_hdr = pkt.hdr;
         tail_hdr.len = rest.len() as u32;
-        let tail = RxPacket { hdr: tail_hdr, data: rest };
+        let tail = RxPacket {
+            hdr: tail_hdr,
+            data: rest,
+        };
         (pkt, Some(tail))
     }
 
@@ -104,7 +109,9 @@ impl VsockDevice {
     fn fill_guest_rx(&mut self, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
         let mut delivered = false;
         while self.muxer.rx_pending() {
-            let Some(chain) = vq.pop_avail(mem) else { break };
+            let Some(chain) = vq.pop_avail(mem) else {
+                break;
+            };
             let cap = Self::writable_capacity(&chain);
             if !chain.descriptors.iter().any(|d| d.writable) {
                 vq.push_used(mem, chain.head, 0);
@@ -133,8 +140,12 @@ impl VsockDevice {
 }
 
 impl VirtioDevice for VsockDevice {
-    fn device_id(&self) -> u32 { VIRTIO_ID_VSOCK }
-    fn device_features(&self, _sel: u32) -> u32 { 0 }
+    fn device_id(&self) -> u32 {
+        VIRTIO_ID_VSOCK
+    }
+    fn device_features(&self, _sel: u32) -> u32 {
+        0
+    }
     fn config_read(&self, offset: u64, data: &mut [u8]) {
         let cfg = VSOCK_GUEST_CID.to_le_bytes();
         for (i, b) in data.iter_mut().enumerate() {
@@ -142,18 +153,23 @@ impl VirtioDevice for VsockDevice {
             *b = if o < cfg.len() { cfg[o] } else { 0 };
         }
     }
-    fn queue_count(&self) -> usize { 3 }
+    fn queue_count(&self) -> usize {
+        3
+    }
     fn handle_notify(&mut self, queue_idx: usize, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
         match queue_idx {
             TXQ => self.handle_tx(vq, mem),
             RXQ => self.fill_guest_rx(vq, mem),
             EVQ => {
-                let mut did = false;
-                while let Some(chain) = vq.pop_avail(mem) {
-                    vq.push_used(mem, chain.head, 0);
-                    did = true;
-                }
-                did
+                // The transport event queue only carries events the device actually
+                // generates (none today). Completing posted buffers with a zero
+                // length the moment the guest offers them makes the Linux driver
+                // refill + kick again immediately: a 100%-CPU interrupt storm
+                // (~130k IRQs/s) that only stops when the vsock device is absent.
+                // Leave the buffers posted; an event, when we grow one, will
+                // complete exactly its own buffer.
+                let _ = mem;
+                false
             }
             _ => false,
         }
@@ -176,15 +192,28 @@ impl VirtioDevice for VsockDevice {
         serde_json::json!({ "conns": self.muxer.save_conns() })
     }
     fn restore(&mut self, v: &serde_json::Value) -> Result<(), String> {
-        let conns = v.get("conns").and_then(|c| c.as_array())
+        let conns = v
+            .get("conns")
+            .and_then(|c| c.as_array())
             .ok_or("vsock: missing conns array")?;
-        let keys = conns.iter().map(|pair| {
-            let a = pair.as_array().ok_or("vsock: conn not a pair")?;
-            if a.len() != 2 { return Err("vsock: conn not a pair".to_string()); }
-            let g = a.first().and_then(|x| x.as_u64()).ok_or("vsock: bad guest_port")? as u32;
-            let h = a.get(1).and_then(|x| x.as_u64()).ok_or("vsock: bad host_port")? as u32;
-            Ok::<(u32, u32), String>((g, h))
-        }).collect::<Result<Vec<_>, _>>()?;
+        let keys = conns
+            .iter()
+            .map(|pair| {
+                let a = pair.as_array().ok_or("vsock: conn not a pair")?;
+                if a.len() != 2 {
+                    return Err("vsock: conn not a pair".to_string());
+                }
+                let g = a
+                    .first()
+                    .and_then(|x| x.as_u64())
+                    .ok_or("vsock: bad guest_port")? as u32;
+                let h = a
+                    .get(1)
+                    .and_then(|x| x.as_u64())
+                    .ok_or("vsock: bad host_port")? as u32;
+                Ok::<(u32, u32), String>((g, h))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         self.muxer.seed_rst(keys);
         Ok(())
     }
@@ -210,6 +239,26 @@ mod tests {
     }
 
     #[test]
+    fn event_queue_buffers_are_not_completed_without_an_event() {
+        // Regression: completing every posted event buffer with len 0 made the
+        // Linux driver refill + kick immediately, burning a full core per guest
+        // (~130k IRQs/s). The handler must leave the buffers posted.
+        let mut backing = vec![0u8; 0x4000];
+        let mem = GuestRam::new(backing.as_mut_ptr(), backing.len(), 0);
+        mem.write_slice(0x1000, &0x100u64.to_le_bytes()); // one writable buffer
+        mem.write_u32(0x1008, 64);
+        mem.write_u16(0x2002, 1); // avail.idx = 1
+        let mut queue = Virtqueue::new(8, 0x1000, 0x2000, 0x3000);
+        let mut dev = VsockDevice::new(PathBuf::from("/tmp/ign-evq/vsock"));
+        assert!(
+            !dev.handle_notify(EVQ, &mut queue, &mem),
+            "no event -> no used buffer"
+        );
+        assert_eq!(mem.read_u16(0x3002), Some(0), "used ring must stay empty");
+        assert_eq!(mem.read_u16(0x2002), Some(1), "avail.idx must be untouched");
+    }
+
+    #[test]
     fn identity_and_config() {
         let dev = VsockDevice::new(PathBuf::from("/tmp/x/vsock"));
         assert_eq!(dev.device_id(), 19);
@@ -232,20 +281,36 @@ mod tests {
         client.write_all(b"CONNECT 4321\n").unwrap();
 
         dev.drain_controls_for_test();
-        assert!(dev.muxer_rx_pending_for_test(), "REQUEST queued from CONNECT");
+        assert!(
+            dev.muxer_rx_pending_for_test(),
+            "REQUEST queued from CONNECT"
+        );
     }
 
     #[test]
     fn oversized_packet_is_split_to_fit_the_chain() {
         let hdr = VsockHeader {
-            src_cid: VSOCK_CID_HOST, dst_cid: VSOCK_GUEST_CID, src_port: 1100,
-            dst_port: 5252, len: 10_000, type_: VSOCK_TYPE_STREAM, op: OP_RW,
-            flags: 0, buf_alloc: connection::BUF_ALLOC, fwd_cnt: 7,
+            src_cid: VSOCK_CID_HOST,
+            dst_cid: VSOCK_GUEST_CID,
+            src_port: 1100,
+            dst_port: 5252,
+            len: 10_000,
+            type_: VSOCK_TYPE_STREAM,
+            op: OP_RW,
+            flags: 0,
+            buf_alloc: connection::BUF_ALLOC,
+            fwd_cnt: 7,
         };
         let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
         // Linux/arm64 posts 3776 writable bytes per RX buffer (header + payload).
         let cap = 3776;
-        let (head, tail) = VsockDevice::split_packet(RxPacket { hdr, data: data.clone() }, cap);
+        let (head, tail) = VsockDevice::split_packet(
+            RxPacket {
+                hdr,
+                data: data.clone(),
+            },
+            cap,
+        );
         assert_eq!(head.data.len(), cap - VSOCK_HDR_SIZE);
         assert_eq!(head.hdr.len as usize, head.data.len());
         let tail = tail.expect("packet must be split");
@@ -260,11 +325,21 @@ mod tests {
     #[test]
     fn packet_that_fits_is_not_split() {
         let hdr = VsockHeader {
-            src_cid: VSOCK_CID_HOST, dst_cid: VSOCK_GUEST_CID, src_port: 1100,
-            dst_port: 5252, len: 100, type_: VSOCK_TYPE_STREAM, op: OP_RW,
-            flags: 0, buf_alloc: connection::BUF_ALLOC, fwd_cnt: 0,
+            src_cid: VSOCK_CID_HOST,
+            dst_cid: VSOCK_GUEST_CID,
+            src_port: 1100,
+            dst_port: 5252,
+            len: 100,
+            type_: VSOCK_TYPE_STREAM,
+            op: OP_RW,
+            flags: 0,
+            buf_alloc: connection::BUF_ALLOC,
+            fwd_cnt: 0,
         };
-        let pkt = RxPacket { hdr, data: vec![1u8; 100] };
+        let pkt = RxPacket {
+            hdr,
+            data: vec![1u8; 100],
+        };
         let (head, tail) = VsockDevice::split_packet(pkt, VSOCK_HDR_SIZE + 100);
         assert_eq!(head.data.len(), 100);
         assert!(tail.is_none());
@@ -279,7 +354,8 @@ mod tests {
 
         // Restoring a saved conn list seeds the muxer's pending RSTs.
         let mut dev2 = VsockDevice::new(PathBuf::from("/tmp/ign-x/vsock"));
-        dev2.restore(&serde_json::json!({ "conns": [[1024, 5000]] })).expect("restore ok");
+        dev2.restore(&serde_json::json!({ "conns": [[1024, 5000]] }))
+            .expect("restore ok");
         // The seeded RST surfaces on the next service()/RST drain.
         dev2.muxer.service();
         let pkt = dev2.muxer.pop_rx().expect("RST queued for restored conn");
