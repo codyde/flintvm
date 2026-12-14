@@ -223,6 +223,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    /// Run the image's default command: the OCI entrypoint plus `args` when
+    /// non-empty, else the OCI cmd (Docker semantics: provided args replace
+    /// cmd, the entrypoint is kept). The reply stream is identical to `exec`.
+    ImageExec {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        tty: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+    },
     ReadFile {
         path: String,
     },
@@ -284,6 +303,20 @@ impl Request {
     pub fn exec(argv: Vec<String>, opts: ExecOptions) -> Self {
         Request::Exec {
             argv,
+            env: opts.env,
+            cwd: opts.cwd,
+            tty: opts.tty,
+            rows: opts.rows,
+            cols: opts.cols,
+            user: opts.user,
+        }
+    }
+
+    /// Build an `image_exec` request: the image's entrypoint plus `args` (or
+    /// its cmd when `args` is empty).
+    pub fn image_exec(args: Vec<String>, opts: ExecOptions) -> Self {
+        Request::ImageExec {
+            args,
             env: opts.env,
             cwd: opts.cwd,
             tty: opts.tty,
@@ -488,6 +521,26 @@ mod tests {
             roundtrip_request(r#"{"op":"read_file","path":"/etc/hostname"}"#),
             Request::read_file("/etc/hostname")
         );
+        match roundtrip_request(r#"{"op":"image_exec","args":["-c","echo hi"],"tty":true}"#) {
+            Request::ImageExec { args, tty, env, .. } => {
+                assert_eq!(args, ["-c", "echo hi"]);
+                assert!(tty);
+                assert!(env.is_empty());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            roundtrip_request(r#"{"op":"image_exec"}"#),
+            Request::ImageExec {
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+                tty: false,
+                rows: None,
+                cols: None,
+                user: None,
+            }
+        );
         assert_eq!(
             roundtrip_request(r#"{"op":"write_file","path":"/tmp/x","mode":420,"mkdirs":true}"#),
             Request::WriteFile { path: "/tmp/x".into(), mode: Some(420), mkdirs: Some(true) }
@@ -539,6 +592,7 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"op":"exec"}"#).is_err()); // argv missing
         assert!(serde_json::from_str::<Request>(r#"{}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"op":"exec","argv":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"op":"image_exec","args":"nope"}"#).is_err());
     }
 
     #[test]

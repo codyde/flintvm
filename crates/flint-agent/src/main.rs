@@ -263,6 +263,17 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             argv,
             ExecOptions { env, cwd, tty, rows, cols, user },
         ),
+        // The image's default command (OCI entrypoint + args or cmd), then the
+        // same exec streaming path.
+        Request::ImageExec { args, env, cwd, tty, rows, cols, user } => {
+            let argv = exec::image_default_argv(&args)?;
+            exec::run(
+                out.clone(),
+                rd,
+                argv,
+                ExecOptions { env, cwd, tty, rows, cols, user },
+            )
+        }
         Request::ReadFile { path } => fsops::read_file(out, &path),
         Request::WriteFile { path, mode, mkdirs } => {
             fsops::write_file(out, rd, &path, mode, mkdirs.unwrap_or(false))
