@@ -101,7 +101,9 @@ alone:
   (`{"entrypoint":[...],"cmd":[...]}`), and `/etc/flint/workdir` /
   `/etc/flint/user` when the image sets them. These are exec defaults for
   `flint-agent`; they are written through merged-usr parent symlinks and
-  replaced idempotently on every build.
+  replaced idempotently on every build. `/etc/flint` is reserved: a stale
+  workdir/user inherited from an image is removed when the config does not set
+  one.
 
 The image's full OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
 labels, exposed ports, stop signal) is also stored in `meta.json` next to the
@@ -110,8 +112,8 @@ disk.
 ## Guest kernel assets
 
 `assets.rs` pins flint's own kernel (`images/kernel/`, Linux 6.18.67 LTS,
-`uname` `6.18.67-flint`, 18,061,824 bytes, sha256
-`ae4c4ba6…`). `fetch_kernel` downloads the asset by URL, streams it to a
+`uname` `6.18.67-flint`, 18,266,624 bytes, sha256
+`128a279a…`). `fetch_kernel` downloads the asset by URL, streams it to a
 `.part` file while hashing, verifies the sha256 and renames it into
 `~/.flint/kernels/` (override with `FLINT_KERNEL_DIR`). Existing correct files
 are skipped. The release URL is a placeholder for now; override it with
@@ -236,21 +238,32 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 ## Testing
 
 ```console
-$ cargo test -p flint-image                        # 47 pure-Rust tests
+$ cargo test -p flint-image                        # 48 pure-Rust tests
 $ cargo test -p flint-image -- --ignored           # xattr -> ext4 roundtrip
 $ cargo build --release -p flint-image
 $ ./target/release/flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike
 ```
 
-Measured on the M1 Pro testbed (fresh store, anonymous Docker Hub):
+Measured on the M1 Pro testbed (fresh store, anonymous Docker Hub, current
+agent and the 6.18.67-flint kernel). Pull+build and boot columns are separate
+runs; boot uses 1 GiB / 2 vCPU and `--net user`.
 
-| image | pull+build | disk (sparse) | allocated | content |
+| image | pull+build | boot→ping | disk (sparse / allocated) | check |
 |---|---|---|---|---|
-| alpine:3.21 | 1.4 s | 2.0 GiB | 9.6 MiB | 8.2 MiB |
-| debian:bookworm-slim | 3.5 s | 2.0 GiB | 80.5 MiB | 93.2 MiB |
-| ubuntu:24.04 | 3.2 s | 2.0 GiB | 80.8 MiB | 96.6 MiB |
-| python:3.12-slim | 4.8 s | 2.0 GiB | 123.6 MiB | 134.9 MiB |
+| alpine:3.21 | 1.5 s | 465 ms | 2.0 GiB / 10 MiB | Alpine 3.21 |
+| debian:bookworm-slim | 5.4 s | 430 ms | 2.0 GiB / 80 MiB | Debian 12 |
+| ubuntu:24.04 | 5.9 s | 454 ms | 2.0 GiB / 81 MiB | Ubuntu 24.04.5 |
+| python:3.12-slim | 8.6 s | 760 ms | 2.0 GiB / 124 MiB | OpenSSL 3.5.9 |
+| node:22-slim | 7.7 s | 641 ms | 2.0 GiB / 229 MiB | Node v22.24.0 |
+| golang:1.23 | 46 s | 638 ms | 2.0 GiB / 858 MiB | go1.23.12 (debugfs path) |
 
-Both alpine and ubuntu disks mount as ext4 under `flint-vmm` and reach
-`FLINT_READY` in 70 ms / 63 ms with the stand-in init; `/etc/passwd` is
-owned by uid 0 inside the image.
+All six install `curl` over the network, fetch `https://example.com` with HTTP
+200, and `image_exec` runs with the image's `/etc/flint` env/workdir (golang
+lands in `/go`, Node uses its entrypoint). `docker:27-dind` starts with a plain
+`dockerd` (no flags) in 3.4 s, runs hello-world, publishes nginx on `:8080`
+inside the guest, and a container reaches `https://example.com` through
+Docker's bridge NAT plus flint's userspace network.
+
+Boot timings vary with host load (earlier runs: 430–760 ms; the kernel bench
+with the spike init is 154–218 ms). The kernel Image is 18,266,624 bytes,
+sha256 `128a279a…`, built reproducibly (two fresh builds, same hash).

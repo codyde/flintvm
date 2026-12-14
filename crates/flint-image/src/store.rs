@@ -1018,6 +1018,33 @@ fn inject_flint_bits(
             }],
         )?;
     }
+    // The flint namespace is reserved: if a lower layer carried a workdir/user
+    // file but this image config does not set one, remove the stale default.
+    for (name, set) in [
+        (
+            "workdir",
+            config.working_dir.as_deref().is_some_and(|s| !s.is_empty()),
+        ),
+        (
+            "user",
+            config.user.as_deref().is_some_and(|s| !s.is_empty()),
+        ),
+    ] {
+        if !set {
+            tree.apply_layer(
+                generation,
+                vec![MetaEntry {
+                    path: "etc/flint".to_string(),
+                    kind: MetaKind::Whiteout(name.to_string()),
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    xattrs: Vec::new(),
+                }],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -1208,6 +1235,47 @@ mod tests {
         let cmd: serde_json::Value = serde_json::from_slice(&empty[1].1).unwrap();
         assert_eq!(cmd["entrypoint"], serde_json::json!([]));
         assert_eq!(cmd["cmd"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn inject_removes_stale_workdir_and_user() {
+        use crate::flatten::{DataSource, MetaEntry, MetaKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("flint-agent");
+        fs::write(&agent, b"agent").unwrap();
+        let mut tree = FsTree::new();
+        let old = |path: &str| MetaEntry {
+            path: path.to_string(),
+            kind: MetaKind::Regular(DataSource::Bytes(b"stale\n".to_vec())),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            xattrs: Vec::new(),
+        };
+        tree.apply_layer(1, vec![old("etc/flint/workdir"), old("etc/flint/user")])
+            .unwrap();
+        let config = ImageConfig {
+            env: vec!["A=1".into()],
+            working_dir: Some("/work".into()),
+            user: None,
+            ..ImageConfig::default()
+        };
+        inject_flint_bits(
+            &mut tree,
+            2,
+            &agent,
+            Path::new("/sbin/flint-agent"),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            tree.file_bytes("etc/flint/workdir").as_deref(),
+            Some(b"/work\n".as_slice())
+        );
+        assert!(!tree.is_present("etc/flint/user"));
+        assert!(tree.is_present("etc/flint/env"));
     }
 
     #[test]

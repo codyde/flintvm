@@ -8,8 +8,8 @@ The kernel binaries are GPL-2.0; the scripts and config here are Apache-2.0.
 | | |
 |---|---|
 | Asset | `flint-kernel-6.18.67-arm64` |
-| sha256 | `ae4c4ba6e7eebb901b7e4ffb3f79cc9a4cebc565afe7fa57a4c5cecd534715d1` |
-| Size | 18,061,824 bytes |
+| sha256 | `128a279a921cf965b9542b6ce9c84125687a837acc45b33163f9fd193dd9c073` |
+| Size | 18,266,624 bytes |
 | `uname -r` | `6.18.67-flint` |
 
 ## The source
