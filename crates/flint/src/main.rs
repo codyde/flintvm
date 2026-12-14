@@ -1,6 +1,7 @@
 //! flint — microVMs on Apple silicon that feel like `docker run`.
 
 mod cmd_exec;
+mod cmd_net;
 mod cmd_run;
 mod cmd_snapshot;
 mod cmd_system;
@@ -104,6 +105,8 @@ pub enum Cmd {
     Doctor,
     /// Stream daemon events (state changes, snapshots).
     Events,
+    /// Inspect or change a VM's network egress policy and audit log.
+    Net(NetArgs),
     /// Manage the flintd daemon.
     Daemon(DaemonArgs),
     /// Print shell completions.
@@ -144,8 +147,9 @@ pub struct RunArgs {
     /// Allocate a TTY for the command.
     #[arg(short = 't', long)]
     pub tty: bool,
-    /// Network: user (default, no setup), none, or socket_vmnet.
-    #[arg(long, value_name = "MODE")]
+    /// Egress policy: full (default), none, dev, llm, or
+    /// allow:<domains|cidrs|port:N> — e.g. allow:github.com,pypi.org.
+    #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
     /// Boot in the background and print the VM name.
     #[arg(short = 'd', long)]
@@ -153,6 +157,44 @@ pub struct RunArgs {
     /// Print a phase breakdown (image, disk, boot, exec, cleanup).
     #[arg(long)]
     pub timings: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NetArgs {
+    #[command(subcommand)]
+    pub cmd: NetCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetCmd {
+    /// Show a VM's recent egress decisions (allowed and denied).
+    Log(NetLogArgs),
+    /// Show or change a VM's egress policy without restarting it.
+    Policy(NetPolicyArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct NetLogArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Only entries newer than this sequence number.
+    #[arg(long, value_name = "N")]
+    pub since: Option<u64>,
+    /// Maximum entries to show (newest kept).
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub limit: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct NetPolicyArgs {
+    /// VM name or id.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// New policy: full, none, dev, llm, allow:<domains|cidrs|port:N>, or JSON.
+    /// Omit to print the current policy.
+    #[arg(value_name = "SPEC", allow_hyphen_values = true)]
+    pub spec: Option<String>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -496,6 +538,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),
+        Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
         Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
         Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),
         Cmd::Completions(args) => {

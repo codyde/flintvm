@@ -5,8 +5,8 @@
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
-    Icmpv4Packet, Icmpv4Repr, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket,
-    UdpRepr,
+    Icmpv4DstUnreachable, Icmpv4Packet, Icmpv4Repr, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet,
+    Ipv4Repr, UdpPacket, UdpRepr,
 };
 
 /// Ethernet header length.
@@ -146,6 +146,43 @@ pub fn icmp_echo_reply_frame(
     ))
 }
 
+/// ICMP "communication administratively prohibited" for a refused datagram:
+/// quotes the original IP header and the first 8 bytes of its payload, which is
+/// what makes a guest's UDP socket fail immediately instead of timing out.
+pub fn icmp_prohibited_frame(
+    eth_src: [u8; 6],
+    eth_dst: [u8; 6],
+    reported_src: Ipv4Address,
+    guest_ip: Ipv4Address,
+    original_ip: &Ipv4Repr,
+    original_l4: &[u8],
+) -> Vec<u8> {
+    let quoted = &original_l4[..original_l4.len().min(8)];
+    // The quoted IP header's total length must match what we actually quote:
+    // smoltcp's parser (and a strict guest stack) rejects an ICMP error whose
+    // embedded header claims more payload than is present.
+    let mut header = *original_ip;
+    header.payload_len = quoted.len();
+    let repr = Icmpv4Repr::DstUnreachable {
+        reason: Icmpv4DstUnreachable::CommProhibited,
+        header,
+        data: quoted,
+    };
+    let mut l4 = vec![0u8; repr.buffer_len()];
+    {
+        let mut pkt = Icmpv4Packet::new_unchecked(&mut l4);
+        repr.emit(&mut pkt, &ChecksumCapabilities::default());
+    }
+    ipv4_frame(
+        eth_src,
+        eth_dst,
+        reported_src,
+        guest_ip,
+        IpProtocol::Icmp,
+        &l4,
+    )
+}
+
 /// Broadcast ARP announcement: "who has `target_ip`? tell `sender_ip`".
 ///
 /// Linux's ARP input path refreshes the cache entry for the *sender* of any
@@ -270,6 +307,53 @@ mod tests {
                 assert_eq!(target_protocol_addr, ip(10, 0, 2, 15));
             }
             _ => panic!("unexpected ARP variant"),
+        }
+    }
+
+    #[test]
+    fn icmp_prohibited_quotes_the_original_datagram() {
+        let udp = udp_datagram(5000, 443, ip(10, 0, 2, 15), ip(93, 184, 216, 34), b"hello");
+        let orig = ipv4_frame(
+            GUEST_MAC,
+            HOST_MAC,
+            ip(10, 0, 2, 15),
+            ip(93, 184, 216, 34),
+            IpProtocol::Udp,
+            &udp,
+        );
+        let (orig_ip, orig_l4) = parse_ipv4(&orig[ETH_HDR_LEN..]).unwrap();
+        let orig_l4 = orig_l4.to_vec();
+        let frame = icmp_prohibited_frame(
+            HOST_MAC,
+            GUEST_MAC,
+            ip(93, 184, 216, 34),
+            ip(10, 0, 2, 15),
+            &orig_ip,
+            &orig_l4,
+        );
+        let eth = parse_ethernet(&frame).unwrap();
+        let (ipr, l4) = parse_ipv4(eth.payload).unwrap();
+        assert_eq!(ipr.src_addr, ip(93, 184, 216, 34));
+        assert_eq!(ipr.dst_addr, ip(10, 0, 2, 15));
+        assert_eq!(ipr.next_header, IpProtocol::Icmp);
+        let rep = Icmpv4Repr::parse(
+            &Icmpv4Packet::new_checked(l4).unwrap(),
+            &ChecksumCapabilities::default(),
+        )
+        .unwrap();
+        match rep {
+            Icmpv4Repr::DstUnreachable {
+                reason,
+                header,
+                data,
+            } => {
+                assert_eq!(reason, Icmpv4DstUnreachable::CommProhibited);
+                assert_eq!(header.dst_addr, ip(93, 184, 216, 34));
+                assert_eq!(header.next_header, IpProtocol::Udp);
+                assert_eq!(data.len(), 8);
+                assert_eq!(&data[..2], &5000u16.to_be_bytes()); // source port of the quoted UDP header
+            }
+            _ => panic!("not a destination-unreachable"),
         }
     }
 

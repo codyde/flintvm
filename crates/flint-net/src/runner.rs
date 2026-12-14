@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use flint_devices::virtio::net::NetBackend;
 
+use crate::policy::PolicyHandle;
 use crate::stack::{NetConfig, NetStack, NetStats, StatsSnapshot, write_wake};
 
 /// Most frames we buffer from the guest before the thread catches up.
@@ -24,6 +25,7 @@ const RX_QUEUE_MAX: usize = 8192;
 pub struct UserNet {
     cfg: NetConfig,
     stats: Arc<NetStats>,
+    policy: PolicyHandle,
     stop: Arc<AtomicBool>,
     wake: RawFd,
     resolvers: Vec<std::net::SocketAddrV4>,
@@ -45,6 +47,12 @@ impl UserNet {
     /// The host resolvers guest DNS is forwarded to.
     pub fn resolvers(&self) -> &[std::net::SocketAddrV4] {
         &self.resolvers
+    }
+
+    /// Shared egress policy + audit log. Clone it into the VMM control handler
+    /// for live updates (`net_policy`) and log queries (`net_log`).
+    pub fn policy(&self) -> PolicyHandle {
+        self.policy.clone()
     }
 }
 
@@ -87,6 +95,7 @@ pub fn start(cfg: NetConfig) -> io::Result<(UserNet, UserNetBackend, Receiver<Ve
     let mut stack = NetStack::new(cfg.clone(), stats.clone())?;
 
     let resolvers = stack.resolvers().to_vec();
+    let policy = stack.policy();
     log::info!(
         "flint-net: guest {} gw {} dns {} (resolver {}) forwards {:?}",
         cfg.guest_ip,
@@ -139,6 +148,7 @@ pub fn start(cfg: NetConfig) -> io::Result<(UserNet, UserNetBackend, Receiver<Ve
         UserNet {
             cfg,
             stats,
+            policy,
             stop,
             wake,
             resolvers,

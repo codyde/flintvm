@@ -29,12 +29,17 @@
 //! # }
 //! ```
 
+pub mod audit;
 pub mod dhcp;
+pub mod dns;
+pub mod policy;
 pub mod resolver;
 mod runner;
 mod stack;
 pub mod wire;
 
+pub use audit::{AuditEntry, AuditLog};
+pub use policy::{Cidr, Decision, Mode, Policy, PolicyHandle};
 pub use runner::{UserNet, UserNetBackend, start};
 pub use stack::{NetConfig, NetStack, NetStats, PortForward, StatsSnapshot};
 
