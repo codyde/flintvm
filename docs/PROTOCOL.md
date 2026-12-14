@@ -64,6 +64,14 @@ merged under the request `env`, request wins), `/etc/flint/workdir` (default `cw
 entrypoint + `args` if given, else entrypoint + the image's `cmd` (Docker semantics).
 Replies exactly like `exec`. No entrypoint, cmd or args → `EINVAL`.
 
+**Secrets** (workspaces): `sync` takes an optional `secrets: {NAME: value}` — absent
+leaves the agent's secret set unchanged, present replaces it (empty clears); applied
+before the `synced` reply. `secrets` with `secrets: {NAME: value}` replaces the set
+outside a restore and replies `{"kind":"secrets_applied"}`. The agent keeps secrets
+in memory as default `exec`/`image_exec` env (request env wins) and mirrors them as
+0600 files under `/run/secrets/<NAME>` (tmpfs). flintd clears them before snapshots
+and re-injects them on resume; forks get an empty set unless kept explicitly.
+
 ## 2. VMM vsock UDS (Firecracker hybrid vsock)
 
 `flint-vmm` exposes guest vsock through a unix socket path `V`:
