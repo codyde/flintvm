@@ -222,10 +222,8 @@ fn udp_nat_roundtrips() {
         || {
             guest.step(&mut net);
             let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
-            if s.can_recv() {
-                if let Ok((b, _)) = s.recv() {
-                    got.extend_from_slice(b);
-                }
+            if let Ok((b, _)) = s.recv() {
+                got.extend_from_slice(b);
             }
             got == b"dgram"
         },
@@ -604,4 +602,433 @@ fn two_concurrent_connections_to_one_port() {
         Duration::from_secs(5),
     );
     assert!(ok, "concurrent connections stalled: {got:?}");
+}
+
+// ---------------------------------------------------------------- egress policy
+
+fn dns_query(name: &str, id: u16) -> Vec<u8> {
+    let mut p = vec![
+        (id >> 8) as u8,
+        id as u8,
+        0x01,
+        0x00,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    for label in name.split('.') {
+        p.push(label.len() as u8);
+        p.extend_from_slice(label.as_bytes());
+    }
+    p.push(0);
+    p.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+    p
+}
+
+fn dns_reply(query: &[u8], ip: [u8; 4], ttl: u32) -> Vec<u8> {
+    let info = flint_net::dns::parse_query(query).expect("query");
+    let mut p = query[..info.question_end].to_vec();
+    p[2] = 0x81;
+    p[3] = 0x80;
+    p[6] = 0;
+    p[7] = 1; // one answer
+    p.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+    p.extend_from_slice(&ttl.to_be_bytes());
+    p.extend_from_slice(&[0, 4]);
+    p.extend_from_slice(&ip);
+    p
+}
+
+fn policy_net(policy: &str, dns: Option<std::net::SocketAddrV4>) -> NetStack {
+    let mut cfg = NetConfig::new(GUEST_MAC, HOST_MAC);
+    cfg.policy = flint_net::Policy::from_spec(policy).unwrap();
+    cfg.dns_server = dns;
+    NetStack::new(cfg, Arc::new(NetStats::default())).expect("stack")
+}
+
+#[test]
+fn policy_none_resets_tcp_and_refuses_dns_in_band() {
+    // A host echo listener would accept this connection if policy allowed it.
+    let srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    srv.set_nonblocking(true).unwrap();
+    let port = srv.local_addr().unwrap().port();
+    let mut net = policy_net("none", None);
+    let mut guest = Guest::new();
+    let h = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, (smol(GATEWAY_IP), port), 40_100)
+            .unwrap();
+    }
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            guest.sockets.get_mut::<tcp::Socket>(h).state() == tcp::State::Closed
+        },
+        Duration::from_secs(3),
+    );
+    assert!(ok, "guest TCP connection must be reset, not left hanging");
+    assert!(
+        srv.accept().is_err(),
+        "the host socket must never be dialed"
+    );
+    let snap = net.snapshot();
+    assert_eq!(snap.tcp_denied, 1);
+    assert_eq!(snap.tcp_conns_total, 0);
+    let log = net.policy().log_json(None, 20);
+    let e = &log["entries"][0];
+    assert_eq!(e["action"], "deny");
+    assert_eq!(e["proto"], "tcp");
+    assert_eq!(e["port"], port);
+    assert_eq!(e["reason"], "egress disabled (mode=none)");
+
+    // DNS in `none` mode gets an in-band REFUSED reply, not a timeout.
+    let udp = guest.sockets.add(smoltcp::socket::udp::Socket::new(
+        smoltcp::socket::udp::PacketBuffer::new(vec![PacketMetadata::EMPTY], vec![0u8; 4096]),
+        smoltcp::socket::udp::PacketBuffer::new(vec![PacketMetadata::EMPTY], vec![0u8; 4096]),
+    ));
+    {
+        let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
+        s.bind(40000).unwrap();
+        s.send_slice(&dns_query("example.com", 0x4242), (smol(GUEST_IP), 0))
+            .ok();
+    }
+    let q = dns_query("example.com", 0x4242);
+    guest
+        .sockets
+        .get_mut::<smoltcp::socket::udp::Socket>(udp)
+        .send_slice(&q, (smol(std::net::Ipv4Addr::new(10, 0, 2, 3)), 53))
+        .unwrap();
+    let mut reply = Vec::new();
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
+            if let Ok((b, _)) = s.recv() {
+                reply.extend_from_slice(b);
+            }
+            !reply.is_empty()
+        },
+        Duration::from_secs(3),
+    );
+    assert!(ok, "guest must get a REFUSED DNS reply");
+    assert_eq!(&reply[0..2], &[0x42, 0x42]);
+    assert_eq!(reply[3] & 0x0F, 5, "RCODE=REFUSED");
+    assert_eq!(net.snapshot().dns_denied, 1);
+    let log = net.policy().log_json(None, 20);
+    let reasons: Vec<String> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["proto"].as_str().unwrap_or("?"),
+                e["reason"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r == "dns:dns disabled (mode=none)"),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn policy_allow_filters_dns_and_grants_answer_ips_with_ttl() {
+    // Fake resolver on loopback: answers every A query with 10.0.2.2 (the
+    // gateway alias that reaches the host echo server) and TTL 60.
+    let resolver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let rport = resolver.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 512];
+        while let Ok((n, from)) = resolver.recv_from(&mut b) {
+            let reply = dns_reply(&b[..n], [10, 0, 2, 2], 60);
+            let _ = resolver.send_to(&reply, from);
+        }
+    });
+    let srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sport = srv.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = srv.accept() {
+            let mut buf = [0u8; 32];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let _ = s.write_all(&buf[..n]);
+        }
+    });
+
+    let dns_addr = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, rport);
+    let mut net = policy_net("allow:allowed.example", Some(dns_addr));
+    let mut guest = Guest::new();
+
+    let udp = guest.sockets.add(smoltcp::socket::udp::Socket::new(
+        smoltcp::socket::udp::PacketBuffer::new(vec![PacketMetadata::EMPTY], vec![0u8; 4096]),
+        smoltcp::socket::udp::PacketBuffer::new(vec![PacketMetadata::EMPTY], vec![0u8; 4096]),
+    ));
+    guest
+        .sockets
+        .get_mut::<smoltcp::socket::udp::Socket>(udp)
+        .bind(40001)
+        .unwrap();
+    let dns_ip = std::net::Ipv4Addr::new(10, 0, 2, 3);
+    let mut replies: Vec<Vec<u8>> = Vec::new();
+    let mut ask = |guest: &mut Guest, net: &mut NetStack, name: &str, id: u16| {
+        let q = dns_query(name, id);
+        guest
+            .sockets
+            .get_mut::<smoltcp::socket::udp::Socket>(udp)
+            .send_slice(&q, (smol(dns_ip), 53))
+            .unwrap();
+        let ok = spin(
+            || {
+                guest.step(net);
+                let s = guest.sockets.get_mut::<smoltcp::socket::udp::Socket>(udp);
+                while let Ok((b, _)) = s.recv() {
+                    replies.push(b.to_vec());
+                }
+                replies
+                    .iter()
+                    .any(|r| r.len() >= 2 && r[0] == (id >> 8) as u8 && r[1] == id as u8)
+            },
+            Duration::from_secs(3),
+        );
+        assert!(ok, "no DNS reply for {name}");
+        replies
+            .iter()
+            .find(|r| r[0] == (id >> 8) as u8 && r[1] as u16 == id & 0xFF)
+            .unwrap()
+            .clone()
+    };
+
+    // Disallowed name: REFUSED, no answers, logged.
+    let refused = ask(&mut guest, &mut net, "blocked.example", 0x1111);
+    assert_eq!(refused[3] & 0x0F, 5, "blocked.example must be REFUSED");
+    assert!(flint_net::dns::parse_a_answers(&refused).is_empty());
+
+    // Before any allowed name resolves, the gateway alias is not in the allowlist.
+    let h = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, (smol(GATEWAY_IP), sport), 40_102)
+            .unwrap();
+    }
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            guest.sockets.get_mut::<tcp::Socket>(h).state() == tcp::State::Closed
+        },
+        Duration::from_secs(3),
+    );
+    assert!(ok, "connection without an allowlist entry must be reset");
+    let log = net.policy().log_json(None, 50);
+    assert!(
+        log["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["proto"] == "dns"
+                && e["action"] == "deny"
+                && e["domain"] == "blocked.example")
+    );
+
+    // Allowed name: answer forwarded, A record (10.0.2.2, TTL 60) granted.
+    let answered = ask(&mut guest, &mut net, "api.allowed.example", 0x2222);
+    assert_eq!(answered[3] & 0x0F, 0, "allowed name resolves");
+    assert_eq!(
+        flint_net::dns::parse_a_answers(&answered),
+        vec![(std::net::Ipv4Addr::new(10, 0, 2, 2), 60)]
+    );
+    // The granted IP now allows the TCP connection, and the audit log carries
+    // the domain and the byte counters.
+    let h2 = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h2)
+            .connect(cx, (smol(GATEWAY_IP), sport), 40_104)
+            .unwrap();
+    }
+    let mut sent = false;
+    let mut got = Vec::new();
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            let s = guest.sockets.get_mut::<tcp::Socket>(h2);
+            if s.may_send() && s.can_send() && !sent {
+                s.send_slice(b"ping").unwrap();
+                sent = true;
+            }
+            if s.can_recv() {
+                let mut b = [0u8; 16];
+                if let Ok(n) = s.recv_slice(&mut b) {
+                    got.extend_from_slice(&b[..n]);
+                }
+            }
+            got == b"ping"
+        },
+        Duration::from_secs(3),
+    );
+    assert!(ok, "granted IP must be reachable; got {got:?}");
+    let log = net.policy().log_json(None, 50);
+    let entries = log["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["proto"] == "dns"
+        && e["action"] == "allow"
+        && e["domain"] == "api.allowed.example"));
+    let tcp = entries
+        .iter()
+        .find(|e| e["proto"] == "tcp" && e["action"] == "allow" && e["port"] == sport)
+        .expect("allowed tcp entry");
+    assert_eq!(tcp["reason"], "dns");
+    assert_eq!(tcp["domain"], "api.allowed.example");
+    assert_eq!(tcp["bytes_tx"], 4);
+    assert_eq!(tcp["bytes_rx"], 4);
+}
+
+#[test]
+fn live_policy_update_takes_effect_and_revokes_open_connections() {
+    let srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = srv.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = srv.accept() {
+                let mut b = [0u8; 16];
+                if let Ok(n) = s.read(&mut b)
+                    && n > 0
+                {
+                    let _ = s.write_all(&b[..n]);
+                }
+            }
+        }
+    });
+
+    let handle = flint_net::Policy::from_spec("none").unwrap();
+    let mut cfg = NetConfig::new(GUEST_MAC, HOST_MAC);
+    cfg.policy = handle;
+    let mut net = NetStack::new(cfg, Arc::new(NetStats::default())).unwrap();
+    let mut guest = Guest::new();
+
+    // Denied under `none`.
+    let h = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, (smol(GATEWAY_IP), port), 40_110)
+            .unwrap();
+    }
+    assert!(spin(
+        || {
+            guest.step(&mut net);
+            guest.sockets.get_mut::<tcp::Socket>(h).state() == tcp::State::Closed
+        },
+        Duration::from_secs(3)
+    ));
+
+    // Live update: allow the gateway alias; a new connection succeeds.
+    net.policy()
+        .set_policy(flint_net::Policy::from_spec("allow:10.0.2.2/32").unwrap());
+    let h2 = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h2)
+            .connect(cx, (smol(GATEWAY_IP), port), 40_112)
+            .unwrap();
+    }
+    let mut sent = false;
+    assert!(spin(
+        || {
+            guest.step(&mut net);
+            let s = guest.sockets.get_mut::<tcp::Socket>(h2);
+            if s.may_send() && s.can_send() && !sent {
+                s.send_slice(b"x").unwrap();
+                sent = true;
+            }
+            s.can_recv()
+        },
+        Duration::from_secs(3)
+    ));
+
+    // Live update back to `none`: the established connection is revoked (RST).
+    net.policy().set_policy(flint_net::Policy::none());
+    assert!(
+        spin(
+            || {
+                guest.step(&mut net);
+                guest.sockets.get_mut::<tcp::Socket>(h2).state() == tcp::State::Closed
+            },
+            Duration::from_secs(3)
+        ),
+        "open connection must be reset when the policy revokes it"
+    );
+    let log = net.policy().log_json(None, 100);
+    let entries = log["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["action"] == "deny" && e["reason"] == "policy updated: revoked")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["action"] == "allow" && e["reason"] == "cidr")
+    );
+}
+
+#[test]
+fn policy_denies_udp_with_icmp_unreachable_and_logs_it() {
+    let mut net = policy_net("none", None);
+    let dst = std::net::Ipv4Addr::new(93, 184, 216, 34);
+    let frame = wire::udp_frame(
+        GUEST_MAC,
+        HOST_MAC,
+        smol(GUEST_IP),
+        40009,
+        smol(dst),
+        4000,
+        b"dgram",
+    );
+    net.on_guest_frame(&frame);
+    let out = net.drive();
+    // ARP announcements may share the batch; pick the IPv4/ICMP frame.
+    let icmp_frames: Vec<&Vec<u8>> = out
+        .iter()
+        .filter(|f| f.len() > 34 && f[12] == 0x08 && f[13] == 0x00 && f[23] == 1)
+        .collect();
+    assert_eq!(icmp_frames.len(), 1, "exactly one ICMP error expected");
+    let f = icmp_frames[0];
+    let ihl = ((f[14] & 0x0F) as usize) * 4;
+    let icmp = 14 + ihl;
+    assert_eq!(f[14 + 9], 1, "IPv4 protocol must be ICMP");
+    assert_eq!(f[icmp], 3, "ICMP type 3 (destination unreachable)");
+    assert_eq!(
+        f[icmp + 1],
+        13,
+        "ICMP code 13 (administratively prohibited)"
+    );
+    // The error quotes the original datagram's addresses.
+    let q = &f[icmp + 8..];
+    assert_eq!(&q[16..20], &dst.octets());
+    assert_eq!(net.snapshot().udp_denied, 1);
+    let log = net.policy().log_json(None, 10);
+    let e = &log["entries"][0];
+    assert_eq!(e["action"], "deny");
+    assert_eq!(e["proto"], "udp");
+    assert_eq!(e["ip"], "93.184.216.34");
+    assert_eq!(e["port"], 4000);
+    assert_eq!(e["reason"], "egress disabled (mode=none)");
 }

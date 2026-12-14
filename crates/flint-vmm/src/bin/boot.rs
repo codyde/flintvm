@@ -421,6 +421,8 @@ struct ControlCtx {
     info: ControlInfo,
     /// Set when a `stop` op is served; main reports it in the exit event.
     stop_requested: Arc<AtomicBool>,
+    /// Userspace-net policy + audit log (None when the NIC is not `--net user`).
+    net_policy: Option<flint_net::PolicyHandle>,
 }
 
 struct ControlReply {
@@ -539,6 +541,56 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                 line: json_line(serde_json::json!({"ok": true})),
                 stop: true,
             },
+            "net_policy" => {
+                let Some(handle) = ctx.net_policy.clone() else {
+                    return ControlReply {
+                        line: json_line(serde_json::json!({
+                            "ok": false,
+                            "error": "network policy needs the userspace network stack (--net user)"
+                        })),
+                        stop: false,
+                    };
+                };
+                let result = if let Some(spec) = v.get("spec").and_then(|s| s.as_str()) {
+                    // Accepts a spec, a JSON object/string, a path or @file.
+                    flint_net::Policy::parse_arg(spec).map(|p| handle.set_policy(p))
+                } else if let Some(p) = v.get("policy") {
+                    flint_net::Policy::from_json(p).map(|p| handle.set_policy(p))
+                } else if v.get("mode").is_some() {
+                    flint_net::Policy::from_json(&v).map(|p| handle.set_policy(p))
+                } else {
+                    Ok(handle.policy())
+                };
+                let line = match result {
+                    Ok(_) => json_line(serde_json::json!({
+                        "ok": true,
+                        "policy": handle.policy_json(),
+                    })),
+                    Err(e) => json_line(serde_json::json!({"ok": false, "error": e})),
+                };
+                ControlReply { line, stop: false }
+            }
+            "net_log" => {
+                let Some(handle) = ctx.net_policy.clone() else {
+                    return ControlReply {
+                        line: json_line(serde_json::json!({
+                            "ok": false,
+                            "error": "network audit needs the userspace network stack (--net user)"
+                        })),
+                        stop: false,
+                    };
+                };
+                let since = v.get("since").and_then(|x| x.as_u64());
+                let limit = v
+                    .get("limit")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(100)
+                    .clamp(1, 512) as usize;
+                ControlReply {
+                    line: json_line(handle.log_json(since, limit)),
+                    stop: false,
+                }
+            }
             other => ControlReply {
                 line: json_line(
                     serde_json::json!({"ok": false, "error": format!("unknown op: {other}")}),
@@ -1192,6 +1244,11 @@ struct FileConfig {
     net_dns: Option<String>,
     /// Set false to keep the guest static (no DHCP server).
     net_dhcp: Option<bool>,
+    /// Egress policy: full | none | dev | llm | allow:<...>, a JSON object, or
+    /// "@path" to a JSON file.
+    net_policy: Option<String>,
+    /// Allow the host LAN / link-local / metadata ranges in `full` mode.
+    allow_lan: Option<bool>,
     store: Option<PathBuf>,
     /// Stable per-clone identity; sets a deterministic virtio-net MAC.
     clone_id: Option<u64>,
@@ -1384,7 +1441,7 @@ fn print_usage(bin: &str) {
         env!("CARGO_PKG_VERSION")
     );
     println!(
-        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
+        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--net-policy SPEC|@FILE] [--allow-lan] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
     );
     println!(
         "   or: {bin} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]"
@@ -1419,6 +1476,8 @@ fn main() {
     let mut net_forwards: Vec<PortForward> = Vec::new();
     let mut net_dns: Option<std::net::Ipv4Addr> = None;
     let mut net_dhcp = true;
+    let mut net_policy: Option<String> = None;
+    let mut net_allow_lan = false;
     let mut vsock_uds: Option<PathBuf> = None;
     let mut store: Option<PathBuf> = None;
     let mut name: Option<String> = None;
@@ -1503,6 +1562,14 @@ fn main() {
                 }));
             }
             "--no-net-dhcp" => net_dhcp = false,
+            "--net-policy" => {
+                net_policy = Some(
+                    it.next()
+                        .expect("--net-policy needs full|none|dev|llm|allow:<...>|JSON|@file")
+                        .to_string(),
+                );
+            }
+            "--allow-lan" => net_allow_lan = true,
             "--store" => {
                 store = Some(PathBuf::from(it.next().expect("--store needs a path")));
             }
@@ -1603,7 +1670,7 @@ fn main() {
     let ram_size: u64 = mem_mib << 20; // MiB -> bytes
     // Network: CLI flags win over the config file. `net: true` in a config means
     // the zero-setup userspace stack unless a socket_vmnet path is given.
-    let net_mode = match net_mode {
+    let mut net_mode = match net_mode {
         NetMode::None => match (cfg.net.unwrap_or(false), cfg.net_socket) {
             (_, Some(socket)) => NetMode::Vmnet(Some(path_or_exit("--net-socket", &socket, &cwd))),
             (true, None) => NetMode::User,
@@ -1634,6 +1701,36 @@ fn main() {
     if let Some(dhcp) = cfg.net_dhcp {
         net_dhcp = dhcp;
     }
+    if net_policy.is_none() {
+        net_policy = cfg.net_policy.clone();
+    }
+    if cfg.allow_lan == Some(true) {
+        net_allow_lan = true;
+    }
+    // A policy needs the userspace gateway; select it when no mode was given.
+    if net_policy.is_some() && matches!(net_mode, NetMode::None) {
+        net_mode = NetMode::User;
+    }
+    if net_policy.is_some() && matches!(net_mode, NetMode::Vmnet(_)) {
+        eprintln!("--net-policy needs --net user; socket_vmnet has no policy engine");
+        process::exit(2);
+    }
+    let policy = match &net_policy {
+        Some(spec) => {
+            let mut policy = flint_net::Policy::parse_arg(spec).unwrap_or_else(|e| {
+                eprintln!("--net-policy: {e}");
+                process::exit(2);
+            });
+            policy.allow_lan |= net_allow_lan;
+            Some(policy)
+        }
+        None if net_allow_lan => {
+            let mut policy = flint_net::Policy::full();
+            policy.allow_lan = true;
+            Some(policy)
+        }
+        None => None,
+    };
     if !net_forwards.is_empty() && !matches!(net_mode, NetMode::User) {
         eprintln!(
             "--port/net_ports needs the userspace network stack: pass --net (built-in). \
@@ -1670,6 +1767,10 @@ fn main() {
         let mut net_cfg = NetConfig::new(guest_mac, host_mac);
         net_cfg.forwards = net_forwards;
         net_cfg.dhcp = net_dhcp;
+        if let Some(policy) = policy.clone() {
+            net_cfg.policy = policy;
+        }
+        net_cfg.emit_denial_events = true;
         if let Some(dns) = net_dns {
             net_cfg.dns_server = Some(std::net::SocketAddrV4::new(dns, 53));
         }
@@ -1889,6 +1990,39 @@ fn main() {
                 let r: Vec<String> = net.resolvers().iter().map(|r| r.to_string()).collect();
                 eprintln!("net    : DNS via host resolver {}", r.join(", "));
             }
+            eprintln!("net    : policy {}", c.policy.summary());
+            if c.policy.mode == flint_net::Mode::Allow {
+                let shown: Vec<&str> = c
+                    .policy
+                    .domains
+                    .iter()
+                    .take(8)
+                    .map(String::as_str)
+                    .collect();
+                if !shown.is_empty() {
+                    let more = c.policy.domains.len().saturating_sub(shown.len());
+                    eprintln!(
+                        "net    : allow {}{}",
+                        shown.join(", "),
+                        if more > 0 {
+                            format!(" (+{more} more)")
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+                if !c.policy.cidrs.is_empty() {
+                    eprintln!(
+                        "net    : cidrs {}",
+                        c.policy
+                            .cidrs
+                            .iter()
+                            .map(|x| x.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
             for f in &c.forwards {
                 eprintln!(
                     "net    : forward {}:{} -> guest:{}",
@@ -2055,6 +2189,7 @@ fn main() {
                     clone_id,
                 },
                 stop_requested: stop_requested.clone(),
+                net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
             }),
         );
     }
@@ -2662,6 +2797,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
                     clone_id,
                 },
                 stop_requested: stop_requested.clone(),
+                net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
             }),
         );
     }

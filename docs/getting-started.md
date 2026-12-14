@@ -190,10 +190,22 @@ flint run -d --name web -p 8080:80 nginx
 curl http://127.0.0.1:8080/
 ```
 
-`flint run --net none` boots without a NIC. For a real LAN address,
-`socket_vmnet` mode is available to users who install its privileged daemon.
-Networking is on by default (`--net user`). Only IPv4 is implemented in the
-userspace stack.
+Egress is a policy, per VM. `--net full` (the default) is everything public,
+`--net none` blocks all egress while keeping host→guest forwards, and an
+allowlist covers the interesting case:
+
+```sh
+flint run --net dev                     # package registries + git hosts
+flint run --net allow:github.com,pypi.org
+flint net policy web allow:github.com   # change a running VM's policy
+flint net log web                       # what it tried to reach
+```
+
+DNS is filtered by name (denied names get `REFUSED`) and only the IPs an
+allowed name resolves to are reachable. `full` blocks the host LAN,
+link-local and cloud-metadata ranges by default; `--allow-lan` restores them,
+and a `socket_vmnet` VM has no policy engine. Only IPv4 is implemented in the
+userspace stack. Details: [NETWORKING.md](NETWORKING.md).
 
 ## Docker in a guest
 

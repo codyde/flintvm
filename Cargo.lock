@@ -570,6 +570,8 @@ dependencies = [
  "flint-devices",
  "libc",
  "log",
+ "serde",
+ "serde_json",
  "smoltcp",
 ]
 

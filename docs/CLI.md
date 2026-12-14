@@ -32,7 +32,7 @@ inspected.
 
 | Command | Notes |
 |---|---|
-| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--net user\|none`, `--label`, `-t`, `-d`, `--keep` |
+| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--net full\|none\|dev\|llm\|allow:<…>`, `--label`, `-t`, `-d`, `--keep` |
 | `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error` or `--filter label=k=v`, `--json` (array) |
 | `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` cwd, `-u` user |
 | `shell NAME [-- SHELL]` | interactive PTY, resize forwarded (Ctrl-] detaches) |
@@ -55,7 +55,9 @@ inspected.
 | `pull IMAGE` / `images` | OCI → ext4 with progress bars; images are shared read-only bases, cloned per VM |
 | `inspect NAME` | full details, `--json` |
 | `info` | versions, host, backend, budget, capabilities, `--json` |
-| `events` | SSE stream of state changes, one line per event, `--json` |
+| `events` | SSE stream of state changes, one line per event, `--json`; includes `net.denied` for blocked egress |
+| `net log NAME [--since N] [--limit N]` | recent egress decisions (action, protocol, destination, domain, reason, bytes) |
+| `net policy NAME [SPEC]` | print the live policy, or replace it (`full`, `none`, `dev`, `llm`, `allow:<…>`, JSON) |
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintd.plist` |
 | `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`) |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |

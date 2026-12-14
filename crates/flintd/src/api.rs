@@ -42,6 +42,11 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/vms/{key}/logs", get(logs_vm))
         .route("/v1/vms/{key}/files", get(download_file).put(upload_file))
         .route("/v1/vms/{key}/connect", post(connect_vm))
+        .route(
+            "/v1/vms/{key}/net",
+            get(net_policy_get).post(net_policy_set),
+        )
+        .route("/v1/vms/{key}/net/log", get(net_log_get))
         .route("/v1/vms/{key}/snapshots", post(snapshot_vm))
         .route("/v1/vms/{key}/fork", post(fork_vm))
         .route(
@@ -657,6 +662,34 @@ pub struct LogQuery {
     /// "console" (default) or "vmm" for VMM diagnostics/events.
     #[serde(default)]
     source: Option<String>,
+}
+
+async fn net_policy_get(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+) -> DResult<Json<serde_json::Value>> {
+    Ok(Json(d.net_policy(&key).await?))
+}
+
+async fn net_policy_set(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> DResult<Json<serde_json::Value>> {
+    Ok(Json(d.set_net_policy(&key, body).await?))
+}
+
+async fn net_log_get(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    Query(q): Query<Vec<(String, String)>>,
+) -> DResult<Json<serde_json::Value>> {
+    let get = |name: &str| q.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let since = get("since").and_then(|s| s.parse::<u64>().ok());
+    let limit = get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100);
+    Ok(Json(d.net_log(&key, since, limit).await?))
 }
 
 async fn logs_vm(
