@@ -170,7 +170,7 @@ fn render_progress(p: &flint_api::ImageProgress) {
     let detail = p
         .message
         .as_deref()
-        .filter(|m| p.overall_total > 0)
+        .filter(|_| p.overall_total > 0)
         .map(|m| format!("  {m}"))
         .unwrap_or_default();
     eprint!(

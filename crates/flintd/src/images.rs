@@ -65,17 +65,21 @@ impl OciImageStore {
     }
 
     fn kernel(&self) -> Result<PathBuf, DaemonError> {
-        match &self.cfg_kernel {
-            Some(k) if k.is_file() => Ok(k.clone()),
-            Some(k) => Err(DaemonError::unavailable(
+        if let Some(k) = &self.cfg_kernel {
+            if k.is_file() {
+                return Ok(k.clone());
+            }
+            return Err(DaemonError::unavailable(
                 format!("guest kernel not found at {}", k.display()),
                 "set FLINT_KERNEL or `flint daemon config set kernel /path/to/vmlinux`; `flint doctor` checks it",
-            )),
-            None => Err(DaemonError::unavailable(
-                "no guest kernel configured",
-                "put an arm64 Linux Image at ~/.flint/assets/vmlinux or set FLINT_KERNEL",
-            )),
+            ));
         }
+        // No explicit kernel: fetch (or find) the pinned flint kernel.
+        flint_image::assets::ensure_default_kernel()
+            .map_err(|e| DaemonError::unavailable(
+                format!("could not prepare the flint kernel: {e}"),
+                "set FLINT_KERNEL to an arm64 Linux Image, or make the kernel release reachable",
+            ))
     }
 
     fn agent(&self) -> Result<PathBuf, DaemonError> {

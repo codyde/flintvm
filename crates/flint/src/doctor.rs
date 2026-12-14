@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use flint_client::Client;
+use flint_image::assets::{KernelAsset, cached_kernel, default_kernel_dir};
+use flint_image::{Store, ToolPaths};
 
 use crate::Ctx;
 use crate::error::CliError;
@@ -36,10 +38,6 @@ fn out(cmd: &str, args: &[&str]) -> Option<String> {
         text = String::from_utf8_lossy(&o.stderr).trim().to_string();
     }
     Some(text)
-}
-
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 
 fn data_dir() -> PathBuf {
@@ -80,6 +78,40 @@ fn find_vmm() -> Option<PathBuf> {
 
 fn human(bytes: u64) -> String {
     crate::cmd_exec::human_bytes(bytes)
+}
+
+fn arm64_kernel(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut head = vec![0u8; 4096];
+    let Ok(n) = f.read(&mut head) else { return false };
+    // arm64 Linux Image: "ARM\x64" magic at offset 0x38.
+    n >= 0x3c && &head[0x38..0x3c] == b"ARM\x64"
+}
+
+fn aarch64_static_elf(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 20];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([head[18], head[19]]);
+    machine == 0xB7 // EM_AARCH64
+}
+
+fn find_agent() -> Option<PathBuf> {
+    let explicit = std::env::var("FLINT_AGENT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p);
+    }
+    candidates.push(data_dir().join("assets/flint-agent"));
+    candidates.push(PathBuf::from("crates/flint-agent/dist/flint-agent-aarch64"));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
@@ -153,50 +185,107 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         }
     }
 
-    // Guest assets --------------------------------------------------------
-    let kernel = std::env::var("FLINT_KERNEL")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            let p = data_dir().join("assets/vmlinux");
-            p.exists().then_some(p)
-        })
-        .or_else(|| {
-            let p = home().join("flint/assets/vmlinux");
-            p.exists().then_some(p)
-        });
-    match kernel.filter(|p| p.exists()) {
-        Some(path) => {
+    // Guest kernel --------------------------------------------------------
+    let explicit_kernel = std::env::var("FLINT_KERNEL").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let asset = KernelAsset::from_env();
+    let cached = cached_kernel(&default_kernel_dir(), &asset).ok().flatten();
+    let legacy = data_dir().join("assets/vmlinux");
+    let kernel = explicit_kernel
+        .clone()
+        .filter(|p| p.is_file())
+        .or(cached.clone())
+        .or_else(|| legacy.is_file().then_some(legacy.clone()));
+    match kernel {
+        Some(path) if arm64_kernel(&path) => {
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            checks.push(Check::ok("kernel asset", format!("{} · {}", crate::cmd_vm::shorten(&path.display().to_string()), human(size))));
+            checks.push(Check::ok(
+                "kernel",
+                format!("{} · {}", crate::cmd_vm::shorten(&path.display().to_string()), human(size)),
+            ));
         }
+        Some(path) => checks.push(Check::fail(
+            "kernel",
+            format!("{} is not an arm64 Linux Image", path.display()),
+            "set FLINT_KERNEL to an uncompressed arm64 Image (magic ARM\\x64 at 0x38)",
+        )),
         None => checks.push(Check::fail(
-            "kernel asset",
-            "no kernel at ~/.flint/assets/vmlinux",
-            "put an uncompressed arm64 Linux Image there (see images/) or set FLINT_KERNEL",
+            "kernel",
+            "flint kernel not installed",
+            format!(
+                "`flint pull alpine` fetches {} {}, or set FLINT_KERNEL to an arm64 Image",
+                asset.file_name, asset.version
+            ),
         )),
     }
 
-    let rootfs = std::env::var("FLINT_ROOTFS")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            let p = data_dir().join("assets/alpine.ext4");
-            p.exists().then_some(p)
-        })
-        .or_else(|| {
-            let p = home().join("flint/assets/alpine.ext4");
-            p.exists().then_some(p)
-        });
-    match rootfs.filter(|p| p.exists()) {
-        Some(path) => {
+    // Guest agent ---------------------------------------------------------
+    match find_agent() {
+        Some(path) if aarch64_static_elf(&path) => {
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            checks.push(Check::ok("rootfs asset", format!("{} · {}", crate::cmd_vm::shorten(&path.display().to_string()), human(size))));
+            checks.push(Check::ok(
+                "flint-agent",
+                format!("{} · {}", crate::cmd_vm::shorten(&path.display().to_string()), human(size)),
+            ));
         }
+        Some(path) => checks.push(Check::fail(
+            "flint-agent",
+            format!("{} is not an aarch64 ELF", path.display()),
+            "rebuild with crates/flint-agent/scripts/build-agent.sh",
+        )),
         None => checks.push(Check::fail(
-            "rootfs asset",
-            "no rootfs at ~/.flint/assets/alpine.ext4",
-            "build one from Alpine with mke2fs, or `flint pull alpine` once the image store lands",
+            "flint-agent",
+            "not found (needed to build images)",
+            "crates/flint-agent/scripts/build-agent.sh, then set FLINT_AGENT or copy dist/flint-agent-aarch64 to ~/.flint/assets/flint-agent",
+        )),
+    }
+
+    // Images --------------------------------------------------------------
+    let image_store = std::env::var("FLINT_IMAGE_STORE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(flint_image::default_store_dir);
+    match Store::open(&image_store) {
+        Ok(store) => match store.list() {
+            Ok(images) => {
+                let total: u64 = images.iter().map(|i| i.meta.disk_bytes).sum();
+                let detail = if images.is_empty() {
+                    "no images yet".to_string()
+                } else {
+                    format!(
+                        "{} image{} · {} · {}",
+                        images.len(),
+                        if images.len() == 1 { "" } else { "s" },
+                        human(total),
+                        crate::cmd_vm::shorten(&image_store.display().to_string())
+                    )
+                };
+                checks.push(Check::soft("images", !images.is_empty(), detail, images.is_empty().then(|| "flint pull alpine (or python:3.12-slim)".into())));
+            }
+            Err(e) => checks.push(Check::soft(
+                "images",
+                false,
+                format!("cannot list {}: {e}", image_store.display()),
+                None,
+            )),
+        },
+        Err(e) => checks.push(Check::fail(
+            "images",
+            format!("cannot open {}: {e}", image_store.display()),
+            "check permissions on ~/.flint/images",
+        )),
+    }
+
+    // e2fsprogs -----------------------------------------------------------
+    match ToolPaths::discover() {
+        Ok(tools) => checks.push(Check::ok(
+            "e2fsprogs",
+            format!("mke2fs · {}", crate::cmd_vm::shorten(&tools.mke2fs.display().to_string())),
+        )),
+        Err(e) => checks.push(Check::fail(
+            "e2fsprogs",
+            format!("{e}"),
+            "HOMEBREW_NO_AUTO_UPDATE=1 brew install e2fsprogs",
         )),
     }
 
@@ -217,22 +306,10 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
             checks.push(Check::fail(
                 "disk space",
                 format!("{gib} GiB free (want 5 GiB+)"),
-                "free some space — VM disks are APFS clones, but snapshots and images live here",
+                "free some space — VM disks are APFS clones, but images and snapshots live here",
             ));
         }
     }
-
-    // mke2fs: needed to build images, not to run them.
-    let mke2fs = ["mke2fs", "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs", "/usr/local/opt/e2fsprogs/sbin/mke2fs"]
-        .iter()
-        .find(|p| out("which", &[p]).is_some() || Path::new(p).is_file())
-        .map(|p| p.to_string());
-    checks.push(Check::soft(
-        "mke2fs",
-        mke2fs.is_some(),
-        mke2fs.clone().unwrap_or_else(|| "not found".into()),
-        mke2fs.is_none().then(|| "HOMEBREW_NO_AUTO_UPDATE=1 brew install e2fsprogs (needed to build rootfs images)".into()),
-    ));
 
     // Daemon --------------------------------------------------------------
     match Client::new(socket).info() {

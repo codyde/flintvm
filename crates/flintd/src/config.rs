@@ -117,8 +117,19 @@ impl Config {
         let socket = absolute(
             env_path("FLINT_SOCKET").unwrap_or_else(|| data_dir.join("flintd.sock")),
         );
+        // Kernel: explicit override, else the pinned flint kernel if it is
+        // already installed (no network at startup), else the legacy asset.
         let kernel = env_path("FLINT_KERNEL")
             .or_else(|| file.kernel.clone().map(PathBuf::from))
+            .or_else(|| {
+                let asset = flint_image::assets::KernelAsset::from_env();
+                flint_image::assets::cached_kernel(
+                    &flint_image::assets::default_kernel_dir(),
+                    &asset,
+                )
+                .ok()
+                .flatten()
+            })
             .or_else(|| {
                 let p = data_dir.join("assets/vmlinux");
                 p.exists().then_some(p)

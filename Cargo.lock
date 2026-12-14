@@ -481,6 +481,7 @@ dependencies = [
  "clap_complete",
  "flint-api",
  "flint-client",
+ "flint-image",
  "flintd",
  "libc",
  "serde",
