@@ -593,7 +593,7 @@ mod tests {
             write_message(
                 &mut s,
                 &Event::Pong {
-                    version: "0.1.1".into(),
+                    version: "0.1.2".into(),
                     uptime_ms: 7,
                     features: Vec::new(),
                 },
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(
             c.ping().unwrap(),
             Pong {
-                version: "0.1.1".into(),
+                version: "0.1.2".into(),
                 uptime_ms: 7,
                 features: Vec::new()
             }

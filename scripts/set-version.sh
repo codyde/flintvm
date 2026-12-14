@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.1.1
-#   scripts/set-version.sh 0.1.1 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.1.2
+#   scripts/set-version.sh 0.1.2 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and
@@ -56,7 +56,8 @@ def tracked():
 if os.path.exists("CHANGELOG.md"):
     cl = open("CHANGELOG.md").read()
     heads = re.findall(r"^## \[([^\]]+)\]", cl, re.M)
-    if new in heads and old in heads and new != old:
+    top = heads[0] if heads else None
+    if new in heads and old in heads and new != old and top != new:
         sys.exit(f"set-version: CHANGELOG already has a [{new}] heading (old is {old})")
 
 changed = []
@@ -80,7 +81,11 @@ for path in tracked():
             nxt = re.search(r"^## \[", text[m.end():], re.M)
             end = m.end() + nxt.start() if nxt else len(text)
             top = text[m.start():end].replace(old, new)
-            rest = text[end:].replace(f"[{old}]:", f"[{new}]:")
+            rest = re.sub(
+                r"(?m)^\[" + re.escape(old) + r"\]: .*$",
+                f"[{new}]: https://github.com/codyde/flint/releases/tag/v{new}",
+                text[end:],
+            )
             # keep the old link as history if that section still exists
             new_text = text[:m.start()] + top + rest
         else:

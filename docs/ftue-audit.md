@@ -26,7 +26,7 @@ single observations, not a benchmark.
 u=$(mktemp -d /tmp/ftue.XXXXXX)
 cd "$u"
 env -i HOME="$u" PATH=/usr/bin:/bin:/usr/sbin:/sbin zsh
-curl -fsSL https://flint-build.hatchway.run/install.sh | sh
+curl -fsSL https://flint.hatchway.run/install.sh | sh
 ```
 
 Use a fresh home for each pass. Removing Homebrew from PATH **does not**

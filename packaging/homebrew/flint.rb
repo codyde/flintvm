@@ -12,9 +12,9 @@
 #   shasum -a 256 dist/flint-<version>-darwin-arm64.tar.gz
 class Flint < Formula
   desc "Linux microVMs on Apple silicon, fast enough to feel local"
-  homepage "https://github.com/codyde/flint"
-  url "https://github.com/codyde/flint/releases/download/v0.1.1/flint-0.1.1-darwin-arm64.tar.gz"
-  sha256 "377e3c92ac8ba5ad3b324be6aaf5faa6aefc5758eb1e3d3cdd44a76faca59064"
+  homepage "https://flint.hatchway.run/"
+  url "https://flint.hatchway.run/dist/v0.1.2/flint-0.1.2-darwin-arm64.tar.gz"
+  sha256 "245daefa21bb0d389d3f965579ec7ef1a0a4a195a627a65ada6e90b625c4d040"
   license "Apache-2.0"
 
   depends_on arch: :arm64
