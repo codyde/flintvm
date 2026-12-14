@@ -150,8 +150,10 @@ entitlement, and the guest agent runs as root *inside* the VM.
 ## Status
 
 `ping`, `exec` (pipe + PTY, stdin/resize/signal), `read_file`, `write_file`,
-`sync`, `configure` (hostname and static eth0) and `shutdown` are implemented
-and exercised end to end by `scripts/e2e.sh` on an M1, including SIGTERM.
+`sync`, `configure` (hostname and static eth0), `shutdown` and `tcp_connect`
+are implemented and exercised end to end by `scripts/e2e.sh` on an M1,
+including SIGTERM and two forwarded HTTP requests. Readiness events are
+verified on boot and after `sync`.
 
 Known issue (VMM side, not the agent): one run out of ~7 stalled in the middle
 of a 5 MiB `read_file` upload. The guest agent thread was blocked writing to
