@@ -496,6 +496,9 @@ class Bench:
         doc["runs"][section] = {"at": iso_now(), "env": doc["env"], **payload}
         doc["failures"] = self.failures
         text = json.dumps(doc, indent=2) + "\n"
+        # Do not bake the operator's home path into a committed result file.
+        import re as _re
+        text = _re.sub(r"/(?:Users|home)/[^/\"\s]+", "$HOME", text)
         path.write_text(text)
         # m1-sync replaces the worktree, including bench/results; keep a copy
         # outside it so results survive a resync.
@@ -705,6 +708,15 @@ def bench_density(b, max_clones):
     }
 
 
+def df_free_kb(path):
+    rc, out = run(["df", "-k", str(path)])
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 4 and parts[3].isdigit():
+            return int(parts[3])
+    return None
+
+
 def is_flint_vmm(pid):
     rc, out = run(["ps", "-p", str(pid), "-o", "comm="])
     return rc == 0 and "flint-vmm" in out
@@ -727,9 +739,10 @@ def bench_soak(b, n):
         return section, {"error": "snapshot failed"}
     # Scope the leak counters to the soak itself.
     run_dir = b.work / "run"
-    for old in run_dir.glob("*.sock"):
+    for old in list(run_dir.glob("*.sock")) + list(run_dir.glob("*.log")):
         old.unlink(missing_ok=True)
     shutil.rmtree(b.store / "instances", ignore_errors=True)
+    df_before = df_free_kb(b.store)
 
     def cycles(kind, count):
         samples, fails, killed = [], 0, 0
@@ -762,6 +775,7 @@ def bench_soak(b, n):
     boot = cycles("boot", n)
     restore = cycles("restore", n)
     mem_after = vm_stat()
+    df_after = df_free_kb(b.store)
 
     # Leftovers: any VMM process of ours still alive, sockets, instance dirs.
     alive = [p for p in b.spawned if is_flint_vmm(p)]
@@ -791,6 +805,7 @@ def bench_soak(b, n):
         old.unlink(missing_ok=True)
     time.sleep(2.0)  # let exited VMMs' pages be reclaimed before sampling
     mem_final = vm_stat()
+    df_cleanup = df_free_kb(b.store)
     payload = {
         "boot": boot, "restore": restore,
         "leftovers": {
@@ -805,6 +820,7 @@ def bench_soak(b, n):
             "removed_after_measurement": removed,
         },
         "mem_before": mem_before, "mem_after": mem_after, "mem_final": mem_final,
+        "df_free_kb": {"before": df_before, "after": df_after, "after_cleanup": df_cleanup},
         "free_pct": memory_free_pct(),
         "loadavg": loadavg(), "other_vmms": other_vmms(b.spawned),
     }

@@ -297,7 +297,8 @@ def section_density(doc):
 <p class="note">first failure / stop reason: {esc(r.get('failure') or 'none (reached the cap)')}.
 Sum of phys_footprint {nice(r.get('sum_footprint_mib'))} MiB across {r.get('clones')} clones;
 free memory {r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} MiB.
-Each clone is a MAP_PRIVATE restore, so untouched pages stay shared. Load at run:
+Each clone is a MAP_PRIVATE restore, so untouched pages stay shared. Free-memory deltas are
+noisy on a shared host; the footprint sum is the stable measure. Load at run:
 {nice(r.get('loadavg', [0])[0], 2)}, {r.get('other_vmms')} other VMMs.</p></div>"""
 
 
@@ -323,16 +324,19 @@ def section_soak(doc):
 </div>
 <p class="note">leftovers after the soak: {len(lo.get('alive_vmms', []))} live VMMs,
 {lo.get('socket_files')} socket files, {len(lo.get('instance_dirs', []))} instance dirs
-({lo.get('instance_mib')} MiB by du; APFS clone extents are shared) — restore cycles are SIGTERMed, which skips instance-dir cleanup;
+({lo.get('instance_mib')} MiB by du; APFS clone extents are shared, so the real cost is the
+df delta). Restore cycles are SIGTERMed, which skips instance-dir cleanup;
 boot cycles stop through the control socket. A final graceful-stop probe
 {'removed its instance dir' if lo.get('graceful_stop_cleans_instance_dir') else 'did NOT remove its instance dir'}
-(rc {lo.get('graceful_stop_rc')}). Removed {lo.get('removed_after_measurement')} dirs and the socket files after
+(rc {lo.get('graceful_stop_rc')}). Physical disk change across the cycles: {nice((r.get('df_free_kb', {}).get('before') or 0) - (r.get('df_free_kb', {}).get('after') or 0), 0)}
+MiB free lost ({nice((r.get('df_free_kb', {}).get('before') or 0) - (r.get('df_free_kb', {}).get('after_cleanup') or 0), 0)} MiB
+before cleanup). Removed {lo.get('removed_after_measurement')} dirs and the socket files after
 measuring. Restore cycles killed: {rest.get('killed')}. Load during the soak:
 {nice(r.get('loadavg', [0])[0], 2)}. Free memory
 {r.get('mem_before', {}).get('free_mib')} → {r.get('mem_after', {}).get('free_mib')} (after cycles) →
 {r.get('mem_final', {}).get('free_mib')} MiB (after cleanup); available (free+inactive)
 {r.get('mem_final', {}).get('available_mib')} MiB; memory free
-{r.get('free_pct')}%; pressure {r.get('pressure')}; swapouts {r.get('mem_final', {}).get('swapouts')}.</p>
+{r.get('free_pct')}%; swapouts {r.get('mem_final', {}).get('swapouts')}.</p>
 </div>"""
 
 
