@@ -15,7 +15,12 @@ pub fn snapshot(ctx: &Ctx, args: crate::SnapshotArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
     let snap = ctx
         .client
-        .snapshot_vm(&args.name, args.snapshot_name.as_deref(), labels)
+        .snapshot_vm_with_options(
+            &args.name,
+            args.snapshot_name.as_deref(),
+            labels,
+            args.allow_secrets_in_snapshot,
+        )
         .map_err(CliError::from_client)?;
     if ctx.json {
         return ctx.by_json(&snap);

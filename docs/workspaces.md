@@ -138,10 +138,33 @@ flint workspace exec demo -- claude -p "fix the failing test"
 flint workspace exec demo -- sh -c 'cat /run/secrets/ANTHROPIC_API_KEY >/dev/null'
 ```
 
-Secrets are cleared from the agent+tpmfs before snapshots and re-injected on
-resume; forks get them only with `--keep-secrets`. Processes already running at
-snapshot time keep whatever secrets were in their own memory, and snapshots are
-plaintext at rest — protect the data dir.
+Secrets are agent-managed: flintd holds the values, the guest agent keeps them
+in memory (as default env for future execs) and mirrors them as `/run/secrets`.
+Before any snapshot, fork (which snapshots first) or warm stop, flintd asks the
+agent to replace its managed set with the empty set and then confirms with the
+agent's `secrets_status` op that the map and `/run/secrets` are both empty. If
+the clear fails, the agent is unreachable, `secrets_status` is unsupported
+(old image), or entries remain, the operation is **refused** with a
+`secrets_not_cleared` error. The live VM is left running with its secrets.
+Forks get them only with `--keep-secrets`.
+
+What scrubbing does and does not remove:
+
+- **Confirmed removed before the snapshot:** the agent's managed secret map
+  (so execs after restore do not get them from flintd) and the files under
+  `/run/secrets`. After the snapshot, the map is re-injected into the live
+  workspace so it keeps working.
+- **Still potentially in the snapshot:** anything a running process already
+  read — its environment, argv, heap/stack, child processes, shell history or
+  copies written elsewhere in the guest — plus freed heap/page-cache copies of
+  secret bytes in guest RAM. Clearing the agent map does not zero every byte of
+  guest memory. Snapshots are plaintext memory+disk images at rest, so protect
+  the data dir.
+
+`--allow-secrets-in-snapshot` on `flint snapshot`, `flint workspace stop` or
+`flint workspace fork` overrides the refusal (emits a `snapshot.warning` event
+and logs a warning) and proceeds even though secrets may remain in the
+snapshot. Treat that snapshot as secret-bearing.
 
 ## Fork parallel attempts
 
@@ -318,8 +341,10 @@ the simplest way to edit live.
 ## Limits
 
 - Workspaces are limited to 2 vCPUs in 0.1 because warm stop/fork use snapshots.
-- Memory/disk snapshots are plaintext. Secret scrubbing removes agent-held
-  values and `/run/secrets` before a snapshot, but cannot scrub processes that
-  were already running with secrets in their own memory.
+- Memory/disk snapshots are plaintext. Pre-snapshot scrub is fail-closed: it
+  clears and confirms the agent's managed map and `/run/secrets` (or refuses
+  the snapshot/fork/warm stop unless `--allow-secrets-in-snapshot`). It cannot
+  remove copies already held by running processes (env/argv/heap/children),
+  files they wrote elsewhere, or freed bytes still in guest RAM or page cache.
 - `--image agent` needs network access on first use to build the image; after
   that it is cached under the name `agent` (`flint pull agent` returns it).

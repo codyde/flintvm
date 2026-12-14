@@ -142,6 +142,10 @@ pub struct WorkspaceStopArgs {
     /// Full stop: keep the disk but drop memory (no warm snapshot).
     #[arg(long)]
     pub cold: bool,
+    /// Snapshot even if the guest agent cannot confirm managed secrets were
+    /// cleared. The snapshot will contain secrets still held in guest memory.
+    #[arg(long)]
+    pub allow_secrets_in_snapshot: bool,
 }
 
 #[derive(Args, Debug)]
@@ -172,6 +176,10 @@ pub struct WorkspaceForkArgs {
     /// Allow forks to share writable host mounts with the source workspace.
     #[arg(long)]
     pub allow_shared_writes: bool,
+    /// Snapshot even if the guest agent cannot confirm managed secrets were
+    /// cleared. The snapshot (and any fork from it) will contain them.
+    #[arg(long)]
+    pub allow_secrets_in_snapshot: bool,
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
@@ -530,7 +538,7 @@ fn start(ctx: &Ctx, args: WorkspaceName) -> Result<i32, CliError> {
 fn stop(ctx: &Ctx, args: WorkspaceStopArgs) -> Result<i32, CliError> {
     let w = ctx
         .client
-        .stop_workspace(&args.name, args.cold)
+        .stop_workspace_with_options(&args.name, args.cold, args.allow_secrets_in_snapshot)
         .map_err(CliError::from_client)?;
     if ctx.json {
         return ctx.by_json(&w);
@@ -575,6 +583,7 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         name_prefix: args.name_prefix.clone(),
         keep_secrets: args.keep_secrets,
         allow_shared_writes: args.allow_shared_writes,
+        allow_secrets_in_snapshot: args.allow_secrets_in_snapshot,
         start: Some(!args.no_start),
     };
     let resp = ctx

@@ -63,6 +63,40 @@ is the security boundary.
 * mDNS/SSDP and other multicast/broadcast traffic is not forwarded.
 * ICMP echo is answered by the gateway, not the real destination (synthetic).
 
+## Workspace secrets and snapshots
+
+Workspace secrets (`--secret`, `workspace secrets set`) are stored by flintd in
+a `0600` JSON file outside the VM disk and sent to the guest agent over vsock.
+The agent keeps them in its in-process map (used as default env for future
+execs) and mirrors them as `0600` files under `/run/secrets` (tmpfs).
+
+Before a memory snapshot — explicit `snapshot`, `workspace fork` (which takes
+an internal snapshot) or a warm `workspace stop` — flintd sends an empty secret
+set and then queries the agent with the additive `secrets_status` op. The
+snapshot proceeds only when the agent acknowledges the clear **and**
+`secrets_status` reports zero entries in both the map and `/run/secrets`. If
+the agent is unreachable, rejects the clear, lacks `secrets_status`, or reports
+leftovers, the operation fails with `secrets_not_cleared` and no snapshot is
+written. `--allow-secrets-in-snapshot` explicitly overrides this (emits a
+`snapshot.warning` event and logs a warning); the resulting snapshot must be
+treated as secret-bearing. After a successful snapshot flintd re-injects the
+map into the live workspace.
+
+This is not full memory sanitisation. Scrub removes only the agent-managed
+map and the `/run/secrets` files; it does **not** remove:
+
+* secrets in the environment, argv, heap/stack or child processes of any
+  process already running (or that ran earlier with a secret);
+* copies written to files or shell history elsewhere in the guest;
+* freed heap pages, page cache or other residual bytes of the secret in guest
+  RAM that the snapshot copies verbatim.
+
+Fork clones start with the managed secrets cleared by default
+(`--keep-secrets` re-injects them from the `0600` file). Snapshots and VM memory
+images are plaintext at rest; protect the flint data directory. A fork with
+`flint.secrets=keep` is treated as secret-bearing for scrub checks even if the
+source secret file is later removed.
+
 ## Reporting
 
 See the repository `LICENSE`/`NOTICE` for provenance. Security issues should go

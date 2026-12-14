@@ -355,6 +355,35 @@ else
   fail "workspace secrets" "set=$sec_set"
 fi
 
+begin "workspace secrets scrub fail-closed"
+# Block the agent's ability to clear secrets with the agent's e2e test hook,
+# then assert both snapshot and warm stop refuse and leave the VM intact.
+scrub_ok=0
+if "$FLINT" workspace exec e2ews -- sh -c 'touch /run/flint-test-secrets-stuck' >/dev/null 2>&1; then
+  snap_out=$("$FLINT" snapshot e2ews --name blocked 2>&1); snap_rc=$?
+  stop_out=$("$FLINT" workspace stop e2ews 2>&1); stop_rc=$?
+  state=$("$FLINT" --json workspace inspect e2ews 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  still_secret=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
+  "$FLINT" workspace exec e2ews -- sh -c 'rm -f /run/flint-test-secrets-stuck' >/dev/null 2>&1
+  # Once unblocked, the same live secret is scrubbed, confirmed empty, snapped,
+  # and re-injected; a plain snapshot must succeed again.
+  unblocked=$("$FLINT" --json snapshot e2ews --name scrubbed 2>&1)
+  after_secret=$("$FLINT" workspace exec e2ews -- printenv API_KEY 2>/dev/null)
+  if [ "$snap_rc" -ne 0 ] && echo "$snap_out" | grep -q "refusing to snapshot" &&
+     echo "$snap_out" | grep -q -- "--allow-secrets-in-snapshot" &&
+     [ "$stop_rc" -ne 0 ] && echo "$stop_out" | grep -q "refusing to snapshot" &&
+     [ "$state" = "running" ] && [ "$still_secret" = "s3cret" ] &&
+     echo "$unblocked" | grep -q '"name": *"scrubbed"' &&
+     [ "$after_secret" = "s3cret" ]; then
+    scrub_ok=1
+  fi
+fi
+if [ "$scrub_ok" = "1" ]; then
+  pass "secrets scrub fail-closed (snapshot + warm stop refused, override hint, re-injected on success)"
+else
+  fail "secrets scrub fail-closed" "snap_rc=$snap_rc stop_rc=$stop_rc state=$state secret=$still_secret"
+fi
+
 begin "workspace warm stop/resume"
 "$FLINT" workspace exec e2ews -- sh -c 'echo kept > /work/persist.txt; (while true; do date +%s > /tmp/hb; sleep 1; done) >/dev/null 2>&1 & echo $! > /tmp/hbpid' >/dev/null 2>&1
 sleep 2

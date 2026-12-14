@@ -488,6 +488,15 @@ impl AgentClient {
         }
     }
 
+    /// Ask how many managed secrets and `/run/secrets` entries remain.
+    pub fn secrets_status(&mut self) -> io::Result<SecretsStatus> {
+        self.send(&Request::SecretsStatus)?;
+        match self.recv()? {
+            Event::SecretsStatus { count, files } => Ok(SecretsStatus { count, files }),
+            other => Err(unexpected("secrets_status", &other)),
+        }
+    }
+
     /// Set hostname and/or network.
     pub fn configure(
         &mut self,
@@ -528,6 +537,21 @@ pub struct Pong {
     pub features: Vec<String>,
 }
 
+/// Residual managed-secret state reported by the agent (`secrets_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretsStatus {
+    /// Entries in the agent's in-memory secret map.
+    pub count: usize,
+    /// Entries in `/run/secrets` (files or anything else left there).
+    pub files: usize,
+}
+
+impl SecretsStatus {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 && self.files == 0
+    }
+}
+
 fn unexpected(want: &str, got: &Event) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -550,6 +574,7 @@ fn describe(ev: &Event) -> String {
         Event::Written { .. } => "written".into(),
         Event::Synced => "synced".into(),
         Event::SecretsApplied => "secrets_applied".into(),
+        Event::SecretsStatus { .. } => "secrets_status".into(),
         Event::Configured => "configured".into(),
         Event::Ok => "ok".into(),
         Event::Error { .. } => "error".into(),

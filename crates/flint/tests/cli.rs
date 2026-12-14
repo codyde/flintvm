@@ -614,7 +614,7 @@ fn run_auto_pulls_a_missing_image() {
     let out = f.flint(&["run", "debian", "--", "true"]);
     let err = stderr(&out);
     assert_eq!(code(&out), 1);
-    assert!(err.contains("is not local; pulling it"), "{err}");
+    assert!(err.contains("First use: downloading debian"), "{err}");
     // The dev image store has no debian, so the pull error must be actionable.
     assert!(err.contains("hint:"), "{err}");
 }

@@ -58,7 +58,12 @@ private keys or personal data; redact logs.
 - Port forwards reachable from your LAN: the userspace NAT binds local
   interfaces by design. Do not publish ports you would not expose.
 - Snapshot confidentiality: `memory.bin` and `disk.img` are plaintext and can
-  contain credentials. There is no encryption at rest yet.
+  contain credentials. There is no encryption at rest yet. Flip-side of the
+  threat model: managed-secret scrubbing before snapshots is fail-closed for
+  the agent's map and `/run/secrets` (verified with `secrets_status`), but it
+  does not sanitise running-process memory (env/argv/heap/children), copies
+  elsewhere in the guest, or residual bytes in guest RAM/page cache that the
+  memory snapshot still contains. See `docs/SECURITY.md`.
 - Denial of service through resource exhaustion; the daemon enforces a memory
   budget but is not a sandbox for hostile guests.
 
@@ -72,6 +77,9 @@ private keys or personal data; redact logs.
   extraction. The ext4 builder runs `mke2fs`/`debugfs` as your user, not root.
 - Release artifacts are built from tags in CI; the release job verifies the
   tarball checksum and the `flint-vmm` entitlement before publishing.
+- Snapshot/fork/warm-stop secret scrubbing fails closed unless
+  `--allow-secrets-in-snapshot` is passed; see `docs/SECURITY.md` for exactly
+  what is and is not removed.
 
 ## If you are unsure
 

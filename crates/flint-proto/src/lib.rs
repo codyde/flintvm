@@ -35,6 +35,7 @@ pub const AGENT_VERSION: &str = "0.1.2";
 pub const AGENT_FEATURES: &[&str] = &[
     "virtiofs-mounts",
     "secrets",
+    "secrets-status",
     "image_exec",
     "files",
     "tcp_connect",
@@ -278,6 +279,9 @@ pub enum Request {
     Secrets {
         secrets: BTreeMap<String, String>,
     },
+    /// Report how many managed secrets and `/run/secrets` entries remain.
+    /// Used by the daemon to confirm a scrub before snapshotting.
+    SecretsStatus,
     Configure {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hostname: Option<String>,
@@ -463,6 +467,8 @@ pub enum Event {
     Synced,
     /// Reply to `secrets`.
     SecretsApplied,
+    /// Reply to `secrets_status`: entries in the agent map and in `/run/secrets`.
+    SecretsStatus { count: usize, files: usize },
     /// Reply to `configure`.
     Configured,
     /// Reply to `tcp_connect`: the stream is now a raw byte pipe to the guest's
@@ -683,6 +689,10 @@ mod tests {
             Request::Secrets { secrets } => assert_eq!(secrets["TOKEN"], "s3cret"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert_eq!(
+            roundtrip_request(r#"{"op":"secrets_status"}"#),
+            Request::SecretsStatus
+        );
         match roundtrip_request(r#"{"op":"sync","unix_time_ns":1,"entropy":"AAAA","secrets":{}}"#) {
             Request::Sync { secrets, .. } => assert_eq!(secrets, Some(BTreeMap::new())),
             other => panic!("unexpected: {other:?}"),
@@ -781,6 +791,10 @@ mod tests {
         assert_eq!(
             json(&serde_json::to_string(&Event::Eof).unwrap()),
             json(r#"{"kind":"eof"}"#)
+        );
+        assert_eq!(
+            json(&serde_json::to_string(&Event::SecretsStatus { count: 2, files: 1 }).unwrap()),
+            json(r#"{"kind":"secrets_status","count":2,"files":1}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::ready()).unwrap()),
