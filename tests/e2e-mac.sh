@@ -337,7 +337,7 @@ first=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(next
 
 begin "workspace fork secrets default clear"
 fork_secret=$("$FLINT" workspace exec "$first" -- sh -c 'printenv API_KEY; echo done' 2>/dev/null | tr -d '\r' | tr '\n' '|')
-if [ "$fork_secret" = "|done|" ]; then pass "fork default clears secrets"; else fail "fork default secrets" "got $fork_secret"; fi
+if [ "$fork_secret" = "done|" ]; then pass "fork default clears secrets"; else fail "fork default secrets" "got $fork_secret"; fi
 
 begin "workspace fork --keep-secrets"
 if "$FLINT" workspace fork e2ews --clone-name kept --keep-secrets >/dev/null 2>&1 &&
