@@ -598,20 +598,25 @@ fn spawn_vsock_reactor(
     let listener_fd: Option<RawFd> = listener.as_ref().map(|l| l.as_raw_fd());
 
     std::thread::spawn(move || loop {
-        let mut fds: Vec<RawFd> = { vsock.lock().unwrap().vsock_poll_set() };
+        let mut interest: Vec<(RawFd, bool)> = { vsock.lock().unwrap().vsock_poll_interest() };
         if let Some(lfd) = listener_fd {
-            fds.push(lfd);
+            interest.push((lfd, false));
         }
-        if fds.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        if interest.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         } else {
-            // POLLIN only: idle sockets are ~always writable, so POLLOUT would
-            // busy-loop. Buffered guest->host tx flushes each tick in service().
-            let mut pfds: Vec<libc::pollfd> = fds
+            // POLLIN always; POLLOUT only for a conn with a guest->host backlog,
+            // so an idle socket cannot busy-loop. The timeout is a safety net for
+            // state changes that do not have an fd of their own.
+            let mut pfds: Vec<libc::pollfd> = interest
                 .iter()
-                .map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+                .map(|&(fd, want_write)| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN | if want_write { libc::POLLOUT } else { 0 },
+                    revents: 0,
+                })
                 .collect();
-            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 20) };
         }
         // Accept any new control clients (non-blocking) and hand them to the device.
         if let Some(l) = &listener {

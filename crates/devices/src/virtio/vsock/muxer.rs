@@ -76,6 +76,11 @@ impl Muxer {
     }
 
     fn queue(&mut self, op: u16, guest_port: u32, host_port: u32, fwd_cnt: u32) {
+        // Any packet we send carries our current fwd_cnt, which is how the guest
+        // learns that we consumed its bytes and may send more.
+        if let Some(conn) = self.conns.get_mut(&(guest_port, host_port)) {
+            conn.mark_fwd_sent(fwd_cnt);
+        }
         self.rxq.push_back(RxPacket { hdr: Self::ctrl_hdr(op, guest_port, host_port, fwd_cnt), data: Vec::new() });
     }
 
@@ -152,6 +157,13 @@ impl Muxer {
 
     /// Drive one guest->host TX packet. `payload` is the RW data (empty otherwise).
     pub fn handle_tx(&mut self, hdr: &VsockHeader, payload: &[u8]) {
+        if std::env::var_os("FLINT_VSOCK_TRACE").is_some() && matches!(hdr.op, OP_RW | OP_RESPONSE | OP_REQUEST | OP_SHUTDOWN) {
+            eprintln!(
+                "[trace {}] tx op={} len={} g={} h={}",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(),
+                hdr.op, payload.len(), hdr.src_port, hdr.dst_port
+            );
+        }
         let guest_port = hdr.src_port;
         let host_port = hdr.dst_port;
         let key = (guest_port, host_port);
@@ -234,12 +246,30 @@ impl Muxer {
         }
         let mut new_rx: Vec<RxPacket> = Vec::new();
         let mut closed: Vec<(u32, u32)> = Vec::new();
+        let mut credit_due: Vec<(u32, u32, u32)> = Vec::new();
         for (key, conn) in self.conns.iter_mut() {
             conn.flush_tx();
             while let Some(data) = conn.read_host() {
-                let mut hdr = Self::ctrl_hdr(OP_RW, conn.guest_port, conn.host_port, conn.fwd_cnt());
+                if std::env::var_os("FLINT_VSOCK_TRACE").is_some() {
+                    eprintln!(
+                        "[trace {}] host->dev len={} g={}",
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(),
+                        data.len(), conn.guest_port
+                    );
+                }
+                let fwd = conn.fwd_cnt();
+                conn.mark_fwd_sent(fwd);
+                let mut hdr = Self::ctrl_hdr(OP_RW, conn.guest_port, conn.host_port, fwd);
                 hdr.len = data.len() as u32;
                 new_rx.push(RxPacket { hdr, data });
+            }
+            // A flush that made progress after the guest ran out of credit must be
+            // advertised, or the guest sleeps in vsock_stream_sendmsg forever
+            // (it has no packet in flight to carry the new fwd_cnt). If the read
+            // above already produced an RW packet it carried fwd_cnt, so nothing
+            // is due.
+            if let Some(fwd) = conn.credit_due() {
+                credit_due.push((conn.guest_port, conn.host_port, fwd));
             }
             if conn.state() == ConnState::Closed {
                 closed.push(*key);
@@ -248,11 +278,20 @@ impl Muxer {
         for pkt in new_rx {
             self.rxq.push_back(pkt);
         }
+        for (guest_port, host_port, fwd) in credit_due {
+            self.queue(OP_CREDIT_UPDATE, guest_port, host_port, fwd);
+        }
         for key in closed {
             if let Some(conn) = self.conns.remove(&key) {
                 self.queue(OP_RST, conn.guest_port, conn.host_port, 0);
             }
         }
+    }
+
+    /// Re-queue a packet at the head of rxq (used when a guest RX chain was too
+    /// small for the whole packet and the tail must go out next).
+    pub fn push_front(&mut self, pkt: RxPacket) {
+        self.rxq.push_front(pkt);
     }
 
     /// Host fds to poll (POLLIN): live connection streams plus control clients
@@ -263,6 +302,16 @@ impl Muxer {
             .values()
             .map(|c| c.raw_fd())
             .chain(self.ctrl_streams.keys().copied())
+            .collect()
+    }
+
+    /// fds plus whether the reactor should also wait for writability (the
+    /// connection has guest->host bytes the socket did not accept yet).
+    pub fn poll_interest(&self) -> Vec<(RawFd, bool)> {
+        self.conns
+            .values()
+            .map(|c| (c.raw_fd(), c.has_tx_pending()))
+            .chain(self.ctrl_streams.keys().map(|&fd| (fd, false)))
             .collect()
     }
 
@@ -436,6 +485,61 @@ mod tests {
         let p1 = mux.pop_rx().unwrap();
         let p2 = mux.pop_rx().unwrap();
         assert_ne!(p1.hdr.src_port, p2.hdr.src_port, "distinct ephemeral host ports");
+    }
+
+    #[test]
+    fn late_flush_sends_credit_update_so_guest_cannot_stall() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("ign-vsock-credit-{}", std::process::id()));
+        let base = dir.join("vsock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = UnixListener::bind(base.with_file_name("vsock_5003")).unwrap();
+
+        let mut mux = Muxer::new(base);
+        mux.handle_tx(&req(2048, 5003), &[]);
+        let (mut app, _) = l.accept().unwrap();
+        let _ = mux.pop_rx(); // RESPONSE
+        while mux.pop_rx().is_some() {}
+
+        // The guest writes 1 MiB; the host app is not reading yet, so the socket
+        // buffer fills and the muxer keeps a backlog. The guest would run out of
+        // credit at this point.
+        let payload = vec![0xABu8; 1024 * 1024];
+        let mut rw = req(2048, 5003);
+        rw.op = OP_RW;
+        rw.len = payload.len() as u32;
+        mux.handle_tx(&rw, &payload);
+        while mux.pop_rx().is_some() {}
+
+        app.set_nonblocking(true).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut advertised = None;
+        while Instant::now() < deadline {
+            loop {
+                match app.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            mux.service();
+            while let Some(pkt) = mux.pop_rx() {
+                if pkt.hdr.op == OP_CREDIT_UPDATE {
+                    advertised = Some(pkt.hdr.fwd_cnt);
+                }
+            }
+            if advertised == Some(payload.len() as u32) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            advertised,
+            Some(payload.len() as u32),
+            "a flush that finishes after the guest stalls must be advertised"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn resp(guest: u32, host: u32) -> VsockHeader {

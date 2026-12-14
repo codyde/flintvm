@@ -17,3 +17,4 @@ pub mod reset;
 pub mod names;
 pub mod snapshot;
 pub mod vstate;
+pub mod waker;

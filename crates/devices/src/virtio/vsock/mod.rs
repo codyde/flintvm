@@ -49,9 +49,7 @@ impl VsockDevice {
     }
 
     /// Lay the 44-byte header + payload across the chain's writable descriptors in
-    /// order. The Linux virtio_vsock driver posts each RX buffer as TWO descriptors
-    /// (a header desc + a data desc), so the payload must spill into the second
-    /// descriptor rather than being truncated into the first. Returns bytes written.
+    /// order. The caller guarantees the packet fits the chain. Returns bytes written.
     fn write_rx(chain: &crate::virtio::queue::DescChain, mem: &GuestRam, pkt: &RxPacket) -> u32 {
         let mut buf = pkt.hdr.to_bytes().to_vec();
         buf.extend_from_slice(&pkt.data);
@@ -67,6 +65,33 @@ impl VsockDevice {
         written as u32
     }
 
+    /// Total writable bytes in a chain (what one vsock packet may occupy).
+    fn writable_capacity(chain: &crate::virtio::queue::DescChain) -> usize {
+        chain
+            .descriptors
+            .iter()
+            .filter(|d| d.writable)
+            .map(|d| d.len as usize)
+            .sum()
+    }
+
+    /// Fit `pkt` into `cap` writable bytes: return the prefix that fits and the
+    /// remainder (same header, shortened `len`) to send on the next chain. The
+    /// guest driver treats one used buffer as one whole packet, so a truncated
+    /// write would desynchronise the stream; splitting preserves it.
+    fn split_packet(mut pkt: RxPacket, cap: usize) -> (RxPacket, Option<RxPacket>) {
+        if VSOCK_HDR_SIZE + pkt.data.len() <= cap {
+            return (pkt, None);
+        }
+        let take = cap - VSOCK_HDR_SIZE;
+        let rest = pkt.data.split_off(take);
+        pkt.hdr.len = take as u32;
+        let mut tail_hdr = pkt.hdr;
+        tail_hdr.len = rest.len() as u32;
+        let tail = RxPacket { hdr: tail_hdr, data: rest };
+        (pkt, Some(tail))
+    }
+
     #[cfg(test)]
     fn drain_controls_for_test(&mut self) {
         self.muxer.poll_controls();
@@ -77,27 +102,38 @@ impl VsockDevice {
     }
 
     fn fill_guest_rx(&mut self, vq: &mut Virtqueue, mem: &GuestRam) -> bool {
+        let trace = std::env::var_os("FLINT_VSOCK_TRACE").is_some();
         let mut delivered = false;
         while self.muxer.rx_pending() {
             let Some(chain) = vq.pop_avail(mem) else { break };
+            let cap = Self::writable_capacity(&chain);
             if !chain.descriptors.iter().any(|d| d.writable) {
                 vq.push_used(mem, chain.head, 0);
                 continue;
             }
+            if cap < VSOCK_HDR_SIZE {
+                // Too small even for a header: leave the packet queued and stop.
+                log::warn!("vsock: guest RX chain has only {cap} writable bytes; packet queued");
+                vq.push_used(mem, chain.head, 0);
+                break;
+            }
             let pkt = self.muxer.pop_rx().unwrap();
+            // The Linux driver treats one used buffer as one whole vsock packet,
+            // so never truncate: if the payload does not fit this chain, send the
+            // prefix and requeue the tail for the next chain (stream semantics).
+            let (pkt, tail) = Self::split_packet(pkt, cap);
             let len = Self::write_rx(&chain, mem, &pkt);
-            // A packet must fit the chain's writable buffers: the guest driver
-            // treats each used buffer as one complete packet, so a short write
-            // would silently desynchronise the stream. READ_CHUNK guarantees it
-            // for 4 KiB driver buffers; shout if a guest ever posts less.
-            if (len as usize) < pkt.data.len() + 44 {
-                log::warn!(
-                    "vsock: dropped {} trailing bytes of a {}-byte packet (chain too small)",
-                    pkt.data.len() + 44 - len as usize,
-                    pkt.data.len() + 44
+            vq.push_used(mem, chain.head, len);
+            if let Some(tail) = tail {
+                self.muxer.push_front(tail);
+            }
+            if trace {
+                eprintln!(
+                    "[trace {}] fill op={} len={} hdrlen={}",
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(),
+                    pkt.hdr.op, pkt.data.len(), pkt.hdr.len
                 );
             }
-            vq.push_used(mem, chain.head, len);
             delivered = true;
         }
         delivered
@@ -137,6 +173,9 @@ impl VirtioDevice for VsockDevice {
     }
     fn vsock_poll_set(&self) -> Vec<std::os::unix::io::RawFd> {
         self.muxer.poll_set()
+    }
+    fn vsock_poll_interest(&self) -> Vec<(std::os::unix::io::RawFd, bool)> {
+        self.muxer.poll_interest()
     }
     fn vsock_accept_control(&mut self, stream: std::os::unix::net::UnixStream) {
         self.muxer.accept_control(stream);
@@ -202,6 +241,41 @@ mod tests {
 
         dev.drain_controls_for_test();
         assert!(dev.muxer_rx_pending_for_test(), "REQUEST queued from CONNECT");
+    }
+
+    #[test]
+    fn oversized_packet_is_split_to_fit_the_chain() {
+        let hdr = VsockHeader {
+            src_cid: VSOCK_CID_HOST, dst_cid: VSOCK_GUEST_CID, src_port: 1100,
+            dst_port: 5252, len: 10_000, type_: VSOCK_TYPE_STREAM, op: OP_RW,
+            flags: 0, buf_alloc: connection::BUF_ALLOC, fwd_cnt: 7,
+        };
+        let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+        // Linux/arm64 posts 3776 writable bytes per RX buffer (header + payload).
+        let cap = 3776;
+        let (head, tail) = VsockDevice::split_packet(RxPacket { hdr, data: data.clone() }, cap);
+        assert_eq!(head.data.len(), cap - VSOCK_HDR_SIZE);
+        assert_eq!(head.hdr.len as usize, head.data.len());
+        let tail = tail.expect("packet must be split");
+        assert_eq!(tail.data.len(), data.len() - head.data.len());
+        assert_eq!(tail.hdr.len as usize, tail.data.len());
+        assert_eq!(tail.hdr.op, OP_RW);
+        let mut joined = head.data;
+        joined.extend(tail.data);
+        assert_eq!(joined, data, "split must preserve the byte stream");
+    }
+
+    #[test]
+    fn packet_that_fits_is_not_split() {
+        let hdr = VsockHeader {
+            src_cid: VSOCK_CID_HOST, dst_cid: VSOCK_GUEST_CID, src_port: 1100,
+            dst_port: 5252, len: 100, type_: VSOCK_TYPE_STREAM, op: OP_RW,
+            flags: 0, buf_alloc: connection::BUF_ALLOC, fwd_cnt: 0,
+        };
+        let pkt = RxPacket { hdr, data: vec![1u8; 100] };
+        let (head, tail) = VsockDevice::split_packet(pkt, VSOCK_HDR_SIZE + 100);
+        assert_eq!(head.data.len(), 100);
+        assert!(tail.is_none());
     }
 
     #[test]
