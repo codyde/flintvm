@@ -79,6 +79,8 @@ pub struct Daemon {
     forwarders: Mutex<HashMap<String, Forwarders>>,
     shutdown: Notify,
     shutdown_tx: watch::Sender<bool>,
+    /// Serialises first-use builds of the bundled `agent` image.
+    pub(crate) builtin_agent_lock: tokio::sync::Mutex<()>,
 }
 
 impl Daemon {
@@ -129,6 +131,7 @@ impl Daemon {
             forwarders: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             shutdown_tx,
+            builtin_agent_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -384,6 +387,19 @@ impl Daemon {
         }
         let image_start = Instant::now();
         let image_ref = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
+        // `agent` is a bundled image: materialise it on first use so
+        // `flint workspace create --image agent` works even if the caller never
+        // ran `flint build` explicitly.
+        if image_ref == "agent"
+            && self.images.kind() == "oci"
+            && let Err(e) = self.images.resolve(&image_ref).await
+        {
+            if e.status == axum::http::StatusCode::NOT_FOUND {
+                Box::pin(self.ensure_builtin_agent(None)).await?;
+            } else {
+                return Err(e);
+            }
+        }
         let image = self.images.resolve(&image_ref).await?;
         let image_ms = image_start.elapsed().as_millis() as u64;
         let name = self.unique_name(req.name.clone())?;
@@ -1857,6 +1873,8 @@ impl Daemon {
             "pause".to_string(),
             "streaming-exec".to_string(),
             "port-forwards".to_string(),
+            "images-build".to_string(),
+            "builtin-agent".to_string(),
             "net-user".to_string(),
             "agent".to_string(),
             "virtio-fs".to_string(),

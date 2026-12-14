@@ -28,6 +28,54 @@ or a shell when the image defines no command. `flint run -d IMAGE` only boots; u
 unless `--keep` is passed. A failed exec/attach keeps the VM so its console can be
 inspected.
 
+## Building images: `flint build`
+
+`flint build -f Flintfile -t NAME` runs a tiny recipe in a throwaway microVM
+booted from the `FROM` image (with `--net user`), then registers the VM's disk
+as a flint image with its entrypoint/cmd/env/workdir/user metadata. The image is
+usable anywhere a pulled image is (`flint run NAME`, `flint workspace create
+--image NAME`).
+
+```text
+FROM <oci ref or flint image>     # e.g. ubuntu:24.04, alpine:3.21, agent
+DISK 12G                          # optional flint extension; default 8G
+RUN <shell command>               # runs in the build VM as root (or current USER)
+COPY <host path> <guest path>     # relative host paths resolve against the Flintfile dir
+ENV <KEY>=<VALUE> ...             # repeatable; multiple pairs per line allowed
+WORKDIR <path>                    # relative to the previous WORKDIR; created in the image
+USER <name|uid[:group|gid]>       # default exec user and user for later RUN steps
+ENTRYPOINT ["arg", ...]           # JSON exec form or shell form
+CMD ["arg", ...]                  # JSON exec form or shell form
+```
+
+Line continuations (`\`) and `#` comments work like Dockerfiles. `COPY` copies
+files/directories (tar over the agent, root-owned, modes/symlinks preserved);
+a source directory copies its contents into the guest path; a trailing `/` on a
+file destination places the file inside that directory.
+
+`FROM` OCI bases are pulled automatically if missing; the base image's sparse
+ext4 is grown when needed (the shared base is rebuilt with the larger size; the
+build VM gets its own clone). Build failure removes the build VM and leaves no
+image. `RUN`/`COPY`/`ENV`/`WORKDIR`/`USER`/`CMD`/`ENTRYPOINT` are executed in
+order; the final config is written to `/etc/flint/{env,cmd.json,workdir,user}`
+inside the disk and stored on the registered image for daemon-side defaults.
+
+Whole-build caching: the daemon hashes the recipe plus `COPY` source contents
+into the `flint.recipe` label. Rebuilding the same recipe returns the existing
+image (`cached`) unless `--no-cache` is passed. `flint build` streams each step
+and its command output; `--json` prints the final response only.
+
+### The built-in `agent` image
+
+`images/agent/Flintfile` is bundled into the binaries. `flint run agent` and
+`flint workspace create NAME --image agent` build it on first use with progress
+and cache it under the name `agent`; daemon API callers that request image
+`agent` also get a lazy first-use build. See `images/agent/README.md` for the
+contents (Ubuntu 24.04 arm64, git/build tools, Python+uv, Node 22+pnpm, Go,
+Docker CLI, Claude Code, Codex CLI, opencode, non-root `agent` user with
+passwordless sudo, `/work` workdir) and measured size/build time. API keys are
+never written into the image; they are runtime secrets.
+
 ## Commands
 
 | Command | Notes |
@@ -54,7 +102,8 @@ inspected.
 | `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops; `--vmm` shows VMM events/diagnostics |
-| `pull IMAGE [--refresh]` / `images` | OCI → ext4 with progress bars; `--refresh` deletes the cached build first (e.g. to pick up a newer guest agent); images are shared read-only bases, cloned per VM |
+| `build -f Flintfile -t NAME` | build an image from a Flintfile in a throwaway VM (see below); `--no-cache`, `--cpus`, `-m`, `--disk`, `--label` |
+| `pull IMAGE [--refresh]` / `images` | OCI → ext4 with progress bars; `--refresh` deletes the cached build first (e.g. to pick up a newer guest agent); images are shared read-only bases, cloned per VM. `flint pull agent` builds/returns the bundled agent image |
 | `inspect NAME` | full details, `--json` |
 | `info` | versions, host, backend, budget, capabilities, `--json` |
 | `events` | SSE stream of state changes, one line per event, `--json`; includes `net.denied` for blocked egress |
@@ -143,8 +192,10 @@ POST /v1/workspaces/{name}/stop   {"cold": false} → warm snapshot+stop; {"cold
 POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "start"} → {"vms": [...]}
 POST /v1/workspaces/{name}/diff   {"diff": "...", "base_commit": "..."}
 POST /v1/workspaces/{name}/pull   {"branch"?} → {"branch", "commit", "host_repo"}
-GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress)
-POST /v1/images/import             {"name": "...", "path": "/host/disk.ext4", "labels": {...}}
+GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress; "agent" builds the bundled image)
+POST /v1/images/import             {"name": "...", "path": "/host/disk.ext4", "labels": {...}, "config"?: {...}}
+POST /v1/images/build[?stream=1]   {"tag": "...", "recipe": "<Flintfile text>", "context_dir"?: "/abs/dir", "labels"?, "no_cache"?, "cpus"?, "mem_mib"?, "disk_size_bytes"?}
+                                   → BuildImageResponse {image, cached, build_ms, steps, recipe_hash}; stream=1 sends BuildProgress frames (phase step/stream/data) then the response
 GET  /v1/events                    SSE
 POST /v1/shutdown                  graceful daemon exit
 ```
