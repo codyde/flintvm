@@ -16,8 +16,38 @@ This update supersedes the historical inventory and research notes below.
 | H04, B03 | removed | Dropped the requirements/version line from both install boxes. Requirements remain in the FAQ. |
 | H05 | removed | Dropped the sentence about the bare CLI’s three-command quickstart. |
 | G1, G8, G32, G64 | removed | Removed the size buttons and the entire dynamic measurement band, including its benchmark link. The navigation still links to Benchmarks. |
-| Meta / hero | changed | The illustrated array cycles 1 → 8 → 32 → 64 → 128 → 64 → 32 → 8 → 1. The count describes lit tiles, not benchmark results. The measured density test stops at 64 idle clones and parallel restore at 32 guests. |
-| Motion | changed | Static 64 for reduced motion. Pause off-screen or in a hidden tab. Reviewed desktop and mobile frames at 1, 32 and 128; checked counts, reverse wave and pause/resume in Chromium. |
+| Meta / hero | superseded | The plain 1 → 128 count-up was replaced by the primitives loop below. |
+| Motion | changed | Static frame (64 lit tiles, `warm` flag, no fork lines) for reduced motion. The loop holds off-screen, in a hidden tab and while a card is open. |
+
+## Hero primitives loop and status cards · 14 December 2026
+
+The hero is an illustration, not a measurement. The visible label is a terminal line
+(`vm_count: N  op: …`) above the illustrated command. Neither line shows a time or
+throughput figure. The graphic’s accessible name says *Illustrative animation … not a
+measurement*. The measured density test stops at 64 idle clones and parallel restore
+at 32 guests. Counts above 64 have no number attached anywhere on the page.
+
+| Step (≈20.4 s loop) | vm_count | Visual | Command shown | Source |
+|---|---|---|---|---|
+| run | 0 → 1 | centre tile flickers on (boot) | `flint run -d --name app --net llm agent` | `docs/CLI.md` `run` flags (`-d`, `--name`, `--net`); `flint run agent` builds the bundled image |
+| snapshot | 1 | white flash, dashed outline, `◇ warm` flag | `flint snapshot app --name warm` | `docs/CLI.md` `snapshot NAME [--name S]`; `docs/demo.md` |
+| fork | 1 → 8 | lines from the `warm` tile, ripple | `flint fork warm -n 7` | `docs/CLI.md` `fork SOURCE [-n N]`; `docs/demo.md` `flint fork clean -n 8` |
+| create | 8 → 16 | 8 scattered tiles flicker on, no parent lines | `flint workspace create blog --idle 1800 ×8` | `docs/CLI.md` `workspace create NAME … [--idle SECS]` |
+| fork ×3 | 16 → 32 → 64 → 128 | faster ripples, all lines from `warm` | `flint fork warm -n 16 / 32 / 64` | as above; 7+16+32+64 = 119 forks |
+| idle-pause | 128 | the 8 workspaces go dark with an orange outline | `flint ls --filter paused` | `docs/CLI.md` `ls --filter paused`; idle handling pauses **workspaces** (`--idle`, `FLINT_IDLE_PAUSE_SECS`), so only the workspace tiles pause. Forks don’t. |
+| rm | 128 → 9 → 1 → 0 | reverse ripple, edges in | `flint rm -f quiet-gecko brave-ibex …`, `flint workspace rm blog ×8`, `flint rm -f app` | `docs/CLI.md` `rm [-f]`, `workspace rm NAME` |
+
+Status cards (hover, focus or tap a lit tile; the loop holds while one is open):
+
+- Title is `$ flint inspect NAME` for VMs, `$ flint workspace inspect NAME` for workspaces (both commands exist; `docs/CLI.md`). Fields are illustrative sample values, not live output.
+- `ip 10.0.2.15` on every card: each guest gets the same user-mode address (`docs/NETWORKING.md` table, Guest `10.0.2.15/24`).
+- Forks show image `agent`, `2 vCPU · 512 MiB`, net `llm`, parent `snapshot warm ← app`. Forks restore with the snapshot’s CPU/memory (`docs/CLI.md` fork row) and its net policy (`crates/flintd/src/manager.rs`, `snap.net`). 512 MiB matches the run banner in `docs/demo.md`.
+- Workspaces vary image/net within documented limits: ≤2 vCPUs (`docs/workspaces.md`), policies `full`, `dev`, `none`, `allow:…` (`docs/NETWORKING.md`). `none` still serves through a configured forward, as the How it works copy says. `docker:27-dind` uses 1 GiB, as in `docs/demo.md`.
+- “doing” lines are jokes: 41 fork lines plus 8 workspace lines and 1 for `app`. They don’t name real people, companies or sites, carry no performance claims and include no timings. Names are adjective-animal pairs like flint’s generated names (`docs/demo.md`).
+- Accessibility: roving tabindex over lit tiles (Tab enters, arrows move, Home returns to the first, Enter reopens, Escape closes and resumes); each tile has `aria-label="VM NAME"` and `aria-describedby` pointing at the card. The terminal label is `aria-hidden` so it isn’t announced every phase; the graphic’s description summarises the loop.
+- Reviewed in Chromium with real-time CDP captures: desktop 1440 and mobile 390 at each step, hover/keyboard/tap cards, Escape, pause/resume, reduced motion (static 64, no rAF) and a full loop without console errors.
+
+Social card `og.png` (1200×630; source `concepts/og-card.html`): logo, *A fleet of VMs in your Mac.*, *Linux microVMs for coding agents on Apple silicon.*, the same machine with 64 lit tiles and the `warm` flag, plus `vm_count: 64 op: fork -n 32`. This replaces the old *Mac mini* headline. The og:image alt text was updated to match.
 | H34 | changed | Retained the v0.1.3 confirmation requirement and explicit override from `main` (`fcf7c2b`). The earlier best-effort cleanup note below describes the previous release. |
 
 ## Research corrections · 14 December 2026
