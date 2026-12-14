@@ -210,6 +210,14 @@ pub fn announce_readiness() {
 
 type ExitSender = mpsc::Sender<i32>;
 
+/// Registry entry for one forked child. `tx` is the mpsc form used by
+/// `fork_registered`; `status_w` is a pipe the reaper writes the raw wait status
+/// to (an exec loop can then poll it instead of dedicating a thread).
+struct ChildEntry {
+    tx: Option<ExitSender>,
+    status_w: Option<std::os::fd::OwnedFd>,
+}
+
 /// Wake pipe for the reaper. `waitpid(-1)` returns ECHILD when the agent has no
 /// children, so an idle reaper must block on something; sleeping (the old 25 ms
 /// poll) delayed exit delivery — and therefore every `exec` — by up to a tick.
@@ -245,8 +253,8 @@ fn wake_reaper() {
     unsafe { libc::write(w.as_raw_fd(), &byte as *const u8 as *const libc::c_void, 1) };
 }
 
-fn children() -> &'static Mutex<HashMap<libc::pid_t, ExitSender>> {
-    static CHILDREN: OnceLock<Mutex<HashMap<libc::pid_t, ExitSender>>> = OnceLock::new();
+fn children() -> &'static Mutex<HashMap<libc::pid_t, ChildEntry>> {
+    static CHILDREN: OnceLock<Mutex<HashMap<libc::pid_t, ChildEntry>>> = OnceLock::new();
     CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -255,7 +263,30 @@ fn children() -> &'static Mutex<HashMap<libc::pid_t, ExitSender>> {
 /// The parent registers the pid *before* releasing the registry lock, so the
 /// reaper can never consume an exit status before the caller can wait for it.
 /// The child closure must not allocate or lock: it runs between fork and exec.
+#[allow(dead_code)] // used by tests; exec uses the status-pipe variant
 pub fn fork_registered<F>(child: F) -> std::io::Result<(libc::pid_t, mpsc::Receiver<i32>)>
+where
+    F: FnOnce(),
+{
+    let (pid, rx) = fork_common(child, None)?;
+    Ok((pid, rx))
+}
+
+/// Fork a child whose raw wait status is written to `status_w` by the reaper.
+/// The caller polls the pipe; no executor thread is needed.
+pub fn fork_registered_with_status<F>(child: F, status_w: std::os::fd::OwnedFd) -> std::io::Result<libc::pid_t>
+where
+    F: FnOnce(),
+{
+    let (pid, rx) = fork_common(child, Some(status_w))?;
+    drop(rx);
+    Ok(pid)
+}
+
+fn fork_common<F>(
+    child: F,
+    status_w: Option<std::os::fd::OwnedFd>,
+) -> std::io::Result<(libc::pid_t, mpsc::Receiver<i32>)>
 where
     F: FnOnce(),
 {
@@ -271,7 +302,8 @@ where
         return Err(e);
     }
     let (tx, rx) = mpsc::channel();
-    map.insert(pid, tx);
+    let tx = if status_w.is_some() { None } else { Some(tx) };
+    map.insert(pid, ChildEntry { tx, status_w });
     drop(map);
     wake_reaper();
     Ok((pid, rx))
@@ -291,12 +323,24 @@ pub fn spawn_reaper() {
                     let mut status: libc::c_int = 0;
                     let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
                     if pid > 0 {
-                        let tx = children()
+                        let entry = children()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&pid);
-                        if let Some(tx) = tx {
-                            let _ = tx.send(status);
+                        if let Some(entry) = entry {
+                            if let Some(w) = entry.status_w {
+                                let bytes = status.to_le_bytes();
+                                let _ = unsafe {
+                                    libc::write(
+                                        w.as_raw_fd(),
+                                        bytes.as_ptr() as *const libc::c_void,
+                                        bytes.len(),
+                                    )
+                                };
+                            }
+                            if let Some(tx) = entry.tx {
+                                let _ = tx.send(status);
+                            }
                         }
                         continue;
                     }

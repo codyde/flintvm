@@ -268,8 +268,9 @@ impl VirtioMmio {
     }
 
     fn notify(&mut self, queue_idx: u32) {
+
         let idx = queue_idx as usize;
-        let serviced = {
+        let (serviced, suppressed) = {
             let Some(q) = self.queues.get_mut(idx) else {
                 return;
             };
@@ -279,9 +280,10 @@ impl VirtioMmio {
             let Some(vq) = q.vq.as_mut() else {
                 return;
             };
-            self.dev.handle_notify(idx, vq, &self.mem)
+            let suppressed = vq.interrupts_suppressed(&self.mem);
+            (self.dev.handle_notify(idx, vq, &self.mem), suppressed)
         };
-        if serviced {
+        if serviced && !suppressed {
             self.raise();
         }
         // A guest kick on any non-RX queue (e.g. vsock TX) can also mean the guest
@@ -351,7 +353,7 @@ impl VirtioMmio {
             return false;
         };
         let delivered = self.dev.fill_rx(vq, &self.mem);
-        if delivered {
+        if delivered && !vq.interrupts_suppressed(&self.mem) {
             self.interrupt_status |= INT_STATUS_USED;
             self.irq.set_spi(true);
         }

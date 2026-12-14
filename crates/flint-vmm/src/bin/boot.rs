@@ -1220,11 +1220,24 @@ fn install_signal_watch(
     });
 }
 
+fn print_usage(bin: &str) {
+    println!("usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]");
+    println!("   or: {bin} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]");
+    println!("   or: {bin} --config <file.json>");
+    println!();
+    println!("Control socket ops: info, pause, resume, snapshot (with a name), stop.");
+    println!("Readiness: one JSON line on stderr: {{\"event\":\"running\",...}} / {{\"event\":\"exit\",...}}.");
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let process_start = std::time::Instant::now();
 
     let args: Vec<String> = env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print_usage(&args[0]);
+        return;
+    }
     // Parse `--smp N` (default 1, capped at 8); kernel/rootfs stay positional.
     // Cap matches the FDT/GIC sizing we exercise; raise if a guest needs more.
     const MAX_VCPUS: u64 = 8;
@@ -1558,8 +1571,7 @@ fn main() {
     }
 
     let Some(kernel_path) = kernel_path else {
-        eprintln!("usage: {} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]", args[0]);
-        eprintln!("   or: {} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]", args[0]);
+        print_usage(&args[0]);
         process::exit(2);
     };
 

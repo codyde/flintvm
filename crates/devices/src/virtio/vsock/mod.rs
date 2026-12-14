@@ -148,12 +148,12 @@ impl VirtioDevice for VsockDevice {
             TXQ => self.handle_tx(vq, mem),
             RXQ => self.fill_guest_rx(vq, mem),
             EVQ => {
-                let mut did = false;
-                while let Some(chain) = vq.pop_avail(mem) {
-                    vq.push_used(mem, chain.head, 0);
-                    did = true;
-                }
-                did
+                // Event-queue buffers are DEVICE-owned until we have an event to
+                // report; the guest publishes them and notifies, but completing
+                // them with len=0 makes Linux read event id 0 (TRANSPORT_RESET),
+                // which re-arms the queue and notifies again: an idle interrupt
+                // storm. We never emit transport events, so leave them queued.
+                false
             }
             _ => false,
         }

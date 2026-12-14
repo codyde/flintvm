@@ -109,6 +109,17 @@ impl Virtqueue {
         Some(DescChain { head, descriptors })
     }
 
+    /// Whether the driver asked the device not to interrupt it
+    /// (`avail.flags & VIRTQ_AVAIL_F_NO_INTERRUPT`). EVENT_IDX is not offered as
+    /// a feature, so this is the suppression mechanism Linux uses.
+    pub fn interrupts_suppressed(&self, mem: &GuestRam) -> bool {
+        const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
+        self.size != 0
+            && mem
+                .read_u16(self.driver_addr)
+                .is_some_and(|flags| flags & VIRTQ_AVAIL_F_NO_INTERRUPT != 0)
+    }
+
     /// Returns `(last_avail_idx, used_idx)` — the consumer/producer positions, for snapshots.
     pub fn indices(&self) -> (u16, u16) {
         (self.last_avail_idx, self.used_idx)
