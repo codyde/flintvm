@@ -18,48 +18,35 @@ use std::{env, fs, process};
 
 use flint_arch::aarch64::fdt::{self, FdtConfig};
 use flint_arch::aarch64::{kernel, layout};
-use flint_arch::aarch64::fdt::{FdtDevice, FuzzDev};
 use flint_devices::boot_timer::BootTimer;
-use flint_devices::fuzz::FuzzDevice;
-use flint_devices::fuzz::protocol;
 use flint_devices::rtc::Pl031;
 use flint_devices::serial::Serial;
 use flint_devices::virtio::balloon::Balloon;
 use flint_devices::virtio::blk::VirtioBlk;
 use flint_devices::virtio::guest_ram::{DirtySink, GuestRam};
 use flint_devices::virtio::mmio::VirtioMmio;
-use flint_devices::virtio::net::VirtioNet;
+use flint_devices::virtio::net::{NetBackend, VirtioNet};
 use flint_devices::virtio::rng::VirtioRng;
 use flint_devices::virtio::vsock::VsockDevice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use flint_hvf::gic::HvfGicV3;
 use flint_vmm::device_manager::{DeviceManager, DeviceRecord, FrozenDevices};
 use flint_vmm::dirty::DirtyTracker;
-use flint_vmm::fuzz::controller::FuzzController;
-use flint_vmm::fuzz::controller::ResetMode;
 use flint_vmm::names;
 use flint_vmm::snapshot::{self, SnapshotWriter, VmConfig, VmSnapshot};
 use flint_vmm::vstate::vcpu_manager::{mpidr_for, DirtyConfig, VcpuManager};
 use flint_vmm::vstate::hvf_vm::Vm;
 use flint_hvf::bindings::{HV_MEMORY_EXEC, HV_MEMORY_READ};
-
-mod display_sink;
+use flint_net::{NetConfig, PortForward};
+use serde::Deserialize;
 
 /// Host console escape key: Ctrl-A (0x01).
 const CTRL_A: u8 = 0x01;
 
-/// GUI framebuffer size: virtio-gpu scanout, host window, and tablet ABS range all
-/// use these. The guest renders at this resolution, so the fresh-boot AND restore
-/// paths MUST pass the same values or the window and scanout disagree -- and a base
-/// snapshot only restores cleanly at the resolution it was built with. Sized a touch
-/// under the host work area (1470x922) so the centered window (title bar + a gap on
-/// each side) fits, while still mapping the guest fb to the physical surface at an exact
-/// integer factor (no fractional-scale blur). Re-tune to the target display + rebuild
-/// the base when moving to a different screen.
-const GUI_W: u32 = 1400;
-const GUI_H: u32 = 880;
-const MIN_W: u32 = 320;
-const MIN_H: u32 = 240;
+/// Scanout size baked into legacy GUI snapshots; a restored virtio-gpu device is
+/// recreated at the same resolution so its saved state stays coherent.
+const GPU_W: u32 = 1400;
+const GPU_H: u32 = 880;
 
 /// State of the host-side escape sequence. Ctrl-A then `x` quits the harness;
 /// Ctrl-A then anything else forwards a literal Ctrl-A plus that byte.
@@ -309,7 +296,7 @@ fn install_reset_handlers(manager: &mut Arc<VcpuManager>, w: ResetWiring) {
 /// requests a snapshot via the manager. On EOF/error it stops reading and
 /// leaves the guest running.
 fn spawn_stdin_reader(
-    serial: Arc<Mutex<Serial<FlushWriter>>>,
+    serial: Arc<Mutex<Serial<ConsoleOut>>>,
     saved_termios: Option<libc::termios>,
     manager: Arc<flint_vmm::vstate::vcpu_manager::VcpuManager>,
     balloon_target: Arc<AtomicU32>,
@@ -380,41 +367,157 @@ fn spawn_stdin_reader(
     });
 }
 
-/// Parse one control line and run the matching VcpuManager request. Returns the
-/// JSON response line. Unknown actions and malformed JSON return an error reply.
-/// The `{"ok":true}` reply is synchronous for `snapshot` (it blocks until its
-/// rendezvous completes); for `checkpoint` and `reset` it is a receipt-of-request,
-/// returned as soon as the request is broadcast.
-fn dispatch_control(
-    line: &str,
-    manager: &flint_vmm::vstate::vcpu_manager::VcpuManager,
-) -> String {
+/// Static facts a control request may report (info op).
+struct ControlInfo {
+    vcpus: u64,
+    mem_mib: u64,
+    restored_from: Option<String>,
+    store: PathBuf,
+    write_name: String,
+}
+
+/// Everything the control dispatcher may touch: the vCPU manager plus the
+/// process-level facts the daemon asks about.
+struct ControlCtx {
+    manager: Arc<flint_vmm::vstate::vcpu_manager::VcpuManager>,
+    info: ControlInfo,
+    /// Set when a `stop` op is served; main reports it in the exit event.
+    stop_requested: Arc<AtomicBool>,
+}
+
+struct ControlReply {
+    line: String,
+    stop: bool,
+}
+
+fn json_line(v: serde_json::Value) -> String {
+    serde_json::to_string(&v)
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize\"}".to_string())
+}
+
+/// Snapshot name from a request: `name` wins, then the basename of `dir` (the
+/// older PLAN spelling), else the VM's launch-time write name.
+fn snapshot_name(v: &serde_json::Value, default: &str) -> String {
+    v.get("name")
+        .and_then(|n| n.as_str())
+        .or_else(|| {
+            v.get("dir").and_then(|d| d.as_str()).and_then(|d| {
+                Path::new(d).file_name().and_then(|f| f.to_str())
+            })
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| default.to_owned())
+}
+
+/// Serve one snapshot request. The vCPU rendezvous already parks the guest for
+/// the capture; if the guest was explicitly paused we resume it first (a
+/// rendezvous cannot start while paused) and re-pause afterwards, so the caller's
+/// observable state is unchanged.
+fn do_snapshot(ctx: &ControlCtx, name: &str) -> ControlReply {
+    let t = std::time::Instant::now();
+    let was_paused = ctx.manager.is_paused();
+    if was_paused {
+        ctx.manager.request_resume();
+    }
+    let ok = ctx.manager.request_snapshot(Some(name));
+    let ms = t.elapsed().as_millis() as u64;
+    if was_paused {
+        ctx.manager.request_pause();
+    }
+    let line = if ok {
+        let path = snapshot::base_dir(&ctx.info.store, name);
+        json_line(serde_json::json!({ "ok": true, "path": path, "ms": ms }))
+    } else {
+        json_line(serde_json::json!({
+            "ok": false,
+            "error": "snapshot failed (capture/write error, no handler, or rendezvous busy)",
+        }))
+    };
+    ControlReply { line, stop: false }
+}
+
+/// Parse one control line and run the matching operation (PROTOCOL §3 `op` form,
+/// plus ignition's legacy `{"action":...}` form). One JSON reply line per request.
+/// `snapshot` blocks until its rendezvous + file write complete; `checkpoint` and
+/// `reset` are receipts-of-request.
+fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
     let v: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}"),
+        Err(e) => {
+            return ControlReply { line: json_line(serde_json::json!({"ok": false, "error": format!("bad json: {e}")})), stop: false };
+        }
     };
+    if let Some(op) = v.get("op").and_then(|o| o.as_str()) {
+        return match op {
+            "info" => {
+                let state = if ctx.manager.is_paused() { "paused" } else { "running" };
+                ControlReply {
+                    line: json_line(serde_json::json!({
+                        "ok": true,
+                        "state": state,
+                        "vcpus": ctx.info.vcpus,
+                        "mem_mib": ctx.info.mem_mib,
+                        "pid": std::process::id(),
+                        "restored_from": ctx.info.restored_from,
+                    })),
+                    stop: false,
+                }
+            }
+            "pause" => {
+                let paused = ctx.manager.request_pause();
+                let line = if paused {
+                    json_line(serde_json::json!({"ok": true}))
+                } else {
+                    json_line(serde_json::json!({"ok": false, "error": "cannot pause (no vCPUs or another rendezvous is active)"}))
+                };
+                ControlReply { line, stop: false }
+            }
+            "resume" => {
+                let resumed = ctx.manager.request_resume();
+                let line = if resumed {
+                    json_line(serde_json::json!({"ok": true}))
+                } else {
+                    json_line(serde_json::json!({"ok": false, "error": "resume timed out"}))
+                };
+                ControlReply { line, stop: false }
+            }
+            "snapshot" => {
+                let name = snapshot_name(&v, &ctx.info.write_name);
+                do_snapshot(ctx, &name)
+            }
+            "stop" => ControlReply { line: json_line(serde_json::json!({"ok": true})), stop: true },
+            other => ControlReply {
+                line: json_line(serde_json::json!({"ok": false, "error": format!("unknown op: {other}")})),
+                stop: false,
+            },
+        };
+    }
+    // Legacy ignition form, kept working for existing callers.
     match v.get("action").and_then(|a| a.as_str()) {
         Some("snapshot") => {
-            let name = v.get("name").and_then(|n| n.as_str());
-            if manager.request_snapshot(name) {
-                "{\"ok\":true}".to_string()
-            } else {
-                "{\"ok\":false,\"error\":\"snapshot failed (capture/write error, no handler, or rendezvous busy)\"}".to_string()
-            }
+            let name = snapshot_name(&v, &ctx.info.write_name);
+            do_snapshot(ctx, &name)
         }
-        Some("checkpoint") => { manager.request_checkpoint(); "{\"ok\":true}".to_string() }
-        Some("reset") => { manager.request_reset(); "{\"ok\":true}".to_string() }
-        other => format!("{{\"ok\":false,\"error\":\"unknown action: {other:?}\"}}"),
+        Some("checkpoint") => {
+            ctx.manager.request_checkpoint();
+            ControlReply { line: "{\"ok\":true}".to_string(), stop: false }
+        }
+        Some("reset") => {
+            ctx.manager.request_reset();
+            ControlReply { line: "{\"ok\":true}".to_string(), stop: false }
+        }
+        other => ControlReply {
+            line: json_line(serde_json::json!({"ok": false, "error": format!("unknown action: {other:?}")})),
+            stop: false,
+        },
     }
 }
 
 /// Bind a control unix socket and serve line-JSON commands (one request line ->
-/// one response line) by calling VcpuManager.request_*(). Detached; lives for the
+/// one response line). On `stop`, the reply is flushed before the vCPUs are asked
+/// to exit, so the caller always sees `{"ok":true}`. Detached; lives for the
 /// process lifetime. Removes any stale socket file first.
-fn spawn_control_listener(
-    path: PathBuf,
-    manager: Arc<flint_vmm::vstate::vcpu_manager::VcpuManager>,
-) {
+fn spawn_control_listener(path: PathBuf, ctx: Arc<ControlCtx>) {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     let _ = std::fs::remove_file(&path);
@@ -425,7 +528,7 @@ fn spawn_control_listener(
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let stream = match conn { Ok(s) => s, Err(_) => continue };
-            let mgr = manager.clone();
+            let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
@@ -437,9 +540,15 @@ fn spawn_control_listener(
                     }
                     let trimmed = line.trim_end();
                     if trimmed.is_empty() { continue; }
-                    let resp = dispatch_control(trimmed, &mgr);
+                    let resp = dispatch_control(trimmed, &ctx);
                     // &UnixStream impls Write; writeln! needs a &mut to it.
-                    if writeln!(&mut &stream, "{resp}").is_err() { return; }
+                    if writeln!(&mut &stream, "{}", resp.line).is_err() { return; }
+                    if std::io::Write::flush(&mut &stream).is_err() { return; }
+                    if resp.stop {
+                        ctx.stop_requested.store(true, Ordering::Release);
+                        ctx.manager.request_stop();
+                        return;
+                    }
                 }
             });
         }
@@ -520,18 +629,53 @@ fn spawn_vsock_reactor(
     });
 }
 
-/// Unbuffered stdout sink for the guest console: writes each byte straight
-/// through and flushes, so a newline-less prompt is visible immediately.
-#[derive(Default)]
-struct FlushWriter;
-impl Write for FlushWriter {
+/// Where the guest serial console goes: stdout (default) or an append-mode file
+/// (`--console-log`). Unbuffered/flushed per write so a prompt with no trailing
+/// newline is visible immediately in both cases.
+enum ConsoleOut {
+    Stdout,
+    File(Mutex<fs::File>),
+}
+
+impl Default for ConsoleOut {
+    fn default() -> Self {
+        ConsoleOut::Stdout
+    }
+}
+
+impl ConsoleOut {
+    fn open(path: Option<&Path>) -> io::Result<Self> {
+        match path {
+            None => Ok(ConsoleOut::Stdout),
+            Some(p) => {
+                let f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+                Ok(ConsoleOut::File(Mutex::new(f)))
+            }
+        }
+    }
+}
+
+impl Write for ConsoleOut {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = io::stdout().write(buf)?;
-        io::stdout().flush()?;
-        Ok(n)
+        match self {
+            ConsoleOut::Stdout => {
+                let n = io::stdout().write(buf)?;
+                io::stdout().flush()?;
+                Ok(n)
+            }
+            ConsoleOut::File(f) => {
+                let mut f = f.lock().unwrap_or_else(|p| p.into_inner());
+                let n = f.write(buf)?;
+                f.flush()?;
+                Ok(n)
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
-        io::stdout().flush()
+        match self {
+            ConsoleOut::Stdout => io::stdout().flush(),
+            ConsoleOut::File(f) => f.lock().unwrap_or_else(|p| p.into_inner()).flush(),
+        }
     }
 }
 
@@ -557,6 +701,18 @@ enum Mode<'a> {
     Restore(&'a [DeviceRecord]),
 }
 
+/// How the guest gets a network device.
+#[derive(Clone, Debug)]
+enum NetMode {
+    /// No NIC at all.
+    None,
+    /// Built-in userspace NAT gateway (no root, no daemons).
+    User,
+    /// The socket_vmnet daemon (installed separately; holds the privileged vmnet
+    /// interface). Path override from --net-socket / $IGN_VMNET_SOCKET.
+    Vmnet(Option<PathBuf>),
+}
+
 /// Inputs the device builders read, plus the typed handles they stash for the
 /// console reader / Ctrl-A b / vsock reactor.
 struct DeviceContext {
@@ -564,23 +720,22 @@ struct DeviceContext {
     ram_size: u64,
     disk: Option<PathBuf>,      // boot: original rootfs; restore: private instance copy
     vsock_uds: Option<PathBuf>,
-    net: bool,                  // boot-only; never set on restore
-    net_socket: Option<PathBuf>,
+    net: NetMode,
+    /// Userspace-net config (MACs, guest IPs, forwards); Some iff net is User.
+    user_net_cfg: Option<NetConfig>,
+    /// Keeps the userspace net thread alive for the VM's lifetime.
+    user_net: Option<flint_net::UserNet>,
     // outputs
-    serial: Option<Arc<Mutex<Serial<FlushWriter>>>>,
+    /// Console destination, taken once by the serial builder.
+    console: Option<ConsoleOut>,
+    serial: Option<Arc<Mutex<Serial<ConsoleOut>>>>,
     balloon_target: Option<Arc<AtomicU32>>,
     balloon: Option<Arc<Mutex<VirtioMmio>>>,
     vsock_mmio: Option<Arc<Mutex<VirtioMmio>>>,
     net_mmio: Option<Arc<Mutex<VirtioMmio>>>,
     rx_stop: Option<std::sync::Arc<AtomicBool>>, // set when a net feeder is running
-    /// Display sink for the virtio-gpu device (Some only in --gui boot). Taken by
-    /// the gpu builder; None means no virtio-gpu device is added.
-    display_sink: Option<Box<dyn flint_devices::display::DisplaySink>>,
-    /// virtio-input device handles (Some only in --gui boot), kept for the event loop.
-    keyboard_mmio: Option<Arc<Mutex<VirtioMmio>>>,
-    tablet_mmio: Option<Arc<Mutex<VirtioMmio>>>,
     /// virtio-gpu handle (Some when a GPU device was wired), used to repaint the
-    /// scanout once after a GUI restore.
+    /// scanout once after a restore.
     gpu_mmio: Option<Arc<Mutex<VirtioMmio>>>,
     /// When set (under --track-dirty), every device GuestRam reports its writes
     /// here so device DMA is captured by dirty tracking. None disables marking.
@@ -621,6 +776,40 @@ fn rx_should_inject(stop_rx: &std::sync::Arc<AtomicBool>) -> bool {
     !stop_rx.load(Ordering::Acquire)
 }
 
+/// Place the virtio-net device for whichever backend was started and pump its RX
+/// frames into the guest. Shared by the userspace stack and socket_vmnet.
+fn wire_net_device<B: NetBackend + 'static>(
+    mgr: &mut DeviceManager,
+    mode: &Mode,
+    ctx: &mut DeviceContext,
+    backend: B,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    let mem = ctx.guest_ram();
+    let net_dev = VirtioNet::new(backend);
+    if let Some(h) = place(mgr, mode, "virtio-net", layout::MMIO_WINDOW,
+        move |irq| VirtioMmio::new("virtio-net", Box::new(net_dev), mem, irq))? {
+        let stop_rx = std::sync::Arc::new(AtomicBool::new(false));
+        let h2 = h.clone();
+        let stop2 = stop_rx.clone();
+        std::thread::spawn(move || {
+            for frame in rx {
+                // Hold the device lock across the stop-check + inject so the
+                // snapshot handler's drain-lock is a true barrier: once it sets
+                // stop=true and acquires this lock once, no inject can be
+                // in-flight or begin afterward.
+                let mut dev = h2.lock().unwrap();
+                if rx_should_inject(&stop2) {
+                    dev.inject_rx(&frame);
+                }
+            }
+        });
+        ctx.rx_stop = Some(stop_rx);
+        ctx.net_mmio = Some(h);
+    }
+    Ok(())
+}
+
 /// The single device-wiring site. Lists every snapshot-able device once; both
 /// fresh boot and restore call it. Fills `ctx`'s output handles. boot_timer is
 /// wired separately by the caller (add_fixed: no record/FDT/state).
@@ -630,8 +819,11 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
     }
 
     // Serial — always first (its base matches the earlycon address in the cmdline).
+    // The console destination is chosen once, before wiring, so both boot and
+    // restore share the writer (stdout by default, --console-log when set).
+    let console_out = ctx.console.take().unwrap_or_default();
     if let Some(s) = place(mgr, &mode, "serial", layout::MMIO_WINDOW,
-        |irq| Serial::with_irq(FlushWriter, irq))? {
+        move |irq| Serial::with_irq(console_out, irq))? {
         ctx.serial = Some(s);
     }
 
@@ -666,37 +858,29 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
             move |irq| VirtioMmio::new("virtio-blk", Box::new(blk), mem, irq))?;
     }
 
-    // virtio-net — boot iff --net; restore iff a record exists. A fresh vmnet
-    // interface each time (new MAC), so clones get distinct MAC + DHCP lease.
+    // virtio-net — boot iff a backend was selected; restore iff a record exists.
     let want_net = match &mode {
-        Mode::Boot => ctx.net,
+        Mode::Boot => !matches!(ctx.net, NetMode::None),
         Mode::Restore(recs) => recs.iter().any(|r| r.id == "virtio-net"),
     };
     if want_net {
-        let mem = ctx.guest_ram();
-        let path = ctx.net_socket.clone().unwrap_or_else(default_socket_path);
-        // start() already returns an io::Error carrying the socket_vmnet install hint.
-        let (backend, rx) = flint_vmnet::SocketVmnetBackend::start(&path)?;
-        let net_dev = VirtioNet::new(backend);
-        if let Some(h) = place(mgr, &mode, "virtio-net", layout::MMIO_WINDOW,
-            move |irq| VirtioMmio::new("virtio-net", Box::new(net_dev), mem, irq))? {
-            let stop_rx = std::sync::Arc::new(AtomicBool::new(false));
-            let h2 = h.clone();
-            let stop2 = stop_rx.clone();
-            std::thread::spawn(move || {
-                for frame in rx {
-                    // Hold the device lock across the stop-check + inject so the
-                    // snapshot handler's drain-lock is a true barrier: once it sets
-                    // stop=true and acquires this lock once, no inject can be
-                    // in-flight or begin afterward.
-                    let mut dev = h2.lock().unwrap();
-                    if rx_should_inject(&stop2) {
-                        dev.inject_rx(&frame);
-                    }
-                }
-            });
-            ctx.rx_stop = Some(stop_rx);
-            ctx.net_mmio = Some(h);
+        match ctx.net.clone() {
+            NetMode::User => {
+                let cfg = ctx
+                    .user_net_cfg
+                    .clone()
+                    .ok_or_else(|| io::Error::other("userspace net selected without a config"))?;
+                let (handle, backend, rx) = flint_net::start(cfg)?;
+                ctx.user_net = Some(handle);
+                wire_net_device(mgr, &mode, ctx, backend, rx)?;
+            }
+            NetMode::Vmnet(socket) => {
+                let path = socket.unwrap_or_else(default_socket_path);
+                // start() already returns an io::Error carrying the install hint.
+                let (backend, rx) = flint_vmnet::SocketVmnetBackend::start(&path)?;
+                wire_net_device(mgr, &mode, ctx, backend, rx)?;
+            }
+            NetMode::None => {}
         }
     }
 
@@ -716,45 +900,38 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
         }
     }
 
-    // virtio-gpu + virtio-input — wired under --gui boot (a sink was provided) or
-    // whenever a restore record exists (a GUI snapshot). In a headless restore
-    // (record present, no sink) the GPU gets a NoopSink so its state restores
-    // consistently while presented frames are discarded.
+    // virtio-gpu + virtio-input — only when a restore record exists (a snapshot
+    // taken by the legacy --gui harness). flint-vmm is headless: frames go to a
+    // NoopSink, and the input devices are rebuilt inert so their MMIO windows and
+    // saved state line up. A fresh boot never wires a GPU.
     let want_gpu = match &mode {
-        Mode::Boot => ctx.display_sink.is_some(),
+        Mode::Boot => false,
         Mode::Restore(recs) => recs.iter().any(|r| r.id == "virtio-gpu"),
     };
     if want_gpu {
-        let sink = ctx
-            .display_sink
-            .take()
-            .unwrap_or_else(|| Box::new(flint_devices::display::NoopSink));
+        let sink = Box::new(flint_devices::display::NoopSink);
         let mem = ctx.guest_ram();
         if let Some(h) = place::<VirtioMmio, _>(mgr, &mode, "virtio-gpu", layout::MMIO_WINDOW,
             move |irq| VirtioMmio::new(
                 "virtio-gpu",
-                Box::new(flint_devices::virtio::gpu::VirtioGpu::new(GUI_W, GUI_H, sink)),
+                Box::new(flint_devices::virtio::gpu::VirtioGpu::new(GPU_W, GPU_H, sink)),
                 mem,
                 irq,
             ))? {
             ctx.gpu_mmio = Some(h);
         }
         let mem_kbd = ctx.guest_ram();
-        if let Some(h) = place::<VirtioMmio, _>(mgr, &mode, "virtio-keyboard", layout::MMIO_WINDOW,
+        place::<VirtioMmio, _>(mgr, &mode, "virtio-keyboard", layout::MMIO_WINDOW,
             move |irq| VirtioMmio::new(
                 "virtio-keyboard",
                 Box::new(flint_devices::virtio::input::VirtioInput::keyboard()),
-                mem_kbd, irq))? {
-            ctx.keyboard_mmio = Some(h);
-        }
+                mem_kbd, irq))?;
         let mem_tab = ctx.guest_ram();
-        if let Some(h) = place::<VirtioMmio, _>(mgr, &mode, "virtio-tablet", layout::MMIO_WINDOW,
+        place::<VirtioMmio, _>(mgr, &mode, "virtio-tablet", layout::MMIO_WINDOW,
             move |irq| VirtioMmio::new(
                 "virtio-tablet",
-                Box::new(flint_devices::virtio::input::VirtioInput::tablet(GUI_W, GUI_H)),
-                mem_tab, irq))? {
-            ctx.tablet_mmio = Some(h);
-        }
+                Box::new(flint_devices::virtio::input::VirtioInput::tablet(GPU_W, GPU_H)),
+                mem_tab, irq))?;
     }
 
     Ok(())
@@ -806,38 +983,94 @@ fn install_snapshot_handler(manager: &mut Arc<VcpuManager>, w: SnapshotWiring) {
     }));
 }
 
+/// `--config <file.json>` shape (PLAN.md "flint-vmm config"). Every field is
+/// optional so a file can be partial and CLI flags fill the rest; the CLI always
+/// wins over the file.
+#[derive(Default, Deserialize)]
+struct FileConfig {
+    kernel: Option<PathBuf>,
+    /// Extra kernel args, appended to flint's default cmdline (like `--append`).
+    cmdline: Option<String>,
+    rootfs: Option<PathBuf>,
+    vcpus: Option<u64>,
+    mem_mib: Option<u64>,
+    vsock_uds: Option<PathBuf>,
+    control: Option<PathBuf>,
+    console_log: Option<PathBuf>,
+    restore_from: Option<String>,
+    net: Option<bool>,
+    net_socket: Option<PathBuf>,
+    /// Userspace-net port forwards, "HOST:GUEST" or "ADDR:HOST:GUEST".
+    net_ports: Option<Vec<String>>,
+    /// Override the host resolver guest DNS is forwarded to (port 53).
+    net_dns: Option<String>,
+    /// Set false to keep the guest static (no DHCP server).
+    net_dhcp: Option<bool>,
+    store: Option<PathBuf>,
+}
+
+fn load_file_config(path: &Path) -> FileConfig {
+    let bytes = fs::read(path).unwrap_or_else(|e| {
+        eprintln!("--config read {}: {e}", path.display());
+        process::exit(2);
+    });
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        eprintln!("--config parse {}: {e}", path.display());
+        process::exit(2);
+    })
+}
+
+/// One machine-readable line on stderr (flintd parses these; diagnostics remain
+/// free-form). Used for "running" and "exit".
+fn emit_event(v: serde_json::Value) {
+    eprintln!("{v}");
+}
+
+/// Emit `{"event":"running",...}` once the first vCPU has actually registered
+/// (the socket/setup exist earlier, but guest code is not executing until then).
+fn spawn_running_event(
+    manager: Arc<flint_vmm::vstate::vcpu_manager::VcpuManager>,
+    restored: bool,
+    start: std::time::Instant,
+) {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !manager.has_vcpus() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        emit_event(serde_json::json!({
+            "event": "running",
+            "restored": restored,
+            "ms": start.elapsed().as_millis() as u64,
+        }));
+    });
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let process_start = std::time::Instant::now();
 
     let args: Vec<String> = env::args().collect();
     // Parse `--smp N` (default 1, capped at 8); kernel/rootfs stay positional.
     // Cap matches the FDT/GIC sizing we exercise; raise if a guest needs more.
     const MAX_VCPUS: u64 = 8;
-    let mut smp: u64 = 1;
-    let mut mem_mib: Option<u64> = None; // None -> per-mode default (512 MiB boot, 96 MiB fuzz)
-    let mut net = false;
-    let mut net_socket: Option<PathBuf> = None;
+    let mut smp: Option<u64> = None;
+    let mut mem_mib: Option<u64> = None;
+    let mut net_mode = NetMode::None;
+    let mut net_forwards: Vec<PortForward> = Vec::new();
+    let mut net_dns: Option<std::net::Ipv4Addr> = None;
+    let mut net_dhcp = true;
     let mut vsock_uds: Option<PathBuf> = None;
-    let mut store: PathBuf = PathBuf::from("./vmstore");
+    let mut store: Option<PathBuf> = None;
     let mut name: Option<String> = None;
     let mut force = false;
     let mut no_sandbox = false;
     let mut no_reseed = false;
-    let mut gui = false;
-    let mut gui_hidden = false;
     let mut track_dirty = false;
     let mut restore_name: Option<String> = None;
     let mut control_sock: Option<PathBuf> = None;
-    // Fuzz mode (Task 8): boot a single-vCPU guest from an initramfs and run the
-    // in-VMM fuzz loop against the ignition-fuzz device.
-    let mut fuzz = false;
-    let mut initramfs: Option<PathBuf> = None;
-    let mut solutions: PathBuf = PathBuf::from("./fuzz-solutions");
-    let mut seed_path: Option<PathBuf> = None;
-    let mut replay_path: Option<PathBuf> = None;
-    let mut window_mib: u64 = 2;
-    let mut reset_mode = flint_vmm::fuzz::controller::ResetMode::Dirty;
-    let mut metrics_path: Option<PathBuf> = None;
+    let mut console_log: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
     let mut append: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = args.iter().skip(1);
@@ -850,7 +1083,7 @@ fn main() {
                     .parse::<u64>()
                     .expect("--smp value must be a number");
                 assert!((1..=MAX_VCPUS).contains(&n), "--smp must be 1..={MAX_VCPUS}");
-                smp = n;
+                smp = Some(n);
             }
             "--mem" => {
                 let n = it
@@ -861,42 +1094,53 @@ fn main() {
                 assert!((1..=65536).contains(&n), "--mem must be 1..=65536 MiB");
                 mem_mib = Some(n);
             }
-            "--fuzz" => {
-                fuzz = true;
-            }
-            "--initramfs" => {
-                initramfs = Some(PathBuf::from(it.next().expect("--initramfs needs a path")));
-            }
-            "--solutions" => {
-                solutions = PathBuf::from(it.next().expect("--solutions needs a dir"));
-            }
-            "--seed" => {
-                seed_path = Some(PathBuf::from(it.next().expect("--seed needs a path")));
-            }
-            "--replay" => {
-                replay_path = Some(PathBuf::from(it.next().expect("--replay needs a path")));
-            }
-            "--window-mib" => {
-                let n = it
-                    .next()
-                    .expect("--window-mib needs a value")
-                    .parse::<u64>()
-                    .expect("--window-mib value must be a number (MiB)");
-                assert!((1..=64).contains(&n), "--window-mib must be 1..=64 MiB");
-                window_mib = n;
-            }
-            "--reset" => {
-                let v = it.next().expect("--reset needs full|dirty");
-                reset_mode = v.parse().expect("--reset must be full|dirty");
-            }
-            "--metrics" => {
-                metrics_path = Some(PathBuf::from(it.next().expect("--metrics needs a path")));
-            }
             "--net" => {
-                net = true;
+                // Bare `--net` means the zero-setup userspace stack. An explicit
+                // mode may follow as a separate token or as --net=user.
+                let mode = match it.clone().next().map(String::as_str) {
+                    Some(m @ ("user" | "socket_vmnet" | "vmnet" | "none")) => {
+                        it.next();
+                        Some(m.to_string())
+                    }
+                    _ => None,
+                };
+                net_mode = match mode.as_deref() {
+                    Some("socket_vmnet") | Some("vmnet") => NetMode::Vmnet(None),
+                    Some("none") => NetMode::None,
+                    _ => NetMode::User,
+                };
             }
+            other if other.starts_with("--net=") => {
+                net_mode = match &other["--net=".len()..] {
+                    "user" => NetMode::User,
+                    "socket_vmnet" | "vmnet" => NetMode::Vmnet(None),
+                    "none" => NetMode::None,
+                    m => {
+                        eprintln!("--net: unknown mode {m:?} (use user|socket_vmnet|none)");
+                        process::exit(2);
+                    }
+                };
+            }
+            "--port" => {
+                let v = it.next().expect("--port needs HOST:GUEST");
+                match PortForward::parse(&v) {
+                    Ok(f) => net_forwards.push(f),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
+                }
+            }
+            "--net-dns" => {
+                let v = it.next().expect("--net-dns needs an IP");
+                net_dns = Some(v.parse().unwrap_or_else(|e| {
+                    eprintln!("--net-dns: bad IP {v:?}: {e}");
+                    process::exit(2)
+                }));
+            }
+            "--no-net-dhcp" => net_dhcp = false,
             "--store" => {
-                store = PathBuf::from(it.next().expect("--store needs a path"));
+                store = Some(PathBuf::from(it.next().expect("--store needs a path")));
             }
             "--name" => {
                 name = Some(it.next().expect("--name needs a value").to_string());
@@ -910,21 +1154,13 @@ fn main() {
             "--no-reseed" => {
                 no_reseed = true;
             }
-            "--gui" => {
-                gui = true;
-            }
-            // Like --gui but starts the host window hidden (the guest still renders +
-            // snapshots normally). Used by the first-run base build so the warming
-            // browser does not flash a window the user might click.
-            "--gui-hidden" => {
-                gui = true;
-                gui_hidden = true;
-            }
             "--track-dirty" => {
                 track_dirty = true;
             }
             "--net-socket" => {
-                net_socket = Some(PathBuf::from(it.next().expect("--net-socket needs a path")));
+                net_mode = NetMode::Vmnet(Some(PathBuf::from(
+                    it.next().expect("--net-socket needs a path"),
+                )));
             }
             "--vsock-uds" => {
                 let v = it.next().expect("--vsock-uds needs a path");
@@ -932,6 +1168,12 @@ fn main() {
             }
             "--control-sock" => {
                 control_sock = Some(PathBuf::from(it.next().expect("--control-sock needs a path")));
+            }
+            "--console-log" => {
+                console_log = Some(PathBuf::from(it.next().expect("--console-log needs a path")));
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(it.next().expect("--config needs a path")));
             }
             "--restore" => {
                 restore_name = Some(it.next().expect("--restore needs a snapshot name").to_string());
@@ -947,68 +1189,137 @@ fn main() {
         }
     }
 
-    // Per-mode RAM default: a fuzz guest needs only a small initramfs, so default
-    // it to 96 MiB; the normal boot path keeps the historical 512 MiB.
-    let mem_mib = mem_mib.unwrap_or(if fuzz { 96 } else { 512 });
+    // Config file first, then explicit CLI flags, then hard defaults.
+    let cfg = config_path.as_deref().map(load_file_config).unwrap_or_default();
+    let smp = smp.or(cfg.vcpus).unwrap_or(1);
+    assert!((1..=MAX_VCPUS).contains(&smp), "--smp/vcpus must be 1..={MAX_VCPUS}");
+    let mem_mib = mem_mib.or(cfg.mem_mib).unwrap_or(512);
+    assert!((1..=65536).contains(&mem_mib), "--mem/mem_mib must be 1..=65536 MiB");
     let ram_size: u64 = mem_mib << 20; // MiB -> bytes
-
-    // Fuzz path (Task 8): boot a single-vCPU guest from an initramfs and run the
-    // in-VMM fuzz loop. Skips the normal boot / restore paths entirely.
-    if fuzz {
-        let initramfs = initramfs.unwrap_or_else(|| {
-            eprintln!("--fuzz requires --initramfs <path>");
-            process::exit(2);
-        });
-        if positionals.is_empty() {
-            eprintln!("usage: {} --fuzz --initramfs <cpio> [--solutions <dir>] [--seed <path>] [--replay <file>] [--window-mib N] [--reset full|dirty] [--metrics <path>] [--mem MiB] [--no-sandbox] <kernel-Image>", args[0]);
-            process::exit(2);
-        }
-        let kernel_path = PathBuf::from(&positionals[0]);
-        let window_size = window_mib << 20;
-        // --replay feeds a saved crash input verbatim (no mutation) for the
-        // determinism gate; it takes precedence over --seed.
-        let replay = match replay_path {
-            Some(p) => match fs::read(&p) {
-                Ok(bytes) => Some(bytes),
+    // Network: CLI flags win over the config file. `net: true` in a config means
+    // the zero-setup userspace stack unless a socket_vmnet path is given.
+    let net_mode = match net_mode {
+        NetMode::None => match (cfg.net.unwrap_or(false), cfg.net_socket) {
+            (_, Some(socket)) => NetMode::Vmnet(Some(socket)),
+            (true, None) => NetMode::User,
+            (false, None) => NetMode::None,
+        },
+        cli => cli,
+    };
+    if let Some(specs) = &cfg.net_ports {
+        for spec in specs {
+            match PortForward::parse(spec) {
+                Ok(f) => net_forwards.push(f),
                 Err(e) => {
-                    eprintln!("--replay read {}: {e}", p.display());
+                    eprintln!("config net_ports: {e}");
                     process::exit(2);
                 }
-            },
-            None => None,
-        };
-        match run_fuzz_mode(&kernel_path, &initramfs, &solutions, seed_path.as_deref(), replay, window_size, ram_size, reset_mode, metrics_path, no_sandbox) {
-            Ok(()) => eprintln!("\n[fuzz exited cleanly]"),
-            Err(e) => {
-                eprintln!("\n[fuzz error: {e}]");
-                process::exit(1);
             }
         }
-        return;
     }
-
-    // Restore path: skip normal boot entirely.
-    if let Some(rname) = restore_name {
-        match run_restore(&store, &rname, name.clone(), force, track_dirty, vsock_uds, no_sandbox, no_reseed, gui, net_socket, control_sock) {
-            Ok(()) => eprintln!("\n[restore exited cleanly]"),
-            Err(e) => {
-                eprintln!("\n[restore error: {e}]");
-                process::exit(1);
-            }
+    if net_dns.is_none() {
+        if let Some(dns) = &cfg.net_dns {
+            net_dns = Some(dns.parse().unwrap_or_else(|e| {
+                eprintln!("config net_dns: bad IP {dns:?}: {e}");
+                process::exit(2)
+            }));
         }
-        return;
     }
-
-    if positionals.is_empty() {
-        eprintln!("usage: {} [--smp N] [--mem MiB] [--net] [--net-socket <path>] [--vsock-uds <path>] [--store <dir>] [--name <name>] [--force] [--track-dirty] [--restore <name>] [--no-sandbox] [--no-reseed] [--gui] <kernel-Image> [rootfs-disk]", args[0]);
-        eprintln!("   or: {} --fuzz --initramfs <cpio> [--solutions <dir>] [--seed <path>] [--replay <file>] [--window-mib N] [--reset full|dirty] [--mem MiB] [--no-sandbox] <kernel-Image>", args[0]);
+    if let Some(dhcp) = cfg.net_dhcp {
+        net_dhcp = dhcp;
+    }
+    if !net_forwards.is_empty() && !matches!(net_mode, NetMode::User) {
+        eprintln!(
+            "--port/net_ports needs the userspace network stack: pass --net (built-in). \
+             socket_vmnet port forwards are configured on the daemon."
+        );
         process::exit(2);
     }
+    // Build the userspace config once (stable MACs) so the virtio device and the
+    // guest cmdline agree.
+    let user_net_cfg = if matches!(net_mode, NetMode::User) {
+        // Stable MACs, not random: the userspace subnet is private to this VM, so
+        // uniqueness buys nothing, and a restored or forked guest keeps its ARP
+        // cache pointing at the same gateway MAC across a snapshot.
+        let guest_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x15];
+        let host_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut net_cfg = NetConfig::new(guest_mac, host_mac);
+        net_cfg.forwards = net_forwards;
+        net_cfg.dhcp = net_dhcp;
+        if let Some(dns) = net_dns {
+            net_cfg.dns_server = Some(std::net::SocketAddrV4::new(dns, 53));
+        }
+        Some(net_cfg)
+    } else {
+        None
+    };
+    let net_cmdline = user_net_cfg.as_ref().map(|c| {
+        format!(
+            "flint.ip={}/{} flint.gw={} flint.dns={}",
+            c.guest_ip, c.prefix_len, c.gateway_ip, c.dns_ip
+        )
+    });
+    let vsock_uds = vsock_uds.or(cfg.vsock_uds);
+    let control_sock = control_sock.or(cfg.control);
+    let console_log = console_log.or(cfg.console_log);
+    let store = store.or(cfg.store).unwrap_or_else(|| PathBuf::from("./vmstore"));
+    let append = append.or(cfg.cmdline);
+    let restore_name = restore_name.or(cfg.restore_from);
+    let kernel_path = positionals.get(0).map(PathBuf::from).or(cfg.kernel);
+    let disk_path = positionals.get(1).map(PathBuf::from).or(cfg.rootfs);
+
+    // Restore path: skip normal boot entirely. `restore_from` in the config and
+    // `--restore` are the same thing; the CLI wins.
+    if let Some(rname) = restore_name {
+        match run_restore(&RestoreArgs {
+            store: &store,
+            restore_name: &rname,
+            name,
+            force,
+            track_dirty,
+            vsock_uds,
+            no_sandbox,
+            no_reseed,
+            net: net_mode,
+            user_net_cfg,
+            control_sock,
+            console_log,
+            process_start,
+        }) {
+            Ok(reason) => {
+                emit_event(serde_json::json!({
+                    "event": "exit",
+                    "reason": reason,
+                    "ms": process_start.elapsed().as_millis() as u64,
+                }));
+            }
+            Err(e) => {
+                eprintln!("\n[restore error: {e}]");
+                emit_event(serde_json::json!({
+                    "event": "exit",
+                    "reason": "error",
+                    "error": e.to_string(),
+                    "ms": process_start.elapsed().as_millis() as u64,
+                }));
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let Some(kernel_path) = kernel_path else {
+        eprintln!("usage: {} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]", args[0]);
+        eprintln!("   or: {} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]", args[0]);
+        process::exit(2);
+    };
+
     // Capture the start instant as early as possible in the fresh-boot path so
     // the boot-timer measures total VM startup time, not just kernel load.
-    let boot_start = std::time::Instant::now();
-    let kernel_image = fs::read(&positionals[0]).expect("failed to read kernel image");
-    let disk_path = positionals.get(1).cloned();
+    let boot_start = process_start;
+    let kernel_image = fs::read(&kernel_path).unwrap_or_else(|e| {
+        eprintln!("read kernel {}: {e}", kernel_path.display());
+        process::exit(2);
+    });
 
     // Allocate guest RAM on the host.
     let host = unsafe {
@@ -1045,17 +1356,6 @@ fn main() {
         layout::SPI_COUNT,
     );
 
-    // In --gui, create the display sink/receiver pair up front: the sink goes to the
-    // virtio-gpu device (via DeviceContext), the receiver to the event loop.
-    let mut gui_sink: Option<Box<dyn flint_devices::display::DisplaySink>> = None;
-    let gui_rx = if gui {
-        let (sink, rx) = display_sink::WindowSink::new();
-        gui_sink = Some(Box::new(sink));
-        Some(rx)
-    } else {
-        None
-    };
-
     // Create the dirty tracker (the shared Arc bitmap) BEFORE the DeviceContext so
     // every device GuestRam built in setup_devices reports its DMA writes into it
     // (GuestRam DirtySink). The actual write-protect (vm.protect_memory) is deferred
@@ -1074,26 +1374,27 @@ fn main() {
         None
     };
 
+    let console_out = ConsoleOut::open(console_log.as_deref()).unwrap_or_else(|e| {
+        eprintln!("--console-log {}: {e}", console_log.as_ref().unwrap().display());
+        process::exit(2);
+    });
     let mut ctx = DeviceContext {
         host: host as *mut u8,
         ram_size,
-        disk: disk_path.as_ref().map(PathBuf::from),
+        disk: disk_path.clone(),
         vsock_uds: vsock_uds.clone(),
-        net,
-        net_socket: net_socket.clone(),
+        net: net_mode.clone(),
+        user_net_cfg: user_net_cfg.clone(),
+        user_net: None,
+        console: Some(console_out),
         serial: None, balloon_target: None, balloon: None, vsock_mmio: None, net_mmio: None,
         rx_stop: None,
-        display_sink: gui_sink,
-        keyboard_mmio: None,
-        tablet_mmio: None,
         gpu_mmio: None,
         dirty: dirty_tracker
             .as_ref()
             .map(|t| std::sync::Arc::new(t.clone()) as std::sync::Arc<dyn DirtySink>),
     };
     setup_devices(&mut mgr, &mut ctx, Mode::Boot).expect("device setup failed");
-    let kbd_handle = ctx.keyboard_mmio.clone();
-    let tab_handle = ctx.tablet_mmio.clone();
     let serial = ctx.serial.clone().expect("serial device");
     let balloon_target = ctx.balloon_target.clone().expect("balloon target");
     let balloon = ctx.balloon.clone().expect("balloon device");
@@ -1103,9 +1404,29 @@ fn main() {
             ctx.vsock_uds.as_ref().unwrap().display());
     }
     if let Some(dp) = &disk_path {
-        eprintln!("virtio : /dev/vda backed by {dp}");
+        eprintln!("virtio : /dev/vda backed by {}", dp.display());
     }
-    if net { eprintln!("virtio-net: enabled (vmnet shared/NAT)"); }
+    match &ctx.net {
+        NetMode::User => {
+            let c = ctx.user_net_cfg.as_ref().expect("user net config");
+            eprintln!(
+                "virtio-net: userspace NAT, no root (guest {}/{} gw {} dns {})",
+                c.guest_ip, c.prefix_len, c.gateway_ip, c.dns_ip
+            );
+            if let Some(net) = &ctx.user_net {
+                let r: Vec<String> = net.resolvers().iter().map(|r| r.to_string()).collect();
+                eprintln!("net    : DNS via host resolver {}", r.join(", "));
+            }
+            for f in &c.forwards {
+                eprintln!(
+                    "net    : forward {}:{} -> guest:{}",
+                    f.bind, f.host_port, f.guest_port
+                );
+            }
+        }
+        NetMode::Vmnet(_) => eprintln!("virtio-net: socket_vmnet daemon (shared/NAT)"),
+        NetMode::None => {}
+    }
 
     // Boot-timer: plain BusDevice at a fixed MMIO address (no FDT node, no SPI).
     // The guest writes magic byte 123 to signal userspace-reached; we log elapsed ms.
@@ -1121,7 +1442,7 @@ fn main() {
         mem_base: layout::RAM_BASE,
         mem_size: ram_size,
         cpu_mpidrs: (0..smp).map(mpidr_for).collect(),
-        cmdline: build_cmdline(append.as_deref()),
+        cmdline: build_cmdline(append.as_deref(), net_cmdline.as_deref()),
         devices: mgr.fdt_devices(),
         gic: gic.fdt_info(),
         initrd: None,
@@ -1138,9 +1459,7 @@ fn main() {
     // first guest write to each page traps as a DirtyFault. The shared tracker
     // bitmap (created above, before setup_devices, so device DMA marks it too) is
     // marked by every vCPU's run loop on fault and drained by the snapshot handler.
-    // vCPU windows are armed inside the VcpuManager via set_dirty_config below.
-    // This protect step MUST run after vm.map_memory above (stage-2 protection
-    // needs the guest mapping to exist).
+    // This protect step MUST run after vm.map_memory above.
     if dirty_tracker.is_some() {
         vm.protect_memory(
             layout::RAM_BASE,
@@ -1152,14 +1471,14 @@ fn main() {
 
     // Diagnostics (stderr) so a silent boot is debuggable.
     let g = gic.fdt_info();
-    eprintln!("== ignition boot ==");
+    eprintln!("== flint boot ==");
     eprintln!("kernel : {} bytes, entry={entry:#x}", kernel_image.len());
     eprintln!("dtb    : {} bytes @ {fdt_addr:#x}", dtb.len());
     eprintln!(
         "gic    : dist=[{:#x}, {:#x}] redist=[{:#x}, {:#x}]",
         g.dist_base, g.dist_size, g.redist_base, g.redist_size
     );
-    eprintln!("cmdline: {}", build_cmdline(append.as_deref()));
+    eprintln!("cmdline: {}", build_cmdline(append.as_deref(), net_cmdline.as_deref()));
     eprintln!("--- guest console (stdout) ---");
     io::stderr().flush().ok();
 
@@ -1181,7 +1500,7 @@ fn main() {
             store: store.clone(), name: write_name.clone(), parent: None,
             restored_from: None, force,
         },
-        disk: disk_path.as_ref().map(PathBuf::from),
+        disk: disk_path.clone(),
         host_usize: host as usize,
         ram_size,
         gic: gic.clone(),
@@ -1201,8 +1520,8 @@ fn main() {
     }
 
     // Install the checkpoint/reset handlers (Ctrl-A c / Ctrl-A r) BEFORE `manager`
-    // is cloned (set_*_handler requires sole Arc ownership, like the snapshot/dirty
-    // setup above). Fresh boot seeds no reset point: the user marks one with Ctrl-A c.
+    // is cloned (set_*_handler requires sole Arc ownership). Fresh boot seeds no
+    // reset point: the user marks one with Ctrl-A c.
     install_reset_handlers(&mut manager, ResetWiring {
         host_usize: host as usize,
         ram_size,
@@ -1218,422 +1537,78 @@ fn main() {
     // it before process::exit on Ctrl-A x.
     let termios = TermiosGuard::new();
     spawn_stdin_reader(serial.clone(), termios.saved(), manager.clone(), balloon_target.clone(), balloon.clone());
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
     if let Some(ctl) = control_sock.clone() {
-        spawn_control_listener(ctl, manager.clone());
+        spawn_control_listener(ctl, Arc::new(ControlCtx {
+            manager: manager.clone(),
+            info: ControlInfo {
+                vcpus: smp,
+                mem_mib,
+                restored_from: None,
+                store: store.clone(),
+                write_name: write_name.clone(),
+            },
+            stop_requested: stop_requested.clone(),
+        }));
     }
     eprintln!("--- console attached (quit: Ctrl-A x, snapshot: Ctrl-A s, balloon: Ctrl-A b, checkpoint: Ctrl-A c, reset: Ctrl-A r), {smp} vCPU(s) ---");
     eprintln!("--- snapshots will be saved as '{write_name}' under {} ---", store.display());
 
     // Jail the VMM before running guest code. Reads of kernel/rootfs are already
     // done or held; writes must stay open for snapshot-on-demand to the store.
-    // Note: on fresh boot the rootfs is opened read+write *before* this point
-    // (virtio-blk holds the fd), so guest disk writes keep working even though the
-    // rootfs path is not in `writable` — Seatbelt's file-write* check is at open()
-    // time, not on writes through an already-open fd. Nothing reopens it after apply.
-    // (Restore is unaffected: it writes a CoW instance copy under the store.)
+    let console_parent = console_log.as_ref().and_then(|p| p.parent().map(PathBuf::from));
     let sb_paths = flint_sandbox::SandboxPaths {
-        readable: [Some(PathBuf::from(&positionals[0])), positionals.get(1).map(PathBuf::from)]
+        readable: [Some(kernel_path.clone()), disk_path.clone()]
             .into_iter().flatten().collect(),
         writable: [Some(store.clone()), Some(std::env::temp_dir()),
-                   vsock_uds.as_ref().and_then(|u| u.parent().map(PathBuf::from))]
+                   vsock_uds.as_ref().and_then(|u| u.parent().map(PathBuf::from)),
+                   console_parent]
             .into_iter().flatten().collect(),
+        // The userspace NAT gateway necessarily opens host sockets (that is the
+        // feature); every other mode keeps the VMM off the network.
+        allow_network: user_net_cfg.is_some(),
     };
-    if gui {
-        // GUI mode: the winit event loop must own the main thread on macOS, so the
-        // VMM (sandbox apply + the vCPU join loop) moves to a spawned thread and the
-        // event loop runs on main. `manager` is an Arc; cloning shares the VMM.
-        // The virtio-gpu device (registered in setup_devices under --gui) presents
-        // frames into `rx`; the event loop drains and blits them.
-        // The `TermiosGuard` (`termios`) stays alive in this scope; when the event
-        // loop returns and `main` returns, the guard's Drop restores the terminal and
-        // the process exits (killing the VMM thread). Window close → loop exit; VMM
-        // done → loop exit.
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let rx = gui_rx.expect("gui implies a receiver was created");
-        let done_vmm = done.clone();
-        let mgr = manager.clone();
-        std::thread::spawn(move || {
-            // Release the event loop however this thread leaves — clean return OR a
-            // panic in the VMM — so a crashed guest still closes the window. Drop runs
-            // on unwind; `apply_or_exit`'s process::exit on sandbox failure ends the
-            // whole process, which tears the loop down too.
-            struct SignalOnExit(std::sync::Arc<std::sync::atomic::AtomicBool>);
-            impl Drop for SignalOnExit {
-                fn drop(&mut self) {
-                    self.0.store(true, std::sync::atomic::Ordering::Release);
-                }
-            }
-            let _signal = SignalOnExit(done_vmm);
-            apply_or_exit(&sb_paths, no_sandbox);
-            match mgr.run(entry, fdt_addr) {
-                Ok(()) => eprintln!("\n[vcpus exited cleanly]"),
-                Err(e) => eprintln!("\n[vcpu error: {e}]"),
-            }
-        });
-        display_sink::run_event_loop(
-            rx,
-            done,
-            GUI_W,
-            GUI_H,
-            kbd_handle,
-            tab_handle,
-            gpu_handle.clone(),
-            (MIN_W, MIN_H),
-            (GUI_W, GUI_H),
-            Some(manager.clone()),
-            !gui_hidden,
-        );
-    } else {
-        apply_or_exit(&sb_paths, no_sandbox);
+    apply_or_exit(&sb_paths, no_sandbox);
 
-        // Run. Earlycon + virtio MMIO exits are dispatched through the bus.
-        match manager.run(entry, fdt_addr) {
-            Ok(()) => eprintln!("\n[vcpus exited cleanly]"),
-            Err(e) => eprintln!("\n[vcpu error: {e}]"),
+    spawn_running_event(manager.clone(), false, process_start);
+
+    // Run. Earlycon + virtio MMIO exits are dispatched through the bus.
+    let run = manager.run(entry, fdt_addr);
+    let reason = match &run {
+        Ok(()) => {
+            eprintln!("\n[vcpus exited cleanly]");
+            if stop_requested.load(Ordering::Acquire) { "stopped" } else { "guest_shutdown" }
         }
+        Err(e) => {
+            eprintln!("\n[vcpu error: {e}]");
+            "error"
+        }
+    };
+    emit_event(serde_json::json!({
+        "event": "exit",
+        "reason": reason,
+        "ms": process_start.elapsed().as_millis() as u64,
+    }));
+    if run.is_err() {
+        process::exit(1);
     }
 }
 
 /// The normal-boot kernel command line, optionally with extra args appended
 /// (`--append`). Used to pass e.g. `init=/sbin/overlay-init` for the overlay-root
 /// browser rootfs. Absent `--append` reproduces `layout::default_cmdline()`.
-fn build_cmdline(append: Option<&str>) -> String {
-    let base = layout::default_cmdline();
-    match append {
-        Some(extra) if !extra.is_empty() => format!("{base} {extra}"),
-        _ => base,
+fn build_cmdline(append: Option<&str>, net: Option<&str>) -> String {
+    let mut cmd = layout::default_cmdline();
+    if let Some(net) = net.filter(|n| !n.is_empty()) {
+        cmd.push(' ');
+        cmd.push_str(net);
     }
-}
-
-/// Fuzz-mode command line: run the initramfs `/init` (rdinit) and never try to
-/// mount a root disk (no `root=`). `reboot=t` + `panic=-1` keep a wedged guest
-/// from hanging the harness. Reuses the console token from `default_cmdline`.
-fn fuzz_cmdline() -> String {
-    format!(
-        "console=ttyS0 earlycon=uart8250,mmio,{:#x} reboot=t panic=-1 rdinit=/init",
-        layout::MMIO_BASE
-    )
-}
-
-/// Fixed GPAs for the ignition-fuzz device (mirror of
-/// `guest/fuzz-harness/ignition_fuzz.h`; 16 KiB-aligned). The control region sits
-/// at the very top of the device-MMIO map (just past the bump allocator + the
-/// boot-timer) and the shared window directly above it. Both are below `RAM_BASE`,
-/// so neither collides with guest RAM, the GIC (below `RAM_BASE`), the serial /
-/// virtio bump region ([`layout::MMIO_BASE`, `layout::MMIO_BASE + layout::MMIO_LEN`)),
-/// or the boot-timer ([`layout::BOOT_TIMER_ADDR`]).
-const FUZZ_CTRL_GPA: u64 = 0x0920_0000;
-const FUZZ_WIN_GPA: u64 = 0x0920_4000; // CTRL_GPA + CONTROL_SIZE (0x4000)
-// The coverage region: a host-readable RAM-backed map of 8-bit SanCov counters,
-// mapped into the guest just above the input window. Like the window it sits
-// below RAM_BASE, so it is outside the dirty-tracked guest-RAM range and never
-// rolled back by the dirty reset (spec §6: host-managed pages are reset-exempt).
-const FUZZ_COV_GPA: u64 = 0x0940_4000; // FUZZ_WIN_GPA + DEFAULT_WINDOW_SIZE (0x20_0000)
-
-/// Boot a single-vCPU guest from an initramfs and run the in-VMM fuzz loop.
-///
-/// Mirrors the fresh-boot body (RAM mmap, kernel load, GIC + serial + bus, FDT
-/// generate + write), then adds the fuzz wiring:
-///   * the shared WINDOW is a host anon mmap mapped into the guest at `FUZZ_WIN_GPA`
-///     (real RAM, no trap) — placed OUTSIDE guest RAM;
-///   * the CONTROL region is registered on the bus via `add_fixed` at `FUZZ_CTRL_GPA`
-///     but NOT mapped, so every guest access traps as a data abort and routes to
-///     the bus / the doorbell arm in `fuzz_loop` (same pattern as the boot-timer);
-///   * the FDT carries a `Fuzz` node + `initrd` pointing at the loaded cpio;
-///   * `FuzzController` owns the host views of guest RAM and the window.
-fn run_fuzz_mode(
-    kernel_path: &Path,
-    initramfs_path: &Path,
-    solutions_dir: &Path,
-    seed_path: Option<&Path>,
-    replay: Option<Vec<u8>>,
-    window_size: u64,
-    ram_size: u64,
-    reset_mode: ResetMode,
-    metrics_path: Option<PathBuf>,
-    no_sandbox: bool,
-) -> io::Result<()> {
-    // Fuzz mode has no guest console to absorb Ctrl-C, so install a SIGINT/SIGTERM
-    // handler that flips the global stop flag; the fuzz loop polls it and exits
-    // cleanly, flushing --metrics. The handler only does an atomic store (async-
-    // signal-safe).
-    extern "C" fn fuzz_stop_handler(_sig: libc::c_int) {
-        flint_vmm::vstate::vcpu_manager::FUZZ_STOP
-            .store(true, std::sync::atomic::Ordering::Release);
+    if let Some(extra) = append.filter(|e| !e.is_empty()) {
+        cmd.push(' ');
+        cmd.push_str(extra);
     }
-    // SAFETY: registering a signal handler that performs only an atomic store.
-    unsafe {
-        libc::signal(libc::SIGINT, fuzz_stop_handler as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, fuzz_stop_handler as *const () as libc::sighandler_t);
-    }
-
-    let kernel_image = fs::read(kernel_path)
-        .map_err(|e| io::Error::other(format!("read kernel {}: {e}", kernel_path.display())))?;
-    let initramfs = fs::read(initramfs_path)
-        .map_err(|e| io::Error::other(format!("read initramfs {}: {e}", initramfs_path.display())))?;
-
-    // The M0 guest harness is compiled with a fixed 2 MiB window clamp
-    // (IGNITION_FUZZ_WIN_SIZE in ignition_fuzz.h). A host window of a different
-    // size would diverge from what the guest mmaps/clamps, so warn unless the
-    // harness is rebuilt to match.
-    if window_size != flint_devices::fuzz::protocol::DEFAULT_WINDOW_SIZE {
-        log::warn!(
-            "fuzz window {} MiB != harness-baked {} MiB; rebuild the harness or pass --window-mib 2",
-            window_size >> 20,
-            flint_devices::fuzz::protocol::DEFAULT_WINDOW_SIZE >> 20
-        );
-    }
-
-    // The window is RAM-backed (guest loads/stores hit it directly), so it must
-    // live OUTSIDE guest RAM — otherwise it would shadow real RAM. Assert it.
-    assert!(
-        FUZZ_WIN_GPA + window_size <= layout::RAM_BASE,
-        "fuzz window [{FUZZ_WIN_GPA:#x}, {:#x}) must sit below RAM_BASE {:#x}",
-        FUZZ_WIN_GPA + window_size,
-        layout::RAM_BASE
-    );
-    // Region layout is fixed at compile time: ctrl | window | coverage, ascending,
-    // non-overlapping, all below RAM_BASE.
-    const {
-        assert!(
-            FUZZ_CTRL_GPA + protocol::CONTROL_SIZE <= FUZZ_WIN_GPA,
-            "fuzz control region overlaps the window"
-        );
-    }
-    let cov_size = protocol::DEFAULT_COV_SIZE;
-    assert!(
-        FUZZ_WIN_GPA + window_size <= FUZZ_COV_GPA,
-        "fuzz window [{FUZZ_WIN_GPA:#x}, {:#x}) overlaps the coverage region at {FUZZ_COV_GPA:#x}",
-        FUZZ_WIN_GPA + window_size
-    );
-    assert!(
-        FUZZ_COV_GPA + cov_size <= layout::RAM_BASE,
-        "fuzz coverage region [{FUZZ_COV_GPA:#x}, {:#x}) must sit below RAM_BASE {:#x}",
-        FUZZ_COV_GPA + cov_size,
-        layout::RAM_BASE
-    );
-    assert_eq!(FUZZ_COV_GPA & 0x3FFF, 0, "coverage GPA must be 16 KiB-aligned");
-
-    // Allocate guest RAM on the host (private anon, same as the fresh-boot path).
-    let host = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            ram_size as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_ANON | libc::MAP_PRIVATE,
-            -1,
-            0,
-        )
-    };
-    if host == libc::MAP_FAILED {
-        return Err(io::Error::other("mmap of guest RAM failed"));
-    }
-    let host_addr = host as u64;
-    let ram: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(host as *mut u8, ram_size as usize) };
-
-    // Load the kernel; entry is where the vCPU's PC starts.
-    let entry = kernel::load_kernel(ram, layout::RAM_BASE, &kernel_image)
-        .map_err(|e| io::Error::other(format!("load_kernel: {e:?}")))?;
-
-    // The FDT occupies the top FDT_MAX_SIZE of (capped) RAM.
-    let fdt_addr = layout::fdt_addr(ram_size);
-    let fdt_off = (fdt_addr - layout::RAM_BASE) as usize;
-
-    // Place the initramfs at a 16 KiB-aligned offset above the kernel and below
-    // the FDT. 64 MiB clears any reasonable kernel; assert it fits below the DTB.
-    let initrd_off: usize = 0x0400_0000; // 64 MiB into RAM
-    let initrd_gpa = layout::RAM_BASE + initrd_off as u64;
-    assert_eq!(initrd_gpa & 0x3FFF, 0, "initrd GPA must be 16 KiB-aligned");
-    if initrd_off + initramfs.len() > fdt_off {
-        return Err(io::Error::other(format!(
-            "initramfs ({} bytes at offset {:#x}) does not fit below the FDT at offset {:#x}; \
-             increase --mem",
-            initramfs.len(),
-            initrd_off,
-            fdt_off
-        )));
-    }
-    ram[initrd_off..initrd_off + initramfs.len()].copy_from_slice(&initramfs);
-
-    // VM, then the in-kernel GIC (must be created before any vCPU). Single vCPU.
-    let mut vm = Vm::new().map_err(|e| io::Error::other(format!("Vm::new: {e}")))?;
-    let gic = Arc::new(
-        HvfGicV3::new(1, layout::RAM_BASE).map_err(|e| io::Error::other(format!("GIC create: {e}")))?,
-    );
-
-    // Device manager: serial first (its base matches the cmdline earlycon).
-    let mut mgr = DeviceManager::new(
-        gic.clone(),
-        layout::MMIO_BASE,
-        layout::MMIO_LEN,
-        layout::SPI_BASE,
-        layout::SPI_COUNT,
-    );
-    // Serial console: registered on the bus (the guest's earlycon output reaches
-    // host stdout via FlushWriter). The fuzz loop drives no host stdin reader, so
-    // we keep no handle — the frozen bus owns it.
-    mgr.add(layout::MMIO_WINDOW, |irq| Serial::with_irq(FlushWriter, irq))
-        .map_err(io::Error::other)?;
-
-    // The ignition-fuzz CONTROL region: registered on the bus but NOT mapped into
-    // the guest, so every guest access to it traps as a data abort (like the
-    // boot-timer). The doorbell store routes to the fuzz_loop's doorbell arm.
-    let fuzz_dev = Arc::new(Mutex::new(FuzzDevice::new()));
-    mgr.add_fixed(FUZZ_CTRL_GPA, protocol::CONTROL_SIZE, fuzz_dev.clone())
-        .map_err(io::Error::other)?;
-
-    // Build and place the device tree: serial console + fuzz node, with initrd.
-    let cfg = FdtConfig {
-        mem_base: layout::RAM_BASE,
-        mem_size: ram_size,
-        cpu_mpidrs: vec![mpidr_for(0)],
-        cmdline: fuzz_cmdline(),
-        devices: {
-            let mut devs = mgr.fdt_devices(); // serial (the fuzz device has no record)
-            devs.push(FdtDevice::Fuzz(FuzzDev {
-                ctrl_addr: FUZZ_CTRL_GPA,
-                ctrl_size: protocol::CONTROL_SIZE,
-                win_addr: FUZZ_WIN_GPA,
-                win_size: window_size,
-            }));
-            devs
-        },
-        gic: gic.fdt_info(),
-        initrd: Some((initrd_gpa, initramfs.len() as u64)),
-    };
-    let dtb = fdt::generate(&cfg).map_err(|e| io::Error::other(format!("fdt generate: {e:?}")))?;
-    if fdt_off + dtb.len() > ram.len() {
-        return Err(io::Error::other("DTB does not fit in RAM"));
-    }
-    ram[fdt_off..fdt_off + dtb.len()].copy_from_slice(&dtb);
-
-    // Map the populated RAM into the guest.
-    vm.map_memory(host_addr, layout::RAM_BASE, ram_size)
-        .map_err(|e| io::Error::other(format!("hv_vm_map RAM: {e}")))?;
-
-    // The shared WINDOW: a host anon mmap mapped into the guest at FUZZ_WIN_GPA, so
-    // guest loads/stores hit real RAM (no trap). Mapped read/write/exec by HVF's
-    // default map_memory grant.
-    let win_host = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            window_size as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_ANON | libc::MAP_PRIVATE,
-            -1,
-            0,
-        )
-    };
-    if win_host == libc::MAP_FAILED {
-        return Err(io::Error::other("mmap of fuzz window failed"));
-    }
-    let win_addr = win_host as u64;
-    vm.map_memory(win_addr, FUZZ_WIN_GPA, window_size)
-        .map_err(|e| io::Error::other(format!("hv_vm_map window: {e}")))?;
-
-    // The shared COVERAGE region: host anon mmap mapped into the guest at
-    // FUZZ_COV_GPA. The guest's trace-pc callback writes 8-bit edge counters here;
-    // the host zeroes it before each input and reads it after DONE. Like the
-    // window it lives below RAM_BASE, so the dirty reset never rolls it back.
-    let cov_host = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            cov_size as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_ANON | libc::MAP_PRIVATE,
-            -1,
-            0,
-        )
-    };
-    if cov_host == libc::MAP_FAILED {
-        return Err(io::Error::other("mmap of fuzz coverage region failed"));
-    }
-    vm.map_memory(cov_host as u64, FUZZ_COV_GPA, cov_size)
-        .map_err(|e| io::Error::other(format!("hv_vm_map coverage: {e}")))?;
-
-    // Diagnostics (stderr) so a silent boot is debuggable.
-    let g = gic.fdt_info();
-    eprintln!("== ignition fuzz ==");
-    eprintln!("kernel : {} bytes, entry={entry:#x}", kernel_image.len());
-    eprintln!("initrd : {} bytes @ {initrd_gpa:#x}", initramfs.len());
-    eprintln!("dtb    : {} bytes @ {fdt_addr:#x}", dtb.len());
-    eprintln!(
-        "fuzz   : ctrl=[{FUZZ_CTRL_GPA:#x}, +{:#x}] (trap-mmio) window=[{FUZZ_WIN_GPA:#x}, +{window_size:#x}] (ram-backed)",
-        protocol::CONTROL_SIZE
-    );
-    eprintln!(
-        "gic    : dist=[{:#x}, {:#x}] redist=[{:#x}, {:#x}]",
-        g.dist_base, g.dist_size, g.redist_base, g.redist_size
-    );
-    eprintln!("cmdline: {}", fuzz_cmdline());
-    eprintln!("solutions: {}", solutions_dir.display());
-    eprintln!("--- guest console (stdout) ---");
-    io::stderr().flush().ok();
-
-    // Freeze the device set: transfers bus ownership to the run loop.
-    let frozen = Arc::new(mgr.freeze());
-    let bus = frozen.bus();
-
-    // Build the controller: host views of guest RAM + the window, plus the seed
-    // corpus (a single file if --seed was given, else empty -> 1-byte default).
-    let seeds: Vec<Vec<u8>> = match seed_path {
-        Some(p) => vec![fs::read(p)
-            .map_err(|e| io::Error::other(format!("read seed {}: {e}", p.display())))?],
-        None => Vec::new(),
-    };
-    // Dirty tracker for ResetMode::Dirty: covers all guest RAM, base = RAM_BASE.
-    let dirty_tracker: Option<DirtyTracker> = if reset_mode == ResetMode::Dirty {
-        Some(DirtyTracker::new(layout::RAM_BASE, ram_size))
-    } else {
-        None
-    };
-
-    // Capture the metrics parent dir before `metrics_path` is moved into the
-    // controller below; the sandbox is applied LATE (right before run_fuzz).
-    let metrics_parent = metrics_path.as_ref().and_then(|m| m.parent().map(PathBuf::from));
-    let controller = FuzzController::new(
-        (host as *mut u8, ram_size as usize),
-        (win_host as *mut u8, window_size as usize),
-        (cov_host as *mut u8, cov_size as usize),
-        layout::RAM_BASE,
-        reset_mode,
-        dirty_tracker.clone(),
-        seeds,
-        replay,
-        0xF1FA_5EED,
-        solutions_dir.to_path_buf(),
-        metrics_path,
-    );
-
-    // Run the single-vCPU fuzz loop. The doorbell GPA is the DOORBELL register
-    // within the (unmapped, trapping) control region.
-    let mut manager = VcpuManager::new(1, bus);
-    if let Some(tracker) = &dirty_tracker {
-        manager.set_dirty_config(DirtyConfig {
-            base: layout::RAM_BASE,
-            size: ram_size,
-            tracker: tracker.clone(),
-        });
-    }
-    let sb_paths = flint_sandbox::SandboxPaths {
-        readable: vec![kernel_path.to_path_buf(), initramfs_path.to_path_buf()],
-        writable: [Some(solutions_dir.to_path_buf()), Some(std::env::temp_dir()),
-                   metrics_parent]
-            .into_iter().flatten().collect(),
-    };
-    apply_or_exit(&sb_paths, no_sandbox);
-
-    manager
-        .run_fuzz(
-            entry,
-            fdt_addr,
-            FUZZ_CTRL_GPA + protocol::reg::DOORBELL,
-            FUZZ_CTRL_GPA,
-            fuzz_dev,
-            controller,
-        )
-        .map_err(|e| io::Error::other(format!("run_fuzz: {e}")))?;
-    Ok(())
+    cmd
 }
 
 /// Dedicated guest vsock port the vmid reseed listener (socat) binds.
@@ -1724,6 +1699,24 @@ fn reseed_guest(uds: &Path) {
     );
 }
 
+/// Inputs for the restore path (a struct because there are many).
+struct RestoreArgs<'a> {
+    store: &'a Path,
+    restore_name: &'a str,
+    name: Option<String>,
+    force: bool,
+    track_dirty: bool,
+    vsock_uds: Option<PathBuf>,
+    no_sandbox: bool,
+    no_reseed: bool,
+    net: NetMode,
+    user_net_cfg: Option<NetConfig>,
+    control_sock: Option<PathBuf>,
+    console_log: Option<PathBuf>,
+    /// Process start (for the readiness/exit event `ms` fields).
+    process_start: std::time::Instant,
+}
+
 /// Restore a (possibly diff-chained) base snapshot from
 /// `<store>/snapshots/<restore_name>/` and resume the guest. `restore_name` is the
 /// LEAF of the chain; the chain is resolved root..leaf, the root's whole-RAM image
@@ -1739,20 +1732,20 @@ fn default_socket_path() -> PathBuf {
     PathBuf::from("/opt/homebrew/var/run/socket_vmnet")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_restore(
-    store: &Path,
-    restore_name: &str,
-    name: Option<String>,
-    force: bool,
-    track_dirty: bool,
-    vsock_uds: Option<PathBuf>,
-    no_sandbox: bool,
-    no_reseed: bool,
-    gui: bool,
-    net_socket: Option<PathBuf>,
-    control_sock: Option<PathBuf>,
-) -> io::Result<()> {
+fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
+    let store = a.store;
+    let restore_name = a.restore_name;
+    let name = a.name.clone();
+    let force = a.force;
+    let track_dirty = a.track_dirty;
+    let vsock_uds = a.vsock_uds.clone();
+    let no_sandbox = a.no_sandbox;
+    let no_reseed = a.no_reseed;
+    let net = a.net.clone();
+    let user_net_cfg = a.user_net_cfg.clone();
+    let control_sock = a.control_sock.clone();
+    let console_log = a.console_log.clone();
+    let process_start = a.process_start;
     // Host-side restore clock: chain resolution + mmap + diff overlay + GIC/device/vCPU
     // state restore, up to handing the guest to the run loop. The boot-timer device
     // can't measure restore (the guest's init does not re-run), so this is the
@@ -1923,30 +1916,18 @@ fn run_restore(
         None
     };
 
-    // Under --gui, wire a WindowSink so the restored virtio-gpu presents into the
-    // event loop; without it the restore stays headless (NoopSink in setup_devices).
-    let (gui_sink, gui_rx): (
-        Option<Box<dyn flint_devices::display::DisplaySink>>,
-        Option<std::sync::mpsc::Receiver<flint_devices::display::Frame>>,
-    ) = if gui {
-        let (sink, rx) = display_sink::WindowSink::new();
-        (Some(Box::new(sink)), Some(rx))
-    } else {
-        (None, None)
-    };
-
+    let console_out = ConsoleOut::open(console_log.as_deref())?;
     let mut ctx = DeviceContext {
         host: host as *mut u8,
         ram_size: mem_size,
         disk: disk.clone(),
         vsock_uds: vsock_uds.clone(),
-        net: false, // snapshots never contain net; setup_devices will re-wire if record exists
-        net_socket: net_socket.clone(),
+        net, // snapshots never contain net; setup_devices re-wires if a record exists
+        user_net_cfg: user_net_cfg.clone(),
+        user_net: None,
+        console: Some(console_out),
         serial: None, balloon_target: None, balloon: None, vsock_mmio: None, net_mmio: None,
         rx_stop: None,
-        display_sink: gui_sink,
-        keyboard_mmio: None,
-        tablet_mmio: None,
         gpu_mmio: None,
         // Tracker created above (before this DeviceContext), so device DMA marks it.
         dirty: dirty_tracker
@@ -1954,8 +1935,6 @@ fn run_restore(
             .map(|t| std::sync::Arc::new(t.clone()) as std::sync::Arc<dyn DirtySink>),
     };
     setup_devices(&mut mgr, &mut ctx, Mode::Restore(&snap.devices))?;
-    let kbd_handle = ctx.keyboard_mmio.clone();
-    let tab_handle = ctx.tablet_mmio.clone();
     let gpu_handle = ctx.gpu_mmio.clone();
     let t_dev = restore_start.elapsed();
 
@@ -1968,7 +1947,7 @@ fn run_restore(
         spawn_vsock_reactor(vsock_mmio, ctx.vsock_uds.clone());
         // vmid: push a fresh CRNG seed to the restored guest so sibling clones do
         // not share RNG state. Best-effort, on its own thread because the run loop
-        // below blocks (headless) or the event loop takes the main thread (gui).
+        // below blocks the main thread.
         if !no_reseed
             && let Some(uds) = ctx.vsock_uds.clone()
         {
@@ -2036,8 +2015,9 @@ fn run_restore(
             devices: snap.devices.clone(),
         });
     }
-    // Install checkpoint/reset handlers BEFORE `manager` is cloned (spawn_stdin_reader /
-    // the GUI VMM thread), because set_*_handler requires sole Arc ownership.
+    // Install checkpoint/reset handlers BEFORE `manager` is cloned (by
+    // spawn_stdin_reader / the control listener): set_*_handler requires sole Arc
+    // ownership.
     install_reset_handlers(&mut manager, ResetWiring {
         host_usize: host as usize,
         ram_size: mem_size,
@@ -2049,8 +2029,19 @@ fn run_restore(
     });
 
     spawn_stdin_reader(serial.clone(), termios.saved(), manager.clone(), balloon_target.clone(), balloon.clone());
+    let stop_requested = Arc::new(AtomicBool::new(false));
     if let Some(ctl) = control_sock.clone() {
-        spawn_control_listener(ctl, manager.clone());
+        spawn_control_listener(ctl, Arc::new(ControlCtx {
+            manager: manager.clone(),
+            info: ControlInfo {
+                vcpus: snap.config.vcpu_count,
+                mem_mib: mem_size >> 20,
+                restored_from: Some(restore_name.to_owned()),
+                store: store.to_path_buf(),
+                write_name: write_name.clone(),
+            },
+            stop_requested: stop_requested.clone(),
+        }));
     }
     let q_stdin = restore_start.elapsed();
     eprintln!("--- restore console attached (quit: Ctrl-A x, balloon: Ctrl-A b, checkpoint: Ctrl-A c, reset: Ctrl-A r) ---");
@@ -2065,7 +2056,7 @@ fn run_restore(
         });
     }
 
-    eprintln!("== ignition restore == (no kernel boot; resuming from saved PC)");
+    eprintln!("== flint restore == (no kernel boot; resuming from saved PC)");
     let total = restore_start.elapsed();
     let us = |d: std::time::Duration| d.as_micros();
     log::info!(
@@ -2099,64 +2090,39 @@ fn run_restore(
     eprintln!("--- guest console (stdout) ---");
     io::stderr().flush().ok();
 
+    let console_parent = console_log.as_ref().and_then(|p| p.parent().map(PathBuf::from));
     let sb_paths = flint_sandbox::SandboxPaths {
         readable: vec![store.to_path_buf()],
         writable: [Some(store.to_path_buf()), Some(std::env::temp_dir()),
-                   vsock_uds.as_ref().and_then(|u| u.parent().map(PathBuf::from))]
+                   vsock_uds.as_ref().and_then(|u| u.parent().map(PathBuf::from)),
+                   console_parent]
             .into_iter().flatten().collect(),
+        allow_network: user_net_cfg.is_some(),
     };
-    // 8. Run. Under --gui the winit event loop must own the main thread (macOS), so
-    //    the VMM moves to a spawned thread and the event loop runs on main — mirroring
-    //    the fresh-boot --gui split. The restored scanout is repainted once up front so
-    //    the window shows the resumed desktop before the guest produces its next FLUSH.
-    let run_result = if gui {
-        let rx = gui_rx.expect("gui implies a receiver was created");
-        // Repaint the resumed desktop from the restored backing into the event loop.
-        if let Some(gpu) = &gpu_handle {
-            gpu.lock().unwrap().present_scanout();
-        }
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let done_vmm = done.clone();
-        let mgr_run = manager.clone();
-        let vcpus = snap.vcpus;
-        std::thread::spawn(move || {
-            struct SignalOnExit(std::sync::Arc<AtomicBool>);
-            impl Drop for SignalOnExit {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-            let _signal = SignalOnExit(done_vmm);
-            apply_or_exit(&sb_paths, no_sandbox);
-            let _ = mgr_run.run_restored(vcpus, Some(gic_blob));
-        });
-        display_sink::run_event_loop(
-            rx,
-            done,
-            GUI_W,
-            GUI_H,
-            kbd_handle,
-            tab_handle,
-            gpu_handle.clone(),
-            (MIN_W, MIN_H),
-            (GUI_W, GUI_H),
-            Some(manager.clone()),
-            true, // restored sessions are always visible (--gui-hidden is first-run only)
-        );
-        Ok(())
-    } else {
-        apply_or_exit(&sb_paths, no_sandbox);
-        // VcpuManager creates + restores the vCPU on the vCPU thread (thread-affinity).
-        manager.run_restored(snap.vcpus, Some(gic_blob))
-    };
+    // 8. Run. Headless: the VMM owns the main thread. The restored scanout is
+    //    repainted once up front so a legacy GUI snapshot's frame is coherent.
+    if let Some(gpu) = &gpu_handle {
+        gpu.lock().unwrap().present_scanout();
+    }
+    apply_or_exit(&sb_paths, no_sandbox);
+
+    spawn_running_event(manager.clone(), true, process_start);
+
+    // VcpuManager creates + restores the vCPU on the vCPU thread (thread-affinity).
+    let run_result = manager.run_restored(snap.vcpus, Some(gic_blob));
 
     // Best-effort cleanup of the CoW instance dir (memory.bin + disk.img clones).
     // A Ctrl-A x exit calls process::exit and intentionally skips this — a leftover
     // instance dir is harmless because the base is never mutated.
     let _ = fs::remove_dir_all(&inst_dir);
 
-    run_result.map_err(|e| io::Error::other(format!("run_restored: {e}")))?;
-    Ok(())
+    match run_result {
+        Ok(()) => {
+            eprintln!("\n[vcpus exited cleanly]");
+            Ok(if stop_requested.load(Ordering::Acquire) { "stopped" } else { "guest_shutdown" })
+        }
+        Err(e) => Err(io::Error::other(format!("run_restored: {e}"))),
+    }
 }
 
 #[cfg(test)]
@@ -2267,53 +2233,108 @@ mod tests {
 
     #[test]
     fn build_cmdline_without_append_is_default() {
-        assert_eq!(build_cmdline(None), layout::default_cmdline());
+        assert_eq!(build_cmdline(None, None), layout::default_cmdline());
     }
 
     #[test]
     fn build_cmdline_appends_extra_args() {
-        let got = build_cmdline(Some("init=/sbin/overlay-init"));
+        let got = build_cmdline(Some("init=/sbin/overlay-init"), None);
         assert!(got.starts_with(&layout::default_cmdline()));
         assert!(got.ends_with(" init=/sbin/overlay-init"));
+    }
+
+    #[test]
+    fn build_cmdline_carries_net_settings_before_append() {
+        let net = "flint.ip=10.0.2.15/24 flint.gw=10.0.2.2 flint.dns=10.0.2.3";
+        let got = build_cmdline(Some("init=/x"), Some(net));
+        assert!(got.ends_with(&format!(" {net} init=/x")));
     }
 }
 
 #[cfg(test)]
 mod control_tests {
     use super::*;
-    fn mgr() -> Arc<flint_vmm::vstate::vcpu_manager::VcpuManager> {
+    fn ctx() -> ControlCtx {
         let bus = Arc::new(flint_devices::bus::Bus::new());
-        flint_vmm::vstate::vcpu_manager::VcpuManager::new(1, bus)
+        ControlCtx {
+            manager: flint_vmm::vstate::vcpu_manager::VcpuManager::new(1, bus),
+            info: ControlInfo {
+                vcpus: 1,
+                mem_mib: 512,
+                restored_from: None,
+                store: PathBuf::from("/tmp/flint-ctl-test"),
+                write_name: "w".into(),
+            },
+            stop_requested: Arc::new(AtomicBool::new(false)),
+        }
     }
     #[test]
-    fn known_actions_ack() {
-        let m = mgr();
-        // These ack unconditionally (receipt-of-request); snapshot is excluded
-        // because it now reports whether it actually ran (see snapshot_takes_name).
+    fn info_reports_state_and_shape() {
+        let c = ctx();
+        let r = dispatch_control("{\"op\":\"info\"}", &c).line;
+        assert!(r.contains("\"state\":\"running\""), "got: {r}");
+        assert!(r.contains("\"vcpus\":1"), "got: {r}");
+        assert!(r.contains("\"mem_mib\":512"), "got: {r}");
+        assert!(r.contains("\"pid\":"), "got: {r}");
+    }
+    #[test]
+    fn legacy_actions_ack() {
+        let c = ctx();
         for a in ["checkpoint", "reset"] {
-            let r = dispatch_control(&format!("{{\"action\":\"{a}\"}}"), &m);
+            let r = dispatch_control(&format!("{{\"action\":\"{a}\"}}"), &c).line;
             assert_eq!(r, "{\"ok\":true}", "action {a}");
         }
-        // Advisory pause: pause/resume are no longer control actions (REST-state
-        // only), so they now fall through to the unknown-action error.
+        // Legacy pause/resume were never ignition actions; they stay errors.
         for a in ["pause", "resume"] {
-            let r = dispatch_control(&format!("{{\"action\":\"{a}\"}}"), &m);
+            let r = dispatch_control(&format!("{{\"action\":\"{a}\"}}"), &c).line;
             assert!(r.contains("unknown action"), "action {a}: {r}");
         }
     }
     #[test]
+    fn pause_without_vcpus_reports_error() {
+        let c = ctx();
+        let r = dispatch_control("{\"op\":\"pause\"}", &c).line;
+        assert!(r.contains("\"ok\":false"), "got: {r}");
+        // Resume is a no-op success when not paused.
+        let r = dispatch_control("{\"op\":\"resume\"}", &c).line;
+        assert!(r.contains("\"ok\":true"), "got: {r}");
+    }
+    #[test]
     fn snapshot_takes_name() {
-        let m = mgr();
+        let c = ctx();
         // No snapshot handler is installed on a bare VcpuManager, so request_snapshot
         // no-ops and reports false; dispatch_control surfaces that as an error reply.
-        let r = dispatch_control("{\"action\":\"snapshot\",\"name\":\"s1\"}", &m);
+        let r = dispatch_control("{\"op\":\"snapshot\",\"name\":\"s1\"}", &c).line;
         assert!(r.contains("\"ok\":false"), "got: {r}");
         assert!(r.contains("snapshot failed"), "got: {r}");
     }
     #[test]
-    fn bad_json_and_unknown_action_error() {
-        let m = mgr();
-        assert!(dispatch_control("not json", &m).contains("\"ok\":false"));
-        assert!(dispatch_control("{\"action\":\"nope\"}", &m).contains("unknown action"));
+    fn stop_acks_and_signals_exit() {
+        let c = ctx();
+        let r = dispatch_control("{\"op\":\"stop\"}", &c);
+        assert_eq!(r.line, "{\"ok\":true}");
+        assert!(r.stop);
+    }
+    #[test]
+    fn bad_json_and_unknown_ops_error() {
+        let c = ctx();
+        assert!(dispatch_control("not json", &c).line.contains("\"ok\":false"));
+        assert!(dispatch_control("{\"action\":\"nope\"}", &c).line.contains("unknown action"));
+        assert!(dispatch_control("{\"op\":\"nope\"}", &c).line.contains("unknown op"));
+    }
+    #[test]
+    fn config_file_fields_parse() {
+        let cfg: FileConfig = serde_json::from_str(
+            r#"{"kernel":"/k","cmdline":"init=/sbin/flint-init","rootfs":"/r",
+                "vcpus":2,"mem_mib":256,"vsock_uds":"/tmp/v","control":"/tmp/c",
+                "console_log":"/tmp/l","restore_from":"snap1","net":true}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.kernel.as_deref(), Some(Path::new("/k")));
+        assert_eq!(cfg.vcpus, Some(2));
+        assert_eq!(cfg.mem_mib, Some(256));
+        assert_eq!(cfg.restore_from.as_deref(), Some("snap1"));
+        assert_eq!(cfg.control.as_deref(), Some(Path::new("/tmp/c")));
+        assert_eq!(cfg.net, Some(true));
     }
 }

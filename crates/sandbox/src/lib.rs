@@ -12,6 +12,10 @@ pub struct SandboxPaths {
     /// Dirs the VMM writes (snapshot store, temp_dir clones, solutions, metrics
     /// parent, vsock uds parent).
     pub writable: Vec<PathBuf>,
+    /// The userspace NAT gateway (`--net user`) opens host sockets by design, so
+    /// the profile must allow the network. Leave false for every other mode: the
+    /// VMM then opens no IP sockets at all.
+    pub allow_network: bool,
 }
 
 #[derive(Debug)]
@@ -46,9 +50,18 @@ pub fn build_profile(paths: &SandboxPaths) -> String {
     out.push_str("(version 1)\n");
     out.push_str("(allow default)\n\n");
 
-    out.push_str(";; network egress: the VMM opens no IP sockets itself\n");
-    out.push_str("(deny network-outbound (remote ip))\n");
-    out.push_str("(deny network-inbound  (remote ip))\n\n");
+    if paths.allow_network {
+        // --net user: the in-process gateway relays guest TCP/UDP onto host
+        // sockets and binds loopback listeners for -p forwards. The deny must be
+        // *absent*, not overridden: SBPL does not let a later allow override
+        // `(deny network-outbound (remote ip))` (verified on macOS 27).
+        out.push_str(";; network: userspace NAT gateway (see docs/NETWORKING.md)\n");
+        out.push_str("(allow network-outbound network-inbound network-bind)\n\n");
+    } else {
+        out.push_str(";; network egress: the VMM opens no IP sockets itself\n");
+        out.push_str("(deny network-outbound (remote ip))\n");
+        out.push_str("(deny network-inbound  (remote ip))\n\n");
+    }
 
     out.push_str(";; no spawning helpers out of a compromised VMM\n");
     out.push_str("(deny process-exec*)\n");
@@ -70,7 +83,10 @@ pub fn build_profile(paths: &SandboxPaths) -> String {
     out.push_str("(allow file-write*\n");
     out.push_str("  (subpath \"/private/var/folders\")\n");
     for w in &paths.writable {
-        out.push_str(&format!("  (subpath \"{}\")\n", sbpl_escape(&w.to_string_lossy())));
+        out.push_str(&format!(
+            "  (subpath \"{}\")\n",
+            sbpl_escape(&w.to_string_lossy())
+        ));
     }
     out.push_str(")\n\n");
 
@@ -95,7 +111,7 @@ fn secret_subpaths() -> Vec<String> {
     ]
 }
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{CString, c_char, c_int};
 
 // macOS Seatbelt. Deprecated, no SDK header, but the symbols are live in
 // libSystem (auto-linked). flags = 0 => `profile` is a literal SBPL string.
@@ -108,16 +124,27 @@ unsafe extern "C" {
 /// Process-wide and irreversible; call once, late in startup. Every thread is
 /// affected, including those already spawned.
 pub fn apply(paths: &SandboxPaths) -> Result<(), SandboxError> {
-    let mut canonical = SandboxPaths { readable: Vec::new(), writable: Vec::new() };
+    let mut canonical = SandboxPaths {
+        readable: Vec::new(),
+        writable: Vec::new(),
+        allow_network: paths.allow_network,
+    };
     for w in &paths.writable {
         std::fs::create_dir_all(w).map_err(SandboxError::Path)?;
-        canonical.writable.push(std::fs::canonicalize(w).map_err(SandboxError::Path)?);
+        canonical
+            .writable
+            .push(std::fs::canonicalize(w).map_err(SandboxError::Path)?);
     }
     for r in &paths.readable {
-        canonical.readable.push(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()));
+        canonical
+            .readable
+            .push(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()));
     }
 
     let profile = build_profile(&canonical);
+    if std::env::var_os("FLINT_SANDBOX_DEBUG").is_some() {
+        eprintln!("sandbox profile:\n{profile}");
+    }
     let c_profile = CString::new(profile).map_err(|e| {
         SandboxError::Path(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
     })?;
@@ -162,7 +189,11 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn minimal_paths() -> SandboxPaths {
-        SandboxPaths { readable: vec![], writable: vec![std::env::temp_dir()] }
+        SandboxPaths {
+            readable: vec![],
+            writable: vec![std::env::temp_dir()],
+            allow_network: false,
+        }
     }
 
     #[test]
@@ -177,15 +208,16 @@ mod tests {
         let ok = in_sandboxed_child(&minimal_paths(), || {
             use std::net::TcpStream;
             use std::time::Duration;
-            match TcpStream::connect_timeout(
-                &"1.1.1.1:80".parse().unwrap(),
-                Duration::from_secs(2),
-            ) {
+            match TcpStream::connect_timeout(&"1.1.1.1:80".parse().unwrap(), Duration::from_secs(2))
+            {
                 Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
                 Ok(_) => false,
             }
         });
-        assert!(ok, "TcpStream::connect must be PermissionDenied under the sandbox");
+        assert!(
+            ok,
+            "TcpStream::connect must be PermissionDenied under the sandbox"
+        );
     }
 
     #[test]
@@ -211,6 +243,7 @@ mod tests {
         let paths = SandboxPaths {
             readable: vec![PathBuf::from("/tmp/kern/Image")],
             writable: vec![PathBuf::from("/tmp/store"), PathBuf::from("/tmp/snaps")],
+            allow_network: false,
         };
         let p = build_profile(&paths);
         assert!(p.contains("(allow default)"));
@@ -224,6 +257,21 @@ mod tests {
         assert!(p.contains("(subpath \"/private/var/folders\")"));
         assert!(p.contains("(allow file-read* (subpath \"/tmp/kern/Image\")"));
         assert!(p.contains("Library/Keychains"));
+    }
+
+    #[test]
+    fn allow_network_replaces_denies_when_requested() {
+        let mut paths = SandboxPaths::default();
+        let denied = build_profile(&paths);
+        assert!(!denied.contains("(allow network-outbound)"));
+        assert!(denied.contains("(deny network-outbound (remote ip))"));
+        paths.allow_network = true;
+        let allowed = build_profile(&paths);
+        // A later allow cannot override the network deny (SBPL semantics), so the
+        // deny must not be emitted at all when the NAT gateway needs the network.
+        assert!(!allowed.contains("(deny network-outbound"));
+        assert!(!allowed.contains("(deny network-inbound"));
+        assert!(allowed.contains("(allow network-outbound network-inbound network-bind)"));
     }
 
     #[test]
@@ -241,10 +289,18 @@ mod tests {
         let paths = SandboxPaths {
             readable: vec![],
             writable: vec![PathBuf::from("/Users/x/.ssh/snaps")],
+            allow_network: false,
         };
         let p = build_profile(&paths);
-        let allow_off = p.find("(allow file-write*").expect("writable allow present");
-        let secret_off = p.find("(deny file-read* file-write*").expect("secret deny present");
-        assert!(secret_off > allow_off, "secret deny must follow the writable allow");
+        let allow_off = p
+            .find("(allow file-write*")
+            .expect("writable allow present");
+        let secret_off = p
+            .find("(deny file-read* file-write*")
+            .expect("secret deny present");
+        assert!(
+            secret_off > allow_off,
+            "secret deny must follow the writable allow"
+        );
     }
 }
