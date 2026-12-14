@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="en"
+  ><head
+    ><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title
+      >flint — Linux microVMs for agents on your Mac</title
+    ><style>
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        --mono: Menlo, Consolas, "Liberation Mono", monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+        --serif: Georgia, "Times New Roman", serif;
+        --width: 1160px;
+        --gap: clamp(52px, 6vw, 88px);
+        --heading: var(--sans);
+        --radius: 8px;
+        --code: var(--ink);
+        --btn: var(--ink);
+        --bt: var(--bg);
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font: 16px/1.5 var(--sans);
+        overflow-wrap: anywhere;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      pre {
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font: 600 clamp(36px, 4vw, 58px)/1.04 var(--heading);
+        letter-spacing: -0.055em;
+        text-wrap: balance;
+      }
+      h1 {
+        font-size: clamp(50px, 6vw, 90px);
+      }
+      h3,
+      summary {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+        line-height: 1.25;
+      }
+      p {
+        color: var(--muted);
+        max-width: 62ch;
+        text-wrap: pretty;
+      }
+      p:not(:first-child) {
+        margin-top: 12px;
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 4px;
+      }
+      header a,
+      footer a {
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      button,
+      summary {
+        cursor: pointer;
+      }
+      button {
+        color: inherit;
+        background: none;
+        border: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        font: 600 14px var(--sans);
+        min-height: 44px;
+        min-width: 44px;
+        flex-shrink: 0;
+        white-space: nowrap;
+        border-radius: var(--radius);
+      }
+      button:hover {
+        box-shadow: inset 0 0 0 2px currentColor;
+      }
+      button.done {
+        font-size: 20px;
+      }
+      button.done > * {
+        display: none;
+      }
+      button.done:after {
+        content: "✓";
+      }
+      :focus-visible {
+        outline: 3px solid currentColor;
+        outline-offset: 3px;
+        box-shadow: 0 0 0 4px var(--bg);
+      }
+      .wrap {
+        width: min(90%, var(--width));
+        margin: auto;
+      }
+      header,
+      nav,
+      .logo,
+      footer,
+      .cmd,
+      summary {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer,
+      summary {
+        justify-content: space-between;
+      }
+      header {
+        height: 92px;
+      }
+      nav,
+      footer {
+        gap: 32px;
+        font-size: 15px;
+        font-weight: 500;
+      }
+      .logo {
+        font: 750 34px/1 var(--sans);
+        letter-spacing: -0.065em;
+        gap: 4px;
+      }
+      .gh {
+        border: 1px solid;
+        padding: 9px 18px;
+        border-radius: 32px;
+      }
+      .lead {
+        font-size: clamp(18px, 1.55vw, 23px);
+        line-height: 1.4;
+        letter-spacing: -0.018em;
+        max-width: 48ch;
+      }
+      .hero .lead {
+        margin: 24px 0 32px;
+      }
+      code,
+      pre {
+        font: 0.9em/1.55 var(--mono);
+      }
+      .cmd {
+        background: var(--panel);
+        color: var(--code);
+        border-radius: var(--radius);
+        padding: 6px 8px 6px 20px;
+        gap: 12px;
+        text-align: left;
+        justify-content: space-between;
+      }
+      .cmd code {
+        font-size: 14px;
+        white-space: pre-wrap;
+        min-width: 0;
+        word-break: normal;
+      }
+      .install {
+        max-width: 842px;
+        padding: 10px 10px 10px 22px;
+      }
+      .install code {
+        word-break: normal;
+        text-wrap: balance;
+      }
+      .install button {
+        background: var(--btn);
+        color: var(--bt);
+        padding: 0 18px;
+      }
+      .req {
+        font-size: 14px;
+        margin-top: 12px;
+      }
+      pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 12px 0 0 20px;
+      }
+      section {
+        padding: var(--gap) 0;
+        border-top: 1px solid var(--line);
+      }
+      .intro,
+      #how,
+      #faq,
+      #speed,
+      article {
+        display: grid;
+        grid-template-columns: 2fr 3fr;
+        gap: 6%;
+        align-items: start;
+      }
+      .intro {
+        grid-template-columns: 3fr 2fr;
+        align-items: center;
+        margin-bottom: 44px;
+      }
+      .intro p {
+        max-width: 38ch;
+      }
+      article + article {
+        border-top: 1px solid var(--line);
+        padding-top: 28px;
+        margin-top: 28px;
+      }
+      article b {
+        display: inline-grid;
+        place-items: center;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 1px solid;
+        font: 14px var(--mono);
+        margin-right: 12px;
+        vertical-align: 2px;
+      }
+      article p {
+        max-width: 42ch;
+      }
+      .branch {
+        width: min(100%, 300px);
+        color: var(--accent);
+        justify-self: end;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 32px;
+      }
+      .chart {
+        display: grid;
+        gap: 28px;
+        align-self: center;
+        font-variant-numeric: tabular-nums;
+      }
+      .chart strong {
+        float: right;
+      }
+      .chart i {
+        display: block;
+        margin-top: 10px;
+        background: var(--panel);
+        border-radius: var(--radius);
+      }
+      .chart i:before {
+        content: "";
+        display: block;
+        height: 16px;
+        width: var(--w);
+        background: var(--accent);
+        border-radius: inherit;
+        transform-origin: left;
+      }
+      summary {
+        list-style: none;
+        gap: 12px;
+        font-weight: 500;
+        padding: 20px 0;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary:after {
+        content: "+";
+      }
+      details[open] summary:after {
+        content: "−";
+      }
+      details {
+        border-bottom: 1px solid var(--line);
+      }
+      details p:not(:first-child) {
+        margin: 0 0 24px;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 44px 0;
+        flex-wrap: wrap;
+        font-size: 14px;
+      }
+      footer span {
+        margin-right: auto;
+      }
+      #status {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--ink);
+        color: var(--bg);
+        padding: 10px 20px;
+        border-radius: 8px;
+        z-index: 5;
+      }
+      #status:empty {
+        display: none;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .active i:before {
+          animation: bar 0.75s ease-out;
+        }
+        @keyframes bar {
+          from {
+            transform: scaleX(0);
+          }
+        }
+      }
+      @media (max-width: 900px) {
+        .notes {
+          grid-template-columns: 1fr;
+        }
+        nav {
+          gap: 16px;
+        }
+        .cmd code {
+          font-size: 13px;
+        }
+        footer span {
+          order: 4;
+          width: 100%;
+        }
+      }
+      @media (max-width: 740px) {
+        header {
+          height: 72px;
+        }
+        nav a:nth-child(2),
+        nav a:nth-child(3) {
+          display: none;
+        }
+        .gh {
+          padding: 7px 12px;
+        }
+        nav {
+          font-size: 14px;
+        }
+        .logo {
+          font-size: 29px;
+        }
+        .logo svg {
+          width: 29px;
+        }
+        .intro,
+        #how,
+        #faq,
+        #speed,
+        article {
+          grid-template-columns: 100%;
+          gap: 20px;
+        }
+        .intro {
+          margin-bottom: 32px;
+        }
+        .branch {
+          justify-self: start;
+          width: 190px;
+        }
+        .cmd {
+          padding: 8px 6px 8px 12px;
+          gap: 4px;
+        }
+        .install button {
+          padding: 0 10px;
+        }
+        .install button span {
+          display: none;
+        }
+        .req {
+          font-size: 13px;
+        }
+        pre {
+          padding-left: 8px;
+          font-size: 12px;
+        }
+        article pre {
+          white-space: pre-line;
+        }
+        footer {
+          gap: 16px;
+          justify-content: start;
+        }
+        footer .logo {
+          margin-right: auto;
+        }
+        h3,
+        summary {
+          font-size: 19px;
+        }
+        .hero .lead {
+          margin: 18px 0 24px;
+        }
+      }
+      html {
+        --bg: #fff9ee;
+        --ink: #332445;
+        --muted: #594c69;
+        --line: #bcb0c1;
+        --panel: #f0e8fb;
+        --accent: #7144c2;
+        --radius: 12px;
+        --width: 1000px;
+        --heading: ui-rounded, "Arial Rounded MT Bold", "Trebuchet MS", var(--sans);
+      }
+      header {
+        position: relative;
+        z-index: 1;
+      }
+      .logo svg {
+        background: #ffb3d9;
+        border: 2px solid;
+        padding: 4px;
+        border-radius: 10px;
+        box-shadow: 2px 2px;
+        margin-right: 6px;
+      }
+      .gh {
+        background: #fff9ee;
+        border: 2px solid;
+        box-shadow: 3px 3px;
+        font-weight: 700;
+      }
+      .hero {
+        margin-top: -92px;
+        padding-top: 135px;
+        text-align: center;
+        background: linear-gradient(#f9d3e8, #e3d6ff 50%, #b7ceff);
+        border-bottom: 3px solid;
+        overflow: hidden;
+      }
+      h1 {
+        font-size: clamp(56px, 6vw, 88px);
+        font-weight: 800;
+        line-height: 1.01;
+      }
+      h2 {
+        font-size: clamp(34px, 3.8vw, 52px);
+        font-weight: 750;
+      }
+      .hero .lead {
+        margin: 20px auto 28px;
+        color: var(--ink);
+        text-wrap: balance;
+        max-width: 46ch;
+      }
+      .install {
+        margin: auto;
+        background: #fff9ee;
+        border: 2px solid;
+        box-shadow: 4px 4px;
+        max-width: 818px;
+      }
+      .install button {
+        background: #ffb3d9;
+        color: var(--ink);
+        border: 2px solid;
+      }
+      .req {
+        margin-top: 20px;
+        font-weight: 600;
+      }
+      .land {
+        width: 100%;
+        max-height: 480px;
+        display: block;
+        margin: -2% auto 0;
+      }
+      .intro {
+        display: block;
+        text-align: center;
+      }
+      .intro p {
+        margin: 16px auto;
+        max-width: 52ch;
+      }
+      .intro h2 {
+        margin: auto;
+        max-width: 21ch;
+      }
+      #start,
+      #flow {
+        border: none;
+      }
+      article,
+      article + article {
+        padding: 24px;
+        border: 2px solid;
+        box-shadow: 4px 4px;
+        border-radius: 18px;
+        background: white;
+        grid-template-columns: 36% 60%;
+        gap: 4%;
+        margin-top: 20px;
+        align-items: center;
+      }
+      article b {
+        background: #ffdf83;
+        border: 2px solid;
+        font-weight: bold;
+      }
+      #flow article b {
+        background: #a9da86;
+      }
+      .branch {
+        width: 180px;
+        margin: 20px auto 0;
+      }
+      #speed {
+        padding: 48px;
+        background: #e7dbff;
+        border: 2px solid;
+        border-radius: 20px;
+        box-shadow: 4px 4px;
+      }
+      .chart i {
+        background: white;
+        border: 2px solid var(--ink);
+        overflow: hidden;
+      }
+      .chart i:before {
+        background: repeating-linear-gradient(-45deg, #7748bc 0 7px, #9064d4 7px 14px);
+      }
+      #how {
+        display: block;
+      }
+      .notes {
+        margin-top: 36px;
+        gap: 40px;
+      }
+      summary {
+        font-weight: bold;
+      }
+      #faq h2 {
+        font-size: 60px;
+      }
+      @media (max-width: 740px) {
+        .hero {
+          margin-top: -72px;
+          padding-top: 108px;
+        }
+        .hero h1 {
+          font-size: clamp(40px, 10.4vw, 60px);
+        }
+        .hero .lead {
+          font-size: 17px;
+          margin: 18px auto 24px;
+        }
+        .land {
+          width: 194%;
+          margin: 8px 0 0 -47%;
+        }
+        article,
+        article + article {
+          grid-template-columns: 100%;
+          gap: 16px;
+          padding: 18px;
+        }
+        #speed {
+          padding: 24px;
+        }
+        .gh {
+          box-shadow: 2px 2px;
+        }
+        .install {
+          padding: 8px 8px 8px 12px;
+        }
+      }
+    </style></head
+  ><body id="top"
+    ><header class="wrap"
+      ><a class="logo" href="#top"
+        ><svg viewBox="0 0 40 40" width="36" height="36" fill="currentColor">
+          <path d="M22 1 4 20l11 2-4 17 24-24-14-1 6-13Z" />
+          <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
+        >flint</a
+      ><nav
+        ><a href="#start">Quickstart</a><a href="#speed">Performance</a><a href="#faq">FAQ</a
+        ><a class="gh" href="https://github.com/codyde/flint">GitHub ↗</a></nav
+      ></header
+    ><main
+      ><div class="hero"
+        ><div class="wrap"
+          ><h1>A little Linux home<br />for every agent.</h1
+          ><p class="lead"
+            >Give your coding agents isolated microVMs on your Mac. Keep your working tree just the way you
+            left it.</p
+          ><div class="cmd install"
+            ><code>curl -fsSL https://<wbr />raw.githubusercontent.com/<wbr />codyde/flint/main/install.sh | sh</code><button aria-label="Copy installer"
+              ><svg
+                width="19"
+                height="19"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <rect x="8" y="8" width="13" height="13" rx="2" />
+                <path d="M15 5V3H3V15H5" /></svg
+              ><span>Copy</span></button
+            ></div
+          ><div class="req">Apple silicon &nbsp; / &nbsp; macOS 15+ &nbsp; / &nbsp; No sudo</div></div
+        ><svg
+          class="land"
+          preserveAspectRatio="none"
+          viewBox="0 0 360 96"
+          aria-hidden="true"
+          shape-rendering="crispEdges"
+        >
+          <defs>
+            <g id="cloud"><path fill="#fff8ed" d="M0 0v-3h4v-3h5v-6h4v-3h12v3h4v6h7v3h4v3Z" /></g>
+            <g id="flower">
+              <path fill="#418569" d="M0 0v6h1V0" />
+              <path fill="#fffbdc" d="M-2-1h5v2h-5zM-1-2h3v4h-3z" />
+              <path fill="#ff953d" d="M0 0h1v1H0" />
+            </g>
+          </defs>
+          <use href="#cloud" x="10" y="24" />
+          <use href="#cloud" x="86" y="41" />
+          <use href="#cloud" x="230" y="33" />
+          <use href="#cloud" x="314" y="20" />
+          <use href="#cloud" x="55" y="12" />
+          <use href="#cloud" x="273" y="12" />
+          <path
+            fill="#9d91de"
+            d="M0 96H0V36H3V37H6V39H9V41H12V42H15V44H18V45H21V46H24V47H27V48H30V49H33V49H36V50H39V50H42V50H45V49H48V49H51V48H54V47H57V46H60V45H63V44H66V43H69V41H72V40H75V39H78V37H81V36H84V35H87V34H90V34H93V33H96V33H99V32H102V33H105V33H108V33H111V34H114V35H117V36H120V38H123V39H126V41H129V43H132V45H135V47H138V49H141V51H144V53H147V55H150V57H153V59H156V61H159V62H162V63H165V65H168V65H171V66H174V66H177V67H180V66H183V66H186V65H189V64H192V63H195V61H198V60H201V58H204V56H207V53H210V51H213V49H216V46H219V44H222V42H225V39H228V37H231V35H234V33H237V32H240V30H243V29H246V28H249V27H252V27H255V26H258V26H261V27H264V27H267V28H270V29H273V30H276V31H279V32H282V34H285V35H288V37H291V39H294V40H297V42H300V43H303V45H306V46H309V47H312V48H315V49H318V49H321V50H324V50H327V50H330V49H333V49H336V48H339V47H342V46H345V45H348V44H351V43H354V42H357V40H360V39V96Z"
+          />
+          <path
+            fill="#796cc2"
+            d="M0 96H0V37H3V36H6V35H9V34H12V33H15V33H18V33H21V33H24V34H27V34H30V35H33V37H36V38H39V39H42V41H45V43H48V45H51V47H54V49H57V51H60V53H63V54H66V56H69V58H72V60H75V61H78V62H81V64H84V64H87V65H90V66H93V66H96V66H99V66H102V66H105V65H108V65H111V64H114V63H117V62H120V61H123V60H126V59H129V58H132V57H135V56H138V55H141V54H144V53H147V52H150V52H153V51H156V51H159V51H162V51H165V51H168V52H171V52H174V53H177V54H180V55H183V56H186V57H189V59H192V60H195V61H198V62H201V63H204V64H207V65H210V66H213V67H216V67H219V67H222V67H225V67H228V67H231V67H234V66H237V65H240V64H243V62H246V61H249V59H252V57H255V56H258V54H261V52H264V50H267V48H270V45H273V44H276V42H279V40H282V38H285V37H288V36H291V35H294V34H297V33H300V33H303V33H306V33H309V34H312V34H315V35H318V36H321V38H324V39H327V41H330V42H333V44H336V46H339V48H342V50H345V52H348V54H351V56H354V58H357V59H360V61V96Z"
+          />
+          <path
+            fill="#6fba98"
+            d="M0 96H0V66H3V65H6V65H9V64H12V63H15V62H18V61H21V60H24V59H27V57H30V56H33V55H36V54H39V53H42V52H45V51H48V50H51V50H54V49H57V49H60V49H63V49H66V49H69V50H72V51H75V51H78V52H81V54H84V55H87V56H90V58H93V60H96V62H99V64H102V65H105V67H108V69H111V71H114V73H117V74H120V76H123V77H126V79H129V80H132V81H135V81H138V82H141V82H144V82H147V82H150V82H153V81H156V80H159V80H162V78H165V77H168V76H171V75H174V73H177V72H180V70H183V69H186V67H189V66H192V64H195V63H198V62H201V61H204V60H207V59H210V58H213V58H216V58H219V57H222V57H225V58H228V58H231V58H234V59H237V59H240V60H243V61H246V61H249V62H252V63H255V64H258V64H261V65H264V65H267V66H270V66H273V66H276V66H279V66H282V66H285V66H288V65H291V65H294V64H297V63H300V62H303V61H306V60H309V59H312V58H315V57H318V55H321V54H324V53H327V52H330V51H333V51H336V50H339V49H342V49H345V49H348V49H351V49H354V50H357V50H360V51V96Z"
+          />
+          <path
+            fill="#a9da86"
+            d="M0 96H0V62H3V62H6V63H9V64H12V65H15V66H18V67H21V68H24V69H27V70H30V71H33V72H36V72H39V73H42V74H45V74H48V75H51V75H54V75H57V75H60V75H63V75H66V75H69V75H72V74H75V74H78V74H81V73H84V73H87V72H90V72H93V71H96V71H99V71H102V71H105V70H108V70H111V70H114V71H117V71H120V71H123V72H126V73H129V73H132V74H135V75H138V76H141V77H144V78H147V80H150V81H153V82H156V83H159V84H162V85H165V86H168V87H171V88H174V88H177V89H180V89H183V90H186V90H189V89H192V89H195V89H198V88H201V87H204V86H207V85H210V84H213V83H216V81H219V80H222V78H225V76H228V75H231V73H234V72H237V70H240V68H243V67H246V66H249V64H252V63H255V62H258V62H261V61H264V60H267V60H270V60H273V60H276V60H279V60H282V61H285V61H288V62H291V63H294V64H297V65H300V66H303V67H306V68H309V69H312V70H315V71H318V71H321V72H324V73H327V74H330V74H333V75H336V75H339V75H342V75H345V75H348V75H351V75H354V75H357V75H360V74V96Z"
+          />
+          <use href="#flower" x="9" y="88" />
+          <use href="#flower" x="152" y="85" />
+          <path fill="#72b875" d="M305 83h2v1h-2z" />
+          <path fill="#72b875" d="M335 88h2v1h-2z" />
+          <path fill="#72b875" d="M200 86h2v1h-2z" />
+          <path fill="#72b875" d="M95 95h2v1h-2z" />
+          <path fill="#72b875" d="M74 87h2v1h-2z" />
+          <path fill="#72b875" d="M278 94h2v1h-2z" />
+          <path fill="#72b875" d="M271 88h2v1h-2z" />
+          <use href="#flower" x="311" y="87" />
+          <path fill="#72b875" d="M145 95h2v1h-2z" />
+          <path fill="#72b875" d="M234 88h2v1h-2z" />
+          <use href="#flower" x="214" y="83" />
+          <path fill="#72b875" d="M88 94h2v1h-2z" />
+          <path fill="#72b875" d="M332 88h2v1h-2z" />
+          <use href="#flower" x="128" y="88" />
+          <path fill="#72b875" d="M326 92h2v1h-2z" />
+          <path fill="#72b875" d="M205 93h2v1h-2z" />
+          <path fill="#72b875" d="M307 88h2v1h-2z" />
+          <use href="#flower" x="293" y="93" />
+          <path fill="#72b875" d="M254 90h2v1h-2z" />
+          <path fill="#72b875" d="M137 95h2v1h-2z" />
+          <use href="#flower" x="53" y="84" />
+          <path fill="#72b875" d="M154 84h2v1h-2z" />
+          <path fill="#72b875" d="M324 86h2v1h-2z" />
+          <path fill="#72b875" d="M19 94h2v1h-2z" />
+          <use href="#flower" x="223" y="90" />
+          <path fill="#72b875" d="M97 95h2v1h-2z" />
+          <path fill="#72b875" d="M119 85h2v1h-2z" />
+          <use href="#flower" x="260" y="85" />
+          <path fill="#72b875" d="M92 86h2v1h-2z" />
+          <use href="#flower" x="118" y="87" />
+          <path fill="#72b875" d="M25 93h2v1h-2z" />
+          <path fill="#72b875" d="M39 88h2v1h-2z" />
+          <path fill="#72b875" d="M290 92h2v1h-2z" />
+          <path fill="#72b875" d="M254 86h2v1h-2z" />
+          <path fill="#72b875" d="M194 93h2v1h-2z" />
+          <path fill="#72b875" d="M169 87h2v1h-2z" />
+          <path fill="#72b875" d="M97 88h2v1h-2z" />
+          <use href="#flower" x="170" y="95" />
+          <path fill="#72b875" d="M330 94h2v1h-2z" />
+          <use href="#flower" x="129" y="84" />
+          <path fill="#72b875" d="M82 87h2v1h-2z" />
+          <path fill="#72b875" d="M248 87h2v1h-2z" />
+          <use href="#flower" x="50" y="92" />
+          <path fill="#72b875" d="M259 86h2v1h-2z" />
+          <use href="#flower" x="119" y="94" />
+          <use href="#flower" x="259" y="84" />
+          <use href="#flower" x="357" y="94" />
+          <path fill="#72b875" d="M49 89h2v1h-2z" />
+          <path fill="#72b875" d="M341 93h2v1h-2z" />
+          <path fill="#72b875" d="M199 84h2v1h-2z" />
+          <path fill="#72b875" d="M126 86h2v1h-2z" />
+          <path fill="#72b875" d="M211 85h2v1h-2z" />
+          <use href="#flower" x="250" y="87" />
+          <path fill="#72b875" d="M316 94h2v1h-2z" />
+          <path fill="#72b875" d="M316 85h2v1h-2z" />
+          <path fill="#72b875" d="M98 84h2v1h-2z" />
+          <use href="#flower" x="351" y="87" />
+          <path fill="#72b875" d="M200 94h2v1h-2z" />
+          <path fill="#72b875" d="M264 87h2v1h-2z" />
+          <path fill="#72b875" d="M202 86h2v1h-2z" />
+          <path fill="#72b875" d="M324 95h2v1h-2z" />
+          <path fill="#72b875" d="M218 94h2v1h-2z" />
+          <path fill="#72b875" d="M280 90h2v1h-2z" />
+          <path fill="#72b875" d="M18 84h2v1h-2z" />
+          <path fill="#72b875" d="M119 84h2v1h-2z" />
+          <use href="#flower" x="79" y="95" />
+          <use href="#flower" x="351" y="94" />
+          <path fill="#72b875" d="M250 95h2v1h-2z" />
+          <path fill="#72b875" d="M175 91h2v1h-2z" />
+          <path fill="#72b875" d="M295 86h2v1h-2z" />
+          <path fill="#72b875" d="M333 84h2v1h-2z" />
+          <use href="#flower" x="259" y="94" />
+          <path fill="#72b875" d="M38 91h2v1h-2z" />
+          <path fill="#72b875" d="M42 83h2v1h-2z" />
+          <path fill="#72b875" d="M198 90h2v1h-2z" />
+          <path fill="#72b875" d="M306 94h2v1h-2z" />
+          <path fill="#72b875" d="M83 94h2v1h-2z" />
+          <path fill="#72b875" d="M214 88h2v1h-2z" />
+          <path fill="#72b875" d="M294 90h2v1h-2z" />
+          <path fill="#72b875" d="M197 86h2v1h-2z" />
+          <path fill="#72b875" d="M47 86h2v1h-2z" />
+          <use href="#flower" x="140" y="88" />
+          <path fill="#72b875" d="M146 88h2v1h-2z" />
+          <path fill="#72b875" d="M63 92h2v1h-2z" />
+          <path fill="#72b875" d="M353 93h2v1h-2z" />
+          <use href="#flower" x="185" y="83" />
+          <path fill="#72b875" d="M333 85h2v1h-2z" />
+          <use href="#flower" x="275" y="88" />
+          <path fill="#72b875" d="M269 94h2v1h-2z" />
+          <path fill="#72b875" d="M21 87h2v1h-2z" />
+          <path fill="#72b875" d="M100 93h2v1h-2z" />
+          <use href="#flower" x="119" y="91" />
+          <path fill="#72b875" d="M12 91h2v1h-2z" />
+          <g transform="translate(153 15)">
+            <path fill="#538f79" d="M-11 68h79v4h-79z" />
+            <g stroke="#332445" stroke-width="2" stroke-linejoin="round">
+              <rect x="7" y="5" width="45" height="55" rx="4" fill="#af92bd" />
+              <rect x="2" y="1" width="45" height="55" rx="4" fill="#fff1d9" />
+              <path d="M6 56v5h36v-5" fill="#cfadbf" />
+              <rect x="7" y="7" width="35" height="30" fill="#a489ad" rx="4" />
+              <rect x="10" y="10" width="30" height="25" fill="#332445" rx="3" />
+              <path d="M27 46h14M8 46h3" />
+              <path fill="#fff1d9" d="M1 62h45l4 7H-3Z" />
+            </g>
+            <path stroke="#ffb3d9" stroke-width="2" d="M19 16v6m11-6v6m-11 3v2h3v2h6v-2h3v-2" />
+            <path stroke="#a489ad" stroke-dasharray="3 1" d="M4 64h40M2 66h44" />
+            <path fill="#ff8960" d="M-13 9h3v4h4v3h-4v4h-3v-4h-4v-3h4zM61 28h3v4h4v3h-4v4h-3v-4h-4v-3h4z" />
+          </g></svg></div
+      ><div class="wrap"
+        ><section id="start"
+          ><div class="intro"
+            ><h2>Your first workspace in 60 seconds</h2
+            ><p>After installation. First downloads vary by connection. Sample output is abbreviated.</p></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3><b>1</b>Check your Mac</h3
+                ><p>Run the installer above, then add the printed PATH line to your shell.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint doctor</code><button aria-label="Copy flint doctor"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div
+                ><pre aria-label="Sample output excerpt">
+✓ macOS                   27.2.1 (needs 15+)
+✓ Apple silicon           Apple M1 Pro</pre>
+              </div></article
+            ><article
+              ><div
+                ><h3><b>2</b>Boot Linux</h3
+                ><p>The first run pulls Alpine. The VM exits after the command finishes.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint run alpine -- uname -a</code><button aria-label="Copy flint run alpine -- uname -a"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div
+                ><pre aria-label="Sample output excerpt">
+Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux</pre>
+              </div></article
+            ><article
+              ><div
+                ><h3><b>3</b>Bring your repo</h3
+                ><p>Run from your repo. The alpine/git image includes Git for the checkout in /work.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace create demo --repo . --image alpine/git --net dev</code><button aria-label="Copy flint workspace create demo --repo . --image alpine/git --net dev"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3><b>4</b>Open a shell</h3
+                ><p>Work inside the VM, or connect your coding agent to flint via MCP.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace shell demo</code><button aria-label="Copy flint workspace shell demo"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="flow"
+          ><div class="intro"
+            ><h2>One repo, four attempts</h2
+            ><svg viewBox="0 0 300 90" class="branch" fill="none" stroke="currentColor" stroke-width="2">
+              <path
+                d="M5 45H45C90 45 70 9 115 9H208M45 45C90 45 70 33 115 33H208M45 45C90 45 70 81 115 81H208"
+                opacity=".38"
+              />
+              <path d="M5 45H45C90 45 70 57 115 57H208C248 57 220 45 290 45" />
+              <circle cx="6" cy="45" r="5" fill="currentColor" />
+              <circle cx="208" cy="9" r="5" fill="currentColor" />
+              <circle cx="208" cy="33" r="5" fill="currentColor" />
+              <circle cx="208" cy="57" r="5" fill="currentColor" />
+              <circle cx="208" cy="81" r="5" fill="currentColor" />
+              <circle cx="290" cy="45" r="5" fill="currentColor" /></svg></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3><b>1</b>Try four approaches</h3
+                ><p
+                  >Fork the current workspace. Use flint mcp to let your agent try a different approach in
+                  each copy.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace fork demo -n 4 --name-prefix task-</code><button aria-label="Copy flint workspace fork demo -n 4 --name-prefix task-"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3><b>2</b>Compare the changes</h3
+                ><p
+                  >Replace task-xxxx with a fork name from the previous step. Review each diff against the
+                  starting commit.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace diff task-xxxx</code><button aria-label="Copy flint workspace diff task-xxxx"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3><b>3</b>Keep the best one</h3
+                ><p>Pull the winning fork into a new Git branch. Your working tree stays untouched.</p></div
+              ><div
+                ><div class="cmd"
+                  ><code>flint workspace pull task-xxxx --branch result-1</code><button aria-label="Copy flint workspace pull task-xxxx --branch result-1"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="speed"
+          ><div
+            ><h2>Time to first reply</h2
+            ><p
+              >Median time to a guest agent reply on a quiet M1 Pro, excluding CLI overhead.
+              <a href="https://github.com/codyde/flint/blob/main/docs/benchmarks.md">Benchmarks ↗</a></p
+            ></div
+          ><div class="chart"
+            ><div>Cold boot · 1 vCPU<strong>122 ms</strong><i style="--w: 100%"></i></div
+            ><div>Snapshot restore<strong>18.9 ms</strong><i style="--w: 15.49%"></i></div></div></section
+        ><section id="how"
+          ><h2>How it works</h2
+          ><div class="notes"
+            ><div
+              ><h3>A VM per workspace</h3
+              ><p
+                >Each workspace has its own Linux kernel and disk. Apple’s Hypervisor.framework runs the VM
+                through flint’s Rust virtual machine monitor (VMM).</p
+              ></div
+            ><div
+              ><h3>Copy-on-write forks</h3
+              ><p
+                >flint ships its own kernel and guest agent. Forks start from a snapshot and share unchanged
+                memory pages until a guest writes to them.</p
+              ></div
+            ><div
+              ><h3>Network access</h3
+              ><p
+                >Choose <code>--net none</code> to block outbound traffic or set an allowlist like
+                <code>--net allow:github.com,pypi.org</code>. Check decisions with
+                <code>flint net log demo</code>.</p
+              ></div
+            ><div
+              ><h3>Secret handling</h3
+              ><p
+                >Pass <code>--secret KEY=@file</code> at creation. flint keeps injected secrets off the guest
+                disk and clears them from forks by default. Running processes can retain values in memory.</p
+              ></div
+            ></div
+          ></section
+        ><section id="faq"
+          ><h2>FAQ</h2
+          ><div
+            ><details
+              ><summary>What do I need to install?</summary
+              ><p
+                >An Apple silicon Mac running macOS 15 or newer. The installer writes to ~/.flint. You don’t
+                need sudo, Docker Desktop or a kernel extension.</p
+              ></details
+            ><details
+              ><summary>Can my agent drive flint directly?</summary
+              ><p
+                >Yes. Configure your MCP client to run <code>flint mcp</code> over stdio. Your agent can
+                create workspaces, run commands, fork attempts and pull changes.</p
+              ></details
+            ><details
+              ><summary>Can I come back to a running process?</summary
+              ><p
+                >Use <code>flint workspace stop demo</code> and <code>flint workspace start demo</code>. A
+                warm resume preserves processes. Set <code>--idle 1800</code> at creation to auto-pause after
+                30 idle minutes.</p
+              ></details
+            ><details
+              ><summary>Can I use Docker images?</summary
+              ><p
+                >Yes. flint pulls OCI images from Docker Hub or GHCR. You can also run Docker inside a VM.</p
+              ></details
+            ></div
+          ></section
+        ></div
+      ></main
+    ><div class="wrap"
+      ><footer
+        ><a href="#top" class="logo"
+          ><svg viewBox="0 0 40 40" width="36" height="36" fill="currentColor">
+            <path d="M22 1 4 20l11 2-4 17 24-24-14-1 6-13Z" />
+            <path d="M28 28l5-5 5 10zM6 5l8 1-5 6z" /></svg
+          >flint</a
+        ><span>With thanks to Firecracker, libkrun and ignition.</span
+        ><a href="https://github.com/codyde/flint">GitHub ↗</a
+        ><a href="https://github.com/codyde/flint/blob/main/LICENSE">Apache-2.0</a></footer
+      ></div
+    ><div id="status" role="status"></div
+    ><script>
+      const statusBox = document.querySelector("#status");
+      let timer;
+      document.querySelectorAll(".cmd button").forEach(
+        (button) =>
+          (button.onclick = async () => {
+            const code = button.previousElementSibling;
+            try {
+              await navigator.clipboard.writeText(code.textContent);
+              button.classList.add("done");
+              setTimeout(() => button.classList.remove("done"), 1800);
+              statusBox.textContent = "Copied";
+            } catch {
+              const r = document.createRange();
+              r.selectNodeContents(code);
+              getSelection().removeAllRanges();
+              getSelection().addRange(r);
+              statusBox.textContent = "Selected. Press ⌘C to copy.";
+            }
+            clearTimeout(timer);
+            timer = setTimeout(() => (statusBox.textContent = ""), 2000);
+          }),
+      );
+      const observer = new IntersectionObserver((entries) =>
+        entries.forEach((e) => {
+          if (e.isIntersecting) e.target.classList.add("active");
+        }),
+      );
+      observer.observe(document.querySelector(".chart"));
+    </script></body
+  ></html
+>
