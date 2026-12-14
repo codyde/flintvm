@@ -88,22 +88,34 @@ impl SnapshotWriter {
         dirty: Option<&[u64]>,
     ) -> io::Result<()> {
         let name = requested_name.unwrap_or(&self.name);
-        if !self.force && (self.parent.as_deref() == Some(name)
-            || self.restored_from.as_deref() == Some(name))
+        if !self.force
+            && (self.parent.as_deref() == Some(name) || self.restored_from.as_deref() == Some(name))
         {
-            return Err(io::Error::other("refusing to overwrite source/parent snapshot; use a different name"));
+            return Err(io::Error::other(
+                "refusing to overwrite source/parent snapshot; use a different name",
+            ));
         }
         let dir = base_dir(&self.store, name);
         let t0 = std::time::Instant::now();
         let manifest = match &self.parent {
             Some(parent) => {
-                let pages = dirty.ok_or_else(|| io::Error::other("dirty tracking is required for diffs"))?;
+                let pages = dirty
+                    .ok_or_else(|| io::Error::other("dirty tracking is required for diffs"))?;
                 write_diff_snapshot(&dir, snap, pages, ram, gic, disk)?;
-                SnapshotManifest::new_diff(name.to_owned(), parent.clone(), snap.config.mem_size, snap.config.vcpu_count)
+                SnapshotManifest::new_diff(
+                    name.to_owned(),
+                    parent.clone(),
+                    snap.config.mem_size,
+                    snap.config.vcpu_count,
+                )
             }
             None => {
                 write_snapshot(&dir, snap, ram, gic, disk)?;
-                SnapshotManifest::new_full(name.to_owned(), snap.config.mem_size, snap.config.vcpu_count)
+                SnapshotManifest::new_full(
+                    name.to_owned(),
+                    snap.config.mem_size,
+                    snap.config.vcpu_count,
+                )
             }
         };
         write_manifest(&dir, &manifest)?;
@@ -112,7 +124,10 @@ impl SnapshotWriter {
             self.parent = Some(name.to_owned());
         }
         eprintln!("Snapshot-write-time = {} ms", t0.elapsed().as_millis());
-        let kind = match manifest.snapshot_type { SnapshotType::Full => "full", SnapshotType::Diff => "diff" };
+        let kind = match manifest.snapshot_type {
+            SnapshotType::Full => "full",
+            SnapshotType::Diff => "diff",
+        };
         eprintln!("[snapshot] {kind} '{name}' written to {}", dir.display());
         Ok(())
     }
@@ -379,7 +394,6 @@ pub fn write_sparse_memory(path: &Path, ram: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-
 /// Write a Diff layer atomically. Same staging-then-rename discipline as
 /// [`write_snapshot`], but `memory.bin` holds only the `dirty` pages packed
 /// back-to-back (plus a `dirty.idx` sidecar) instead of the whole RAM. GIC,
@@ -488,23 +502,58 @@ mod tests {
         fs::write(&disk, b"disk").unwrap();
         let page = crate::dirty::PAGE;
         let mut ram = vec![0; 2 * page];
-        let snap = VmSnapshot::new(VmConfig { mem_size: ram.len() as u64, vcpu_count: 1 }, vec![], vec![]);
+        let snap = VmSnapshot::new(
+            VmConfig {
+                mem_size: ram.len() as u64,
+                vcpu_count: 1,
+            },
+            vec![],
+            vec![],
+        );
         let mut writer = SnapshotWriter {
-            store: dir.path().into(), name: "root".into(), parent: None,
-            restored_from: None, force: false,
+            store: dir.path().into(),
+            name: "root".into(),
+            parent: None,
+            restored_from: None,
+            force: false,
         };
-        writer.write(None, &snap, &ram, b"gic", &disk, Some(&[])).unwrap();
+        writer
+            .write(None, &snap, &ram, b"gic", &disk, Some(&[]))
+            .unwrap();
         let tracker = crate::dirty::DirtyTracker::new(0, ram.len() as u64);
         ram[page] = 42;
         tracker.mark(page as u64);
         let missing_disk = dir.path().join("missing.img");
-        assert!(writer.write(Some("child"), &snap, &ram, b"gic", &missing_disk, Some(&tracker.pages())).is_err());
+        assert!(
+            writer
+                .write(
+                    Some("child"),
+                    &snap,
+                    &ram,
+                    b"gic",
+                    &missing_disk,
+                    Some(&tracker.pages())
+                )
+                .is_err()
+        );
         assert_eq!(writer.parent.as_deref(), Some("root"));
         assert_eq!(tracker.pages(), vec![1]);
-        writer.write(Some("child"), &snap, &ram, b"gic", &disk, Some(&tracker.pages())).unwrap();
+        writer
+            .write(
+                Some("child"),
+                &snap,
+                &ram,
+                b"gic",
+                &disk,
+                Some(&tracker.pages()),
+            )
+            .unwrap();
         assert_eq!(writer.parent.as_deref(), Some("child"));
         let chain = resolve_chain(dir.path(), "child").unwrap();
-        assert_eq!(chain.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["root", "child"]);
+        assert_eq!(
+            chain.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            vec!["root", "child"]
+        );
         let mut restored = fs::read(paths(&base_dir(dir.path(), "root")).memory).unwrap();
         let (indices, packed) = read_diff_pages(&base_dir(dir.path(), "child")).unwrap();
         apply_diff(&mut restored, &indices, &packed).unwrap();
@@ -516,20 +565,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("live.img");
         fs::write(&disk, b"disk").unwrap();
-        let snap = VmSnapshot::new(VmConfig { mem_size: 4, vcpu_count: 1 }, vec![], vec![]);
+        let snap = VmSnapshot::new(
+            VmConfig {
+                mem_size: 4,
+                vcpu_count: 1,
+            },
+            vec![],
+            vec![],
+        );
         let mut writer = SnapshotWriter {
-            store: dir.path().into(), name: "first".into(), parent: None,
-            restored_from: Some("source".into()), force: false,
+            store: dir.path().into(),
+            name: "first".into(),
+            parent: None,
+            restored_from: Some("source".into()),
+            force: false,
         };
-        writer.write(None, &snap, b"one!", b"gic", &disk, None).unwrap();
-        writer.write(Some("second"), &snap, b"two!", b"gic", &disk, None).unwrap();
+        writer
+            .write(None, &snap, b"one!", b"gic", &disk, None)
+            .unwrap();
+        writer
+            .write(Some("second"), &snap, b"two!", b"gic", &disk, None)
+            .unwrap();
         assert!(writer.parent.is_none());
         for name in ["first", "second"] {
             let manifest = read_manifest(&base_dir(dir.path(), name)).unwrap();
             assert_eq!(manifest.snapshot_type, SnapshotType::Full);
             assert_eq!(manifest.parent, None);
         }
-        assert!(writer.write(Some("source"), &snap, b"bad!", b"gic", &disk, None).is_err());
+        assert!(
+            writer
+                .write(Some("source"), &snap, b"bad!", b"gic", &disk, None)
+                .is_err()
+        );
         assert!(!base_dir(dir.path(), "source").exists());
     }
 
@@ -539,18 +606,41 @@ mod tests {
         let disk = dir.path().join("live.img");
         fs::write(&disk, b"disk").unwrap();
         let ram = vec![7; crate::dirty::PAGE];
-        let snap = VmSnapshot::new(VmConfig { mem_size: ram.len() as u64, vcpu_count: 1 }, vec![], vec![]);
+        let snap = VmSnapshot::new(
+            VmConfig {
+                mem_size: ram.len() as u64,
+                vcpu_count: 1,
+            },
+            vec![],
+            vec![],
+        );
         let mut writer = SnapshotWriter {
-            store: dir.path().into(), name: "child".into(), parent: Some("leaf".into()),
-            restored_from: Some("leaf".into()), force: false,
+            store: dir.path().into(),
+            name: "child".into(),
+            parent: Some("leaf".into()),
+            restored_from: Some("leaf".into()),
+            force: false,
         };
-        assert!(writer.write(Some("leaf"), &snap, &ram, b"gic", &disk, Some(&[0])).is_err());
-        writer.write(None, &snap, &ram, b"gic", &disk, Some(&[0])).unwrap();
+        assert!(
+            writer
+                .write(Some("leaf"), &snap, &ram, b"gic", &disk, Some(&[0]))
+                .is_err()
+        );
+        writer
+            .write(None, &snap, &ram, b"gic", &disk, Some(&[0]))
+            .unwrap();
         let manifest = read_manifest(&base_dir(dir.path(), "child")).unwrap();
         assert_eq!(manifest.snapshot_type, SnapshotType::Diff);
         assert_eq!(manifest.parent.as_deref(), Some("leaf"));
-        assert!(writer.write(None, &snap, &ram, b"gic", &disk, Some(&[0])).is_err());
-        assert_eq!(read_manifest(&base_dir(dir.path(), "child")).unwrap(), manifest);
+        assert!(
+            writer
+                .write(None, &snap, &ram, b"gic", &disk, Some(&[0]))
+                .is_err()
+        );
+        assert_eq!(
+            read_manifest(&base_dir(dir.path(), "child")).unwrap(),
+            manifest
+        );
     }
 
     #[test]
@@ -620,8 +710,14 @@ mod tests {
         use crate::device_manager::DeviceRecord;
         use flint_devices::device::FdtKind;
         let snap = VmSnapshot::new(
-            VmConfig { mem_size: 0x2000_0000, vcpu_count: 1 },
-            vec![VcpuCheckpoint { mpidr: 0, state: sample_vcpu() }],
+            VmConfig {
+                mem_size: 0x2000_0000,
+                vcpu_count: 1,
+            },
+            vec![VcpuCheckpoint {
+                mpidr: 0,
+                state: sample_vcpu(),
+            }],
             vec![DeviceRecord {
                 id: "serial".into(),
                 base: 0x900_0000,
@@ -687,12 +783,19 @@ mod tests {
     }
 
     #[test]
-    fn write_then_read_validates_magic() {        let dir = tempfile::tempdir().unwrap();
+    fn write_then_read_validates_magic() {
+        let dir = tempfile::tempdir().unwrap();
         let disk = dir.path().join("src.img");
         std::fs::write(&disk, b"DISK").unwrap();
         let snap = VmSnapshot::new(
-            VmConfig { mem_size: 0x2000_0000, vcpu_count: 1 },
-            vec![VcpuCheckpoint { mpidr: 0, state: sample_vcpu() }],
+            VmConfig {
+                mem_size: 0x2000_0000,
+                vcpu_count: 1,
+            },
+            vec![VcpuCheckpoint {
+                mpidr: 0,
+                state: sample_vcpu(),
+            }],
             vec![],
         );
         write_snapshot(dir.path(), &snap, &[0u8; 16], &[1u8, 2, 3], &disk).unwrap();
@@ -710,8 +813,14 @@ mod tests {
         let disk = dir.path().join("src.img");
         std::fs::write(&disk, b"D").unwrap();
         let snap = VmSnapshot::new(
-            VmConfig { mem_size: 0x2000_0000, vcpu_count: 1 },
-            vec![VcpuCheckpoint { mpidr: 0, state: sample_vcpu() }],
+            VmConfig {
+                mem_size: 0x2000_0000,
+                vcpu_count: 1,
+            },
+            vec![VcpuCheckpoint {
+                mpidr: 0,
+                state: sample_vcpu(),
+            }],
             vec![],
         );
         write_snapshot(dir.path(), &snap, &[0u8; 8], &[0u8], &disk).unwrap();
@@ -722,7 +831,10 @@ mod tests {
         bad["magic"] = serde_json::json!("wrong-magic");
         std::fs::write(&p.state, serde_json::to_vec(&bad).unwrap()).unwrap();
         let err = read_snapshot(dir.path()).unwrap_err();
-        assert!(err.to_string().contains("magic"), "error should mention magic: {err}");
+        assert!(
+            err.to_string().contains("magic"),
+            "error should mention magic: {err}"
+        );
     }
 
     #[test]
@@ -733,7 +845,10 @@ mod tests {
         assert_eq!(back, m);
         assert_eq!(back.snapshot_type, SnapshotType::Diff);
         assert_eq!(back.parent.as_deref(), Some("root"));
-        assert_eq!(SnapshotManifest::new_full("root".into(), 1 << 20, 1).parent, None);
+        assert_eq!(
+            SnapshotManifest::new_full("root".into(), 1 << 20, 1).parent,
+            None
+        );
     }
 
     #[test]
@@ -741,7 +856,10 @@ mod tests {
         let s = VmSnapshot {
             magic: "ignition-snapshot-v2".to_string(),
             version: 2,
-            config: VmConfig { mem_size: 0, vcpu_count: 0 },
+            config: VmConfig {
+                mem_size: 0,
+                vcpu_count: 0,
+            },
             vcpus: vec![],
             devices: vec![],
         };
@@ -762,7 +880,10 @@ mod tests {
     #[test]
     fn store_paths_are_well_formed() {
         let store = Path::new("/tmp/vmstore");
-        assert_eq!(base_dir(store, "foo"), Path::new("/tmp/vmstore/snapshots/foo"));
+        assert_eq!(
+            base_dir(store, "foo"),
+            Path::new("/tmp/vmstore/snapshots/foo")
+        );
         assert_eq!(
             instance_dir(store, "foo", 1234),
             Path::new("/tmp/vmstore/instances/foo-1234")
@@ -787,12 +908,27 @@ mod tests {
     #[test]
     fn snapshot_roundtrips_multiple_vcpus() {
         let snap = VmSnapshot::new(
-            VmConfig { mem_size: 0x2000_0000, vcpu_count: 4 },
+            VmConfig {
+                mem_size: 0x2000_0000,
+                vcpu_count: 4,
+            },
             vec![
-                VcpuCheckpoint { mpidr: 0, state: sample_vcpu() },
-                VcpuCheckpoint { mpidr: 1, state: sample_vcpu() },
-                VcpuCheckpoint { mpidr: 2, state: sample_vcpu() },
-                VcpuCheckpoint { mpidr: 3, state: sample_vcpu() },
+                VcpuCheckpoint {
+                    mpidr: 0,
+                    state: sample_vcpu(),
+                },
+                VcpuCheckpoint {
+                    mpidr: 1,
+                    state: sample_vcpu(),
+                },
+                VcpuCheckpoint {
+                    mpidr: 2,
+                    state: sample_vcpu(),
+                },
+                VcpuCheckpoint {
+                    mpidr: 3,
+                    state: sample_vcpu(),
+                },
             ],
             vec![],
         );
@@ -813,7 +949,10 @@ mod tests {
     #[test]
     fn resolve_chain_root_to_leaf() {
         let store = tempfile::tempdir().unwrap();
-        put_manifest(store.path(), &SnapshotManifest::new_full("root".into(), 4096, 1));
+        put_manifest(
+            store.path(),
+            &SnapshotManifest::new_full("root".into(), 4096, 1),
+        );
         put_manifest(
             store.path(),
             &SnapshotManifest::new_diff("mid".into(), "root".into(), 4096, 1),

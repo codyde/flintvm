@@ -82,31 +82,46 @@ impl Metrics {
         rs.sort_unstable();
         rg.sort_unstable();
         dp.sort_unstable();
-        let eps = if elapsed_secs > 0.0 { iterations as f64 / elapsed_secs } else { 0.0 };
+        let eps = if elapsed_secs > 0.0 {
+            iterations as f64 / elapsed_secs
+        } else {
+            0.0
+        };
         let cov_final = self.cov_curve.last().map(|&(_, e)| e).unwrap_or(0);
         let crash = match self.first_crash_secs {
             Some(s) => format!("{s:.3}"),
             None => "none".to_string(),
         };
         let mut out = String::new();
-        out.push_str(&format!("metric iters={iterations} elapsed_s={elapsed_secs:.3} execs_per_sec={eps:.0}\n"));
+        out.push_str(&format!(
+            "metric iters={iterations} elapsed_s={elapsed_secs:.3} execs_per_sec={eps:.0}\n"
+        ));
         out.push_str(&format!(
             "metric reset_us_p50={} reset_us_p99={} reset_us_max={}\n",
-            percentile(&rt, 0.50), percentile(&rt, 0.99), rt.last().copied().unwrap_or(0)
+            percentile(&rt, 0.50),
+            percentile(&rt, 0.99),
+            rt.last().copied().unwrap_or(0)
         ));
         out.push_str(&format!(
             "metric restore_us_p50={} restore_us_p99={}\n",
-            percentile(&rs, 0.50), percentile(&rs, 0.99)
+            percentile(&rs, 0.50),
+            percentile(&rs, 0.99)
         ));
         out.push_str(&format!(
             "metric regs_us_p50={} regs_us_p99={}\n",
-            percentile(&rg, 0.50), percentile(&rg, 0.99)
+            percentile(&rg, 0.50),
+            percentile(&rg, 0.99)
         ));
         out.push_str(&format!(
             "metric dirty_pages_p50={} dirty_pages_p99={} dirty_pages_max={}\n",
-            percentile(&dp, 0.50), percentile(&dp, 0.99), dp.last().copied().unwrap_or(0)
+            percentile(&dp, 0.50),
+            percentile(&dp, 0.99),
+            dp.last().copied().unwrap_or(0)
         ));
-        out.push_str(&format!("metric coverage_final={cov_final} time_to_crash_s={crash} capped={}\n", self.capped));
+        out.push_str(&format!(
+            "metric coverage_final={cov_final} time_to_crash_s={crash} capped={}\n",
+            self.capped
+        ));
         for &(t, e) in &self.cov_curve {
             out.push_str(&format!("covsample t={t:.3} edges={e}\n"));
         }
@@ -151,8 +166,13 @@ mod tests {
         m.sample_coverage(2.0, 10);
         let r = m.report(5000, 5.0);
         for key in [
-            "execs_per_sec=", "reset_us_p50=", "restore_us_p50=", "regs_us_p50=",
-            "dirty_pages_p50=", "coverage_final=", "time_to_crash_s=none",
+            "execs_per_sec=",
+            "reset_us_p50=",
+            "restore_us_p50=",
+            "regs_us_p50=",
+            "dirty_pages_p50=",
+            "coverage_final=",
+            "time_to_crash_s=none",
         ] {
             assert!(r.contains(key), "missing {key} in:\n{r}");
         }

@@ -54,7 +54,11 @@ pub fn parse_cidr(s: &str) -> io::Result<(Ipv4Addr, u8)> {
 
 /// Netmask for a prefix length, as an IPv4 address.
 pub fn netmask(prefix: u8) -> Ipv4Addr {
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix.min(32)) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix.min(32))
+    };
     Ipv4Addr::from(mask)
 }
 
@@ -80,7 +84,10 @@ impl IfReq {
         if name.is_empty() || name.len() >= IFNAMSIZ {
             return Err(einval_msg(format!("interface name {name:?} is invalid")));
         }
-        let mut r = IfReq { name: [0; IFNAMSIZ], data: [0; 24] };
+        let mut r = IfReq {
+            name: [0; IFNAMSIZ],
+            data: [0; 24],
+        };
         for (dst, src) in r.name.iter_mut().zip(name.bytes()) {
             *dst = src as libc::c_char;
         }
@@ -91,7 +98,9 @@ impl IfReq {
         let sin = libc::sockaddr_in {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: 0,
-            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip.octets()) },
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(ip.octets()),
+            },
             sin_zero: [0; 8],
         };
         // SAFETY: sockaddr_in is plain old data and smaller than the union.
@@ -130,7 +139,11 @@ fn ifreq_ioctl(sock: &OwnedFd, request: libc::c_ulong, ifr: &mut IfReq) -> io::R
     // On musl the request argument is c_int, on glibc c_ulong; let inference
     // pick the right width. All requests used here fit in 31 bits.
     let rc = unsafe { libc::ioctl(sock.as_raw_fd(), request as _, ifr as *mut IfReq) };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn set_flags(name: &str, add: i16) -> io::Result<()> {
@@ -156,7 +169,13 @@ fn iface_index(name: &str) -> io::Result<u32> {
 
 /// Configure `name` from CIDR + optional gateway + DNS list, then write
 /// /etc/resolv.conf when DNS servers were supplied.
-pub fn configure(name: &str, ip: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>, dns: &[String]) -> io::Result<()> {
+pub fn configure(
+    name: &str,
+    ip: Ipv4Addr,
+    prefix: u8,
+    gateway: Option<Ipv4Addr>,
+    dns: &[String],
+) -> io::Result<()> {
     let sock = ctl_socket()?;
 
     let mut ifr = IfReq::new(name)?;
@@ -296,7 +315,13 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
         );
     }
 
-    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -304,7 +329,10 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
 
     // Bound the ack wait so a broken netlink cannot wedge a connection thread.
-    let tv = libc::timeval { tv_sec: 2, tv_usec: 0 };
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
     unsafe {
         libc::setsockopt(
             sock.as_raw_fd(),
@@ -315,7 +343,12 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
         );
     }
 
-    let addr = SockaddrNl { family: libc::AF_NETLINK as libc::sa_family_t, pad: 0, pid: 0, groups: 0 };
+    let addr = SockaddrNl {
+        family: libc::AF_NETLINK as libc::sa_family_t,
+        pad: 0,
+        pid: 0,
+        groups: 0,
+    };
     let sent = unsafe {
         libc::sendto(
             sock.as_raw_fd(),
@@ -332,7 +365,12 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
 
     let mut reply = [0u8; 4096];
     let n = unsafe {
-        libc::recv(sock.as_raw_fd(), reply.as_mut_ptr() as *mut libc::c_void, reply.len(), 0)
+        libc::recv(
+            sock.as_raw_fd(),
+            reply.as_mut_ptr() as *mut libc::c_void,
+            reply.len(),
+            0,
+        )
     };
     if n < 0 {
         return Err(io::Error::last_os_error());
@@ -348,7 +386,8 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
         if hdr.ty == NLMSG_ERROR {
             let at = off + mem::size_of::<NlMsgHdr>();
             if at + 4 <= n {
-                let err = i32::from_ne_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]]);
+                let err =
+                    i32::from_ne_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]]);
                 if err == 0 {
                     return Ok(());
                 }
@@ -358,7 +397,10 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
         }
         off += align4(hdr.len as usize);
     }
-    Err(io::Error::new(io::ErrorKind::Other, "netlink: no RTM_NEWROUTE acknowledgement"))
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        "netlink: no RTM_NEWROUTE acknowledgement",
+    ))
 }
 
 #[cfg(test)]
@@ -375,7 +417,10 @@ mod tests {
 
     #[test]
     fn cidr_parsing() {
-        assert_eq!(parse_cidr("10.0.0.2/24").unwrap(), (Ipv4Addr::new(10, 0, 0, 2), 24));
+        assert_eq!(
+            parse_cidr("10.0.0.2/24").unwrap(),
+            (Ipv4Addr::new(10, 0, 0, 2), 24)
+        );
         assert_eq!(parse_cidr("0.0.0.0/0").unwrap().1, 0);
         assert!(parse_cidr("10.0.0.2").is_err());
         assert!(parse_cidr("10.0.0.2/33").is_err());
@@ -406,7 +451,15 @@ mod tests {
         // sockaddr_in: family (2 LE bytes) then port then addr.
         assert_eq!(ifr.data[0], libc::AF_INET as u8);
         assert_eq!(&ifr.data[4..8], &[10, 0, 0, 2]);
-        assert_eq!(ifr.name[..4], [b'e' as libc::c_char, b't' as libc::c_char, b'h' as libc::c_char, b'0' as libc::c_char]);
+        assert_eq!(
+            ifr.name[..4],
+            [
+                b'e' as libc::c_char,
+                b't' as libc::c_char,
+                b'h' as libc::c_char,
+                b'0' as libc::c_char
+            ]
+        );
     }
 
     #[test]

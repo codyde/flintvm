@@ -70,7 +70,6 @@ arm64_sys_reg!(SYSREG_CNTHV_CVAL_EL2, 3, 4, 2, 14, 3);
 
 arm64_sys_reg!(SYSREG_LORC_EL1, 3, 0, 3, 10, 4);
 
-
 pub fn sys_reg_name(addr: u32) -> Option<&'static str> {
     match addr {
         SYSREG_ICC_IAR0_EL1 => Some("SYSREG_ICC_IAR0_EL1"),

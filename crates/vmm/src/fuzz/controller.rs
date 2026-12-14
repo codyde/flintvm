@@ -21,7 +21,13 @@ pub struct Rng {
 impl Rng {
     pub fn new(seed: u64) -> Rng {
         // Avoid the all-zero fixed point.
-        Rng { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } }
+        Rng {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
     }
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
@@ -32,7 +38,11 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     pub fn below(&mut self, n: usize) -> usize {
-        if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        if n == 0 {
+            0
+        } else {
+            (self.next_u64() % n as u64) as usize
+        }
     }
 }
 
@@ -73,9 +83,9 @@ pub fn mutate(seed: &[u8], rng: &mut Rng, max_len: usize) -> Vec<u8> {
     for _ in 0..rounds {
         let i = rng.below(out.len());
         match rng.below(3) {
-            0 => out[i] = rng.next_u64() as u8,            // random byte
-            1 => out[i] ^= 1u8 << rng.below(8),            // bit flip
-            _ => out[i] = out[i].wrapping_add(1),          // increment
+            0 => out[i] = rng.next_u64() as u8,   // random byte
+            1 => out[i] ^= 1u8 << rng.below(8),   // bit flip
+            _ => out[i] = out[i].wrapping_add(1), // increment
         }
     }
     out
@@ -91,7 +101,12 @@ pub fn replay_into(input: &[u8], window: &mut [u8]) -> u32 {
 
 /// Write a crash-triggering input and its metadata to the solutions directory.
 /// Returns the path of the written input file.
-pub fn write_solution(dir: &Path, index: u64, input: &[u8], crash_code: u32) -> std::io::Result<PathBuf> {
+pub fn write_solution(
+    dir: &Path,
+    index: u64,
+    input: &[u8],
+    crash_code: u32,
+) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let input_path = dir.join(format!("crash-{index:06}.bin"));
     std::fs::write(&input_path, input)?;
@@ -115,7 +130,10 @@ pub struct CoverageMap {
 
 impl CoverageMap {
     pub fn new(len: usize) -> CoverageMap {
-        CoverageMap { seen: vec![false; len], covered: 0 }
+        CoverageMap {
+            seen: vec![false; len],
+            covered: 0,
+        }
     }
 
     /// Fold `cov` (this iteration's counters) into the accumulated map. Returns
@@ -198,7 +216,11 @@ impl FuzzController {
         solutions_dir: PathBuf,
         metrics_out: Option<PathBuf>,
     ) -> FuzzController {
-        let corpus = if seeds.is_empty() { vec![vec![0u8; 1]] } else { seeds };
+        let corpus = if seeds.is_empty() {
+            vec![vec![0u8; 1]]
+        } else {
+            seeds
+        };
         FuzzController {
             base_ram: Vec::new(),
             base_state: None,
@@ -300,19 +322,35 @@ impl FuzzController {
         }
         // Periodic stats: every 2000 iterations and on the first.
         if self.iterations == 1 || self.iterations % 2000 == 0 {
-            let elapsed = self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-            let eps = if elapsed > 0.0 { self.iterations as f64 / elapsed } else { 0.0 };
-            self.metrics.sample_coverage(elapsed, self.coverage.covered() as u64);
+            let elapsed = self
+                .started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            let eps = if elapsed > 0.0 {
+                self.iterations as f64 / elapsed
+            } else {
+                0.0
+            };
+            self.metrics
+                .sample_coverage(elapsed, self.coverage.covered() as u64);
             log::info!(
                 "fuzz: iters={} execs/sec={:.0} cov={} corpus={} dirty_pages={} reset={:?}",
-                self.iterations, eps, self.coverage.covered(), self.corpus.len(),
-                self.last_dirty_pages, self.reset_mode
+                self.iterations,
+                eps,
+                self.coverage.covered(),
+                self.corpus.len(),
+                self.last_dirty_pages,
+                self.reset_mode
             );
             // Also to stderr so the gate can parse without RUST_LOG configured.
             eprintln!(
                 "fuzz: iters={} execs/sec={:.0} cov={} corpus={} dirty_pages={} reset={:?}",
-                self.iterations, eps, self.coverage.covered(), self.corpus.len(),
-                self.last_dirty_pages, self.reset_mode
+                self.iterations,
+                eps,
+                self.coverage.covered(),
+                self.corpus.len(),
+                self.last_dirty_pages,
+                self.reset_mode
             );
         }
     }
@@ -328,7 +366,12 @@ impl FuzzController {
 
     /// CRASH handling: record the current input as a solution, then behave like
     /// DONE. `crash_code` and `input_len` come from the device.
-    pub fn on_crash(&mut self, vcpu: &mut HvfVcpu, crash_code: u32, input_len: u32) -> Result<u32, flint_hvf::Error> {
+    pub fn on_crash(
+        &mut self,
+        vcpu: &mut HvfVcpu,
+        crash_code: u32,
+        input_len: u32,
+    ) -> Result<u32, flint_hvf::Error> {
         let n = (input_len as usize).min(self.window_len);
         let input = self.window()[..n].to_vec();
         if let Err(e) = write_solution(&self.solutions_dir, self.crash_count, &input, crash_code) {
@@ -338,7 +381,10 @@ impl FuzzController {
         if let Some(t) = self.started {
             self.metrics.record_first_crash(t.elapsed().as_secs_f64());
         }
-        log::info!("fuzz: CRASH captured (code={crash_code}, len={n}), solutions={}", self.crash_count);
+        log::info!(
+            "fuzz: CRASH captured (code={crash_code}, len={n}), solutions={}",
+            self.crash_count
+        );
         self.iterations += 1;
         self.observe_and_stats();
         let len = self.prepare_next_input();
@@ -362,7 +408,11 @@ impl FuzzController {
                 // reset() (single vCPU thread; reset runs between vcpu.run() calls), so
                 // no guest instruction executes between the re-protect below and the
                 // register restore — the ordering is immaterial, there is no fault window.
-                let pages = self.dirty.as_ref().expect("dirty mode requires a tracker").drain();
+                let pages = self
+                    .dirty
+                    .as_ref()
+                    .expect("dirty mode requires a tracker")
+                    .drain();
                 self.last_dirty_pages = pages.len() as u64;
                 self.metrics.record_dirty(pages.len() as u32);
                 restore_pages(&base, self.live_ram(), &pages, PAGE);
@@ -372,7 +422,8 @@ impl FuzzController {
                 flint_hvf::vm_protect_memory(
                     self.ram_base_gpa,
                     self.ram_len as u64,
-                    (flint_hvf::bindings::HV_MEMORY_READ | flint_hvf::bindings::HV_MEMORY_EXEC) as u64,
+                    (flint_hvf::bindings::HV_MEMORY_READ | flint_hvf::bindings::HV_MEMORY_EXEC)
+                        as u64,
                 )?;
             }
         }
@@ -384,7 +435,8 @@ impl FuzzController {
         vcpu.restore_state(state, off)?;
         vcpu.clear_pending_advance();
         let regs_us = t_regs.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        self.metrics.record_reset(restore_us.saturating_add(regs_us), restore_us, regs_us);
+        self.metrics
+            .record_reset(restore_us.saturating_add(regs_us), restore_us, regs_us);
         Ok(())
     }
 
@@ -393,7 +445,10 @@ impl FuzzController {
     /// one-line summary to stderr. Called once on clean shutdown. Safe to call
     /// before any iteration ran (emits zeroes).
     pub fn write_metrics(&self) {
-        let elapsed = self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let elapsed = self
+            .started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
         let report = self.metrics.report(self.iterations, elapsed);
         if let Some(path) = &self.metrics_out {
             if let Err(e) = std::fs::write(path, &report) {
@@ -493,15 +548,32 @@ mod tests {
         let base = vec![0xAAu8; 4 * pg];
         let mut live = base.clone();
         // Dirty page 1 and page 3.
-        for b in &mut live[1 * pg..2 * pg] { *b = 0x55; }
-        for b in &mut live[3 * pg..4 * pg] { *b = 0x11; }
+        for b in &mut live[1 * pg..2 * pg] {
+            *b = 0x55;
+        }
+        for b in &mut live[3 * pg..4 * pg] {
+            *b = 0x11;
+        }
         // Also scribble page 2, but DON'T list it: it must stay scribbled (proves
         // we restore only the drained set, not the whole region).
-        for b in &mut live[2 * pg..3 * pg] { *b = 0x77; }
+        for b in &mut live[2 * pg..3 * pg] {
+            *b = 0x77;
+        }
         restore_pages(&base, &mut live, &[1, 3], pg);
-        assert_eq!(&live[1 * pg..2 * pg], &base[1 * pg..2 * pg], "page 1 restored");
-        assert_eq!(&live[3 * pg..4 * pg], &base[3 * pg..4 * pg], "page 3 restored");
-        assert!(live[2 * pg..3 * pg].iter().all(|&b| b == 0x77), "page 2 untouched");
+        assert_eq!(
+            &live[1 * pg..2 * pg],
+            &base[1 * pg..2 * pg],
+            "page 1 restored"
+        );
+        assert_eq!(
+            &live[3 * pg..4 * pg],
+            &base[3 * pg..4 * pg],
+            "page 3 restored"
+        );
+        assert!(
+            live[2 * pg..3 * pg].iter().all(|&b| b == 0x77),
+            "page 2 untouched"
+        );
     }
 
     #[test]

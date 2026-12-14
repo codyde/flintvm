@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
-use flint_proto::{AGENT_VERSION, Event, HOST_CID, READY_PORT};
+use flint_proto::{Event, AGENT_VERSION, HOST_CID, READY_PORT};
 
 use crate::init;
 
@@ -64,7 +64,10 @@ fn try_send(frame: &[u8]) -> io::Result<()> {
 
     // Bound the write: an unresponsive host listener must not wedge the retry
     // loop.
-    let tv = libc::timeval { tv_sec: 2, tv_usec: 0 };
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
     unsafe {
         libc::setsockopt(
             stream.as_raw_fd(),
@@ -103,7 +106,11 @@ fn connect_host() -> io::Result<OwnedFd> {
                 libc::close(fd);
                 return Err(e);
             }
-            let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
             let n = libc::poll(&mut pfd, 1, 1500);
             if n <= 0 {
                 libc::close(fd);

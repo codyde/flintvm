@@ -283,7 +283,6 @@ impl VirtioMmio {
     }
 
     fn notify(&mut self, queue_idx: u32) {
-
         let idx = queue_idx as usize;
         let (serviced, suppressed) = {
             let Some(q) = self.queues.get_mut(idx) else {

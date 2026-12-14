@@ -57,7 +57,10 @@ struct Resources {
 impl Resources {
     fn alloc(&mut self, size: u64) -> Result<(u64, u32), DeviceMgrError> {
         if size > self.mmio_end.saturating_sub(self.mmio_next) {
-            return Err(DeviceMgrError::WindowExhausted { need: size, remaining: self.mmio_end.saturating_sub(self.mmio_next) });
+            return Err(DeviceMgrError::WindowExhausted {
+                need: size,
+                remaining: self.mmio_end.saturating_sub(self.mmio_next),
+            });
         }
         if self.spi_next >= self.spi_end {
             return Err(DeviceMgrError::SpiExhausted);
@@ -78,7 +81,13 @@ pub struct DeviceManager {
 }
 
 impl DeviceManager {
-    pub fn new(gic: Arc<HvfGicV3>, mmio_base: u64, mmio_len: u64, spi_base: u32, spi_count: u32) -> Self {
+    pub fn new(
+        gic: Arc<HvfGicV3>,
+        mmio_base: u64,
+        mmio_len: u64,
+        spi_base: u32,
+        spi_count: u32,
+    ) -> Self {
         Self {
             gic,
             bus: Bus::new(),
@@ -93,17 +102,35 @@ impl DeviceManager {
     }
 
     fn irq_for(&self, spi: u32) -> Arc<dyn IrqLine> {
-        Arc::new(GicIrq { gic: self.gic.clone(), intid: spi + 32 })
+        Arc::new(GicIrq {
+            gic: self.gic.clone(),
+            intid: spi + 32,
+        })
     }
 
-    fn place(&mut self, base: u64, size: u64, spi: u32, dev: Arc<Mutex<dyn MmioDevice>>) -> Result<(), DeviceMgrError> {
+    fn place(
+        &mut self,
+        base: u64,
+        size: u64,
+        spi: u32,
+        dev: Arc<Mutex<dyn MmioDevice>>,
+    ) -> Result<(), DeviceMgrError> {
         let (id, fdt_kind) = {
             let d = dev.lock().unwrap();
             (d.snapshot_id().to_string(), d.fdt_kind())
         };
         let bus_dev: Arc<Mutex<dyn BusDevice>> = dev.clone(); // trait upcast (Rust >= 1.86)
-        self.bus.register(base, size, bus_dev).map_err(DeviceMgrError::BusOverlap)?;
-        self.records.push(Record { id, base, size, spi, fdt_kind, dev });
+        self.bus
+            .register(base, size, bus_dev)
+            .map_err(DeviceMgrError::BusOverlap)?;
+        self.records.push(Record {
+            id,
+            base,
+            size,
+            spi,
+            fdt_kind,
+            dev,
+        });
         Ok(())
     }
 
@@ -133,7 +160,11 @@ impl DeviceManager {
     /// Restore one device at its SAVED base/SPI (exact replay, not freshly
     /// allocated). `build` constructs the device fresh; `rec.state` is then applied
     /// via `MmioDevice::restore`. Returns the typed handle.
-    pub fn add_restored<D, F>(&mut self, rec: &DeviceRecord, build: F) -> Result<Arc<Mutex<D>>, DeviceMgrError>
+    pub fn add_restored<D, F>(
+        &mut self,
+        rec: &DeviceRecord,
+        build: F,
+    ) -> Result<Arc<Mutex<D>>, DeviceMgrError>
     where
         D: MmioDevice + 'static,
         F: FnOnce(Arc<dyn IrqLine>) -> D,
@@ -156,8 +187,15 @@ impl DeviceManager {
     /// devices (boot_timer) that need a stable address known to the guest out-of-band
     /// and have no SPI / FDT node / snapshot state. Bypasses the window/SPI allocators
     /// and the record list.
-    pub fn add_fixed(&mut self, base: u64, len: u64, dev: Arc<Mutex<dyn BusDevice>>) -> Result<(), DeviceMgrError> {
-        self.bus.register(base, len, dev).map_err(DeviceMgrError::BusOverlap)
+    pub fn add_fixed(
+        &mut self,
+        base: u64,
+        len: u64,
+        dev: Arc<Mutex<dyn BusDevice>>,
+    ) -> Result<(), DeviceMgrError> {
+        self.bus
+            .register(base, len, dev)
+            .map_err(DeviceMgrError::BusOverlap)
     }
 
     /// FDT device descriptors for `fdt::generate` (call before `freeze`).
@@ -165,7 +203,11 @@ impl DeviceManager {
         self.records
             .iter()
             .map(|r| {
-                let m = MmioDev { addr: r.base, size: r.size, irq: r.spi };
+                let m = MmioDev {
+                    addr: r.base,
+                    size: r.size,
+                    irq: r.spi,
+                };
                 match r.fdt_kind {
                     FdtKind::Ns16550a => FdtDevice::Serial(m),
                     FdtKind::VirtioMmio => FdtDevice::VirtioMmio(m),
@@ -184,7 +226,10 @@ impl DeviceManager {
 
     /// Freeze for the run loop. After this, no more devices can be added.
     pub fn freeze(self) -> FrozenDevices {
-        FrozenDevices { bus: Arc::new(self.bus), records: self.records }
+        FrozenDevices {
+            bus: Arc::new(self.bus),
+            records: self.records,
+        }
     }
 }
 
@@ -207,10 +252,19 @@ impl FrozenDevices {
     /// Keep host-side device writers stopped throughout a RAM/GIC capture.
     pub fn with_saved<T>(&self, capture: impl FnOnce(Vec<DeviceRecord>) -> T) -> T {
         let devices: Vec<_> = self.records.iter().map(|r| r.dev.lock().unwrap()).collect();
-        let records = self.records.iter().zip(&devices).map(|(r, dev)| DeviceRecord {
-            id: r.id.clone(), base: r.base, size: r.size, spi: r.spi,
-            fdt_kind: r.fdt_kind, state: dev.save(),
-        }).collect();
+        let records = self
+            .records
+            .iter()
+            .zip(&devices)
+            .map(|(r, dev)| DeviceRecord {
+                id: r.id.clone(),
+                base: r.base,
+                size: r.size,
+                spi: r.spi,
+                fdt_kind: r.fdt_kind,
+                state: dev.save(),
+            })
+            .collect();
         let result = capture(records);
         drop(devices);
         result
@@ -222,7 +276,11 @@ impl FrozenDevices {
     pub fn restore(&self, records: &[DeviceRecord]) {
         for rec in records {
             let Some(r) = self.records.iter().find(|r| r.base == rec.base) else {
-                log::warn!("reset: no live device at base {:#x} for record {}", rec.base, rec.id);
+                log::warn!(
+                    "reset: no live device at base {:#x} for record {}",
+                    rec.base,
+                    rec.id
+                );
                 continue;
             };
             if let Err(e) = r.dev.lock().unwrap().restore(&rec.state) {
@@ -247,9 +305,15 @@ mod tests {
     impl flint_devices::bus::BusDevice for FakeDev {}
 
     impl flint_devices::device::MmioDevice for FakeDev {
-        fn fdt_kind(&self) -> FdtKind { FdtKind::Ns16550a }
-        fn snapshot_id(&self) -> &str { self.id }
-        fn save(&self) -> serde_json::Value { self.value.clone() }
+        fn fdt_kind(&self) -> FdtKind {
+            FdtKind::Ns16550a
+        }
+        fn snapshot_id(&self) -> &str {
+            self.id
+        }
+        fn save(&self) -> serde_json::Value {
+            self.value.clone()
+        }
         fn restore(&mut self, v: &serde_json::Value) -> Result<(), DeviceMgrError> {
             self.value = v.clone();
             Ok(())
@@ -257,8 +321,7 @@ mod tests {
     }
 
     fn make_frozen(id: &'static str, base: u64, value: serde_json::Value) -> FrozenDevices {
-        let dev: Arc<Mutex<dyn MmioDevice>> =
-            Arc::new(Mutex::new(FakeDev { id, value }));
+        let dev: Arc<Mutex<dyn MmioDevice>> = Arc::new(Mutex::new(FakeDev { id, value }));
         FrozenDevices {
             bus: Arc::new(Bus::new()),
             records: vec![Record {
@@ -277,7 +340,10 @@ mod tests {
         let frozen = make_frozen("serial", 0x900_0000, serde_json::json!({"scratch": 1}));
         let result: Result<(), &str> = frozen.with_saved(|records| {
             assert_eq!(records.len(), 1);
-            assert!(matches!(frozen.records[0].dev.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            assert!(matches!(
+                frozen.records[0].dev.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
             Err("capture failed")
         });
         assert_eq!(result, Err("capture failed"));
@@ -298,34 +364,55 @@ mod tests {
             fdt_kind: FdtKind::Ns16550a,
             state: serde_json::json!({"scratch": 99}),
         }]);
-        assert_eq!(frozen.save()[0].state, serde_json::json!({"scratch": 99}),
-            "sanity: mutation applied");
+        assert_eq!(
+            frozen.save()[0].state,
+            serde_json::json!({"scratch": 99}),
+            "sanity: mutation applied"
+        );
 
         // Roll back to saved.
         frozen.restore(&saved);
         let now = frozen.save();
-        assert_eq!(now, saved, "device state must match the captured records after restore");
+        assert_eq!(
+            now, saved,
+            "device state must match the captured records after restore"
+        );
     }
 
     #[test]
     fn alloc_is_sequential_and_bounds_checked() {
         let mut resources = Resources {
-            mmio_next: 0x1000, mmio_end: 0x1600, spi_next: 5, spi_end: 8,
+            mmio_next: 0x1000,
+            mmio_end: 0x1600,
+            spi_next: 5,
+            spi_end: 8,
         };
         assert_eq!(resources.alloc(0x200).unwrap(), (0x1000, 5));
         assert_eq!(resources.alloc(0x200).unwrap(), (0x1200, 6));
         assert_eq!(resources.alloc(0x200).unwrap(), (0x1400, 7));
-        assert!(matches!(resources.alloc(0x200), Err(DeviceMgrError::WindowExhausted { .. })));
+        assert!(matches!(
+            resources.alloc(0x200),
+            Err(DeviceMgrError::WindowExhausted { .. })
+        ));
     }
 
     #[test]
     fn failed_allocations_leave_resources_available() {
         let mut resources = Resources {
-            mmio_next: 0x1000, mmio_end: 0x1600, spi_next: 5, spi_end: 6,
+            mmio_next: 0x1000,
+            mmio_end: 0x1600,
+            spi_next: 5,
+            spi_end: 6,
         };
-        assert!(matches!(resources.alloc(u64::MAX), Err(DeviceMgrError::WindowExhausted { .. })));
+        assert!(matches!(
+            resources.alloc(u64::MAX),
+            Err(DeviceMgrError::WindowExhausted { .. })
+        ));
         assert_eq!(resources.alloc(0x200).unwrap(), (0x1000, 5));
-        assert!(matches!(resources.alloc(0x200), Err(DeviceMgrError::SpiExhausted)));
+        assert!(matches!(
+            resources.alloc(0x200),
+            Err(DeviceMgrError::SpiExhausted)
+        ));
         assert_eq!(resources.mmio_next, 0x1200);
         assert_eq!(resources.spi_next, 6);
     }
@@ -333,8 +420,12 @@ mod tests {
     #[test]
     fn restored_record_state_serde_roundtrips() {
         let r = DeviceRecord {
-            id: "serial".into(), base: 0x900_0000, size: 0x1000, spi: 0,
-            fdt_kind: FdtKind::Ns16550a, state: serde_json::json!({"scratch": 9}),
+            id: "serial".into(),
+            base: 0x900_0000,
+            size: 0x1000,
+            spi: 0,
+            fdt_kind: FdtKind::Ns16550a,
+            state: serde_json::json!({"scratch": 9}),
         };
         let back: DeviceRecord = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back.state, serde_json::json!({"scratch": 9}));
@@ -343,8 +434,12 @@ mod tests {
     #[test]
     fn device_record_serde_roundtrips() {
         let r = DeviceRecord {
-            id: "virtio-blk".into(), base: 0xa00_0000, size: 0x200, spi: 1,
-            fdt_kind: FdtKind::VirtioMmio, state: serde_json::json!({"status": 7}),
+            id: "virtio-blk".into(),
+            base: 0xa00_0000,
+            size: 0x200,
+            spi: 1,
+            fdt_kind: FdtKind::VirtioMmio,
+            state: serde_json::json!({"status": 7}),
         };
         let back: DeviceRecord = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);

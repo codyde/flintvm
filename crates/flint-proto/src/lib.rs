@@ -331,19 +331,30 @@ impl Request {
     }
 
     pub fn write_file(path: impl Into<String>) -> Self {
-        Request::WriteFile { path: path.into(), mode: None, mkdirs: None }
+        Request::WriteFile {
+            path: path.into(),
+            mode: None,
+            mkdirs: None,
+        }
     }
 
     pub fn sync(unix_time_ns: i64, entropy: &[u8]) -> Self {
-        Request::Sync { unix_time_ns, entropy: b64_encode(entropy) }
+        Request::Sync {
+            unix_time_ns,
+            entropy: b64_encode(entropy),
+        }
     }
 
     pub fn stdin(data: &[u8]) -> Self {
-        Request::Stdin { data: b64_encode(data) }
+        Request::Stdin {
+            data: b64_encode(data),
+        }
     }
 
     pub fn chunk(data: &[u8]) -> Self {
-        Request::Chunk { data: b64_encode(data) }
+        Request::Chunk {
+            data: b64_encode(data),
+        }
     }
 }
 
@@ -403,36 +414,59 @@ pub enum Event {
 
 impl Event {
     pub fn stdout(data: &[u8]) -> Self {
-        Event::Stdout { data: b64_encode(data) }
+        Event::Stdout {
+            data: b64_encode(data),
+        }
     }
 
     pub fn stderr(data: &[u8]) -> Self {
-        Event::Stderr { data: b64_encode(data) }
+        Event::Stderr {
+            data: b64_encode(data),
+        }
     }
 
     pub fn chunk(data: &[u8]) -> Self {
-        Event::Chunk { data: b64_encode(data) }
+        Event::Chunk {
+            data: b64_encode(data),
+        }
     }
 
     pub fn exit_code(code: i32) -> Self {
-        Event::Exit { code: Some(code), signal: None }
+        Event::Exit {
+            code: Some(code),
+            signal: None,
+        }
     }
 
     pub fn exit_signal(signal: i32) -> Self {
-        Event::Exit { code: None, signal: Some(signal) }
+        Event::Exit {
+            code: None,
+            signal: Some(signal),
+        }
     }
 
     pub fn error(message: impl Into<String>, code: impl Into<String>) -> Self {
-        Event::Error { message: message.into(), code: code.into() }
+        Event::Error {
+            message: message.into(),
+            code: code.into(),
+        }
     }
 
     /// The plain `write_file` acknowledgement: `{"kind":"ready"}`.
     pub fn ready() -> Self {
-        Event::Ready { version: None, uptime_ms: None, boot_id: None }
+        Event::Ready {
+            version: None,
+            uptime_ms: None,
+            boot_id: None,
+        }
     }
 
     /// One readiness announcement for the host (PROTOCOL.md §1).
-    pub fn agent_ready(version: impl Into<String>, uptime_ms: u64, boot_id: impl Into<String>) -> Self {
+    pub fn agent_ready(
+        version: impl Into<String>,
+        uptime_ms: u64,
+        boot_id: impl Into<String>,
+    ) -> Self {
         Event::Ready {
             version: Some(version.into()),
             uptime_ms: Some(uptime_ms),
@@ -495,7 +529,15 @@ mod tests {
             r#"{"op":"exec","argv":["sh","-c","echo hi"],"env":{"A":"b"},"cwd":"/tmp","tty":true,"rows":40,"cols":100,"user":"root"}"#,
         );
         match exec {
-            Request::Exec { argv, env, cwd, tty, rows, cols, user } => {
+            Request::Exec {
+                argv,
+                env,
+                cwd,
+                tty,
+                rows,
+                cols,
+                user,
+            } => {
                 assert_eq!(argv, ["sh", "-c", "echo hi"]);
                 assert_eq!(env.get("A").map(String::as_str), Some("b"));
                 assert_eq!(cwd.as_deref(), Some("/tmp"));
@@ -543,11 +585,20 @@ mod tests {
         );
         assert_eq!(
             roundtrip_request(r#"{"op":"write_file","path":"/tmp/x","mode":420,"mkdirs":true}"#),
-            Request::WriteFile { path: "/tmp/x".into(), mode: Some(420), mkdirs: Some(true) }
+            Request::WriteFile {
+                path: "/tmp/x".into(),
+                mode: Some(420),
+                mkdirs: Some(true)
+            }
         );
         assert!(matches!(
-            roundtrip_request(r#"{"op":"sync","unix_time_ns":1700000000000000000,"entropy":"AAAA"}"#),
-            Request::Sync { unix_time_ns: 1_700_000_000_000_000_000, .. }
+            roundtrip_request(
+                r#"{"op":"sync","unix_time_ns":1700000000000000000,"entropy":"AAAA"}"#
+            ),
+            Request::Sync {
+                unix_time_ns: 1_700_000_000_000_000_000,
+                ..
+            }
         ));
         match roundtrip_request(
             r#"{"op":"configure","hostname":"demo","net":{"ip":"10.0.0.2/24","gateway":"10.0.0.1","dns":["1.1.1.1"]}}"#,
@@ -569,12 +620,18 @@ mod tests {
             roundtrip_request(r#"{"op":"tcp_connect","port":8080}"#),
             Request::TcpConnect { port: 8080 }
         );
-        assert_eq!(roundtrip_request(r#"{"op":"shutdown"}"#), Request::Shutdown { reboot: None });
+        assert_eq!(
+            roundtrip_request(r#"{"op":"shutdown"}"#),
+            Request::Shutdown { reboot: None }
+        );
         assert_eq!(
             roundtrip_request(r#"{"op":"stdin","data":"aGk="}"#),
             Request::stdin(b"hi")
         );
-        assert_eq!(roundtrip_request(r#"{"op":"stdin_close"}"#), Request::StdinClose);
+        assert_eq!(
+            roundtrip_request(r#"{"op":"stdin_close"}"#),
+            Request::StdinClose
+        );
         assert_eq!(
             roundtrip_request(r#"{"op":"resize","rows":24,"cols":80}"#),
             Request::Resize { rows: 24, cols: 80 }
@@ -598,11 +655,13 @@ mod tests {
     #[test]
     fn events_serialize_to_the_documented_shapes() {
         assert_eq!(
-            json(&serde_json::to_string(&Event::Pong {
-                version: AGENT_VERSION.into(),
-                uptime_ms: 42
-            })
-            .unwrap()),
+            json(
+                &serde_json::to_string(&Event::Pong {
+                    version: AGENT_VERSION.into(),
+                    uptime_ms: 42
+                })
+                .unwrap()
+            ),
             json(r#"{"kind":"pong","version":"0.1.0","uptime_ms":42}"#)
         );
         assert_eq!(
@@ -622,10 +681,19 @@ mod tests {
             json(r#"{"kind":"error","message":"nope","code":"ENOENT"}"#)
         );
         assert_eq!(
-            json(&serde_json::to_string(&Event::File { mode: 0o644, size: 5 }).unwrap()),
+            json(
+                &serde_json::to_string(&Event::File {
+                    mode: 0o644,
+                    size: 5
+                })
+                .unwrap()
+            ),
             json(r#"{"kind":"file","mode":420,"size":5}"#)
         );
-        assert_eq!(json(&serde_json::to_string(&Event::Eof).unwrap()), json(r#"{"kind":"eof"}"#));
+        assert_eq!(
+            json(&serde_json::to_string(&Event::Eof).unwrap()),
+            json(r#"{"kind":"eof"}"#)
+        );
         assert_eq!(
             json(&serde_json::to_string(&Event::ready()).unwrap()),
             json(r#"{"kind":"ready"}"#)
@@ -642,12 +710,18 @@ mod tests {
             json(&serde_json::to_string(&Event::Written { size: 9 }).unwrap()),
             json(r#"{"kind":"written","size":9}"#)
         );
-        assert_eq!(json(&serde_json::to_string(&Event::Synced).unwrap()), json(r#"{"kind":"synced"}"#));
+        assert_eq!(
+            json(&serde_json::to_string(&Event::Synced).unwrap()),
+            json(r#"{"kind":"synced"}"#)
+        );
         assert_eq!(
             json(&serde_json::to_string(&Event::Configured).unwrap()),
             json(r#"{"kind":"configured"}"#)
         );
-        assert_eq!(json(&serde_json::to_string(&Event::Ok).unwrap()), json(r#"{"kind":"ok"}"#));
+        assert_eq!(
+            json(&serde_json::to_string(&Event::Ok).unwrap()),
+            json(r#"{"kind":"ok"}"#)
+        );
 
         // And they parse back.
         for raw in [
@@ -687,7 +761,10 @@ mod tests {
         write_message(&mut buf, &Request::Ping).unwrap();
         write_message(&mut buf, &Request::read_file("/x")).unwrap();
         let mut rd = &buf[..];
-        assert_eq!(read_message::<_, Request>(&mut rd).unwrap(), Some(Request::Ping));
+        assert_eq!(
+            read_message::<_, Request>(&mut rd).unwrap(),
+            Some(Request::Ping)
+        );
         assert_eq!(
             read_message::<_, Request>(&mut rd).unwrap(),
             Some(Request::read_file("/x"))
@@ -708,7 +785,9 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(&((MAX_FRAME + 1) as u32).to_be_bytes());
         // No body needed: the length is rejected before reading it.
-        assert!(matches!(read_frame(&mut &buf[..]), Err(FrameError::TooLarge(n)) if n == MAX_FRAME + 1));
+        assert!(
+            matches!(read_frame(&mut &buf[..]), Err(FrameError::TooLarge(n)) if n == MAX_FRAME + 1)
+        );
 
         assert!(write_frame_body(&mut Vec::new(), &vec![0u8; MAX_FRAME + 1]).is_err());
     }

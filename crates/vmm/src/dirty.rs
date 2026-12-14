@@ -5,8 +5,8 @@
 // clear the set. The tracking granule is 16 KiB (the host page size validated
 // by the feasibility gate in Task 1).
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PAGE: usize = 16384; // tracking granule (feasibility gate Task 1: 16 KiB host page)
 

@@ -45,7 +45,9 @@ impl VsockDevice {
     fn service_events(&mut self, evq: &mut Virtqueue, mem: &GuestRam) -> bool {
         let mut delivered = false;
         while !self.pending_events.is_empty() {
-            let Some(chain) = evq.pop_avail(mem) else { break };
+            let Some(chain) = evq.pop_avail(mem) else {
+                break;
+            };
             let cap: usize = chain
                 .descriptors
                 .iter()

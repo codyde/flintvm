@@ -30,6 +30,10 @@ decisions on your own, and manage up: the lead wants clear, honest updates.
 - The Mac is shared with other lanes: use `cargo build -j 4`, keep test VMs ≤1 GiB,
   always kill VMs and remove temp files you create, never run `sudo`, and never touch
   `~/flint/work/<other lane>`.
+- Test scripts on the Mac must always terminate: give every socket a timeout, treat
+  `recv()` returning empty bytes as EOF (never loop on it), and wrap long runs in
+  `timeout`. Orphaned `python3 -` heredocs spinning at 100% CPU have cost hours of
+  testbed time. Check `ps -axo pid,etime,%cpu,command -r | head` before you finish.
 - `brew` is available; always prefix with `HOMEBREW_NO_AUTO_UPDATE=1`. Ask the lead
   before adding a runtime dependency that users would have to install.
 - The local Linux machine is x86_64 without rustup; do not build there except plain

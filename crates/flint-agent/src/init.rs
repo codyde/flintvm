@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -27,7 +27,9 @@ pub struct BootConfig {
 pub fn parse_cmdline(cmdline: &str) -> BootConfig {
     let mut cfg = BootConfig::default();
     for tok in cmdline.split_whitespace() {
-        let Some((key, value)) = tok.split_once('=') else { continue };
+        let Some((key, value)) = tok.split_once('=') else {
+            continue;
+        };
         match key {
             "flint.hostname" => cfg.hostname = Some(value.to_string()),
             "flint.ip" => cfg.ip = Some(value.to_string()),
@@ -53,7 +55,10 @@ pub fn is_init() -> bool {
 
 /// Monotonic milliseconds since boot (the clock `ping` reports).
 pub fn uptime_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
@@ -131,7 +136,13 @@ pub fn mount_basics() {
     let _ = mount("devtmpfs", "/dev", "devtmpfs", 0, None);
     let _ = mount("proc", "/proc", "proc", 0, None);
     let _ = mount("sysfs", "/sys", "sysfs", 0, None);
-    match mount("devpts", "/dev/pts", "devpts", 0, Some("mode=0620,gid=5,ptmxmode=0666")) {
+    match mount(
+        "devpts",
+        "/dev/pts",
+        "devpts",
+        0,
+        Some("mode=0620,gid=5,ptmxmode=0666"),
+    ) {
         Ok(()) => {}
         Err(e) => console(&format!("mount /dev/pts: {e}")),
     }
@@ -188,12 +199,7 @@ pub fn boot(is_init: bool) {
         console(&format!("bring up lo: {e}"));
     }
     if let Some(cidr) = &cfg.ip {
-        match crate::net::configure_from_cidr(
-            "eth0",
-            cidr,
-            cfg.gateway.as_deref(),
-            &cfg.dns,
-        ) {
+        match crate::net::configure_from_cidr("eth0", cidr, cfg.gateway.as_deref(), &cfg.dns) {
             Ok(()) => console(&format!("eth0 up ({cidr})")),
             Err(e) => console(&format!("configure eth0 ({cidr}): {e}")),
         }
@@ -231,7 +237,12 @@ fn reaper_wake_pipe() -> &'static (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
         // an inherited fd would just be one extra harmless descriptor); keep
         // both blocking, and make the write side tolerant of a full pipe.
         let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        assert_eq!(rc, 0, "reaper wake pipe: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            rc,
+            0,
+            "reaper wake pipe: {}",
+            std::io::Error::last_os_error()
+        );
         // SAFETY: pipe() returned two fresh, uniquely owned descriptors.
         unsafe {
             (
@@ -274,7 +285,10 @@ where
 
 /// Fork a child whose raw wait status is written to `status_w` by the reaper.
 /// The caller polls the pipe; no executor thread is needed.
-pub fn fork_registered_with_status<F>(child: F, status_w: std::os::fd::OwnedFd) -> std::io::Result<libc::pid_t>
+pub fn fork_registered_with_status<F>(
+    child: F,
+    status_w: std::os::fd::OwnedFd,
+) -> std::io::Result<libc::pid_t>
 where
     F: FnOnce(),
 {
@@ -385,36 +399,54 @@ extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
 pub fn install_shutdown_handler() {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        console(&format!("shutdown pipe: {}", std::io::Error::last_os_error()));
+        console(&format!(
+            "shutdown pipe: {}",
+            std::io::Error::last_os_error()
+        ));
         return;
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
     // SAFETY: the handler only writes one byte to a pipe created above.
     SHUTDOWN_FD.store(write_fd, Ordering::Relaxed);
     unsafe {
-        libc::signal(libc::SIGTERM, on_shutdown_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_shutdown_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            on_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_shutdown_signal as *const () as libc::sighandler_t,
+        );
     }
-    let _ = thread::Builder::new().name("shutdown".into()).spawn(move || {
-        let mut byte = 0u8;
-        loop {
-            let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-            if n == 1 {
-                break;
+    let _ = thread::Builder::new()
+        .name("shutdown".into())
+        .spawn(move || {
+            let mut byte = 0u8;
+            loop {
+                let n =
+                    unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+                if n == 1 {
+                    break;
+                }
+                if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                return;
             }
-            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-        poweroff(false);
-    });
+            poweroff(false);
+        });
 }
 
 /// `sync` then power off (or reboot). Never returns (unless reboot is denied,
 /// e.g. when the agent is not PID 1, in which case the process exits).
 pub fn poweroff(reboot: bool) -> ! {
-    console(if reboot { "reboot requested" } else { "poweroff requested" });
+    console(if reboot {
+        "reboot requested"
+    } else {
+        "poweroff requested"
+    });
     unsafe { libc::sync() };
     let cmd = if reboot {
         libc::LINUX_REBOOT_CMD_RESTART
@@ -449,7 +481,10 @@ mod tests {
 
     #[test]
     fn cmdline_without_flint_args_is_empty() {
-        assert_eq!(parse_cmdline("console=ttyS0 root=/dev/vda rw"), BootConfig::default());
+        assert_eq!(
+            parse_cmdline("console=ttyS0 root=/dev/vda rw"),
+            BootConfig::default()
+        );
         assert_eq!(parse_cmdline(""), BootConfig::default());
     }
 

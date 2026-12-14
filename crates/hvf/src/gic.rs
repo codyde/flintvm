@@ -48,12 +48,8 @@ impl HvfGicV3 {
 
         // Place dist+redist just below `gic_top`; guard against a `gic_top` too
         // small to hold them rather than underflow-panicking.
-        let redist_base = gic_top
-            .checked_sub(redist_size)
-            .ok_or(Error::GicCreate)?;
-        let dist_base = redist_base
-            .checked_sub(dist_size)
-            .ok_or(Error::GicCreate)?;
+        let redist_base = gic_top.checked_sub(redist_size).ok_or(Error::GicCreate)?;
+        let dist_base = redist_base.checked_sub(dist_size).ok_or(Error::GicCreate)?;
 
         // Retained OS object; Apple says os_release when done. We intentionally
         // leak it (process-lifetime, single GIC) — matches hv_vm_config_create
@@ -73,7 +69,12 @@ impl HvfGicV3 {
             return Err(Error::GicCreate);
         }
 
-        Ok(Self { dist_base, dist_size, redist_base, redist_size })
+        Ok(Self {
+            dist_base,
+            dist_size,
+            redist_base,
+            redist_size,
+        })
     }
 
     /// The FDT interrupt-controller description implied by this GIC's placement.
@@ -122,7 +123,6 @@ impl HvfGicV3 {
             result
         }
     }
-
 }
 
 /// Restore the in-kernel GIC distributor/redistributor state from a snapshot blob.

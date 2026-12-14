@@ -24,43 +24,85 @@ use std::time::Duration;
 /// The sysregs captured for snapshot/restore (EL1 guest-resume set + the EL2 regs
 /// set at boot + the generic timer). MPIDR_EL1 is set at vCPU create, not here.
 const SAVED_SYSREGS: &[hv_sys_reg_t] = &[
-    hv_sys_reg_t_HV_SYS_REG_SCTLR_EL1, hv_sys_reg_t_HV_SYS_REG_TTBR0_EL1,
-    hv_sys_reg_t_HV_SYS_REG_TTBR1_EL1, hv_sys_reg_t_HV_SYS_REG_TCR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_MAIR_EL1, hv_sys_reg_t_HV_SYS_REG_AMAIR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_VBAR_EL1, hv_sys_reg_t_HV_SYS_REG_SP_EL0,
-    hv_sys_reg_t_HV_SYS_REG_SP_EL1, hv_sys_reg_t_HV_SYS_REG_ELR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_SPSR_EL1, hv_sys_reg_t_HV_SYS_REG_ESR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_FAR_EL1, hv_sys_reg_t_HV_SYS_REG_CONTEXTIDR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_TPIDR_EL0, hv_sys_reg_t_HV_SYS_REG_TPIDR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_TPIDRRO_EL0, hv_sys_reg_t_HV_SYS_REG_CPACR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_CSSELR_EL1, hv_sys_reg_t_HV_SYS_REG_AFSR0_EL1,
-    hv_sys_reg_t_HV_SYS_REG_AFSR1_EL1, hv_sys_reg_t_HV_SYS_REG_PAR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_SCTLR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_TTBR0_EL1,
+    hv_sys_reg_t_HV_SYS_REG_TTBR1_EL1,
+    hv_sys_reg_t_HV_SYS_REG_TCR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_MAIR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_AMAIR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_VBAR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_SP_EL0,
+    hv_sys_reg_t_HV_SYS_REG_SP_EL1,
+    hv_sys_reg_t_HV_SYS_REG_ELR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_SPSR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_ESR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_FAR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_CONTEXTIDR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_TPIDR_EL0,
+    hv_sys_reg_t_HV_SYS_REG_TPIDR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_TPIDRRO_EL0,
+    hv_sys_reg_t_HV_SYS_REG_CPACR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_CSSELR_EL1,
+    hv_sys_reg_t_HV_SYS_REG_AFSR0_EL1,
+    hv_sys_reg_t_HV_SYS_REG_AFSR1_EL1,
+    hv_sys_reg_t_HV_SYS_REG_PAR_EL1,
     hv_sys_reg_t_HV_SYS_REG_MDSCR_EL1,
-    hv_sys_reg_t_HV_SYS_REG_CNTV_CTL_EL0, hv_sys_reg_t_HV_SYS_REG_CNTV_CVAL_EL0,
-    hv_sys_reg_t_HV_SYS_REG_CNTKCTL_EL1, hv_sys_reg_t_HV_SYS_REG_CNTP_CTL_EL0,
+    hv_sys_reg_t_HV_SYS_REG_CNTV_CTL_EL0,
+    hv_sys_reg_t_HV_SYS_REG_CNTV_CVAL_EL0,
+    hv_sys_reg_t_HV_SYS_REG_CNTKCTL_EL1,
+    hv_sys_reg_t_HV_SYS_REG_CNTP_CTL_EL0,
     hv_sys_reg_t_HV_SYS_REG_CNTP_CVAL_EL0,
     // Pointer-authentication keys: the kernel signs return addresses with these
     // (pac*/aut* instructions). A restored vCPU with different keys fails `autiasp`
     // and crashes — these MUST be captured.
-    hv_sys_reg_t_HV_SYS_REG_APIAKEYLO_EL1, hv_sys_reg_t_HV_SYS_REG_APIAKEYHI_EL1,
-    hv_sys_reg_t_HV_SYS_REG_APIBKEYLO_EL1, hv_sys_reg_t_HV_SYS_REG_APIBKEYHI_EL1,
-    hv_sys_reg_t_HV_SYS_REG_APDAKEYLO_EL1, hv_sys_reg_t_HV_SYS_REG_APDAKEYHI_EL1,
-    hv_sys_reg_t_HV_SYS_REG_APDBKEYLO_EL1, hv_sys_reg_t_HV_SYS_REG_APDBKEYHI_EL1,
-    hv_sys_reg_t_HV_SYS_REG_APGAKEYLO_EL1, hv_sys_reg_t_HV_SYS_REG_APGAKEYHI_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APIAKEYLO_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APIAKEYHI_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APIBKEYLO_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APIBKEYHI_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APDAKEYLO_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APDAKEYHI_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APDBKEYLO_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APDBKEYHI_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APGAKEYLO_EL1,
+    hv_sys_reg_t_HV_SYS_REG_APGAKEYHI_EL1,
 ];
 
 /// GP registers captured: X0..X30, PC, CPSR (33 entries, in this order).
 /// SP_EL0/EL1 are captured as sysregs. X29=FP, X30=LR.
 const SAVED_GP: &[hv_reg_t] = &[
-    hv_reg_t_HV_REG_X0,  hv_reg_t_HV_REG_X1,  hv_reg_t_HV_REG_X2,  hv_reg_t_HV_REG_X3,
-    hv_reg_t_HV_REG_X4,  hv_reg_t_HV_REG_X5,  hv_reg_t_HV_REG_X6,  hv_reg_t_HV_REG_X7,
-    hv_reg_t_HV_REG_X8,  hv_reg_t_HV_REG_X9,  hv_reg_t_HV_REG_X10, hv_reg_t_HV_REG_X11,
-    hv_reg_t_HV_REG_X12, hv_reg_t_HV_REG_X13, hv_reg_t_HV_REG_X14, hv_reg_t_HV_REG_X15,
-    hv_reg_t_HV_REG_X16, hv_reg_t_HV_REG_X17, hv_reg_t_HV_REG_X18, hv_reg_t_HV_REG_X19,
-    hv_reg_t_HV_REG_X20, hv_reg_t_HV_REG_X21, hv_reg_t_HV_REG_X22, hv_reg_t_HV_REG_X23,
-    hv_reg_t_HV_REG_X24, hv_reg_t_HV_REG_X25, hv_reg_t_HV_REG_X26, hv_reg_t_HV_REG_X27,
-    hv_reg_t_HV_REG_X28, hv_reg_t_HV_REG_X29, hv_reg_t_HV_REG_X30,
-    hv_reg_t_HV_REG_PC,  hv_reg_t_HV_REG_CPSR,
+    hv_reg_t_HV_REG_X0,
+    hv_reg_t_HV_REG_X1,
+    hv_reg_t_HV_REG_X2,
+    hv_reg_t_HV_REG_X3,
+    hv_reg_t_HV_REG_X4,
+    hv_reg_t_HV_REG_X5,
+    hv_reg_t_HV_REG_X6,
+    hv_reg_t_HV_REG_X7,
+    hv_reg_t_HV_REG_X8,
+    hv_reg_t_HV_REG_X9,
+    hv_reg_t_HV_REG_X10,
+    hv_reg_t_HV_REG_X11,
+    hv_reg_t_HV_REG_X12,
+    hv_reg_t_HV_REG_X13,
+    hv_reg_t_HV_REG_X14,
+    hv_reg_t_HV_REG_X15,
+    hv_reg_t_HV_REG_X16,
+    hv_reg_t_HV_REG_X17,
+    hv_reg_t_HV_REG_X18,
+    hv_reg_t_HV_REG_X19,
+    hv_reg_t_HV_REG_X20,
+    hv_reg_t_HV_REG_X21,
+    hv_reg_t_HV_REG_X22,
+    hv_reg_t_HV_REG_X23,
+    hv_reg_t_HV_REG_X24,
+    hv_reg_t_HV_REG_X25,
+    hv_reg_t_HV_REG_X26,
+    hv_reg_t_HV_REG_X27,
+    hv_reg_t_HV_REG_X28,
+    hv_reg_t_HV_REG_X29,
+    hv_reg_t_HV_REG_X30,
+    hv_reg_t_HV_REG_PC,
+    hv_reg_t_HV_REG_CPSR,
 ];
 
 /// Per-vCPU GIC CPU-interface (ICC) registers captured for snapshot/restore. These
@@ -218,11 +260,21 @@ pub struct NoIrqVcpus;
 
 impl Vcpus for NoIrqVcpus {
     fn set_vtimer_irq(&self, _vcpuid: u64) {}
-    fn should_wait(&self, _vcpuid: u64) -> bool { false }
-    fn has_pending_irq(&self, _vcpuid: u64) -> bool { false }
-    fn get_pending_irq(&self, _vcpuid: u64) -> u32 { 0 }
-    fn handle_sysreg_read(&self, _vcpuid: u64, _reg: u32) -> Option<u64> { Some(0) }
-    fn handle_sysreg_write(&self, _vcpuid: u64, _reg: u32, _val: u64) -> bool { true }
+    fn should_wait(&self, _vcpuid: u64) -> bool {
+        false
+    }
+    fn has_pending_irq(&self, _vcpuid: u64) -> bool {
+        false
+    }
+    fn get_pending_irq(&self, _vcpuid: u64) -> u32 {
+        0
+    }
+    fn handle_sysreg_read(&self, _vcpuid: u64, _reg: u32) -> Option<u64> {
+        Some(0)
+    }
+    fn handle_sysreg_write(&self, _vcpuid: u64, _reg: u32, _val: u64) -> bool {
+        true
+    }
 }
 
 /// Re-protect an already-mapped guest range, process-globally. HVF's VM is a
@@ -241,7 +293,13 @@ static PROTECT_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn vm_protect_memory(guest_addr: u64, size: u64, flags: u64) -> Result<(), Error> {
     let _guard = PROTECT_LOCK.lock().unwrap();
-    let ret = unsafe { hv_vm_protect(guest_addr, size.try_into().unwrap(), flags as hv_memory_flags_t) };
+    let ret = unsafe {
+        hv_vm_protect(
+            guest_addr,
+            size.try_into().unwrap(),
+            flags as hv_memory_flags_t,
+        )
+    };
     if ret != HV_SUCCESS {
         Err(Error::MemoryProtect)
     } else {
@@ -368,7 +426,10 @@ pub struct HvfVcpu<'a> {
 /// buffer). `len` is `1 << sas` from the data-abort syndrome, so it is always one
 /// of 1, 2, 4, 8.
 fn encode_mmio_le(buf: &mut [u8], val: u64, len: usize) {
-    debug_assert!(matches!(len, 1 | 2 | 4 | 8), "mmio len must be 1/2/4/8, got {len}");
+    debug_assert!(
+        matches!(len, 1 | 2 | 4 | 8),
+        "mmio len must be 1/2/4/8, got {len}"
+    );
     let bytes = val.to_le_bytes();
     buf[..len].copy_from_slice(&bytes[..len]);
 }
@@ -376,7 +437,10 @@ fn encode_mmio_le(buf: &mut [u8], val: u64, len: usize) {
 /// Read `len` little-endian bytes from `buf` as a zero-extended `u64`. `len` is
 /// `1 << sas`, always one of 1, 2, 4, 8.
 fn decode_mmio_le(buf: &[u8], len: usize) -> u64 {
-    debug_assert!(matches!(len, 1 | 2 | 4 | 8), "mmio len must be 1/2/4/8, got {len}");
+    debug_assert!(
+        matches!(len, 1 | 2 | 4 | 8),
+        "mmio len must be 1/2/4/8, got {len}"
+    );
     let mut bytes = [0u8; 8];
     bytes[..len].copy_from_slice(&buf[..len]);
     u64::from_le_bytes(bytes)
@@ -463,9 +527,8 @@ impl HvfVcpu<'_> {
     /// (`set_secondary_state`, X0 = PSCI context id). Sets EL1 CPSR,
     /// `PC = entry_addr`, and `X0 = x0`.
     fn setup_registers(&self, entry_addr: u64, x0: u64) -> Result<(), Error> {
-        let ret = unsafe {
-            hv_vcpu_set_reg(self.vcpuid, hv_reg_t_HV_REG_CPSR, PSTATE_EL1_FAULT_BITS_64)
-        };
+        let ret =
+            unsafe { hv_vcpu_set_reg(self.vcpuid, hv_reg_t_HV_REG_CPSR, PSTATE_EL1_FAULT_BITS_64) };
         if ret != HV_SUCCESS {
             return Err(Error::VcpuInitialRegisters);
         }
@@ -580,9 +643,7 @@ impl HvfVcpu<'_> {
         let simd = (0u32..32)
             .map(|q| -> Result<u128, Error> {
                 let mut val: hv_simd_fp_uchar16_t = 0;
-                let ret = unsafe {
-                    hv_vcpu_get_simd_fp_reg(self.vcpuid, q, &mut val)
-                };
+                let ret = unsafe { hv_vcpu_get_simd_fp_reg(self.vcpuid, q, &mut val) };
                 if ret != HV_SUCCESS {
                     Err(Error::VcpuReadRegister)
                 } else {
@@ -604,7 +665,15 @@ impl HvfVcpu<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let host_counter = unsafe { mach_absolute_time() };
         Ok(VcpuState {
-            gp, sysregs, vtimer_mask, vtimer_offset, simd, fpcr, fpsr, icc, host_counter,
+            gp,
+            sysregs,
+            vtimer_mask,
+            vtimer_offset,
+            simd,
+            fpcr,
+            fpsr,
+            icc,
+            host_counter,
         })
     }
 
@@ -894,8 +963,7 @@ impl HvfVcpu<'_> {
                     return Ok(VcpuExit::WaitForEventExpired);
                 }
 
-                let timeout =
-                    Duration::from_nanos((cval - cntvct) * (1_000_000_000 / self.cntfrq));
+                let timeout = Duration::from_nanos((cval - cntvct) * (1_000_000_000 / self.cntfrq));
                 Ok(VcpuExit::WaitForEventTimeout(timeout))
             }
             EC_AA64_HVC => self.handle_psci_request(),
@@ -920,7 +988,11 @@ mod mmio_tests {
             encode_mmio_le(&mut buf, val, len);
             let expected = &val.to_le_bytes()[..len];
             assert_eq!(&buf[..len], expected, "encode len={len}");
-            let mask = if len == 8 { u64::MAX } else { (1u64 << (len * 8)) - 1 };
+            let mask = if len == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (len * 8)) - 1
+            };
             assert_eq!(decode_mmio_le(&buf, len), val & mask, "decode len={len}");
         }
     }
@@ -975,7 +1047,9 @@ mod snapshot_tests {
             sysregs: vec![(1, 0xaaaa), (2, 0xbbbb)],
             vtimer_mask: true,
             vtimer_offset: 0x1234,
-            simd: (0u128..32).map(|i| i * 0x0101_0101_0101_0101_0101_0101_0101_0101).collect(),
+            simd: (0u128..32)
+                .map(|i| i * 0x0101_0101_0101_0101_0101_0101_0101_0101)
+                .collect(),
             fpcr: 0x00_00_00_00,
             fpsr: 0x0000_0000,
             icc: vec![(1, 0x11), (2, 0x22)],

@@ -13,8 +13,8 @@
 pub mod device_manager;
 pub mod dirty;
 pub mod fuzz;
-pub mod reset;
 pub mod names;
+pub mod reset;
 pub mod snapshot;
 pub mod vstate;
 pub mod waker;

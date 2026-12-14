@@ -9,12 +9,12 @@ use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use flint_devices::bus::{Bus, BusDevice};
-use flint_hvf::{HvfVcpu, NoIrqVcpus, VcpuExit, Vcpus};
 use crate::dirty::{DirtyTracker, PAGE};
 use crate::fuzz::controller::FuzzController;
 use crate::reset::ResetPoint;
 use crate::snapshot::VcpuCheckpoint;
+use flint_devices::bus::{Bus, BusDevice};
+use flint_hvf::{HvfVcpu, NoIrqVcpus, VcpuExit, Vcpus};
 
 /// Host SIGINT/SIGTERM stop flag for fuzz mode. The fuzz path has no guest
 /// console to take a Ctrl-C, so `boot --fuzz` installs a signal handler that
@@ -125,12 +125,14 @@ pub struct VcpuManager {
 /// A snapshot handler: invoked on the elected leader vCPU thread once every
 /// vCPU has saved its register state. Receives the per-vCPU checkpoints and
 /// performs the global capture (RAM + GIC + device records) and file write.
-type SnapshotHandler = Box<dyn Fn(Vec<VcpuCheckpoint>, Option<String>) -> Result<(), String> + Send + Sync>;
+type SnapshotHandler =
+    Box<dyn Fn(Vec<VcpuCheckpoint>, Option<String>) -> Result<(), String> + Send + Sync>;
 
 /// Builds and stores a `ResetPoint` from the vCPU checkpoints collected at the
 /// barrier (capture RAM and devices). Runs on the leader vCPU
 /// thread with all vCPUs parked.
-pub type CheckpointHandler = Box<dyn Fn(Vec<VcpuCheckpoint>, Option<String>) -> Result<(), String> + Send + Sync>;
+pub type CheckpointHandler =
+    Box<dyn Fn(Vec<VcpuCheckpoint>, Option<String>) -> Result<(), String> + Send + Sync>;
 
 /// Rolls live RAM/GIC/device state back to the current `ResetPoint`. Runs on the
 /// leader vCPU thread with all vCPUs parked. Per-vCPU register restore happens
@@ -181,7 +183,9 @@ impl VcpuManager {
     /// has rendezvoused and saved its state.
     pub fn set_snapshot_handler(
         self: &mut Arc<Self>,
-        handler: Box<dyn Fn(Vec<VcpuCheckpoint>, Option<String>) -> Result<(), String> + Send + Sync>,
+        handler: Box<
+            dyn Fn(Vec<VcpuCheckpoint>, Option<String>) -> Result<(), String> + Send + Sync,
+        >,
     ) {
         let me = Arc::get_mut(self).expect("set_snapshot_handler must be called before run");
         me.snapshot_handler = Some(handler);
@@ -271,10 +275,13 @@ impl VcpuManager {
         if !self.wait_for_vcpus(Duration::from_millis(500)) {
             return false;
         }
-        let Some(ids) = self.begin_rendezvous() else { return false };
+        let Some(ids) = self.begin_rendezvous() else {
+            return false;
+        };
         let (done, result) = mpsc::channel();
         *self.snapshot_request.lock().unwrap() = Some(SnapshotRequest {
-            name: name.map(str::to_owned), done,
+            name: name.map(str::to_owned),
+            done,
         });
         self.collected.lock().unwrap().clear();
         self.snapshot_req.store(true, Ordering::Release);
@@ -313,7 +320,9 @@ impl VcpuManager {
         if !self.wait_for_vcpus(Duration::from_millis(500)) {
             return false;
         }
-        let Some(ids) = self.begin_rendezvous() else { return false };
+        let Some(ids) = self.begin_rendezvous() else {
+            return false;
+        };
         self.pause_req.store(true, Ordering::Release);
         Self::broadcast_exit(ids);
         // The leader flips `paused` between the two barriers; wait for that.
@@ -365,7 +374,9 @@ impl VcpuManager {
         if self.checkpoint_handler.is_none() {
             return;
         }
-        let Some(ids) = self.begin_rendezvous() else { return };
+        let Some(ids) = self.begin_rendezvous() else {
+            return;
+        };
         self.collected.lock().unwrap().clear();
         self.checkpoint_req.store(true, Ordering::Release);
         Self::broadcast_exit(ids);
@@ -380,7 +391,9 @@ impl VcpuManager {
         if self.reset_handler.is_none() || self.reset_point.lock().unwrap().is_none() {
             return;
         }
-        let Some(ids) = self.begin_rendezvous() else { return };
+        let Some(ids) = self.begin_rendezvous() else {
+            return;
+        };
         self.reset_req.store(true, Ordering::Release);
         Self::broadcast_exit(ids);
     }
@@ -602,7 +615,11 @@ impl VcpuManager {
                         let (code, in_len) = {
                             let mut dev = fuzz_dev.lock().unwrap();
                             let mut b = [0u8; 4];
-                            dev.read(ctrl_base, flint_devices::fuzz::protocol::reg::INPUT_LEN, &mut b);
+                            dev.read(
+                                ctrl_base,
+                                flint_devices::fuzz::protocol::reg::INPUT_LEN,
+                                &mut b,
+                            );
                             (dev.crash_code(), u32::from_le_bytes(b))
                         };
                         let len = controller.on_crash(&mut vcpu, code, in_len)?;
@@ -622,7 +639,8 @@ impl VcpuManager {
                             PAGE as u64,
                             (flint_hvf::bindings::HV_MEMORY_READ
                                 | flint_hvf::bindings::HV_MEMORY_WRITE
-                                | flint_hvf::bindings::HV_MEMORY_EXEC) as u64,
+                                | flint_hvf::bindings::HV_MEMORY_EXEC)
+                                as u64,
                         )
                         .expect("dirty-tracking re-grant of guest page failed");
                     } else {
@@ -646,7 +664,12 @@ impl VcpuManager {
         }
     }
 
-    fn run_secondary(self: &Arc<Self>, mpidr: u64, entry: u64, ctx: u64) -> Result<(), flint_hvf::Error> {
+    fn run_secondary(
+        self: &Arc<Self>,
+        mpidr: u64,
+        entry: u64,
+        ctx: u64,
+    ) -> Result<(), flint_hvf::Error> {
         let vcpu = HvfVcpu::new(mpidr)?;
         // Register before the first run() so a shutdown broadcast reaches us.
         self.vcpuids.lock().unwrap().push(vcpu.id());
@@ -717,9 +740,7 @@ impl VcpuManager {
             bar.wait();
             // Park here until resume (or shutdown). `rendezvous_active` stays set
             // so CPU_ON stays frozen and no other rendezvous can start.
-            while self.paused.load(Ordering::Acquire)
-                && !self.shutdown.load(Ordering::Acquire)
-            {
+            while self.paused.load(Ordering::Acquire) && !self.shutdown.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(5));
             }
             // Departure barrier: the leader reopens CPU_ON only after every vCPU
@@ -759,7 +780,11 @@ impl VcpuManager {
                 .clone()
                 .expect("snap_barrier set when checkpoint_req is set");
             if bar.wait().is_leader() {
-                self.run_collect_leader(&self.checkpoint_handler, &self.checkpoint_req, "checkpoint");
+                self.run_collect_leader(
+                    &self.checkpoint_handler,
+                    &self.checkpoint_req,
+                    "checkpoint",
+                );
             }
             bar.wait();
             return true;
@@ -922,9 +947,10 @@ impl VcpuManager {
         let result = match failed {
             Some((mpidr, e)) => Err(format!("vcpu {mpidr:#x} save_state failed: {e}")),
             None => match handler {
-                Some(h) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    h(checkpoints, name)
-                })).unwrap_or_else(|_| Err("handler panicked".into())),
+                Some(h) => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(checkpoints, name)))
+                        .unwrap_or_else(|_| Err("handler panicked".into()))
+                }
                 None => Err("no handler installed".into()),
             },
         };
@@ -969,8 +995,10 @@ impl VcpuManager {
             })
             .map(|c| c.state.host_counter)
             .unwrap_or(0);
-        self.reset_vtimer_offset
-            .store(flint_hvf::shared_vtimer_offset(primary_hc), Ordering::Release);
+        self.reset_vtimer_offset.store(
+            flint_hvf::shared_vtimer_offset(primary_hc),
+            Ordering::Release,
+        );
 
         self.reset_req.store(false, Ordering::Release);
         self.rendezvous_active.store(false, Ordering::Relaxed);
@@ -1017,7 +1045,10 @@ mod tests {
                 }
             }));
             let (done, result) = mpsc::channel();
-            *m.snapshot_request.lock().unwrap() = Some(SnapshotRequest { name: Some("test".into()), done });
+            *m.snapshot_request.lock().unwrap() = Some(SnapshotRequest {
+                name: Some("test".into()),
+                done,
+            });
             m.snapshot_req.store(true, Ordering::Release);
             m.rendezvous_active.store(true, Ordering::Release);
             m.run_collect_leader(&m.snapshot_handler, &m.snapshot_req, "snapshot");
@@ -1031,7 +1062,10 @@ mod tests {
     fn vcpu_capture_failure_reports_failure_without_running_handler() {
         let mut m = mgr(1);
         m.set_snapshot_handler(Box::new(|_, _| panic!("must not run")));
-        m.collected.lock().unwrap().push((0, Err(flint_hvf::Error::VcpuReadRegister)));
+        m.collected
+            .lock()
+            .unwrap()
+            .push((0, Err(flint_hvf::Error::VcpuReadRegister)));
         let (done, result) = mpsc::channel();
         *m.snapshot_request.lock().unwrap() = Some(SnapshotRequest { name: None, done });
         m.run_collect_leader(&m.snapshot_handler, &m.snapshot_req, "snapshot");

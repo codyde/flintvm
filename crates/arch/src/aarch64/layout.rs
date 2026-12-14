@@ -50,7 +50,9 @@ pub fn fdt_addr(ram_size: u64) -> u64 {
 /// window in the bump-allocated region (serial is always allocated first at
 /// MMIO_BASE).
 pub fn default_cmdline() -> String {
-    format!("console=ttyS0 earlycon=uart8250,mmio,{MMIO_BASE:#x} root=/dev/vda rw rootwait reboot=k panic=1")
+    format!(
+        "console=ttyS0 earlycon=uart8250,mmio,{MMIO_BASE:#x} root=/dev/vda rw rootwait reboot=k panic=1"
+    )
 }
 
 #[cfg(test)]
@@ -66,7 +68,10 @@ mod tests {
         assert!(addr < RAM_BASE + ram_size, "fdt addr must be within RAM");
         // A 16 MiB kernel loaded at RAM_BASE must not reach the FDT.
         let kernel_size = 0x100_0000;
-        assert!(addr >= RAM_BASE + kernel_size, "fdt must clear a kernel at base");
+        assert!(
+            addr >= RAM_BASE + kernel_size,
+            "fdt must clear a kernel at base"
+        );
     }
 
     #[test]
@@ -100,7 +105,10 @@ mod tests {
     #[test]
     fn default_cmdline_references_mmio_base() {
         let cmdline = default_cmdline();
-        assert!(cmdline.contains(&format!("{MMIO_BASE:#x}")), "cmdline: {cmdline}");
+        assert!(
+            cmdline.contains(&format!("{MMIO_BASE:#x}")),
+            "cmdline: {cmdline}"
+        );
         assert!(cmdline.contains("earlycon"), "cmdline: {cmdline}");
     }
 

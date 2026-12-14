@@ -12,12 +12,12 @@ use std::ffi::CString;
 use std::io::{self, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flint_proto::{Event, ExecOptions, Request, b64_decode, read_message};
+use flint_proto::{b64_decode, read_message, Event, ExecOptions, Request};
 
 use crate::init;
 use crate::Out;
@@ -68,9 +68,7 @@ pub fn run(
             if !std::path::Path::new(dir).is_dir() {
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             }
-            Some(
-                CString::new(dir).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?,
-            )
+            Some(CString::new(dir).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?)
         }
         None => None,
     };
@@ -170,7 +168,11 @@ pub fn run(
                 // A client that was still streaming stdin when the child died may
                 // have frames in flight; give it a short bounded window (only in
                 // that case) so its writes do not fail with EPIPE.
-                let wait_ms = if !stdin_closed && saw_stdin_data { 5 } else { 0 };
+                let wait_ms = if !stdin_closed && saw_stdin_data {
+                    5
+                } else {
+                    0
+                };
                 let mut pfd = libc::pollfd {
                     fd: conn_fd,
                     events: libc::POLLIN,
@@ -236,7 +238,11 @@ pub fn run(
         let mut i_stdin = usize::MAX;
         if !conn_buffered {
             i_conn = pfds.len();
-            pfds.push(libc::pollfd { fd: conn_fd, events: libc::POLLIN, revents: 0 });
+            pfds.push(libc::pollfd {
+                fd: conn_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
         }
         let i_exit = pfds.len();
         pfds.push(libc::pollfd {
@@ -301,12 +307,10 @@ pub fn run(
             }
         }
 
-        let conn_ready = conn_buffered
-            || (i_conn != usize::MAX && pfds[i_conn].revents & libc::POLLIN != 0);
+        let conn_ready =
+            conn_buffered || (i_conn != usize::MAX && pfds[i_conn].revents & libc::POLLIN != 0);
         if !conn_ready {
-            if i_conn != usize::MAX
-                && pfds[i_conn].revents & (libc::POLLHUP | libc::POLLERR) != 0
-            {
+            if i_conn != usize::MAX && pfds[i_conn].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 disconnected = true;
                 break;
             }
@@ -314,18 +318,16 @@ pub fn run(
         }
 
         match read_message::<_, Request>(rd) {
-            Ok(Some(req)) => {
-                handle_request(
-                    req,
-                    &mut stdin_closed,
-                    &mut stdin_pending,
-                    &mut saw_stdin_data,
-                    tty,
-                    control_fd.as_ref(),
-                    pid,
-                    false,
-                )
-            }
+            Ok(Some(req)) => handle_request(
+                req,
+                &mut stdin_closed,
+                &mut stdin_pending,
+                &mut saw_stdin_data,
+                tty,
+                control_fd.as_ref(),
+                pid,
+                false,
+            ),
             Ok(None) => {
                 disconnected = true;
                 break;
@@ -468,7 +470,11 @@ fn flush_pending(fd: &mut Option<OwnedFd>, pending: &mut VecDeque<u8>) {
         pending.make_contiguous();
         let (front, _) = pending.as_slices();
         let w = unsafe {
-            libc::write(f.as_raw_fd(), front.as_ptr() as *const libc::c_void, front.len())
+            libc::write(
+                f.as_raw_fd(),
+                front.as_ptr() as *const libc::c_void,
+                front.len(),
+            )
         };
         if w > 0 {
             pending.drain(..w as usize);
@@ -506,89 +512,93 @@ fn pump_combined(
     if let Some(f) = &stderr {
         set_nonblocking(f.as_raw_fd());
     }
-    thread::Builder::new().name("exec-out".into()).spawn(move || {
-        let mut fds: Vec<(OwnedFd, bool)> = Vec::new();
-        if let Some(f) = stdout {
-            fds.push((f, false));
-        }
-        if let Some(f) = stderr {
-            fds.push((f, true));
-        }
-        let mut buf = vec![0u8; PUMP_BUF];
-        while !fds.is_empty() {
-            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(fds.len() + 1);
-            pfds.push(libc::pollfd {
-                fd: stop_fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            for (f, _) in &fds {
-                pfds.push(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+    thread::Builder::new()
+        .name("exec-out".into())
+        .spawn(move || {
+            let mut fds: Vec<(OwnedFd, bool)> = Vec::new();
+            if let Some(f) = stdout {
+                fds.push((f, false));
             }
-            let n = unsafe {
-                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 1000)
-            };
-            if n < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            if let Some(f) = stderr {
+                fds.push((f, true));
+            }
+            let mut buf = vec![0u8; PUMP_BUF];
+            while !fds.is_empty() {
+                let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(fds.len() + 1);
+                pfds.push(libc::pollfd {
+                    fd: stop_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                for (f, _) in &fds {
+                    pfds.push(libc::pollfd {
+                        fd: f.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+                let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 1000) };
+                if n < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if n == 0 {
                     continue;
                 }
-                break;
-            }
-            if n == 0 {
-                continue;
-            }
-            if pfds[0].revents != 0 {
-                break;
-            }
-            let mut keep: Vec<(OwnedFd, bool)> = Vec::with_capacity(fds.len());
-            for (i, (f, is_stderr)) in fds.into_iter().enumerate() {
-                let re = pfds[i + 1].revents;
-                if re == 0 {
-                    keep.push((f, is_stderr));
-                    continue;
+                if pfds[0].revents != 0 {
+                    break;
                 }
-                let mut eof = false;
-                loop {
-                    let r = unsafe {
-                        libc::read(
-                            f.as_raw_fd(),
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
-                    };
-                    if r > 0 {
-                        let chunk = &buf[..r as usize];
-                        let ev = if is_stderr {
-                            Event::stderr(chunk)
-                        } else {
-                            Event::stdout(chunk)
+                let mut keep: Vec<(OwnedFd, bool)> = Vec::with_capacity(fds.len());
+                for (i, (f, is_stderr)) in fds.into_iter().enumerate() {
+                    let re = pfds[i + 1].revents;
+                    if re == 0 {
+                        keep.push((f, is_stderr));
+                        continue;
+                    }
+                    let mut eof = false;
+                    loop {
+                        let r = unsafe {
+                            libc::read(
+                                f.as_raw_fd(),
+                                buf.as_mut_ptr() as *mut libc::c_void,
+                                buf.len(),
+                            )
                         };
-                        if !out.send(&ev) {
-                            return; // client gone
-                        }
-                    } else if r == 0 {
-                        eof = true;
-                        break;
-                    } else {
-                        let e = io::Error::last_os_error();
-                        match e.kind() {
-                            io::ErrorKind::Interrupted => continue,
-                            io::ErrorKind::WouldBlock => break,
-                            _ => {
-                                eof = true;
-                                break;
+                        if r > 0 {
+                            let chunk = &buf[..r as usize];
+                            let ev = if is_stderr {
+                                Event::stderr(chunk)
+                            } else {
+                                Event::stdout(chunk)
+                            };
+                            if !out.send(&ev) {
+                                return; // client gone
+                            }
+                        } else if r == 0 {
+                            eof = true;
+                            break;
+                        } else {
+                            let e = io::Error::last_os_error();
+                            match e.kind() {
+                                io::ErrorKind::Interrupted => continue,
+                                io::ErrorKind::WouldBlock => break,
+                                _ => {
+                                    eof = true;
+                                    break;
+                                }
                             }
                         }
                     }
+                    if !eof && re & (libc::POLLHUP | libc::POLLERR) == 0 {
+                        keep.push((f, is_stderr));
+                    }
                 }
-                if !eof && re & (libc::POLLHUP | libc::POLLERR) == 0 {
-                    keep.push((f, is_stderr));
-                }
+                fds = keep;
             }
-            fds = keep;
-        }
-        let _ = done.send(());
-    })
+            let _ = done.send(());
+        })
 }
 
 fn signal_stop(fd: libc::c_int) {
@@ -652,7 +662,8 @@ fn build_env(
         env.insert(k.clone(), v.clone());
     }
     if opts.tty {
-        env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
     }
     for (k, v) in &opts.env {
         env.insert(k.clone(), v.clone());
@@ -663,8 +674,7 @@ fn build_env(
 fn env_strings(env: &std::collections::BTreeMap<String, String>) -> io::Result<Vec<CString>> {
     env.iter()
         .map(|(k, v)| {
-            CString::new(format!("{k}={v}"))
-                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+            CString::new(format!("{k}={v}")).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
         })
         .collect()
 }
@@ -694,7 +704,13 @@ fn parse_passwd_entry(line: &str) -> Option<UserInfo> {
     let _gecos = fields.next()?;
     let home = fields.next().unwrap_or("/").to_string();
     let shell = fields.next().unwrap_or("/bin/sh").to_string();
-    Some(UserInfo { name, uid, gid, home, shell })
+    Some(UserInfo {
+        name,
+        uid,
+        gid,
+        home,
+        shell,
+    })
 }
 
 fn passwd_entries() -> Vec<UserInfo> {
@@ -711,7 +727,11 @@ fn resolve_uid(uid: u32) -> io::Result<UserInfo> {
         return Ok(entry);
     }
     Ok(UserInfo {
-        name: if uid == 0 { "root".into() } else { uid.to_string() },
+        name: if uid == 0 {
+            "root".into()
+        } else {
+            uid.to_string()
+        },
         uid,
         gid: uid,
         home: if uid == 0 { "/root".into() } else { "/".into() },
@@ -787,7 +807,10 @@ fn parse_image_command(text: &str) -> io::Result<ImageCommand> {
             })
             .unwrap_or_default()
     };
-    Ok(ImageCommand { entrypoint: list("entrypoint"), cmd: list("cmd") })
+    Ok(ImageCommand {
+        entrypoint: list("entrypoint"),
+        cmd: list("cmd"),
+    })
 }
 
 /// The argv for `image_exec`: entrypoint + `args` when the request passes
@@ -799,7 +822,11 @@ pub fn image_default_argv(args: &[String]) -> io::Result<Vec<String>> {
 fn image_default_argv_at(dir: &std::path::Path, args: &[String]) -> io::Result<Vec<String>> {
     let text = std::fs::read_to_string(dir.join("cmd.json"))?;
     let command = parse_image_command(&text)?;
-    let tail = if args.is_empty() { command.cmd } else { args.to_vec() };
+    let tail = if args.is_empty() {
+        command.cmd
+    } else {
+        args.to_vec()
+    };
     let argv: Vec<String> = command.entrypoint.into_iter().chain(tail).collect();
     if argv.is_empty() {
         return Err(io::Error::new(
@@ -915,7 +942,16 @@ fn clamp_dim(v: u16) -> u16 {
 }
 
 fn spawn(cmd: SpawnCmd, exit_w: OwnedFd) -> io::Result<Spawned> {
-    let SpawnCmd { prog, argv, envp, cwd, cred, tty, rows, cols } = cmd;
+    let SpawnCmd {
+        prog,
+        argv,
+        envp,
+        cwd,
+        cred,
+        tty,
+        rows,
+        cols,
+    } = cmd;
 
     // Pointer arrays built before fork: the child may only run syscalls.
     let argv_ptrs: Vec<*const libc::c_char> = argv
@@ -1188,7 +1224,10 @@ mod tests {
             env.get("HOME").map(String::as_str),
             Some(user.home.as_str())
         );
-        assert_eq!(env.get("USER").map(String::as_str), Some(user.name.as_str()));
+        assert_eq!(
+            env.get("USER").map(String::as_str),
+            Some(user.name.as_str())
+        );
     }
 
     #[test]
@@ -1206,10 +1245,7 @@ mod tests {
 
     #[test]
     fn image_defaults_directory() {
-        let dir = std::env::temp_dir().join(format!(
-            "flint-agent-defaults-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("flint-agent-defaults-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("env"), "PATH=/custom/bin\nFOO=bar\n").unwrap();
@@ -1226,10 +1262,7 @@ mod tests {
 
     #[test]
     fn image_default_command_follows_docker_semantics() {
-        let dir = std::env::temp_dir().join(format!(
-            "flint-agent-cmd-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("flint-agent-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1264,7 +1297,9 @@ mod tests {
         // Missing and malformed files are clean errors.
         let _ = std::fs::remove_file(dir.join("cmd.json"));
         assert_eq!(
-            image_default_argv_at(&dir, &none).unwrap_err().raw_os_error(),
+            image_default_argv_at(&dir, &none)
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::ENOENT)
         );
         std::fs::write(dir.join("cmd.json"), "not json").unwrap();
@@ -1280,7 +1315,10 @@ mod tests {
         let explicit = resolve_user("1000:65534").unwrap();
         assert_eq!((explicit.uid, explicit.gid), (1000, 65534));
         let numeric = resolve_user("0:0").unwrap();
-        assert_eq!((numeric.uid, numeric.gid, numeric.name.as_str()), (0, 0, "root"));
+        assert_eq!(
+            (numeric.uid, numeric.gid, numeric.name.as_str()),
+            (0, 0, "root")
+        );
     }
 
     #[test]

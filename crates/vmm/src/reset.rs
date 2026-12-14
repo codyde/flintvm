@@ -4,7 +4,11 @@
 /// Copy the entire pristine image over live RAM. Used when no dirty tracker is
 /// armed, so every page may have changed.
 pub fn rollback_full(pristine: &[u8], live: &mut [u8]) {
-    debug_assert_eq!(pristine.len(), live.len(), "pristine and live RAM must match in size");
+    debug_assert_eq!(
+        pristine.len(),
+        live.len(),
+        "pristine and live RAM must match in size"
+    );
     live.copy_from_slice(pristine);
 }
 
@@ -12,7 +16,11 @@ pub fn rollback_full(pristine: &[u8], live: &mut [u8]) {
 /// `page` is the tracking granule (`crate::dirty::PAGE`). Indices past the end
 /// of RAM are skipped (defensive — `drain()` never emits them).
 pub fn rollback_pages(pristine: &[u8], live: &mut [u8], pages: &[u64], page: usize) {
-    debug_assert_eq!(pristine.len(), live.len(), "pristine and live RAM must match in size");
+    debug_assert_eq!(
+        pristine.len(),
+        live.len(),
+        "pristine and live RAM must match in size"
+    );
     for &p in pages {
         let start = (p as usize) * page;
         if start >= live.len() {
@@ -127,9 +135,18 @@ mod tests {
         // Revert pages 1 and 3 only.
         rollback_pages(&pristine, &mut live, &[1, 3], PG);
         assert!(live[0..PG].iter().all(|&b| b == 0xFF), "page 0 untouched");
-        assert!(live[PG..2 * PG].iter().all(|&b| b == 0xAA), "page 1 reverted");
-        assert!(live[2 * PG..3 * PG].iter().all(|&b| b == 0xFF), "page 2 untouched");
-        assert!(live[3 * PG..4 * PG].iter().all(|&b| b == 0xAA), "page 3 reverted");
+        assert!(
+            live[PG..2 * PG].iter().all(|&b| b == 0xAA),
+            "page 1 reverted"
+        );
+        assert!(
+            live[2 * PG..3 * PG].iter().all(|&b| b == 0xFF),
+            "page 2 untouched"
+        );
+        assert!(
+            live[3 * PG..4 * PG].iter().all(|&b| b == 0xAA),
+            "page 3 reverted"
+        );
     }
 
     #[test]
@@ -155,7 +172,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("memory.bin");
         let bytes = vec![0x7Eu8; PG * 3];
-        std::fs::File::create(&src).unwrap().write_all(&bytes).unwrap();
+        std::fs::File::create(&src)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
 
         let p = PristineRam::map_file_ro(&src, bytes.len()).unwrap();
         assert_eq!(p.as_slice(), &bytes[..]);

@@ -21,8 +21,8 @@ use std::thread;
 use std::time::Duration;
 
 use flint_proto::{
-    AGENT_PORT, AGENT_VERSION, Event, ExecOptions, FrameError, NetConfig, Request, b64_decode,
-    codes, error_code, read_message, write_message,
+    b64_decode, codes, error_code, read_message, write_message, Event, ExecOptions, FrameError,
+    NetConfig, Request, AGENT_PORT, AGENT_VERSION,
 };
 
 /// Frame writer shared by the connection thread and its output pumps.
@@ -155,7 +155,10 @@ fn main() {
 }
 
 fn set_send_timeout(fd: RawFd) {
-    let tv = libc::timeval { tv_sec: 5, tv_usec: 0 };
+    let tv = libc::timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
     unsafe {
         libc::setsockopt(
             fd,
@@ -202,7 +205,9 @@ fn serve_stream(stream: UnixStream) {
     // Bound blocking writes: a client that stops reading must not wedge a
     // pump (or PID 1) forever.
     set_send_timeout(stream.as_raw_fd());
-    let Ok(read_half) = stream.try_clone() else { return };
+    let Ok(read_half) = stream.try_clone() else {
+        return;
+    };
     let mut rd = BufReader::new(read_half);
     let out = Arc::new(Out::new(stream));
 
@@ -211,13 +216,19 @@ fn serve_stream(stream: UnixStream) {
         Ok(None) => return, // client connected and left without a request
         Err(FrameError::TooLarge(n)) => {
             out.send(&Event::error(
-                format!("frame of {n} bytes exceeds the {}-byte limit", flint_proto::MAX_FRAME),
+                format!(
+                    "frame of {n} bytes exceeds the {}-byte limit",
+                    flint_proto::MAX_FRAME
+                ),
                 codes::UNSUPPORTED,
             ));
             return;
         }
         Err(FrameError::Decode(e)) => {
-            out.send(&Event::error(format!("invalid request: {e}"), codes::UNSUPPORTED));
+            out.send(&Event::error(
+                format!("invalid request: {e}"),
+                codes::UNSUPPORTED,
+            ));
             return;
         }
         Err(FrameError::Io(e)) => {
@@ -257,28 +268,61 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             });
             Ok(())
         }
-        Request::Exec { argv, env, cwd, tty, rows, cols, user } => exec::run(
+        Request::Exec {
+            argv,
+            env,
+            cwd,
+            tty,
+            rows,
+            cols,
+            user,
+        } => exec::run(
             out.clone(),
             rd,
             argv,
-            ExecOptions { env, cwd, tty, rows, cols, user },
+            ExecOptions {
+                env,
+                cwd,
+                tty,
+                rows,
+                cols,
+                user,
+            },
         ),
         // The image's default command (OCI entrypoint + args or cmd), then the
         // same exec streaming path.
-        Request::ImageExec { args, env, cwd, tty, rows, cols, user } => {
+        Request::ImageExec {
+            args,
+            env,
+            cwd,
+            tty,
+            rows,
+            cols,
+            user,
+        } => {
             let argv = exec::image_default_argv(&args)?;
             exec::run(
                 out.clone(),
                 rd,
                 argv,
-                ExecOptions { env, cwd, tty, rows, cols, user },
+                ExecOptions {
+                    env,
+                    cwd,
+                    tty,
+                    rows,
+                    cols,
+                    user,
+                },
             )
         }
         Request::ReadFile { path } => fsops::read_file(out, &path),
         Request::WriteFile { path, mode, mkdirs } => {
             fsops::write_file(out, rd, &path, mode, mkdirs.unwrap_or(false))
         }
-        Request::Sync { unix_time_ns, entropy } => {
+        Request::Sync {
+            unix_time_ns,
+            entropy,
+        } => {
             do_sync(unix_time_ns, &entropy)?;
             out.send(&Event::Synced);
             Ok(())
@@ -316,8 +360,8 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
 // ---------------------------------------------------------------------------
 
 fn do_sync(unix_time_ns: i64, entropy_b64: &str) -> std::io::Result<()> {
-    let entropy = b64_decode(entropy_b64)
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let entropy =
+        b64_decode(entropy_b64).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     if entropy.len() < 32 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -381,12 +425,7 @@ fn do_configure(hostname: Option<&str>, net: Option<&NetConfig>) -> std::io::Res
     }
     if let Some(net) = net {
         let dns = net.dns.clone();
-        net::configure_from_cidr(
-            "eth0",
-            &net.ip,
-            net.gateway.as_deref(),
-            &dns,
-        )?;
+        net::configure_from_cidr("eth0", &net.ip, net.gateway.as_deref(), &dns)?;
     }
     Ok(())
 }
@@ -508,7 +547,12 @@ mod loopback_tests {
     #[test]
     fn exec_missing_binary_is_an_error() {
         let mut c = connect();
-        assert!(c.run(vec!["definitely-not-a-binary-xyz".into()], ExecOptions::default()).is_err());
+        assert!(c
+            .run(
+                vec!["definitely-not-a-binary-xyz".into()],
+                ExecOptions::default()
+            )
+            .is_err());
     }
 
     #[test]
@@ -534,10 +578,7 @@ mod loopback_tests {
         opts.rows = Some(31);
         opts.cols = Some(101);
         let out = c
-            .run(
-                vec!["sh".into(), "-c".into(), "stty size".into()],
-                opts,
-            )
+            .run(vec!["sh".into(), "-c".into(), "stty size".into()], opts)
             .unwrap();
         assert_eq!(out.code, Some(0));
         assert!(
@@ -593,7 +634,10 @@ mod loopback_tests {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_secs();
-                let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                let mut ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
                 unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
                 assert!((ts.tv_sec as u64).abs_diff(now) < 120);
             }
@@ -625,7 +669,11 @@ mod loopback_tests {
         let out = session.collect().unwrap();
         assert_eq!(out.code, Some(0));
         assert_eq!(out.stdout, b"done\n");
-        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]
@@ -641,7 +689,11 @@ mod loopback_tests {
         assert_eq!(out.code, Some(0));
         assert_eq!(out.stdout, b"hi\n");
         // The background sleep still holds the pipe write end for 2 s.
-        assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "took {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

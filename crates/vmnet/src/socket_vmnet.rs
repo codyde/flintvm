@@ -6,8 +6,8 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender};
 
 use flint_devices::virtio::net::NetBackend;
 
@@ -28,7 +28,14 @@ pub fn generate_mac() -> std::io::Result<[u8; 6]> {
 /// selects a stable, distinct NIC identity; ids are 24-bit (flintd assigns small
 /// integers).
 pub fn mac_for_clone(id: u64) -> [u8; 6] {
-    [0x02, 0x46, 0x4c, (id >> 16) as u8, (id >> 8) as u8, id as u8]
+    [
+        0x02,
+        0x46,
+        0x4c,
+        (id >> 16) as u8,
+        (id >> 8) as u8,
+        id as u8,
+    ]
 }
 
 pub struct SocketVmnetBackend {
@@ -63,7 +70,13 @@ impl SocketVmnetBackend {
         let reader = stream.try_clone()?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || reader_loop(reader, tx));
-        Ok((SocketVmnetBackend { write: Mutex::new(stream), mac }, rx))
+        Ok((
+            SocketVmnetBackend {
+                write: Mutex::new(stream),
+                mac,
+            },
+            rx,
+        ))
     }
 }
 

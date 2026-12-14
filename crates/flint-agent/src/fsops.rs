@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use flint_proto::{Event, Request, b64_decode, read_message};
+use flint_proto::{b64_decode, read_message, Event, Request};
 
 use crate::Out;
 
@@ -20,7 +20,10 @@ pub fn read_file(out: &Out, path: &str) -> std::io::Result<()> {
     if meta.is_dir() {
         return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
     }
-    if !out.send(&Event::File { mode: (meta.mode() & 0o7777) as u32, size: meta.len() }) {
+    if !out.send(&Event::File {
+        mode: (meta.mode() & 0o7777) as u32,
+        size: meta.len(),
+    }) {
         return Ok(());
     }
     let mut buf = vec![0u8; CHUNK];

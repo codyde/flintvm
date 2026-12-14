@@ -53,10 +53,18 @@ pub fn serve(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, port: u16) -> io::R
 /// Copy bytes in both directions until either side closes, then shut both
 /// sockets down so the peer thread wakes up.
 fn bridge(vsock: UnixStream, tcp: TcpStream) {
-    let Ok(mut v_read) = vsock.try_clone() else { return };
-    let Ok(mut v_write) = vsock.try_clone() else { return };
-    let Ok(mut t_read) = tcp.try_clone() else { return };
-    let Ok(mut t_write) = tcp.try_clone() else { return };
+    let Ok(mut v_read) = vsock.try_clone() else {
+        return;
+    };
+    let Ok(mut v_write) = vsock.try_clone() else {
+        return;
+    };
+    let Ok(mut t_read) = tcp.try_clone() else {
+        return;
+    };
+    let Ok(mut t_write) = tcp.try_clone() else {
+        return;
+    };
 
     // Half-close only: a full shutdown while the peer still has unread data
     // makes it see ECONNRESET instead of a clean EOF.
@@ -64,10 +72,12 @@ fn bridge(vsock: UnixStream, tcp: TcpStream) {
         let _ = copy_until_eof(&mut v_read, &mut t_write);
         let _ = t_write.shutdown(Shutdown::Write);
     });
-    let down = thread::Builder::new().name("tcp-down".into()).spawn(move || {
-        let _ = copy_until_eof(&mut t_read, &mut v_write);
-        let _ = v_write.shutdown(Shutdown::Write);
-    });
+    let down = thread::Builder::new()
+        .name("tcp-down".into())
+        .spawn(move || {
+            let _ = copy_until_eof(&mut t_read, &mut v_write);
+            let _ = v_write.shutdown(Shutdown::Write);
+        });
     if let Ok(h) = up {
         let _ = h.join();
     }

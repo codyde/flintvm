@@ -187,13 +187,21 @@ fn create_gic_node(fdt: &mut FdtWriter, gic: &GicInfo) -> Result<(), vm_fdt::Err
     fdt.property_u32("#interrupt-cells", 3)?;
     fdt.property_array_u64(
         "reg",
-        &[gic.dist_base, gic.dist_size, gic.redist_base, gic.redist_size],
+        &[
+            gic.dist_base,
+            gic.dist_size,
+            gic.redist_base,
+            gic.redist_size,
+        ],
     )?;
     fdt.property_u32("phandle", GIC_PHANDLE)?;
     fdt.property_u32("#address-cells", 2)?;
     fdt.property_u32("#size-cells", 2)?;
     fdt.property_null("ranges")?;
-    fdt.property_array_u32("interrupts", &[IRQ_TYPE_PPI, gic.maint_irq, IRQ_TYPE_LEVEL_HI])?;
+    fdt.property_array_u32(
+        "interrupts",
+        &[IRQ_TYPE_PPI, gic.maint_irq, IRQ_TYPE_LEVEL_HI],
+    )?;
     fdt.end_node(intc)?;
     Ok(())
 }
@@ -303,10 +311,16 @@ mod tests {
 
     // ---- raw big-endian property decoders (minimal reader API surface) ----
     fn be_u32s(bytes: &[u8]) -> Vec<u32> {
-        bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+            .collect()
     }
     fn be_u64s(bytes: &[u8]) -> Vec<u64> {
-        bytes.chunks_exact(8).map(|c| u64::from_be_bytes(c.try_into().unwrap())).collect()
+        bytes
+            .chunks_exact(8)
+            .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+            .collect()
     }
     /// Decode a DT string property (NUL-terminated) to &str.
     fn dt_str(bytes: &[u8]) -> &str {
@@ -320,7 +334,11 @@ mod tests {
             mem_size: 0x2000_0000,
             cpu_mpidrs: vec![0x0, 0x1],
             cmdline: "console=ttyS0 earlycon=uart8250,mmio,0x9000000".to_string(),
-            devices: vec![FdtDevice::Serial(MmioDev { addr: 0x0900_0000, size: 0x1000, irq: 33 })],
+            devices: vec![FdtDevice::Serial(MmioDev {
+                addr: 0x0900_0000,
+                size: 0x1000,
+                irq: 33,
+            })],
             gic: GicInfo {
                 dist_base: 0x0800_0000,
                 dist_size: 0x1_0000,
@@ -338,13 +356,25 @@ mod tests {
         let dt = Fdt::new(&blob).expect("fdt reader must parse vm-fdt output");
 
         let root = dt.find_node("/").unwrap();
-        assert_eq!(dt_str(root.property("compatible").unwrap().value), "linux,dummy-virt");
-        assert_eq!(be_u32s(root.property("#address-cells").unwrap().value), vec![2]);
-        assert_eq!(be_u32s(root.property("interrupt-parent").unwrap().value), vec![1]);
+        assert_eq!(
+            dt_str(root.property("compatible").unwrap().value),
+            "linux,dummy-virt"
+        );
+        assert_eq!(
+            be_u32s(root.property("#address-cells").unwrap().value),
+            vec![2]
+        );
+        assert_eq!(
+            be_u32s(root.property("interrupt-parent").unwrap().value),
+            vec![1]
+        );
 
         let mem = dt.find_node("/memory@ram").unwrap();
         assert_eq!(dt_str(mem.property("device_type").unwrap().value), "memory");
-        assert_eq!(be_u64s(mem.property("reg").unwrap().value), vec![0x4000_0000, 0x2000_0000]);
+        assert_eq!(
+            be_u64s(mem.property("reg").unwrap().value),
+            vec![0x4000_0000, 0x2000_0000]
+        );
     }
 
     #[test]
@@ -352,17 +382,25 @@ mod tests {
         let blob = generate(&sample()).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let cpus = dt.find_node("/cpus").unwrap();
-        let cpu_children: Vec<_> =
-            cpus.children().filter(|c| c.name.starts_with("cpu@")).collect();
+        let cpu_children: Vec<_> = cpus
+            .children()
+            .filter(|c| c.name.starts_with("cpu@"))
+            .collect();
         assert_eq!(cpu_children.len(), 2);
 
         let cpu0 = dt.find_node("/cpus/cpu@0").unwrap();
         assert_eq!(dt_str(cpu0.property("device_type").unwrap().value), "cpu");
-        assert_eq!(dt_str(cpu0.property("enable-method").unwrap().value), "psci");
+        assert_eq!(
+            dt_str(cpu0.property("enable-method").unwrap().value),
+            "psci"
+        );
         assert_eq!(be_u64s(cpu0.property("reg").unwrap().value), vec![0x0]);
 
         let cpu1 = dt.find_node("/cpus/cpu@1").unwrap();
-        assert_eq!(dt_str(cpu1.property("enable-method").unwrap().value), "psci");
+        assert_eq!(
+            dt_str(cpu1.property("enable-method").unwrap().value),
+            "psci"
+        );
         assert_eq!(be_u64s(cpu1.property("reg").unwrap().value), vec![0x1]);
     }
 
@@ -386,8 +424,14 @@ mod tests {
         let blob = generate(&cfg).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let chosen = dt.find_node("/chosen").unwrap();
-        assert_eq!(be_u64s(chosen.property("linux,initrd-start").unwrap().value), vec![0x4800_0000]);
-        assert_eq!(be_u64s(chosen.property("linux,initrd-end").unwrap().value), vec![0x4810_0000]);
+        assert_eq!(
+            be_u64s(chosen.property("linux,initrd-start").unwrap().value),
+            vec![0x4800_0000]
+        );
+        assert_eq!(
+            be_u64s(chosen.property("linux,initrd-end").unwrap().value),
+            vec![0x4810_0000]
+        );
     }
 
     #[test]
@@ -404,15 +448,24 @@ mod tests {
         let blob = generate(&sample()).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let intc = dt.find_node("/intc").unwrap();
-        assert_eq!(dt_str(intc.property("compatible").unwrap().value), "arm,gic-v3");
-        assert_eq!(be_u32s(intc.property("#interrupt-cells").unwrap().value), vec![3]);
+        assert_eq!(
+            dt_str(intc.property("compatible").unwrap().value),
+            "arm,gic-v3"
+        );
+        assert_eq!(
+            be_u32s(intc.property("#interrupt-cells").unwrap().value),
+            vec![3]
+        );
         assert!(intc.property("interrupt-controller").is_some());
         assert_eq!(
             be_u64s(intc.property("reg").unwrap().value),
             vec![0x0800_0000, 0x1_0000, 0x080A_0000, 0xC_0000]
         );
         assert_eq!(be_u32s(intc.property("phandle").unwrap().value), vec![1]);
-        assert_eq!(be_u32s(intc.property("interrupts").unwrap().value), vec![1, 9, 4]);
+        assert_eq!(
+            be_u32s(intc.property("interrupts").unwrap().value),
+            vec![1, 9, 4]
+        );
     }
 
     #[test]
@@ -420,7 +473,10 @@ mod tests {
         let blob = generate(&sample()).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let psci = dt.find_node("/psci").unwrap();
-        assert_eq!(dt_str(psci.property("compatible").unwrap().value), "arm,psci-0.2");
+        assert_eq!(
+            dt_str(psci.property("compatible").unwrap().value),
+            "arm,psci-0.2"
+        );
         assert_eq!(dt_str(psci.property("method").unwrap().value), "hvc");
     }
 
@@ -429,7 +485,10 @@ mod tests {
         let blob = generate(&sample()).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let timer = dt.find_node("/timer").unwrap();
-        assert_eq!(dt_str(timer.property("compatible").unwrap().value), "arm,armv8-timer");
+        assert_eq!(
+            dt_str(timer.property("compatible").unwrap().value),
+            "arm,armv8-timer"
+        );
         // four PPIs, each 3 cells: [PPI, n, LEVEL_HI]
         assert_eq!(
             be_u32s(timer.property("interrupts").unwrap().value),
@@ -442,11 +501,20 @@ mod tests {
         let blob = generate(&sample()).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let uart = dt.find_node("/uart@9000000").unwrap();
-        assert_eq!(dt_str(uart.property("compatible").unwrap().value), "ns16550a");
-        assert_eq!(be_u64s(uart.property("reg").unwrap().value), vec![0x0900_0000, 0x1000]);
+        assert_eq!(
+            dt_str(uart.property("compatible").unwrap().value),
+            "ns16550a"
+        );
+        assert_eq!(
+            be_u64s(uart.property("reg").unwrap().value),
+            vec![0x0900_0000, 0x1000]
+        );
         assert_eq!(be_u32s(uart.property("clocks").unwrap().value), vec![2]);
         // [SPI, irq, EDGE_RISING]
-        assert_eq!(be_u32s(uart.property("interrupts").unwrap().value), vec![0, 33, 1]);
+        assert_eq!(
+            be_u32s(uart.property("interrupts").unwrap().value),
+            vec![0, 33, 1]
+        );
     }
 
     #[test]
@@ -454,8 +522,14 @@ mod tests {
         let blob = generate(&sample()).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let clk = dt.find_node("/apb-pclk").unwrap();
-        assert_eq!(dt_str(clk.property("compatible").unwrap().value), "fixed-clock");
-        assert_eq!(be_u32s(clk.property("clock-frequency").unwrap().value), vec![24_000_000]);
+        assert_eq!(
+            dt_str(clk.property("compatible").unwrap().value),
+            "fixed-clock"
+        );
+        assert_eq!(
+            be_u32s(clk.property("clock-frequency").unwrap().value),
+            vec![24_000_000]
+        );
         assert_eq!(be_u32s(clk.property("phandle").unwrap().value), vec![2]);
     }
 
@@ -468,20 +542,41 @@ mod tests {
 
         // Present when configured.
         let mut cfg = sample();
-        cfg.devices.push(FdtDevice::VirtioMmio(MmioDev { addr: 0x0a00_0000, size: 0x200, irq: 1 }));
+        cfg.devices.push(FdtDevice::VirtioMmio(MmioDev {
+            addr: 0x0a00_0000,
+            size: 0x200,
+            irq: 1,
+        }));
         let blob = generate(&cfg).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let node = dt.find_node("/virtio_mmio@a000000").unwrap();
-        assert_eq!(dt_str(node.property("compatible").unwrap().value), "virtio,mmio");
-        assert_eq!(be_u64s(node.property("reg").unwrap().value), vec![0x0a00_0000, 0x200]);
-        assert_eq!(be_u32s(node.property("interrupts").unwrap().value), vec![0, 1, 1]);
+        assert_eq!(
+            dt_str(node.property("compatible").unwrap().value),
+            "virtio,mmio"
+        );
+        assert_eq!(
+            be_u64s(node.property("reg").unwrap().value),
+            vec![0x0a00_0000, 0x200]
+        );
+        assert_eq!(
+            be_u32s(node.property("interrupts").unwrap().value),
+            vec![0, 1, 1]
+        );
     }
 
     #[test]
     fn two_virtio_devices_both_render() {
         let mut cfg = sample();
-        cfg.devices.push(FdtDevice::VirtioMmio(MmioDev { addr: 0x0a00_0000, size: 0x200, irq: 1 }));
-        cfg.devices.push(FdtDevice::VirtioMmio(MmioDev { addr: 0x0a00_0200, size: 0x200, irq: 2 }));
+        cfg.devices.push(FdtDevice::VirtioMmio(MmioDev {
+            addr: 0x0a00_0000,
+            size: 0x200,
+            irq: 1,
+        }));
+        cfg.devices.push(FdtDevice::VirtioMmio(MmioDev {
+            addr: 0x0a00_0200,
+            size: 0x200,
+            irq: 2,
+        }));
         let blob = generate(&cfg).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         assert!(dt.find_node("/virtio_mmio@a000000").is_some());
@@ -500,12 +595,18 @@ mod tests {
         let blob = generate(&cfg).unwrap();
         let dt = Fdt::new(&blob).unwrap();
         let node = dt.find_node("/fuzz@9200000").expect("fuzz node present");
-        assert_eq!(dt_str(node.property("compatible").unwrap().value), "ignition,fuzz");
+        assert_eq!(
+            dt_str(node.property("compatible").unwrap().value),
+            "ignition,fuzz"
+        );
         assert_eq!(
             be_u64s(node.property("reg").unwrap().value),
             vec![0x0920_0000, 0x1000, 0x0920_1000, 0x20_0000]
         );
-        assert!(node.property("interrupts").is_none(), "fuzz device uses a polled doorbell, no IRQ");
+        assert!(
+            node.property("interrupts").is_none(),
+            "fuzz device uses a polled doorbell, no IRQ"
+        );
     }
 
     #[test]
@@ -519,7 +620,10 @@ mod tests {
         let blob = generate(&cfg).unwrap();
         let fdt = Fdt::new(&blob).unwrap();
         let node = fdt.find_node("/vmgenid@9200000").expect("vmgenid node");
-        assert_eq!(dt_str(node.property("compatible").unwrap().value), "microsoft,vmgenid");
+        assert_eq!(
+            dt_str(node.property("compatible").unwrap().value),
+            "microsoft,vmgenid"
+        );
         assert_eq!(
             be_u64s(node.property("reg").unwrap().value),
             vec![0x0920_0000, 16]
@@ -532,11 +636,21 @@ mod tests {
 
     fn rtc_node_is_pl031_without_interrupts() {
         let mut cfg = sample();
-        cfg.devices.push(FdtDevice::Rtc(MmioDev { addr: 0x0901_0000, size: 0x1000, irq: 3 }));
+        cfg.devices.push(FdtDevice::Rtc(MmioDev {
+            addr: 0x0901_0000,
+            size: 0x1000,
+            irq: 3,
+        }));
         let blob = generate(&cfg).unwrap();
         let fdt = Fdt::new(&blob).unwrap();
         let node = fdt.find_node("/rtc@9010000").expect("rtc node present");
-        assert_eq!(dt_str(node.property("compatible").unwrap().value), "arm,pl031");
-        assert!(node.property("interrupts").is_none(), "rtc must not advertise an interrupt");
+        assert_eq!(
+            dt_str(node.property("compatible").unwrap().value),
+            "arm,pl031"
+        );
+        assert!(
+            node.property("interrupts").is_none(),
+            "rtc must not advertise an interrupt"
+        );
     }
 }

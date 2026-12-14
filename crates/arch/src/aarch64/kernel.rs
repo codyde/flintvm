@@ -54,7 +54,10 @@ pub fn parse_arm64_header(image: &[u8]) -> Result<Arm64Header, KernelError> {
     }
     let text_offset = u64::from_le_bytes(image[8..16].try_into().unwrap());
     let image_size = u64::from_le_bytes(image[16..24].try_into().unwrap());
-    Ok(Arm64Header { text_offset, image_size })
+    Ok(Arm64Header {
+        text_offset,
+        image_size,
+    })
 }
 
 /// Copy `image` into guest RAM (`ram` is the host mapping of the region based at
@@ -74,14 +77,18 @@ pub fn load_kernel(ram: &mut [u8], ram_base: u64, image: &[u8]) -> Result<u64, K
     // truncate on a hypothetical 32-bit host.
     let offset = usize::try_from(offset_u64).map_err(|_| KernelError::DoesNotFit)?;
 
-    let end = offset.checked_add(image.len()).ok_or(KernelError::DoesNotFit)?;
+    let end = offset
+        .checked_add(image.len())
+        .ok_or(KernelError::DoesNotFit)?;
     if end > ram.len() {
         return Err(KernelError::DoesNotFit);
     }
     ram[offset..end].copy_from_slice(image);
     // Only image.len() bytes are copied; any image_size > image.len() delta
     // (e.g. BSS) is satisfied by pre-zeroed guest RAM.
-    ram_base.checked_add(offset_u64).ok_or(KernelError::DoesNotFit)
+    ram_base
+        .checked_add(offset_u64)
+        .ok_or(KernelError::DoesNotFit)
 }
 
 #[cfg(test)]
@@ -108,7 +115,10 @@ mod tests {
         let h = header(0, 0x1000);
         assert_eq!(
             parse_arm64_header(&h),
-            Ok(Arm64Header { text_offset: 0, image_size: 0x1000 })
+            Ok(Arm64Header {
+                text_offset: 0,
+                image_size: 0x1000
+            })
         );
     }
 
@@ -152,7 +162,10 @@ mod tests {
             load_kernel(&mut ram, 0x4000_0000, &image),
             Err(KernelError::DoesNotFit)
         );
-        assert!(ram.iter().all(|&b| b == 0), "ram must be unchanged on failure");
+        assert!(
+            ram.iter().all(|&b| b == 0),
+            "ram must be unchanged on failure"
+        );
     }
 
     #[test]
