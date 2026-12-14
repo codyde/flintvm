@@ -137,9 +137,11 @@ pub fn pack_repo(repo: &Path) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// Stream a repo tar straight from the host `tar` process into the guest's
-/// `tar -xf -` using chunked `stdin` frames (64 KiB each). This avoids both a
-/// multi-hundred-MB host buffer and the 1 MiB protocol frame limit.
+/// Stream a repo tar from the host `tar` process into a guest temp file via
+/// chunked `write_file` frames, then extract it in the guest. This avoids both
+/// a multi-hundred-MB host buffer and the 1 MiB protocol frame limit, and it
+/// does not grow the agent's exec stdin buffer (the agent writes each chunk to
+/// disk as it arrives).
 pub fn unpack_repo_streaming(uds: &Path, repo: &Path) -> Result<(), String> {
     let files = run_git(
         repo,
@@ -174,63 +176,76 @@ pub fn unpack_repo_streaming(uds: &Path, repo: &Path) -> Result<(), String> {
         }
     };
     let mut stdout = tar.stdout.take().expect("tar stdout");
+    let guest_tar = "/root/.flint-repo.tar";
+    let mut host_done = false;
     let result = (|| -> Result<(), String> {
         let mut client = guest_connect(uds).map_err(|e| format!("guest agent: {e}"))?;
         client
             .set_timeout(Some(Duration::from_secs(300)))
             .map_err(|e| format!("guest agent timeout: {e}"))?;
-        let mut session = client
-            .start_exec(
+        let uploaded = client
+            .write_file_from(guest_tar, Some(0o600), true, &mut stdout)
+            .map_err(|e| format!("guest repo upload: {e}"))?;
+        if uploaded == 0 {
+            return Err("guest repo upload wrote no bytes".into());
+        }
+        drop(stdout);
+        let status = tar.wait().map_err(|e| format!("tar wait: {e}"))?;
+        host_done = true;
+        let mut tar_err = String::new();
+        if let Some(mut e) = tar.stderr.take() {
+            let _ = e.read_to_string(&mut tar_err);
+        }
+        // One operation per connection: the write_file connection is closed by
+        // the agent after its `written` reply, so extract on a fresh one.
+        let mut cleaner = guest_connect(uds).ok().inspect(|c| {
+            let _ = c.set_timeout(Some(Duration::from_secs(30)));
+        });
+        if !status.success() {
+            if let Some(c) = cleaner.as_mut() {
+                let _ = c.run(
+                    vec!["rm".into(), "-f".into(), guest_tar.into()],
+                    ExecOptions::default(),
+                );
+            }
+            return Err(format!("tar failed: {}", tar_err.trim()));
+        }
+        let mut extractor = guest_connect(uds).map_err(|e| format!("guest agent: {e}"))?;
+        extractor
+            .set_timeout(Some(Duration::from_secs(300)))
+            .map_err(|e| format!("guest agent timeout: {e}"))?;
+        let extract = extractor
+            .run(
                 vec![
                     "tar".into(),
                     "-xf".into(),
-                    "-".into(),
+                    guest_tar.into(),
                     "-C".into(),
                     "/work".into(),
                 ],
                 ExecOptions::default(),
             )
-            .map_err(|e| format!("guest tar start: {e}"))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(e) = session.write_stdin(&buf[..n]) {
-                        let detail = session
-                            .collect()
-                            .map(|r| String::from_utf8_lossy(&r.stderr).trim().to_string())
-                            .unwrap_or_else(|_| e.to_string());
-                        return Err(format!("guest tar stdin: {detail}"));
-                    }
-                }
-                Err(e) => return Err(format!("host tar read: {e}")),
-            }
+            .map_err(|e| format!("guest tar: {e}"))?;
+        if let Some(c) = cleaner.as_mut() {
+            let _ = c.run(
+                vec!["rm".into(), "-f".into(), guest_tar.into()],
+                ExecOptions::default(),
+            );
         }
-        let _ = session.close_stdin();
-        let guest = session
-            .collect()
-            .map_err(|e| format!("guest tar collect: {e}"))?;
-        if !guest.success() {
+        if !extract.success() {
             return Err(format!(
                 "guest tar failed: {}",
-                String::from_utf8_lossy(&guest.stderr).trim()
+                String::from_utf8_lossy(&extract.stderr).trim()
             ));
         }
         Ok(())
     })();
-    drop(stdout);
-    let host = tar.wait_with_output();
-    let _ = std::fs::remove_file(&tmp);
-    result?;
-    match host {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(format!(
-            "tar failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => Err(format!("tar wait: {e}")),
+    if !host_done {
+        let _ = tar.kill();
+        let _ = tar.wait();
     }
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 pub fn guest_connect(uds: &Path) -> std::io::Result<AgentClient> {

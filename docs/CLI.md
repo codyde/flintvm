@@ -138,7 +138,6 @@ GET/POST /v1/workspaces           list (?size=1 adds disk_bytes) {"workspaces":[
 POST /v1/workspaces/gc            {freed_bytes, pruned, workspaces:[{name,disk_bytes,snapshots}]}
 GET/DELETE /v1/workspaces/{name}  inspect / remove (?force=1 survives forks)
 GET/POST /v1/workspaces/{name}/secrets   names only / {set:{...}, unset:[names]} → names
-POST /v1/workspaces/{name}/exec?  use /v1/vms/{name}/exec (workspace wake is automatic for paused VMs)
 POST /v1/workspaces/{name}/start  start or resume (warm restore or cold boot)
 POST /v1/workspaces/{name}/stop   {"cold": false} → warm snapshot+stop; {"cold": true} keeps disk only
 POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "start"} → {"vms": [...]}
@@ -188,7 +187,8 @@ join on them. List commands print a plain array under `--json`.
 ## Workspaces
 
 A workspace is a persistent named VM with its own disk, a repo under `/work`,
-warm stop/resume and managed secrets. It survives `flintd` restarts (the VM is
+warm stop/resume and managed secrets. See [workspaces.md](workspaces.md) for the
+end-to-end agent workflow with real output. It survives `flintd` restarts (the VM is
 adopted if running; stopped workspaces keep their snapshot on disk) and host
 restarts (the workspace row, disk and state snapshot are on disk).
 
@@ -253,11 +253,16 @@ flint workspace rm demo --force
   traffic for N seconds is paused (VMM control pause, <1 ms). The next exec,
   shell, connect, file op or forwarded connection resumes it transparently.
   Default is off; 1800 = 30 minutes is the recommended setting.
-- **Pending fields (no-ops until other lanes land):** `--mount HOST:GUEST` is
-  validated and recorded for virtio-fs; `--net full` maps to the user-mode NIC,
-  `--net none` disables it, and `--net allow:domain,…` is accepted/recorded as
-  policy while enforcement lands in the net lane. `--image agent` is passed
-  through as an image reference.
+- **Mounts (pending VMM lane):** `--mount HOST:GUEST` is validated and recorded
+  in the workspace metadata; virtio-fs wiring is not in main yet, so mounts are
+  a no-op until that lane lands.
+- **Network:** workspaces use the same policy grammar as `flint run` and it is
+  enforced by the userspace gateway: `full`, `none`, `dev`, `llm`,
+  `allow:<domains\|cidrs\|port:N>`, a JSON policy object or `@file`.
+- **Images:** `--image agent` is passed through as an image reference. The
+  Images lane's ready-made agent image / `flint build` is not in main yet; until
+  then use any image with `git` and `tar` for clone mode (e.g. an Ubuntu image
+  with git installed, or a prebuilt disk).
 
 ### MCP server
 

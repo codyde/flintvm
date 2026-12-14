@@ -324,7 +324,8 @@ pub struct WorkspaceCreateRequest {
     /// Publish host ports, e.g. {"host": 8080, "guest": 80}.
     #[serde(default)]
     pub ports: Vec<PortMapping>,
-    /// `full` (default), `none`, `dev`, `llm`, or `allow:...`.
+    /// `full` (default), `none`, `dev`, `llm`, `allow:...`, JSON or @file.
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
     #[serde(default)]

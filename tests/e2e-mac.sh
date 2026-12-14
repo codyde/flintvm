@@ -273,7 +273,7 @@ fi
 # the workspace repo steps work in the isolated image store.
 begin "workspace git image"
 if "$FLINT" run -d --name e2e-git alpine >/dev/null 2>&1 &&
-   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git >/dev/null 2>&1' >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git busybox-extras >/dev/null 2>&1' >/dev/null 2>&1 &&
    "$FLINT" exec e2e-git -- git --version >/dev/null 2>&1 &&
    "$FLINT" stop e2e-git >/dev/null 2>&1; then
   disk=$("$FLINT" inspect e2e-git --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["vm_dir"]+"/disk.img")')
