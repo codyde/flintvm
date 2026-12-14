@@ -331,8 +331,23 @@ fn bench_cmd(uds: PathBuf, args: &[String]) -> Result<i32, String> {
             other => return Err(format!("unknown bench flag {other}")),
         }
     }
-    let mut samples = Vec::with_capacity(runs);
+    // Three phases, each over `runs` fresh connections (one op per connection):
+    // bare UDS connect + CONNECT handshake, ping round trip, and exec round trip.
+    let mut connect_ms = Vec::with_capacity(runs);
+    let mut ping_ms = Vec::with_capacity(runs);
+    let mut exec_ms = Vec::with_capacity(runs);
     for _ in 0..runs {
+        let t = Instant::now();
+        let c = AgentClient::connect(&uds).map_err(|e| e.to_string())?;
+        connect_ms.push(t.elapsed());
+        drop(c);
+
+        let t = Instant::now();
+        let mut c = AgentClient::connect(&uds).map_err(|e| e.to_string())?;
+        c.ping().map_err(|e| e.to_string())?;
+        ping_ms.push(t.elapsed());
+        drop(c);
+
         let t = Instant::now();
         let mut c = AgentClient::connect(&uds).map_err(|e| e.to_string())?;
         let r = c
@@ -341,24 +356,32 @@ fn bench_cmd(uds: PathBuf, args: &[String]) -> Result<i32, String> {
         if !r.success() {
             return Err(format!("bench command failed: {:?}", r.code));
         }
-        samples.push(t.elapsed());
+        exec_ms.push(t.elapsed());
         // drop closes the connection
     }
-    samples.sort();
-    let pct = |p: f64| -> Duration {
-        let idx = ((samples.len() as f64 - 1.0) * p).round() as usize;
-        samples[idx]
-    };
-    let mean = samples.iter().sum::<Duration>() / samples.len() as u32;
+
+    fn stats(mut v: Vec<Duration>) -> (Duration, Duration, Duration, Duration) {
+        v.sort();
+        let pct = |p: f64| v[((v.len() as f64 - 1.0) * p).round() as usize];
+        let mean = v.iter().sum::<Duration>() / v.len() as u32;
+        (v[0], pct(0.50), pct(0.95), mean)
+    }
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let (cmin, cp50, cp95, _cmean) = stats(connect_ms);
+    let (nmin, np50, np95, _nmean) = stats(ping_ms);
+    let (emin, ep50, ep95, emean) = stats(exec_ms);
     println!(
-        "runs={} cmd={:?} min={:.3}ms p50={:.3}ms p95={:.3}ms max={:.3}ms mean={:.3}ms",
-        samples.len(),
+        "runs={} cmd={:?} min={:.3}ms p50={:.3}ms p95={:.3}ms mean={:.3}ms",
+        runs,
         cmd,
-        samples[0].as_secs_f64() * 1e3,
-        pct(0.50).as_secs_f64() * 1e3,
-        pct(0.95).as_secs_f64() * 1e3,
-        samples[samples.len() - 1].as_secs_f64() * 1e3,
-        mean.as_secs_f64() * 1e3,
+        ms(emin),
+        ms(ep50),
+        ms(ep95),
+        ms(emean)
+    );
+    println!(
+        "phase p50: connect={:.3}ms ping={:.3}ms exec={:.3}ms (min {:.3}/{:.3}/{:.3}, p95 {:.3}/{:.3}/{:.3})",
+        ms(cp50), ms(np50), ms(ep50), ms(cmin), ms(nmin), ms(emin), ms(cp95), ms(np95), ms(ep95)
     );
     Ok(0)
 }
