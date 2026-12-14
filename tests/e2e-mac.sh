@@ -268,7 +268,6 @@ else
   fail "data survives stop + import" "could not write test data in guest"
 fi
 
-# 11. clean up -------------------------------------------------------------
 # 11. workspaces -----------------------------------------------------------
 # Build a git-capable image once (alpine + apk add git) and import its disk, so
 # the workspace repo steps work in the isolated image store.

@@ -287,13 +287,22 @@ pub fn set_config(key: &str, value: &str) -> Result<String, CliError> {
             cfg["vm_budget_mib"] = serde_json::json!(mib);
             format!("{} ({mib} MiB)", flint_api::format_mib(mib))
         }
+        "idle_pause" | "idle_pause_secs" => {
+            let secs = parse_seconds(value)?;
+            cfg["idle_pause_secs"] = serde_json::json!(secs);
+            if secs == 0 {
+                "off (0)".to_string()
+            } else {
+                format!("{secs}s")
+            }
+        }
         "kernel" | "rootfs" | "vmm_bin" | "image" => {
             cfg[&normalized] = serde_json::json!(value);
             value.to_string()
         }
         other => {
             return Err(CliError::new(format!("unknown config key {other:?}"))
-                .hint("keys: vm_budget, kernel, rootfs, image, vmm_bin"));
+                .hint("keys: vm_budget, kernel, rootfs, image, vmm_bin, idle_pause"));
         }
     };
     std::fs::create_dir_all(&dir).map_err(|e| CliError::new(format!("{}: {e}", dir.display())))?;
@@ -302,6 +311,28 @@ pub fn set_config(key: &str, value: &str) -> Result<String, CliError> {
     f.write_all(serde_json::to_string_pretty(&cfg).unwrap().as_bytes())
         .map_err(|e| CliError::new(format!("{}: {e}", path.display())))?;
     Ok(rendered)
+}
+
+/// Parse `1800`, `30m`, `1h`, `off` or `0` into seconds.
+fn parse_seconds(value: &str) -> Result<u64, CliError> {
+    let v = value.trim();
+    let lower = v.to_ascii_lowercase();
+    if lower == "off" || lower == "none" || lower == "0" {
+        return Ok(0);
+    }
+    let (num, mult) = if let Some(n) = lower.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let n: u64 = num.trim().parse().map_err(|_| {
+        CliError::new(format!("bad duration {value:?}")).hint("examples: 30m, 1h, 1800, off")
+    })?;
+    Ok(n.saturating_mul(mult))
 }
 
 pub fn get_config() -> serde_json::Value {
