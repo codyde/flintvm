@@ -167,9 +167,11 @@ with `sandbox-exec` on macOS 27 — so the deny must be absent, not overridden.
 Threat-model consequence: a compromised VMM in userspace-net mode can reach
 whatever the host can reach, exactly like a compromised qemu+slirp. That is
 inherent to doing NAT in the VMM process. The alternative — a separate
-`flint-net` process — was considered and deferred: it keeps the VMM sandbox
-unchanged but doubles process management, signing and cleanup for the VM's
-lifetime.
+`flint-net` process — was considered and deferred for the MVP: it keeps the VMM
+sandbox unchanged but doubles process management, signing and cleanup for the
+VM's lifetime. The decision, the threat model and the out-of-process TODO live in
+[docs/SECURITY.md](SECURITY.md); `NetStack` is already device-agnostic, so moving
+it behind a unix socket is plumbing rather than a rewrite.
 
 ## Limitations (v1)
 
