@@ -24,6 +24,7 @@ reference ──▶ resolve linux/arm64/v8 manifest ──▶ layer blobs (sha25
 ## CLI
 
 ```console
+$ flint-image pull                 # default image: alpine (latest)
 $ flint-image pull alpine:3.21 --agent ~/flint/assets/flint-agent
 $ flint-image pull python:3.12-slim --size 4G
 $ flint-image build ubuntu:24.04        # rebuild from cached layers
@@ -33,6 +34,8 @@ $ flint-image resolve ghcr.io/owner/app:tag
 $ flint-image clone alpine:3.21 /tmp/vm.ext4
 $ flint-image rm alpine:3.21
 $ flint-image prune              # delete layer blobs no built image references
+$ flint-image resolve alpine --refresh   # bypass the 10-minute resolve cache
+$ flint-image resolve alpine              # cached: no registry request
 
 $ flint-image kernel fetch        # pinned guest kernel -> ~/.flint/kernels
 $ flint-image kernel ls
@@ -42,7 +45,18 @@ $ flint-image kernel fetch --from images/kernel/out/flint-kernel-6.18.67-arm64
 
 The store defaults to `~/.flint/images` (override with `--store` or
 `$FLINT_IMAGE_STORE`). `pull` resolves, downloads, flattens, injects the agent
-and builds the ext4; `build` skips the registry if the layers are cached.
+and builds the ext4; with no reference it pulls `alpine`. `build` skips the
+registry if the layers are cached.
+
+Tag resolutions are cached for 10 minutes (`--manifest-ttl SECS`,
+`FLINT_MANIFEST_TTL_SECS`, or `BuildOptions::manifest_ttl_secs`; 0 disables the
+cache). A cached `resolve` makes the second `flint run alpine` instant, while
+`--refresh` forces a registry check. Digest references are immutable but use
+the same TTL policy.
+
+Measured on the M1: cold default pull + build `alpine` = 1.53 s internally
+(1.75 s wall); cached `resolve alpine` = 10.8 ms median; cached
+`pull alpine` = 236 ms; `resolve --refresh` = 1.0 s.
 
 ## Library
 
@@ -65,8 +79,8 @@ println!("env:      {:?}", image.meta.config.env);
 image.clone_to("/tmp/vm-python.ext4".as_ref())?;
 ```
 
-`Store::{resolve, pull, rebuild, list, get, remove}` are the daemon-facing
-entry points. `Progress` reports `phase`, `layer_index/layer_count`,
+`Store::{resolve, resolve_with, pull, rebuild, list, get, remove, prune}` are
+the daemon-facing entry points. `Progress` reports `phase`, `layer_index/layer_count`,
 per-layer `layer_done/layer_total` and `overall_done/overall_total`, so a CLI can
 draw both per-layer and whole-pull bars. Layers download in parallel
 (`BuildOptions::layer_threads`, default 4).
@@ -82,10 +96,16 @@ alone:
 - mount points `/proc /sys /dev /run /tmp` (0755, `/tmp` is 01777) — existing
   directories keep their metadata;
 - `/etc/resolv.conf` and `/etc/hostname` placeholders, rewritten by the agent at
-  boot from the kernel cmdline.
+  boot from the kernel cmdline;
+- `/etc/flint/env` (OCI `Env`, one `KEY=VALUE` per line), `/etc/flint/cmd.json`
+  (`{"entrypoint":[...],"cmd":[...]}`), and `/etc/flint/workdir` /
+  `/etc/flint/user` when the image sets them. These are exec defaults for
+  `flint-agent`; they are written through merged-usr parent symlinks and
+  replaced idempotently on every build.
 
-The image's OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
-labels, exposed ports, stop signal) is stored in `meta.json` next to the disk.
+The image's full OCI config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`,
+labels, exposed ports, stop signal) is also stored in `meta.json` next to the
+disk.
 
 ## Guest kernel assets
 
@@ -216,7 +236,7 @@ The base is chmod 0444; `clone_disk(src, dst)` uses `clonefile(2)` on APFS
 ## Testing
 
 ```console
-$ cargo test -p flint-image                        # 43 pure-Rust tests
+$ cargo test -p flint-image                        # 47 pure-Rust tests
 $ cargo test -p flint-image -- --ignored           # xattr -> ext4 roundtrip
 $ cargo build --release -p flint-image
 $ ./target/release/flint-image pull alpine:3.21 --agent ~/flint/assets/flint-init-spike
