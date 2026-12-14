@@ -139,7 +139,7 @@ sandbox applied, ordinary user. Reproduce with `tools/net-smoke.sh`.
 | `wget http://example.com` | 577 bytes, 200 |
 | `wget https://example.com` (busybox TLS) | 577 bytes, 200 |
 | 100 sequential tiny HTTP GETs via the gateway | 220–290 ms total, **2.2–2.9 ms each** |
-| 50 MiB HTTP download from host loopback | 290–390 ms, **~130–170 MB/s** |
+| 50 MiB HTTP download from host loopback | 280–390 ms, **~130–180 MB/s** |
 | `curl 127.0.0.1:18080` → guest `nc -l -p 8080` | response received |
 | `ping 10.0.2.2` / `ping 8.8.8.8` | 0.2 ms / 0.07 ms (synthetic) |
 
@@ -182,13 +182,39 @@ lifetime.
 * **Plain DNS to the host resolver.** If the host uses DNS-over-HTTPS only and
   exposes no resolver socket, DNS will fail (retries are logged at debug level).
 * **State is per process.** Snapshots do not capture the gateway; restoring
-  starts a fresh stack and the guest keeps its static address. DHCP guests will
-  re-lease after the link bounces. Restore with `--net user` is wired but has not
-  been exercised end to end yet.
+  starts a fresh stack in front of the resumed guest. Tested end to end
+  (`tools/net-smoke.sh RESTORE=1`): snapshot, kill, `--restore`, then DNS, HTTP
+  and a host→guest forward all work again. Two details make that reliable:
+  user-mode MACs are stable constants (the guest's ARP cache keeps pointing at
+  the right gateway across the restore), and the stack broadcasts gratuitous ARP
+  for its addresses after startup. UDP/ICMP replies follow the guest MAC seen on
+  the wire rather than the configured one. Existing TCP connections do not
+  survive (the device state is torn down), and DHCP guests re-lease after the
+  link bounce.
 * **Port forwards bind loopback by default**; use `0.0.0.0:HOST:GUEST` to expose
   them, deliberately.
 * **Throughput** is loop-bound (~130 MB/s to a guest on the same machine). Fine
   for development, not a data-plane replacement.
+
+## Snapshot, fork and restore
+
+A snapshot captures the guest and its virtio-net device but not this gateway, so
+a restore (or every fork of the snapshot) starts a fresh stack. That is safe
+because the VM's network is entirely synthetic and private:
+
+* The guest's static `flint.ip` address stays valid; nothing on the host side
+  needs to be re-created.
+* Gateway and guest MACs are fixed for user-mode networking, so the guest's ARP
+  cache does not go stale; gratuitous ARP after startup repairs it anyway.
+* Port forwards are re-bound when the restored VMM starts, so a forward can fail
+  briefly while the old process still holds the port. Give each restore/fork its
+  own host port, or restart the original VM first.
+* UDP flows and TCP connections do not survive; the guest sees a link bounce and
+  reconnects.
+
+Verified: `RESTORE=1 tools/net-smoke.sh` snapshots a live guest, kills the VMM,
+restores it (15 ms) and then resolves DNS, fetches over HTTP and serves a
+forwarded request from the restored guest.
 
 ## Testing
 

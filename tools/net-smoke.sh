@@ -160,7 +160,8 @@ echo "== rootfs: $(du -h "$WORK/rootfs.ext4" | cut -f1) =="
 # --- boot --------------------------------------------------------------------
 # Sign fresh: HVF needs the entitlement, and the build overwrites the binary.
 codesign -s - -f --entitlements "$ROOT/flint.entitlements" "$VM"
-LOG=$WORK/console.log
+LOG1=$WORK/console.log
+LOG=$LOG1
 RUST_LOG="$RUST_LOG" "$VM" --net --port "$FWD_PORT:8080" --smp 2 --mem "$MEM_MIB" \
       --store "$WORK/vmstore" --control-sock "$WORK/ctl.sock" \
       --append "init=/sbin/flint-init" $EXTRA \
@@ -218,8 +219,12 @@ if kill -0 "$VM_PID" 2>/dev/null; then
 fi
 wait "$VM_PID" 2>/dev/null || true
 VM_PID=""
-echo "================ vmm log head ================"
-head -30 "$LOG"
-echo "================ guest console ================"
-cat "$LOG"
+echo "================ boot log head ================"
+head -12 "$LOG1"
+echo "================ boot guest console ================"
+cat "$LOG1"
+if [ "$LOG" != "$LOG1" ]; then
+  echo "================ restored guest console ================"
+  cat "$LOG"
+fi
 echo "================ end ================"
