@@ -44,10 +44,16 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/vms/{key}/snapshots", post(snapshot_vm))
         .route("/v1/vms/{key}/fork", post(fork_vm))
         .route("/v1/snapshots", get(list_snapshots))
-        .route("/v1/snapshots/{key}", get(get_snapshot).delete(delete_snapshot))
+        .route(
+            "/v1/snapshots/{key}",
+            get(get_snapshot).delete(delete_snapshot),
+        )
         .route("/v1/images", get(list_images))
         .route("/v1/images/pull", post(pull_image))
-        .route("/v1/images/{reference}", axum::routing::delete(delete_image))
+        .route(
+            "/v1/images/{reference}",
+            axum::routing::delete(delete_image),
+        )
         .route("/v1/events", get(events))
         .route("/v1/shutdown", post(shutdown))
         .fallback(not_found)
@@ -61,7 +67,10 @@ async fn health() -> Json<serde_json::Value> {
 async fn not_found() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
-        Json(ApiErrorBody::new("no such endpoint", "not_found").with_hint("the API lives under /v1; see `flint info`")),
+        Json(
+            ApiErrorBody::new("no such endpoint", "not_found")
+                .with_hint("the API lives under /v1; see `flint info`"),
+        ),
     )
 }
 
@@ -74,7 +83,10 @@ async fn list_vms(State(d): State<Arc<Daemon>>) -> DResult<Json<VmList>> {
     Ok(Json(VmList { vms }))
 }
 
-async fn create_vm(State(d): State<Arc<Daemon>>, Json(req): Json<CreateVmRequest>) -> DResult<Response> {
+async fn create_vm(
+    State(d): State<Arc<Daemon>>,
+    Json(req): Json<CreateVmRequest>,
+) -> DResult<Response> {
     let info = d.create_vm(req).await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
 }
@@ -262,13 +274,14 @@ async fn shell_vm(
             DaemonError::bad_request("shell requires an HTTP upgrade")
                 .with_hint("use `flint shell NAME`")
         })?;
-    let raw = axum::body::to_bytes(body, 1024 * 1024).await.map_err(|e| {
-        DaemonError::bad_request(format!("bad shell request body: {e}"))
-    })?;
+    let raw = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .map_err(|e| DaemonError::bad_request(format!("bad shell request body: {e}")))?;
     let mut exec_req: ExecRequest = if raw.is_empty() {
         ExecRequest::default()
     } else {
-        serde_json::from_slice(&raw).map_err(|e| DaemonError::bad_request(format!("bad shell request: {e}")))?
+        serde_json::from_slice(&raw)
+            .map_err(|e| DaemonError::bad_request(format!("bad shell request: {e}")))?
     };
     for (k, v) in &row.info.env {
         exec_req.env.entry(k.clone()).or_insert_with(|| v.clone());
@@ -365,10 +378,10 @@ where
                 match read_message::<_, AgentEvent>(&mut rd) {
                     Ok(Some(AgentEvent::Stdout { data }))
                     | Ok(Some(AgentEvent::Stderr { data })) => {
-                        if let Ok(bytes) = b64_decode(&data) {
-                            if out_tx.send(Some(Bytes::from(bytes))).is_err() {
-                                break;
-                            }
+                        if let Ok(bytes) = b64_decode(&data)
+                            && out_tx.send(Some(Bytes::from(bytes))).is_err()
+                        {
+                            break;
                         }
                     }
                     Ok(Some(AgentEvent::Exit { .. })) | Ok(None) | Err(_) => break,
@@ -486,41 +499,43 @@ async fn logs_vm(
     let d2 = Arc::clone(&d);
     let vm_id = row.info.id.clone();
     let shutdown = d.shutdown_rx();
-    let prefix = futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
-    let body_stream = futures_util::stream::unfold((file, d2, vm_id), move |(mut file, d, vm_id)| {
-        let mut shutdown = shutdown.clone();
-        async move {
-            loop {
-                if *shutdown.borrow() {
-                    return None;
-                }
-                let mut buf = vec![0u8; 16 * 1024];
-                match file.read(&mut buf).await {
-                    Ok(0) => {
-                        let active = d
-                            .store
-                            .get_vm(&vm_id)
-                            .ok()
-                            .flatten()
-                            .map(|r| r.info.state.is_active())
-                            .unwrap_or(false);
-                        if !active {
-                            return None;
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-                            _ = shutdown.changed() => return None,
-                        }
+    let prefix =
+        futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
+    let body_stream =
+        futures_util::stream::unfold((file, d2, vm_id), move |(mut file, d, vm_id)| {
+            let mut shutdown = shutdown.clone();
+            async move {
+                loop {
+                    if *shutdown.borrow() {
+                        return None;
                     }
-                    Ok(n) => {
-                        buf.truncate(n);
-                        return Some((Ok::<_, Infallible>(Bytes::from(buf)), (file, d, vm_id)));
+                    let mut buf = vec![0u8; 16 * 1024];
+                    match file.read(&mut buf).await {
+                        Ok(0) => {
+                            let active = d
+                                .store
+                                .get_vm(&vm_id)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.info.state.is_active())
+                                .unwrap_or(false);
+                            if !active {
+                                return None;
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                                _ = shutdown.changed() => return None,
+                            }
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            return Some((Ok::<_, Infallible>(Bytes::from(buf)), (file, d, vm_id)));
+                        }
+                        Err(_) => return None,
                     }
-                    Err(_) => return None,
                 }
             }
-        }
-    });
+        });
     let stream = prefix.chain(body_stream);
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -562,7 +577,11 @@ async fn download_file(
     .await
     .map_err(|e| DaemonError::internal(format!("file task: {e}")))?
     .map_err(|e| {
-        DaemonError::new(StatusCode::BAD_REQUEST, format!("cannot read {}: {e}", q.path), "file_error")
+        DaemonError::new(
+            StatusCode::BAD_REQUEST,
+            format!("cannot read {}: {e}", q.path),
+            "file_error",
+        )
     })?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -629,11 +648,17 @@ async fn list_snapshots(
     Ok(Json(SnapshotList { snapshots }))
 }
 
-async fn get_snapshot(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<Json<SnapshotInfo>> {
+async fn get_snapshot(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+) -> DResult<Json<SnapshotInfo>> {
     Ok(Json(d.resolve_snapshot(&key)?))
 }
 
-async fn delete_snapshot(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<StatusCode> {
+async fn delete_snapshot(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+) -> DResult<StatusCode> {
     d.delete_snapshot(&key).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -652,7 +677,9 @@ async fn fork_vm(
 // ---------------------------------------------------------------------------
 
 async fn list_images(State(d): State<Arc<Daemon>>) -> DResult<Json<ImageList>> {
-    Ok(Json(ImageList { images: d.images.list().await? }))
+    Ok(Json(ImageList {
+        images: d.images.list().await?,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -683,11 +710,13 @@ async fn pull_image(
     tokio::spawn(async move {
         match d2.images.pull(&reference, Some(progress)).await {
             Ok(resp) => {
-                let line = serde_json::json!({"image": resp.image, "pulled": resp.pulled}).to_string();
+                let line =
+                    serde_json::json!({"image": resp.image, "pulled": resp.pulled}).to_string();
                 let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
             }
             Err(e) => {
-                let line = serde_json::json!({"error": e.body.error, "hint": e.body.hint}).to_string();
+                let line =
+                    serde_json::json!({"error": e.body.error, "hint": e.body.hint}).to_string();
                 let _ = tx.send(Ok(Bytes::from(format!("{line}\n"))));
             }
         }
@@ -714,11 +743,13 @@ async fn delete_image(
 // events / shutdown
 // ---------------------------------------------------------------------------
 
-async fn events(State(d): State<Arc<Daemon>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+async fn events(
+    State(d): State<Arc<Daemon>>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = d.subscribe();
     let shutdown = d.shutdown_rx();
-    let stream = futures_util::stream::unfold((rx, shutdown), move |(mut rx, mut shutdown)| {
-        async move {
+    let stream =
+        futures_util::stream::unfold((rx, shutdown), move |(mut rx, mut shutdown)| async move {
             loop {
                 if *shutdown.borrow() {
                     return None;
@@ -735,8 +766,7 @@ async fn events(State(d): State<Arc<Daemon>>) -> Sse<impl Stream<Item = Result<S
                     _ = shutdown.changed() => return None,
                 }
             }
-        }
-    });
+        });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 

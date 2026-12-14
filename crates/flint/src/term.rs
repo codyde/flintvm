@@ -39,8 +39,10 @@ impl RawMode {
             let original = term;
             libc::cfmakeraw(&mut term);
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term);
-            libc::signal(libc::SIGWINCH, on_winch as libc::sighandler_t);
-            Self { original: Some(original) }
+            libc::signal(libc::SIGWINCH, on_winch as *const () as libc::sighandler_t);
+            Self {
+                original: Some(original),
+            }
         }
     }
 }

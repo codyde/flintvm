@@ -29,8 +29,8 @@ pub const ABOUT: &str = "MicroVMs on Apple silicon, fast enough to feel local";
     long_about = "flint runs Linux microVMs on Apple silicon in well under a second.\n\n\
                   Get started with `flint run` — it boots the default image and drops you\n\
                   into a shell. Run a command instead with `flint run alpine -- uname -a`.",
-    disable_help_subcommand = true,
-    after_help = "Docs: https://github.com/flint-vm/flint\n\
+
+    after_help = "Docs: https://github.com/codyde/flint\n\
                   Examples:\n  \
                   flint run\n  \
                   flint run alpine -- uname -a\n  \
@@ -88,7 +88,7 @@ pub enum Cmd {
     Snapshots(SnapshotsArgs),
     /// Boot N clones from a snapshot in milliseconds.
     Fork(ForkArgs),
-    /// Pull an image (local dev store resolves instantly).
+    /// Pull an OCI image and build a bootable root disk.
     Pull(PullArgs),
     /// List images.
     Images,
@@ -158,6 +158,9 @@ pub struct LsArgs {
     /// Show only running VMs.
     #[arg(long)]
     pub running: bool,
+    /// Add a REASON column for VMs in an error state.
+    #[arg(short = 'w', long)]
+    pub wide: bool,
 }
 
 #[derive(Args, Debug)]
@@ -256,8 +259,8 @@ pub struct ForkArgs {
     /// VM (its latest snapshot) or a snapshot name/id.
     #[arg(value_name = "SOURCE")]
     pub source: String,
-    /// Number of clones.
-    #[arg(short = 'n', long, default_value = "1")]
+    /// Number of clones (1-32).
+    #[arg(short = 'n', long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..=32))]
     pub count: u32,
     /// Name for a single clone.
     #[arg(long)]
@@ -294,6 +297,7 @@ pub struct LogsArgs {
 pub struct DaemonArgs {
     #[command(subcommand)]
     pub cmd: Option<DaemonCmd>,
+    /// Write the daemon log here (default ~/.flint/logs/flintd.log).
     #[arg(long, global = true, value_name = "PATH")]
     pub log: Option<PathBuf>,
 }
@@ -383,7 +387,12 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         } else {
             Client::new(&socket)
         };
-        Ok(Ctx { client, ui, json, quiet })
+        Ok(Ctx {
+            client,
+            ui,
+            json,
+            quiet,
+        })
     };
 
     match cli.cmd {
@@ -415,7 +424,11 @@ fn run(cli: Cli) -> Result<i32, CliError> {
             Ok(0)
         }
         Cmd::Version => {
-            println!("flint {} (api {})", env!("CARGO_PKG_VERSION"), flint_api::API_VERSION);
+            println!(
+                "flint {} (api {})",
+                env!("CARGO_PKG_VERSION"),
+                flint_api::API_VERSION
+            );
             Ok(0)
         }
     }

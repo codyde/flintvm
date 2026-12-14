@@ -101,18 +101,18 @@ pub trait VmmBackend: Send + Sync {
         let _ = std::fs::remove_file(&spec.control_sock);
         let ready = flint_agent_client::ready_socket_path(&spec.vsock_uds);
         let _ = std::fs::remove_file(&ready);
-        if let Some(dir) = spec.vsock_uds.parent() {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                let base = spec
-                    .vsock_uds
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                for e in entries.flatten() {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name == base || name.starts_with(&format!("{base}_")) {
-                        let _ = std::fs::remove_file(e.path());
-                    }
+        if let Some(dir) = spec.vsock_uds.parent()
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            let base = spec
+                .vsock_uds
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_default();
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == base || name.starts_with(&format!("{base}_")) {
+                    let _ = std::fs::remove_file(e.path());
                 }
             }
         }
@@ -153,13 +153,4 @@ pub(crate) fn has_event(path: &std::path::Path, kind: &str) -> bool {
                 .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|e| e == kind))
                 .unwrap_or(false)
         })
-}
-
-/// Last few non-event lines of a VMM log, for error hints.
-pub(crate) fn log_tail_text(path: &std::path::Path, max_bytes: usize) -> String {
-    tail_of(path, max_bytes)
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('{'))
-        .collect::<Vec<_>>()
-        .join("\n")
 }

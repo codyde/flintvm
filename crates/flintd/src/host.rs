@@ -36,7 +36,13 @@ mod mac {
         let mut size: libc::size_t = 0;
         // SAFETY: standard sysctlbyname size probe.
         let rc = unsafe {
-            libc::sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
+            libc::sysctlbyname(
+                cname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if rc != 0 || size == 0 {
             return None;
@@ -44,7 +50,13 @@ mod mac {
         let mut buf = vec![0u8; size];
         // SAFETY: buf has exactly `size` bytes, as reported by the probe.
         let rc = unsafe {
-            libc::sysctlbyname(cname.as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
+            libc::sysctlbyname(
+                cname.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if rc != 0 {
             return None;
@@ -79,9 +91,13 @@ mod mac {
             return String::new();
         };
         let rest = &text[pos..];
-        let Some(open) = rest.find("<string>") else { return String::new() };
+        let Some(open) = rest.find("<string>") else {
+            return String::new();
+        };
         let rest = &rest[open + "<string>".len()..];
-        let Some(close) = rest.find("</string>") else { return String::new() };
+        let Some(close) = rest.find("</string>") else {
+            return String::new();
+        };
         rest[..close].trim().to_string()
     }
 }
@@ -143,7 +159,11 @@ mod tests {
         assert!(!h.arch.is_empty());
         #[cfg(target_os = "macos")]
         {
-            assert!(h.os_version.starts_with("1") || h.os_version.starts_with("2"), "{}", h.os_version);
+            assert!(
+                h.os_version.starts_with("1") || h.os_version.starts_with("2"),
+                "{}",
+                h.os_version
+            );
             assert!(!h.chip.is_empty(), "chip missing");
         }
     }

@@ -7,11 +7,18 @@ pub struct CliError {
     pub message: String,
     pub hint: Option<String>,
     pub exit: i32,
+    /// HTTP status from the daemon, when the error came from the API.
+    pub status: Option<u16>,
 }
 
 impl CliError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), hint: None, exit: 1 }
+        Self {
+            message: message.into(),
+            hint: None,
+            exit: 1,
+            status: None,
+        }
     }
 
     pub fn hint(mut self, hint: impl Into<String>) -> Self {
@@ -27,11 +34,17 @@ impl CliError {
     pub fn from_client(e: ClientError) -> Self {
         // The API already carries a human message and (usually) a hint; do not
         // decorate it with the HTTP status, which only the daemon cares about.
-        if let ClientError::Status { body, .. } = &e {
-            return Self { message: body.error.clone(), hint: body.hint.clone(), exit: 1 };
+        if let ClientError::Status { status, body } = &e {
+            return Self {
+                message: body.error.clone(),
+                hint: body.hint.clone(),
+                exit: 1,
+                status: Some(*status),
+            };
         }
         let hint = e.hint().map(str::to_string).or_else(|| {
-            e.status().map(|_| "run `flint info` to check the daemon".to_string())
+            e.status()
+                .map(|_| "run `flint info` to check the daemon".to_string())
         });
         let mut err = CliError::new(e.to_string());
         err.hint = hint;

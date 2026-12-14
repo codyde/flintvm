@@ -12,13 +12,19 @@ use crate::term;
 
 pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
     if args.cmd.is_empty() && !args.tty {
-        return Err(CliError::new("exec needs a command")
-            .hint("for example `flint exec NAME -- uname -a`, or `flint exec -t NAME` for a shell"));
+        return Err(CliError::new("exec needs a command").hint(
+            "for example `flint exec NAME -- uname -a`, or `flint exec -t NAME` for a shell",
+        ));
     }
-    let vm = ctx.client.get_vm(&args.name).map_err(CliError::from_client)?;
+    let vm = ctx
+        .client
+        .get_vm(&args.name)
+        .map_err(CliError::from_client)?;
     if !vm.agent {
-        return Err(CliError::new(format!("VM {} has no reachable guest agent", vm.name))
-            .hint(format!("`flint logs {}` shows the console", vm.name)));
+        return Err(
+            CliError::new(format!("VM {} has no reachable guest agent", vm.name))
+                .hint(format!("`flint logs {}` shows the console", vm.name)),
+        );
     }
 
     if args.tty {
@@ -37,7 +43,10 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
             user: args.user,
             ..Default::default()
         };
-        let session = ctx.client.shell(&vm.name, &req).map_err(CliError::from_client)?;
+        let session = ctx
+            .client
+            .shell(&vm.name, &req)
+            .map_err(CliError::from_client)?;
         term::attach(session, &ctx.ui)?;
         return Ok(0);
     }
@@ -122,12 +131,12 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                     .unwrap_or_else(|| "copied".into());
                 dst = dst.join(base);
             }
-            if let Some(parent) = dst.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        CliError::new(format!("cannot create {}: {e}", parent.display()))
-                    })?;
-                }
+            if let Some(parent) = dst.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    CliError::new(format!("cannot create {}: {e}", parent.display()))
+                })?;
             }
             match ctx.client.download(&vm_info.name, &guest) {
                 Ok(data) => {
@@ -135,11 +144,11 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                         CliError::new(format!("cannot write {}: {e}", dst.display()))
                     })?;
                     if !ctx.quiet {
+                        let remote = format!("{vm}:{guest}");
                         ctx.ui.say(&format!(
-                            "{} {}  {} → {}",
+                            "{} {}  {remote} → {}",
                             ctx.ui.green("✓"),
                             human_bytes(data.len() as u64),
-                            format!("{vm}:{guest}"),
                             dst.display()
                         ));
                     }
@@ -153,7 +162,14 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                     let tar = exec_capture(
                         ctx,
                         &vm_info,
-                        &["tar".into(), "-cf".into(), "-".into(), "-C".into(), guest.clone(), ".".into()],
+                        &[
+                            "tar".into(),
+                            "-cf".into(),
+                            "-".into(),
+                            "-C".into(),
+                            guest.clone(),
+                            ".".into(),
+                        ],
                         None,
                     )?;
                     if tar.code != 0 {
@@ -165,11 +181,11 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                     }
                     extract_tar(&dst, &tar.stdout)?;
                     if !ctx.quiet {
+                        let remote = format!("{vm}:{guest}/");
                         ctx.ui.say(&format!(
-                            "{} {}  {} → {}",
+                            "{} {}  {remote} → {}",
                             ctx.ui.green("✓"),
                             human_bytes(tar.stdout.len() as u64),
-                            format!("{vm}:{guest}/"),
                             dst.display()
                         ));
                     }
@@ -198,7 +214,13 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                 let unpack = exec_capture(
                     ctx,
                     &vm_info,
-                    &["tar".into(), "-xf".into(), "-".into(), "-C".into(), guest.clone()],
+                    &[
+                        "tar".into(),
+                        "-xf".into(),
+                        "-".into(),
+                        "-C".into(),
+                        guest.clone(),
+                    ],
                     Some(tar.clone()),
                 )?;
                 if unpack.code != 0 {
@@ -237,8 +259,10 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        (Some(_), Some(_)) => Err(CliError::new("copying between two VMs is not supported yet")
-            .hint("copy through the host: `flint cp a:/x .` then `flint cp ./x b:/x`")),
+        (Some(_), Some(_)) => Err(
+            CliError::new("copying between two VMs is not supported yet")
+                .hint("copy through the host: `flint cp a:/x .` then `flint cp ./x b:/x`"),
+        ),
         (None, None) => Err(CliError::new("one side of cp must be NAME:/path")
             .hint("for example `flint cp ./file.txt web:/tmp/file.txt`")),
     }
@@ -316,7 +340,11 @@ fn exec_capture(
             flint_api::ExecEvent::Exit { .. } => {}
         })
         .map_err(CliError::from_client)?;
-    Ok(Captured { stdout, stderr, code: status.code() })
+    Ok(Captured {
+        stdout,
+        stderr,
+        code: status.code(),
+    })
 }
 
 fn remote_side(arg: &str) -> Option<(String, String)> {
@@ -336,7 +364,10 @@ fn remote_side(arg: &str) -> Option<(String, String)> {
 }
 
 pub fn logs(ctx: &Ctx, args: crate::LogsArgs) -> Result<i32, CliError> {
-    let vm = ctx.client.get_vm(&args.name).map_err(CliError::from_client)?;
+    let vm = ctx
+        .client
+        .get_vm(&args.name)
+        .map_err(CliError::from_client)?;
     let mut out = std::io::stdout().lock();
     let source = if args.vmm { Some("vmm") } else { None };
     ctx.client

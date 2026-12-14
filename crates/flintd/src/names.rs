@@ -3,11 +3,56 @@
 use rand::Rng as _;
 
 const ADJECTIVES: &[&str] = &[
-    "amber", "bold", "brave", "bright", "calm", "clever", "cosmic", "crimson", "curious", "daring",
-    "eager", "fancy", "gentle", "golden", "happy", "hidden", "jolly", "keen", "lively", "lucid",
-    "mellow", "nimble", "noble", "proud", "quiet", "rapid", "shiny", "silent", "smooth", "solar",
-    "spry", "stellar", "swift", "tidy", "vivid", "witty", "zesty", "azure", "lunar", "mighty",
-    "plucky", "rosy", "rugged", "sandy", "teal", "trusty", "velvet", "wandering", "wild", "young",
+    "amber",
+    "bold",
+    "brave",
+    "bright",
+    "calm",
+    "clever",
+    "cosmic",
+    "crimson",
+    "curious",
+    "daring",
+    "eager",
+    "fancy",
+    "gentle",
+    "golden",
+    "happy",
+    "hidden",
+    "jolly",
+    "keen",
+    "lively",
+    "lucid",
+    "mellow",
+    "nimble",
+    "noble",
+    "proud",
+    "quiet",
+    "rapid",
+    "shiny",
+    "silent",
+    "smooth",
+    "solar",
+    "spry",
+    "stellar",
+    "swift",
+    "tidy",
+    "vivid",
+    "witty",
+    "zesty",
+    "azure",
+    "lunar",
+    "mighty",
+    "plucky",
+    "rosy",
+    "rugged",
+    "sandy",
+    "teal",
+    "trusty",
+    "velvet",
+    "wandering",
+    "wild",
+    "young",
 ];
 
 const NOUNS: &[&str] = &[
@@ -20,14 +65,10 @@ const NOUNS: &[&str] = &[
 
 pub fn generate() -> String {
     let mut rng = rand::rng();
-    for _ in 0..64 {
-        let a = ADJECTIVES[rng.random_range(0..ADJECTIVES.len())];
-        let n = NOUNS[rng.random_range(0..NOUNS.len())];
-        let name = format!("{a}-{n}");
-        // Names are uniqueness-checked by the caller; collisions here are cheap.
-        return name;
-    }
-    unreachable!()
+    let a = ADJECTIVES[rng.random_range(0..ADJECTIVES.len())];
+    let n = NOUNS[rng.random_range(0..NOUNS.len())];
+    // Names are uniqueness-checked by the caller; collisions here are cheap.
+    format!("{a}-{n}")
 }
 
 /// 12-character hex id (docker-style short id).

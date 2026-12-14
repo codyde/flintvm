@@ -27,7 +27,7 @@ impl RawAgent {
         let mut wr = UnixStream::connect(uds)?;
         wr.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         wr.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-        write!(wr, "CONNECT {AGENT_PORT}\n")?;
+        writeln!(wr, "CONNECT {AGENT_PORT}")?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
         let mut line = String::new();
@@ -44,11 +44,7 @@ impl RawAgent {
     }
 
     /// Send an exec request and consume the `started` reply.
-    pub fn start_exec(
-        &mut self,
-        argv: Vec<String>,
-        opts: ExecOptions,
-    ) -> std::io::Result<u32> {
+    pub fn start_exec(&mut self, argv: Vec<String>, opts: ExecOptions) -> std::io::Result<u32> {
         write_message(&mut self.wr, &Request::exec(argv, opts))?;
         match read_message::<_, Event>(&mut self.rd).map_err(std::io::Error::other)? {
             Some(Event::Started { pid }) => Ok(pid),

@@ -8,7 +8,10 @@ pub struct DaemonError {
 
 impl DaemonError {
     pub fn new(status: axum::http::StatusCode, message: impl Into<String>, code: &str) -> Self {
-        Self { status, body: flint_api::ApiErrorBody::new(message, code) }
+        Self {
+            status,
+            body: flint_api::ApiErrorBody::new(message, code),
+        }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -34,7 +37,11 @@ impl DaemonError {
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, message, "internal")
+        Self::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+            "internal",
+        )
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {

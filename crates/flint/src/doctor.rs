@@ -21,13 +21,31 @@ struct Check {
 
 impl Check {
     fn ok(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, ok: true, soft: false, detail: detail.into(), fix: None }
+        Self {
+            name,
+            ok: true,
+            soft: false,
+            detail: detail.into(),
+            fix: None,
+        }
     }
     fn fail(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
-        Self { name, ok: false, soft: false, detail: detail.into(), fix: Some(fix.into()) }
+        Self {
+            name,
+            ok: false,
+            soft: false,
+            detail: detail.into(),
+            fix: Some(fix.into()),
+        }
     }
     fn soft(name: &'static str, ok: bool, detail: impl Into<String>, fix: Option<String>) -> Self {
-        Self { name, ok, soft: true, detail: detail.into(), fix }
+        Self {
+            name,
+            ok,
+            soft: true,
+            detail: detail.into(),
+            fix,
+        }
     }
 }
 
@@ -51,12 +69,12 @@ fn find_vmm() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("flint-vmm");
-            if p.is_file() {
-                return Some(p);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("flint-vmm");
+        if p.is_file() {
+            return Some(p);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
@@ -82,16 +100,22 @@ fn human(bytes: u64) -> String {
 
 fn arm64_kernel(path: &Path) -> bool {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
     let mut head = vec![0u8; 4096];
-    let Ok(n) = f.read(&mut head) else { return false };
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
     // arm64 Linux Image: "ARM\x64" magic at offset 0x38.
     n >= 0x3c && &head[0x38..0x3c] == b"ARM\x64"
 }
 
 fn aarch64_static_elf(path: &Path) -> bool {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
     let mut head = [0u8; 20];
     if f.read_exact(&mut head).is_err() {
         return false;
@@ -104,7 +128,10 @@ fn aarch64_static_elf(path: &Path) -> bool {
 }
 
 fn find_agent() -> Option<PathBuf> {
-    let explicit = std::env::var("FLINT_AGENT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let explicit = std::env::var("FLINT_AGENT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut candidates = Vec::new();
     if let Some(p) = explicit {
         candidates.push(p);
@@ -129,7 +156,11 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     } else if os_version.is_empty() {
         checks.push(Check::fail(
             "macOS",
-            format!("not macOS ({} {})", std::env::consts::OS, std::env::consts::ARCH),
+            format!(
+                "not macOS ({} {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
             "flint runs Linux microVMs on Apple silicon Macs with macOS 15 or newer",
         ));
     } else {
@@ -143,7 +174,11 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     let arch = out("uname", &["-m"]).unwrap_or_else(|| std::env::consts::ARCH.into());
     let chip = out("sysctl", &["-n", "machdep.cpu.brand_string"]).unwrap_or_default();
     if arch == "arm64" {
-        let chip = if chip.is_empty() { "Apple silicon".to_string() } else { chip };
+        let chip = if chip.is_empty() {
+            "Apple silicon".to_string()
+        } else {
+            chip
+        };
         checks.push(Check::ok("Apple silicon", chip));
     } else {
         checks.push(Check::fail(
@@ -167,12 +202,18 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         )),
     }
     if let Some(path) = &vmm {
-        let entitlements = out("codesign", &["-d", "--entitlements", "-", &path.display().to_string()]);
+        let entitlements = out(
+            "codesign",
+            &["-d", "--entitlements", "-", &path.display().to_string()],
+        );
         let signed = entitlements
             .as_deref()
             .is_some_and(|text| text.contains("com.apple.security.hypervisor"));
         if signed {
-            checks.push(Check::ok("hypervisor entitlement", "com.apple.security.hypervisor present"));
+            checks.push(Check::ok(
+                "hypervisor entitlement",
+                "com.apple.security.hypervisor present",
+            ));
         } else {
             checks.push(Check::fail(
                 "hypervisor entitlement",
@@ -185,22 +226,39 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         }
     }
 
+    // Daemon (also tells us its effective kernel/agent after env changes).
+    let daemon = Client::new(socket).info().ok();
+
     // Guest kernel --------------------------------------------------------
-    let explicit_kernel = std::env::var("FLINT_KERNEL").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let explicit_kernel = std::env::var("FLINT_KERNEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let asset = KernelAsset::from_env();
     let cached = cached_kernel(&default_kernel_dir(), &asset).ok().flatten();
     let legacy = data_dir().join("assets/vmlinux");
     let kernel = explicit_kernel
         .clone()
         .filter(|p| p.is_file())
+        .or_else(|| {
+            daemon
+                .as_ref()
+                .map(|d| PathBuf::from(&d.kernel))
+                .filter(|p| p.is_file())
+        })
         .or(cached.clone())
+        .or_else(|| flint_api::find_asset("vmlinux"))
         .or_else(|| legacy.is_file().then_some(legacy.clone()));
     match kernel {
         Some(path) if arm64_kernel(&path) => {
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             checks.push(Check::ok(
                 "kernel",
-                format!("{} · {}", crate::cmd_vm::shorten(&path.display().to_string()), human(size)),
+                format!(
+                    "{} · {}",
+                    crate::cmd_vm::shorten(&path.display().to_string()),
+                    human(size)
+                ),
             ));
         }
         Some(path) => checks.push(Check::fail(
@@ -219,7 +277,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     }
 
     // Guest agent ---------------------------------------------------------
-    match find_agent() {
+    let agent = daemon
+        .as_ref()
+        .map(|d| PathBuf::from(&d.agent))
+        .filter(|p| p.is_file())
+        .or_else(find_agent)
+        .or_else(|| flint_api::find_asset("flint-agent"));
+    match agent {
         Some(path) if aarch64_static_elf(&path) => {
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             checks.push(Check::ok(
@@ -253,14 +317,21 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                     "no images yet".to_string()
                 } else {
                     format!(
-                        "{} image{} · {} · {}",
+                        "{} image{} · {} logical · {}",
                         images.len(),
                         if images.len() == 1 { "" } else { "s" },
                         human(total),
                         crate::cmd_vm::shorten(&image_store.display().to_string())
                     )
                 };
-                checks.push(Check::soft("images", !images.is_empty(), detail, images.is_empty().then(|| "flint pull alpine (or python:3.12-slim)".into())));
+                checks.push(Check::soft(
+                    "images",
+                    !images.is_empty(),
+                    detail,
+                    images
+                        .is_empty()
+                        .then(|| "flint pull alpine (or python:3.12-slim)".into()),
+                ));
             }
             Err(e) => checks.push(Check::soft(
                 "images",
@@ -280,7 +351,10 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     match ToolPaths::discover() {
         Ok(tools) => checks.push(Check::ok(
             "e2fsprogs",
-            format!("mke2fs · {}", crate::cmd_vm::shorten(&tools.mke2fs.display().to_string())),
+            format!(
+                "mke2fs · {}",
+                crate::cmd_vm::shorten(&tools.mke2fs.display().to_string())
+            ),
         )),
         Err(e) => checks.push(Check::fail(
             "e2fsprogs",
@@ -312,8 +386,8 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     }
 
     // Daemon --------------------------------------------------------------
-    match Client::new(socket).info() {
-        Ok(info) => checks.push(Check::ok(
+    match &daemon {
+        Some(info) => checks.push(Check::ok(
             "flintd",
             format!(
                 "{} ({}) on {}",
@@ -322,10 +396,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                 crate::cmd_vm::shorten(&info.socket)
             ),
         )),
-        Err(_) => checks.push(Check::soft(
+        None => checks.push(Check::soft(
             "flintd",
             false,
-            format!("not running on {}", crate::cmd_vm::shorten(&socket.display().to_string())),
+            format!(
+                "not running on {}",
+                crate::cmd_vm::shorten(&socket.display().to_string())
+            ),
             Some("any flint command starts it, or run `flint daemon start`".into()),
         )),
     }
@@ -368,14 +445,18 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         let hard_failures = checks.iter().filter(|c| !c.ok && !c.soft).count();
         let soft_failures = checks.iter().filter(|c| !c.ok && c.soft).count();
         if hard_failures == 0 && soft_failures == 0 {
-            println!("\n{}", ui.green(&format!("all {} checks passed", checks.len())));
+            println!(
+                "\n{}",
+                ui.green(&format!("all {} checks passed", checks.len()))
+            );
         } else if hard_failures == 0 {
             println!(
                 "\n{}",
                 ui.yellow(&format!(
-                    "{} check{} needs attention (flint can run, optional features may not)",
+                    "{} check{} {} attention (flint can run, optional features may not)",
                     soft_failures,
-                    if soft_failures == 1 { "" } else { "s" }
+                    if soft_failures == 1 { "" } else { "s" },
+                    if soft_failures == 1 { "needs" } else { "need" }
                 ))
             );
         } else {
@@ -384,7 +465,11 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                 ui.red(&format!(
                     "{hard_failures} check{} failed{}",
                     if hard_failures == 1 { "" } else { "s" },
-                    if soft_failures > 0 { format!(", {soft_failures} optional warning") } else { String::new() }
+                    if soft_failures > 0 {
+                        format!(", {soft_failures} optional warning")
+                    } else {
+                        String::new()
+                    }
                 ))
             );
         }

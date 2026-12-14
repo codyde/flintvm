@@ -19,7 +19,10 @@ use serde::de::DeserializeOwned;
 pub enum Error {
     Io(std::io::Error),
     /// The daemon answered with a non-2xx status.
-    Status { status: u16, body: ApiErrorBody },
+    Status {
+        status: u16,
+        body: ApiErrorBody,
+    },
     /// Transport-level protocol confusion.
     Protocol(String),
 }
@@ -47,7 +50,9 @@ impl Error {
     pub fn hint(&self) -> Option<&str> {
         match self {
             Error::Io(e) => match e.kind() {
-                std::io::ErrorKind::NotFound => Some("flintd is not running — run `flint daemon start`"),
+                std::io::ErrorKind::NotFound => {
+                    Some("flintd is not running — run `flint daemon start`")
+                }
                 std::io::ErrorKind::ConnectionRefused => {
                     Some("flintd is not accepting connections — run `flint daemon status`")
                 }
@@ -119,7 +124,8 @@ impl ResponseHead {
     }
 
     fn content_length(&self) -> Option<usize> {
-        self.header("content-length").and_then(|v| v.trim().parse().ok())
+        self.header("content-length")
+            .and_then(|v| v.trim().parse().ok())
     }
 }
 
@@ -132,7 +138,11 @@ struct Chunked<B: BufRead> {
 
 impl<B: BufRead> Chunked<B> {
     fn new(inner: B) -> Self {
-        Self { inner, remaining: 0, done: false }
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+        }
     }
 }
 
@@ -218,7 +228,10 @@ impl ResponseBody {
         if head.is_chunked() {
             ResponseBody::Chunked(Chunked::new(reader))
         } else {
-            ResponseBody::Limited(Limited { inner: reader, remaining: head.content_length() })
+            ResponseBody::Limited(Limited {
+                inner: reader,
+                remaining: head.content_length(),
+            })
         }
     }
 
@@ -255,7 +268,9 @@ fn error_from_body(status: u16, raw: &[u8]) -> Error {
 
 impl Client {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self { socket: socket.into() }
+        Self {
+            socket: socket.into(),
+        }
     }
 
     /// Default socket: `$FLINT_SOCKET`, else `~/.flint/flintd.sock`.
@@ -286,7 +301,10 @@ impl Client {
             env!("CARGO_PKG_VERSION")
         );
         if let Some((ct, body)) = &body {
-            req.push_str(&format!("Content-Type: {ct}\r\nContent-Length: {}\r\n", body.len()));
+            req.push_str(&format!(
+                "Content-Type: {ct}\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
         }
         for (k, v) in extra {
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -356,14 +374,17 @@ impl Client {
     }
 
     pub fn list_images(&self) -> Result<Vec<ImageInfo>> {
-        self.request::<ImageList>("GET", "/v1/images").map(|l| l.images)
+        self.request::<ImageList>("GET", "/v1/images")
+            .map(|l| l.images)
     }
 
     pub fn pull_image(&self, reference: &str) -> Result<PullImageResponse> {
         self.request_body(
             "POST",
             "/v1/images/pull",
-            &PullImageRequest { reference: reference.into() },
+            &PullImageRequest {
+                reference: reference.into(),
+            },
         )
     }
 
@@ -373,8 +394,10 @@ impl Client {
         reference: &str,
         mut on_progress: impl FnMut(ImageProgress),
     ) -> Result<PullImageResponse> {
-        let body = serde_json::to_vec(&PullImageRequest { reference: reference.into() })
-            .expect("request body serialises");
+        let body = serde_json::to_vec(&PullImageRequest {
+            reference: reference.into(),
+        })
+        .expect("request body serialises");
         let (head, reader) = self.open(
             "POST",
             "/v1/images/pull?stream=1",
@@ -407,7 +430,10 @@ impl Client {
                     body: ApiErrorBody {
                         error: err.as_str().unwrap_or("pull failed").to_string(),
                         code: "pull_failed".into(),
-                        hint: value.get("hint").and_then(|h| h.as_str()).map(str::to_string),
+                        hint: value
+                            .get("hint")
+                            .and_then(|h| h.as_str())
+                            .map(str::to_string),
                     },
                 });
             }
@@ -422,7 +448,10 @@ impl Client {
             }
         }
         let image = pulled.ok_or_else(|| Error::Protocol("pull ended without an image".into()))?;
-        Ok(PullImageResponse { image, pulled: true })
+        Ok(PullImageResponse {
+            image,
+            pulled: true,
+        })
     }
 
     pub fn list_snapshots(&self, vm: Option<&str>) -> Result<Vec<SnapshotInfo>> {
@@ -430,7 +459,8 @@ impl Client {
             Some(v) => format!("/v1/snapshots?vm={}", percent(v)),
             None => "/v1/snapshots".to_string(),
         };
-        self.request::<SnapshotList>("GET", &path).map(|l| l.snapshots)
+        self.request::<SnapshotList>("GET", &path)
+            .map(|l| l.snapshots)
     }
 
     // -- lifecycle ---------------------------------------------------------
@@ -440,19 +470,35 @@ impl Client {
     }
 
     pub fn start_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body("POST", &format!("/v1/vms/{}/start", percent(id)), &serde_json::json!({}))
+        self.request_body(
+            "POST",
+            &format!("/v1/vms/{}/start", percent(id)),
+            &serde_json::json!({}),
+        )
     }
 
     pub fn stop_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body("POST", &format!("/v1/vms/{}/stop", percent(id)), &serde_json::json!({}))
+        self.request_body(
+            "POST",
+            &format!("/v1/vms/{}/stop", percent(id)),
+            &serde_json::json!({}),
+        )
     }
 
     pub fn pause_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body("POST", &format!("/v1/vms/{}/pause", percent(id)), &serde_json::json!({}))
+        self.request_body(
+            "POST",
+            &format!("/v1/vms/{}/pause", percent(id)),
+            &serde_json::json!({}),
+        )
     }
 
     pub fn resume_vm(&self, id: &str) -> Result<VmInfo> {
-        self.request_body("POST", &format!("/v1/vms/{}/resume", percent(id)), &serde_json::json!({}))
+        self.request_body(
+            "POST",
+            &format!("/v1/vms/{}/resume", percent(id)),
+            &serde_json::json!({}),
+        )
     }
 
     pub fn remove_vm(&self, id: &str, force: bool) -> Result<()> {
@@ -468,7 +514,9 @@ impl Client {
         self.request_body(
             "POST",
             &format!("/v1/vms/{}/snapshots", percent(id)),
-            &CreateSnapshotRequest { name: name.map(str::to_string) },
+            &CreateSnapshotRequest {
+                name: name.map(str::to_string),
+            },
         )
     }
 
@@ -512,7 +560,10 @@ impl Client {
             return Err(error_from_body(head.status, &raw));
         }
         let mut buf = Vec::new();
-        let mut status = ExitStatus { code: None, signal: None };
+        let mut status = ExitStatus {
+            code: None,
+            signal: None,
+        };
         loop {
             buf.clear();
             if read_line_bytes(&mut body, &mut buf)? == 0 {
@@ -549,7 +600,9 @@ impl Client {
             let _ = body.read_to_end(&mut raw);
             return Err(error_from_body(head.status, &raw));
         }
-        Ok(ShellSession { inner: reader.into_inner() })
+        Ok(ShellSession {
+            inner: reader.into_inner(),
+        })
     }
 
     /// Stream the console log. With `follow`, blocks until the connection drops.
@@ -622,10 +675,10 @@ impl Client {
         }
         for line in reader.lines() {
             let line = line?;
-            if let Some(data) = line.strip_prefix("data: ") {
-                if let Ok(ev) = serde_json::from_str::<Event>(data) {
-                    on_event(ev);
-                }
+            if let Some(data) = line.strip_prefix("data: ")
+                && let Ok(ev) = serde_json::from_str::<Event>(data)
+            {
+                on_event(ev);
             }
         }
         Ok(())
@@ -676,7 +729,9 @@ pub struct ShellSession {
 
 impl ShellSession {
     pub fn try_clone(&self) -> std::io::Result<ShellSession> {
-        Ok(ShellSession { inner: self.inner.try_clone()? })
+        Ok(ShellSession {
+            inner: self.inner.try_clone()?,
+        })
     }
 
     pub fn shutdown(&self) {
@@ -758,20 +813,20 @@ fn read_line_bytes(reader: &mut dyn Read, out: &mut Vec<u8>) -> Result<usize> {
 
 /// `~/.flint/flintd.sock`, overridable with `FLINT_SOCKET`.
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_SOCKET") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("FLINT_SOCKET")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     data_dir().join("flintd.sock")
 }
 
 /// `~/.flint`, overridable with `FLINT_DATA_DIR`.
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_DATA_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("FLINT_DATA_DIR")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".flint")
@@ -802,9 +857,30 @@ mod tests {
 
     #[test]
     fn exit_status_shell_codes() {
-        assert_eq!(ExitStatus { code: Some(0), signal: None }.code(), 0);
-        assert_eq!(ExitStatus { code: Some(7), signal: None }.code(), 7);
-        assert_eq!(ExitStatus { code: None, signal: Some(9) }.code(), 137);
+        assert_eq!(
+            ExitStatus {
+                code: Some(0),
+                signal: None
+            }
+            .code(),
+            0
+        );
+        assert_eq!(
+            ExitStatus {
+                code: Some(7),
+                signal: None
+            }
+            .code(),
+            7
+        );
+        assert_eq!(
+            ExitStatus {
+                code: None,
+                signal: Some(9)
+            }
+            .code(),
+            137
+        );
     }
 
     #[test]

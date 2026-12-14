@@ -79,7 +79,8 @@ pub async fn serve(cfg: Config) -> DResult<()> {
     let shutdown_daemon = Arc::clone(&daemon);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown = async move {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
             _ = shutdown_daemon.wait_for_shutdown() => tracing::info!("shutdown requested via API"),
             _ = tokio::signal::ctrl_c() => tracing::info!("shutdown requested via SIGINT"),
@@ -94,7 +95,10 @@ pub async fn serve(cfg: Config) -> DResult<()> {
         let _ = shutdown_tx.send(true);
     };
 
-    let listener = SocketListener { inner: listener, path: cfg.socket.clone() };
+    let listener = SocketListener {
+        inner: listener,
+        path: cfg.socket.clone(),
+    };
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .into_future();

@@ -25,7 +25,8 @@ pub fn snapshot(ctx: &Ctx, args: crate::SnapshotArgs) -> Result<i32, CliError> {
             ctx.ui.bold(&snap.vm_name),
             ctx.ui.bold(&snap.name),
             ctx.ui.cyan(&format_ms(t0.elapsed().as_millis() as u64)),
-            ctx.ui.dim(&human_bytes(snap.size_bytes))
+            ctx.ui
+                .dim(&format!("{} logical", human_bytes(snap.size_bytes)))
         ));
     }
     Ok(0)
@@ -35,7 +36,9 @@ pub fn snapshots(ctx: &Ctx, args: crate::SnapshotsArgs) -> Result<i32, CliError>
     match args.cmd.unwrap_or(crate::SnapshotsCmd::Ls { vm: None }) {
         crate::SnapshotsCmd::Ls { vm } => list(ctx, vm.as_deref()),
         crate::SnapshotsCmd::Rm { key } => {
-            ctx.client.delete_snapshot(&key).map_err(CliError::from_client)?;
+            ctx.client
+                .delete_snapshot(&key)
+                .map_err(CliError::from_client)?;
             if !ctx.quiet {
                 ctx.ui.say(&format!(
                     "{} {}  {}",
@@ -58,12 +61,14 @@ fn list(ctx: &Ctx, vm: Option<&str>) -> Result<i32, CliError> {
         return ctx.by_json(&SnapshotList { snapshots });
     }
     if snapshots.is_empty() {
-        ctx.ui.say(&ctx.ui.dim(
-            "no snapshots — take one with `flint snapshot NAME --name clean`",
-        ));
+        ctx.ui.say(
+            &ctx.ui
+                .dim("no snapshots — take one with `flint snapshot NAME --name clean`"),
+        );
         return Ok(0);
     }
-    let mut t = Table::new(&["VM", "NAME", "KIND", "MEM", "SIZE", "AGE", "ID"]).right_align(&[3, 4]);
+    let mut t = Table::new(&["VM", "NAME", "KIND", "MEM", "SIZE (LOGICAL)", "AGE", "ID"])
+        .right_align(&[3, 4]);
     for s in &snapshots {
         t.row(vec![
             ctx.ui.bold(&s.vm_name),
@@ -114,4 +119,3 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
     }
     Ok(0)
 }
-

@@ -33,9 +33,13 @@ pub struct Config {
     pub vmm_bin: Option<PathBuf>,
     pub image: String,
     pub kernel: Option<PathBuf>,
+    /// Release/install asset directory (`$FLINT_ASSETS` or configured).
+    pub assets_dir: Option<PathBuf>,
     /// Local dev rootfs (only used by the fake backend / dev image store).
     pub rootfs: Option<PathBuf>,
     pub agent: Option<PathBuf>,
+    /// Guest init command in the kernel cmdline.
+    pub init: String,
     pub net: String,
     pub budget_mib: u64,
     pub host_mem_mib: u64,
@@ -55,6 +59,10 @@ pub struct FileConfig {
     pub kernel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,7 +90,10 @@ impl FileConfig {
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var(name).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -113,23 +124,37 @@ impl Config {
         let file = FileConfig::load(&data_dir);
         let host = crate::host::detect();
         let fake = fake || std::env::var("FLINT_FAKE_VMM").is_ok_and(|v| v == "1");
-        let backend = if fake { BackendKind::Fake } else { BackendKind::Process };
-        let socket = absolute(
-            env_path("FLINT_SOCKET").unwrap_or_else(|| data_dir.join("flintd.sock")),
-        );
-        // Kernel: explicit override, else the pinned flint kernel if it is
-        // already installed (no network at startup), else the legacy asset.
+        let backend = if fake {
+            BackendKind::Fake
+        } else {
+            BackendKind::Process
+        };
+        let socket =
+            absolute(env_path("FLINT_SOCKET").unwrap_or_else(|| data_dir.join("flintd.sock")));
+        let assets_dir = env_path("FLINT_ASSETS")
+            .or_else(|| file.assets_dir.clone().map(PathBuf::from))
+            .map(absolute);
+        let asset = |name: &str| {
+            assets_dir
+                .as_ref()
+                .map(|d| d.join(name))
+                .filter(|p| p.is_file())
+                .or_else(|| flint_api::find_asset(name))
+        };
+        // Kernel: explicit override, then the pinned flint kernel if installed
+        // (no network at startup), then release/install assets, then legacy.
         let kernel = env_path("FLINT_KERNEL")
             .or_else(|| file.kernel.clone().map(PathBuf::from))
             .or_else(|| {
-                let asset = flint_image::assets::KernelAsset::from_env();
+                let kernel_asset = flint_image::assets::KernelAsset::from_env();
                 flint_image::assets::cached_kernel(
                     &flint_image::assets::default_kernel_dir(),
-                    &asset,
+                    &kernel_asset,
                 )
                 .ok()
                 .flatten()
             })
+            .or_else(|| asset("vmlinux"))
             .or_else(|| {
                 let p = data_dir.join("assets/vmlinux");
                 p.exists().then_some(p)
@@ -144,11 +169,17 @@ impl Config {
             .map(absolute);
         let agent = env_path("FLINT_AGENT")
             .or_else(|| file.agent.clone().map(PathBuf::from))
+            .or_else(|| asset("flint-agent"))
             .or_else(|| {
                 let p = data_dir.join("assets/flint-agent");
                 p.exists().then_some(p)
             })
             .map(absolute);
+        let init = std::env::var("FLINT_INIT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or(file.init)
+            .unwrap_or_else(|| "/sbin/flint-agent".to_string());
         let budget_mib = env_u64("FLINT_VM_BUDGET_MIB")
             .or_else(|| env_u64("FLINT_VM_BUDGET"))
             .or(file.vm_budget_mib)
@@ -178,8 +209,10 @@ impl Config {
                 .or(file.image)
                 .unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
             kernel,
+            assets_dir,
             rootfs,
             agent,
+            init,
             net,
             budget_mib,
             host_mem_mib: host.mem_mib,

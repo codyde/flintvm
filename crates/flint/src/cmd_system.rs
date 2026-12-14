@@ -16,14 +16,32 @@ pub fn info(ctx: &Ctx) -> Result<i32, CliError> {
     }
     let ui = &ctx.ui;
     let host = &info.host;
-    let chip = if host.chip.is_empty() { host.arch.clone() } else { host.chip.clone() };
-    let host_line = if host.os == "macOS" {
-        format!("macOS {} · {chip} · {} CPU · {}", host.os_version, host.cpus, format_mib(host.mem_mib))
+    let chip = if host.chip.is_empty() {
+        host.arch.clone()
     } else {
-        format!("{} {} · {chip} · {} CPU · {}", host.os, host.os_version, host.cpus, format_mib(host.mem_mib))
+        host.chip.clone()
+    };
+    let host_line = if host.os == "macOS" {
+        format!(
+            "macOS {} · {chip} · {} CPU · {}",
+            host.os_version,
+            host.cpus,
+            format_mib(host.mem_mib)
+        )
+    } else {
+        format!(
+            "{} {} · {chip} · {} CPU · {}",
+            host.os,
+            host.os_version,
+            host.cpus,
+            format_mib(host.mem_mib)
+        )
     };
     let mut lines: Vec<(&str, String)> = vec![
-        ("flint", format!("{} (api {})", info.version, info.api_version)),
+        (
+            "flint",
+            format!("{} (api {})", info.version, info.api_version),
+        ),
         (
             "daemon",
             format!(
@@ -50,12 +68,19 @@ pub fn info(ctx: &Ctx) -> Result<i32, CliError> {
             ),
         ),
         ("image", info.default_image.clone()),
+        ("kernel", crate::cmd_vm::shorten(&info.kernel)),
+        ("agent", crate::cmd_vm::shorten(&info.agent)),
+        ("init", info.init.clone()),
         (
             "images",
             format!(
                 "{} ({})",
                 crate::cmd_vm::shorten(&info.image_store),
-                if info.image_store.is_empty() { "unset" } else { "OCI store" }
+                if info.image_store.is_empty() {
+                    "unset"
+                } else {
+                    "OCI store"
+                }
             ),
         ),
         ("data", crate::cmd_vm::shorten(&info.data_dir)),
@@ -83,11 +108,14 @@ pub fn images(ctx: &Ctx) -> Result<i32, CliError> {
         return ctx.by_json(&ImageList { images });
     }
     if images.is_empty() {
-        ctx.ui
-            .say(&ctx.ui.dim("no images — `flint pull alpine` registers the local image"));
+        ctx.ui.say(
+            &ctx.ui
+                .dim("no images — `flint pull alpine` registers the local image"),
+        );
         return Ok(0);
     }
-    let mut t = Table::new(&["REFERENCE", "ID", "SIZE", "ROOTFS", "AGE"]).right_align(&[2]);
+    let mut t =
+        Table::new(&["REFERENCE", "ID", "SIZE (LOGICAL)", "ROOTFS", "AGE"]).right_align(&[2]);
     for img in &images {
         t.row(vec![
             ctx.ui.bold(&img.reference),
@@ -102,21 +130,45 @@ pub fn images(ctx: &Ctx) -> Result<i32, CliError> {
 }
 
 pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
-    use std::io::IsTerminal;
     let t0 = Instant::now();
+    let resp = pull_into(ctx, &args.image)?;
+    if ctx.json {
+        return ctx.by_json(&resp);
+    }
+    if !ctx.quiet {
+        let what = if resp.pulled {
+            "pulled"
+        } else {
+            "already available"
+        };
+        ctx.ui.say(&format!(
+            "{} {}  {} · {} · {}",
+            ctx.ui.green("✓"),
+            ctx.ui.bold(&resp.image.reference),
+            ctx.ui.dim(what),
+            crate::cmd_exec::human_bytes(resp.image.size_bytes),
+            ctx.ui.cyan(&format_ms(t0.elapsed().as_millis() as u64))
+        ));
+    }
+    Ok(0)
+}
+
+/// Pull with live progress (used by `flint pull` and by `flint run` auto-pull).
+pub fn pull_into(ctx: &Ctx, image: &str) -> Result<flint_api::PullImageResponse, CliError> {
+    use std::io::IsTerminal;
     let tty = std::io::stderr().is_terminal() && !ctx.quiet && !ctx.json;
     let mut last_phase = String::new();
     let resp = ctx
         .client
-        .pull_image_stream(&args.image, |p| {
+        .pull_image_stream(image, |p| {
             if tty {
                 render_progress(&p);
             } else if p.phase != last_phase {
                 last_phase = p.phase.clone();
-                if let Some(msg) = &p.message {
-                    if !ctx.quiet {
-                        eprintln!("{}: {msg}", p.phase);
-                    }
+                if let Some(msg) = &p.message
+                    && !ctx.quiet
+                {
+                    eprintln!("{}: {msg}", p.phase);
                 }
             }
         })
@@ -131,21 +183,7 @@ pub fn pull(ctx: &Ctx, args: crate::PullArgs) -> Result<i32, CliError> {
         eprint!("\r\x1b[2K");
         let _ = std::io::Write::flush(&mut std::io::stderr());
     }
-    if ctx.json {
-        return ctx.by_json(&resp);
-    }
-    if !ctx.quiet {
-        let what = if resp.pulled { "pulled" } else { "already available" };
-        ctx.ui.say(&format!(
-            "{} {}  {} · {} · {}",
-            ctx.ui.green("✓"),
-            ctx.ui.bold(&resp.image.reference),
-            ctx.ui.dim(what),
-            crate::cmd_exec::human_bytes(resp.image.size_bytes),
-            ctx.ui.cyan(&format_ms(t0.elapsed().as_millis() as u64))
-        ));
-    }
-    Ok(0)
+    Ok(resp)
 }
 
 fn render_progress(p: &flint_api::ImageProgress) {
@@ -196,15 +234,8 @@ pub fn events(ctx: &Ctx) -> Result<i32, CliError> {
                 .as_deref()
                 .map(|n| ui.bold(n))
                 .unwrap_or_default();
-            let state = ev
-                .state
-                .map(|s| ui.state(s))
-                .unwrap_or_default();
-            let msg = ev
-                .message
-                .as_deref()
-                .map(|m| ui.dim(m))
-                .unwrap_or_default();
+            let state = ev.state.map(|s| ui.state(s)).unwrap_or_default();
+            let msg = ev.message.as_deref().map(|m| ui.dim(m)).unwrap_or_default();
             println!("{}  {}  {}  {}  {}", ui.dim(&clock), kind, name, state, msg);
         })
         .map_err(CliError::from_client)?;
@@ -218,7 +249,11 @@ fn clock_time(ms: i64) -> String {
     format!("{:02}:{:02}:{:02}", (t / 3600) % 24, (t / 60) % 60, t % 60)
 }
 
-pub fn daemon(ctx: &Ctx, socket: &std::path::Path, args: crate::DaemonArgs) -> Result<i32, CliError> {
+pub fn daemon(
+    ctx: &Ctx,
+    socket: &std::path::Path,
+    args: crate::DaemonArgs,
+) -> Result<i32, CliError> {
     match args.cmd.unwrap_or(crate::DaemonCmd::Status) {
         crate::DaemonCmd::Status => status(ctx, socket),
         crate::DaemonCmd::Start => start(ctx, socket),
@@ -274,15 +309,20 @@ fn status(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
         }
         None => {
             if ctx.json {
-                println!("{}", serde_json::json!({"running": false, "socket": socket}));
+                println!(
+                    "{}",
+                    serde_json::json!({"running": false, "socket": socket})
+                );
             } else {
                 ctx.ui.say(&format!(
                     "{} flintd is not running ({})",
                     ctx.ui.dim("○"),
                     crate::cmd_vm::shorten(&socket.display().to_string())
                 ));
-                ctx.ui
-                    .status(&ctx.ui.dim("start it with `flint daemon start` (or any flint command)"));
+                ctx.ui.status(
+                    &ctx.ui
+                        .dim("start it with `flint daemon start` (or any flint command)"),
+                );
             }
             Ok(1)
         }
@@ -340,12 +380,13 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        Err(e) => Err(CliError::new(format!("flintd did not start (pid {pid})"))
-            .hint(format!(
+        Err(e) => Err(
+            CliError::new(format!("flintd did not start (pid {pid})")).hint(format!(
                 "{} — see {}",
                 e.hint().unwrap_or("check the daemon log"),
                 crate::cmd_vm::shorten(&daemon::log_path().display().to_string())
-            ))),
+            )),
+        ),
     }
 }
 
@@ -383,11 +424,11 @@ fn stop_inner(socket: &std::path::Path) -> Result<bool, CliError> {
     let stopped = daemon::wait_down(socket, Duration::from_secs(5));
     if !stopped {
         // Fall back to the pid file.
-        if let Ok(text) = std::fs::read_to_string(daemon::data_dir().join("flintd.pid")) {
-            if let Ok(pid) = text.trim().parse::<i32>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
+        if let Ok(text) = std::fs::read_to_string(daemon::data_dir().join("flintd.pid"))
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
             }
         }
     }
@@ -408,7 +449,8 @@ fn install(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 ctx.ui.say(&format!(
                     "{} launchd agent installed  {}",
                     ctx.ui.green("✓"),
-                    ctx.ui.dim(&crate::cmd_vm::shorten(&path.display().to_string()))
+                    ctx.ui
+                        .dim(&crate::cmd_vm::shorten(&path.display().to_string()))
                 ));
                 ctx.ui.say(&format!(
                     "  flintd pid {} will start at login · socket {}",
@@ -418,11 +460,12 @@ fn install(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        Err(e) => Err(CliError::new("launchd agent installed, but flintd did not answer")
-            .hint(format!(
+        Err(e) => Err(
+            CliError::new("launchd agent installed, but flintd did not answer").hint(format!(
                 "{} — check `launchctl print gui/$UID/com.flint.flintd`",
                 e.hint().unwrap_or("see the daemon log")
-            ))),
+            )),
+        ),
     }
 }
 
@@ -438,7 +481,12 @@ fn config(ctx: &Ctx, args: crate::ConfigArgs) -> Result<i32, CliError> {
             let key = key.replace('-', "_");
             match cfg.get(&key) {
                 Some(v) => {
-                    println!("{}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                    println!(
+                        "{}",
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    );
                     Ok(0)
                 }
                 None => Err(CliError::new(format!("{key} is not set"))
@@ -448,14 +496,14 @@ fn config(ctx: &Ctx, args: crate::ConfigArgs) -> Result<i32, CliError> {
         crate::ConfigCmd::Set { key, value } => {
             let rendered = daemon::set_config(&key, &value)?;
             if !ctx.quiet {
-                ctx.ui.say(&format!(
-                    "{} {key} = {rendered}",
-                    ctx.ui.green("✓")
-                ));
-                ctx.ui.status(&ctx.ui.dim("restart flintd for this to take effect: `flint daemon restart`"));
+                ctx.ui
+                    .say(&format!("{} {key} = {rendered}", ctx.ui.green("✓")));
+                ctx.ui.status(
+                    &ctx.ui
+                        .dim("restart flintd for this to take effect: `flint daemon restart`"),
+                );
             }
             Ok(0)
         }
     }
 }
-

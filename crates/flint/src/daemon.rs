@@ -11,40 +11,40 @@ use flint_client::{Client, Error as ClientError};
 use crate::error::CliError;
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_DATA_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("FLINT_DATA_DIR")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".flint")
 }
 
 pub fn default_socket() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_SOCKET") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("FLINT_SOCKET")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     data_dir().join("flintd.sock")
 }
 
 /// Find the flintd binary: $FLINTD, next to this executable, then PATH.
 pub fn find_daemon() -> Result<PathBuf, CliError> {
-    if let Ok(p) = std::env::var("FLINTD") {
-        if !p.is_empty() {
-            let p = PathBuf::from(p);
-            if p.is_file() {
-                return Ok(p);
-            }
+    if let Ok(p) = std::env::var("FLINTD")
+        && !p.is_empty()
+    {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Ok(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("flintd");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("flintd");
+        if candidate.is_file() {
+            return Ok(candidate);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
@@ -174,7 +174,12 @@ pub fn launch_agent_path() -> PathBuf {
 }
 
 pub fn plist(bin: &Path, socket: &Path, log: &Path) -> String {
-    let args = [bin.display().to_string(), "serve".to_string(), "--socket".to_string(), socket.display().to_string()];
+    let args = [
+        bin.display().to_string(),
+        "serve".to_string(),
+        "--socket".to_string(),
+        socket.display().to_string(),
+    ];
     let args_xml = args
         .iter()
         .map(|a| format!("        <string>{}</string>", xml_escape(a)))
@@ -211,14 +216,17 @@ pub fn plist(bin: &Path, socket: &Path, log: &Path) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 pub fn install_agent(socket: &Path, ui: &crate::ui::Ui) -> Result<PathBuf, CliError> {
     let bin = find_daemon()?;
     let log = log_path();
     if let Some(parent) = log.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CliError::new(format!("{}: {e}", parent.display())))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CliError::new(format!("{}: {e}", parent.display())))?;
     }
     let path = launch_agent_path();
     if let Some(parent) = path.parent() {
@@ -226,7 +234,8 @@ pub fn install_agent(socket: &Path, ui: &crate::ui::Ui) -> Result<PathBuf, CliEr
             .map_err(|e| CliError::new(format!("cannot create {}: {e}", parent.display())))?;
     }
     let body = plist(&bin, socket, &log);
-    std::fs::write(&path, body).map_err(|e| CliError::new(format!("cannot write {}: {e}", path.display())))?;
+    std::fs::write(&path, body)
+        .map_err(|e| CliError::new(format!("cannot write {}: {e}", path.display())))?;
 
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
@@ -256,7 +265,8 @@ pub fn uninstall_agent() -> Result<bool, CliError> {
         .output();
     let existed = path.exists();
     if existed {
-        std::fs::remove_file(&path).map_err(|e| CliError::new(format!("{}: {e}", path.display())))?;
+        std::fs::remove_file(&path)
+            .map_err(|e| CliError::new(format!("{}: {e}", path.display())))?;
     }
     Ok(existed)
 }
@@ -283,11 +293,12 @@ pub fn set_config(key: &str, value: &str) -> Result<String, CliError> {
         }
         other => {
             return Err(CliError::new(format!("unknown config key {other:?}"))
-                .hint("keys: vm_budget, kernel, rootfs, image, vmm_bin"))
+                .hint("keys: vm_budget, kernel, rootfs, image, vmm_bin"));
         }
     };
     std::fs::create_dir_all(&dir).map_err(|e| CliError::new(format!("{}: {e}", dir.display())))?;
-    let mut f = std::fs::File::create(&path).map_err(|e| CliError::new(format!("{}: {e}", path.display())))?;
+    let mut f = std::fs::File::create(&path)
+        .map_err(|e| CliError::new(format!("{}: {e}", path.display())))?;
     f.write_all(serde_json::to_string_pretty(&cfg).unwrap().as_bytes())
         .map_err(|e| CliError::new(format!("{}: {e}", path.display())))?;
     Ok(rendered)
@@ -307,7 +318,11 @@ mod tests {
 
     #[test]
     fn plist_mentions_binary_socket_and_label() {
-        let p = plist(Path::new("/usr/local/bin/flintd"), Path::new("/tmp/f.sock"), Path::new("/tmp/log"));
+        let p = plist(
+            Path::new("/usr/local/bin/flintd"),
+            Path::new("/tmp/f.sock"),
+            Path::new("/tmp/log"),
+        );
         assert!(p.contains("com.flint.flintd"));
         assert!(p.contains("<string>/usr/local/bin/flintd</string>"));
         assert!(p.contains("<string>/tmp/f.sock</string>"));

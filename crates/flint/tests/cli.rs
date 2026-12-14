@@ -39,7 +39,11 @@ impl Fixture {
             let _ = rt.block_on(flintd::server::serve(cfg));
         });
         flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("daemon up");
-        Self { dir, socket, daemon: Some(daemon) }
+        Self {
+            dir,
+            socket,
+            daemon: Some(daemon),
+        }
     }
 
     fn flint(&self, args: &[&str]) -> Output {
@@ -79,7 +83,9 @@ fn stderr(o: &Output) -> String {
 }
 
 fn code(o: &Output) -> i32 {
-    o.status.code().unwrap_or_else(|| 128 + o.status.signal().unwrap_or(0))
+    o.status
+        .code()
+        .unwrap_or_else(|| 128 + o.status.signal().unwrap_or(0))
 }
 
 #[test]
@@ -88,7 +94,11 @@ fn run_executes_and_removes_the_vm() {
     let out = f.flint(&["run", "--", "echo", "hello"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "hello\n");
-    assert!(stderr(&out).contains("booted in"), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("booted in"),
+        "stderr: {}",
+        stderr(&out)
+    );
     // Default (no --keep) removes it.
     let ls = f.flint(&["ls"]);
     assert!(stdout(&ls).contains("no VMs"), "ls: {}", stdout(&ls));
@@ -108,7 +118,9 @@ fn run_propagates_the_command_exit_code() {
 #[test]
 fn run_keep_ls_table_and_json() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "--name", "kept", "--keep", "-m", "256m", "--", "true"]);
+    let out = f.flint(&[
+        "run", "--name", "kept", "--keep", "-m", "256m", "--", "true",
+    ]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(stderr(&out).contains("kept"));
 
@@ -137,7 +149,11 @@ fn exec_streams_stdout_stderr_and_exit_code() {
     assert_eq!(code(&out), 3);
     let so = stdout(&out);
     assert!(so.contains("one") && so.contains("two"), "{so}");
-    assert!(stderr(&out).contains("warn: fake stderr"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("warn: fake stderr"),
+        "{}",
+        stderr(&out)
+    );
 
     // Piped stdin reaches the guest.
     let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
@@ -151,7 +167,12 @@ fn exec_streams_stdout_stderr_and_exit_code() {
         .unwrap();
     {
         use std::io::Write as _;
-        child.stdin.as_mut().unwrap().write_all(b"piped input\n").unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"piped input\n")
+            .unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("piped input"));
@@ -163,7 +184,11 @@ fn snapshot_snapshots_fork_and_rm() {
     f.flint(&["run", "--name", "src", "--keep", "--", "true"]);
     let snap = f.flint(&["snapshot", "src", "--name", "base"]);
     assert_eq!(code(&snap), 0, "{}", stderr(&snap));
-    assert!(stdout(&snap).contains("snapshot base saved in"), "{}", stdout(&snap));
+    assert!(
+        stdout(&snap).contains("snapshot base saved in"),
+        "{}",
+        stdout(&snap)
+    );
 
     let list = f.flint(&["snapshots", "ls"]);
     assert!(stdout(&list).contains("base"), "{}", stdout(&list));
@@ -198,11 +223,7 @@ fn cp_uploads_and_downloads() {
     assert_eq!(stdout(&exec), "hello from host");
 
     let down_path = f.dir.path().join("down.txt");
-    let down = f.flint(&[
-        "cp",
-        "files:/etc/os-release",
-        down_path.to_str().unwrap(),
-    ]);
+    let down = f.flint(&["cp", "files:/etc/os-release", down_path.to_str().unwrap()]);
     assert_eq!(code(&down), 0, "{}", stderr(&down));
     let text = std::fs::read_to_string(&down_path).unwrap();
     assert!(text.contains("Alpine Linux"), "{text}");
@@ -222,13 +243,20 @@ fn errors_are_one_line_with_a_hint() {
     assert!(err.contains("no VM matching"), "{err}");
     assert!(err.contains("hint:"), "{err}");
     assert!(err.contains("flint ls"), "{err}");
-    assert_eq!(err.lines().count(), 2, "error output should be two lines: {err}");
+    assert_eq!(
+        err.lines().count(),
+        2,
+        "error output should be two lines: {err}"
+    );
 
     let out = f.flint(&["run", "debian", "--", "true"]);
     assert_eq!(code(&out), 1);
     let err = stderr(&out);
     assert!(err.contains("error:") && err.contains("hint:"), "{err}");
-    assert!(err.contains("local dev image") || err.contains("flint pull"), "{err}");
+    assert!(
+        err.contains("local dev image") || err.contains("flint pull"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -247,7 +275,11 @@ fn lifecycle_commands_update_state() {
     // Running VMs need --force to remove.
     let rm = f.flint(&["rm", "life"]);
     assert_eq!(code(&rm), 1);
-    assert!(stderr(&rm).contains("--force") || stderr(&rm).contains("-f"), "{}", stderr(&rm));
+    assert!(
+        stderr(&rm).contains("--force") || stderr(&rm).contains("-f"),
+        "{}",
+        stderr(&rm)
+    );
     let force = f.flint(&["rm", "-f", "life"]);
     assert_eq!(code(&force), 0, "{}", stderr(&force));
     assert!(stdout(&f.flint(&["ls"])).contains("no VMs"));
@@ -261,14 +293,27 @@ fn info_logs_and_inspect() {
     let info = f.flint(&["--json", "info"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&info)).unwrap();
     assert_eq!(v["vmm"]["backend"], "fake");
-    assert!(v["capabilities"].as_array().unwrap().contains(&serde_json::json!("exec")));
+    assert!(
+        v["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("exec"))
+    );
     assert_eq!(v["default_image"], "alpine");
 
     let human = f.flint(&["info"]);
-    assert!(stdout(&human).contains("capabilities"), "{}", stdout(&human));
+    assert!(
+        stdout(&human).contains("capabilities"),
+        "{}",
+        stdout(&human)
+    );
 
     let logs = f.flint(&["logs", "inspectme"]);
-    assert!(stdout(&logs).contains("FLINT_AGENT_READY"), "{}", stdout(&logs));
+    assert!(
+        stdout(&logs).contains("FLINT_AGENT_READY"),
+        "{}",
+        stdout(&logs)
+    );
     let tail = f.flint(&["logs", "inspectme", "--tail", "1"]);
     assert_eq!(stdout(&tail).lines().count(), 1);
 
@@ -288,13 +333,40 @@ fn doctor_json_and_completions() {
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("doctor json");
     let checks = v.as_array().unwrap();
     assert!(checks.len() >= 8, "{}", stdout(&out));
-    assert!(checks.iter().any(|c| c["check"] == "flintd" && c["ok"] == true));
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"] == "flintd" && c["ok"] == true)
+    );
 
     let zsh = f.flint(&["completions", "zsh"]);
     assert_eq!(code(&zsh), 0);
     assert!(stdout(&zsh).contains("compdef") || stdout(&zsh).contains("#compdef"));
     let fish = f.flint(&["completions", "fish"]);
     assert!(stdout(&fish).contains("complete -c flint"));
+}
+
+#[test]
+fn help_subcommand_and_fork_count_validation() {
+    let f = Fixture::new();
+    let help = f.flint(&["help", "run"]);
+    assert_eq!(code(&help), 0, "{}", stderr(&help));
+    assert!(stdout(&help).contains("flint run"), "{}", stdout(&help));
+
+    let bad = f.flint(&["fork", "base", "-n", "0"]);
+    assert_eq!(code(&bad), 2, "{}", stderr(&bad));
+    assert!(stderr(&bad).contains("0"), "{}", stderr(&bad));
+}
+
+#[test]
+fn run_auto_pulls_a_missing_image() {
+    let f = Fixture::new();
+    let out = f.flint(&["run", "debian", "--", "true"]);
+    let err = stderr(&out);
+    assert_eq!(code(&out), 1);
+    assert!(err.contains("is not local; pulling it"), "{err}");
+    // The dev image store has no debian, so the pull error must be actionable.
+    assert!(err.contains("hint:"), "{err}");
 }
 
 #[test]

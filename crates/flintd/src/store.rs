@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS vms (
     user TEXT,
     net TEXT,
     agent INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
     cmdline_extra TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -123,16 +124,21 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN workdir TEXT",
             "ALTER TABLE vms ADD COLUMN user TEXT",
             "ALTER TABLE vms ADD COLUMN net TEXT",
+            "ALTER TABLE vms ADD COLUMN last_error TEXT",
         ] {
             let _ = conn.execute(sql, []);
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     pub fn insert_vm(&self, row: &VmRow) -> Result<()> {
@@ -140,8 +146,8 @@ impl StateStore {
         self.conn.lock().unwrap().execute(
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
-                vm_dir,console_log,vmm_log,workdir,user,net,agent,cmdline_extra)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
                 i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -150,7 +156,7 @@ impl StateStore {
                 serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
                 i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
-                i.agent as i64, row.cmdline_extra,
+                i.agent as i64, i.last_error, row.cmdline_extra,
             ],
         )?;
         Ok(())
@@ -162,7 +168,7 @@ impl StateStore {
             "UPDATE vms SET name=?2,image=?3,state=?4,cpus=?5,mem_mib=?6,started_at_ms=?7,
                 stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
                 ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
-                workdir=?22,user=?23,net=?24,agent=?25,cmdline_extra=?26 WHERE id=?1",
+                workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27 WHERE id=?1",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.started_at_ms,
                 i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -171,7 +177,7 @@ impl StateStore {
                 serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
                 i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
-                i.agent as i64, row.cmdline_extra,
+                i.agent as i64, i.last_error, row.cmdline_extra,
             ],
         )?;
         Ok(())
@@ -201,7 +207,10 @@ impl StateStore {
     }
 
     pub fn delete_vm(&self, id: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("DELETE FROM vms WHERE id=?1", [id])?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM vms WHERE id=?1", [id])?;
         Ok(())
     }
 
@@ -264,14 +273,21 @@ impl StateStore {
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = match arg {
-            Some(a) => stmt.query_map([a], map_snapshot)?.collect::<std::result::Result<Vec<_>, _>>()?,
-            None => stmt.query_map([], map_snapshot)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            Some(a) => stmt
+                .query_map([a], map_snapshot)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map([], map_snapshot)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
         };
         Ok(rows)
     }
 
     pub fn delete_snapshot(&self, id: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("DELETE FROM snapshots WHERE id=?1", [id])?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM snapshots WHERE id=?1", [id])?;
         Ok(())
     }
 
@@ -314,7 +330,10 @@ impl StateStore {
     }
 
     pub fn delete_image(&self, reference: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute("DELETE FROM images WHERE reference=?1", [reference])?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM images WHERE reference=?1", [reference])?;
         Ok(())
     }
 }
@@ -355,6 +374,7 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             user: r.get("user")?,
             net: r.get("net")?,
             agent: r.get::<_, i64>("agent")? != 0,
+            last_error: r.get("last_error")?,
         },
         cmdline_extra: r.get("cmdline_extra")?,
     })
@@ -378,7 +398,8 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         env: json_map(r.get::<_, String>("env").unwrap_or_default()),
         workdir: r.get("workdir")?,
         user: r.get("user")?,
-        cmd: serde_json::from_str(&r.get::<_, String>("cmd").unwrap_or_default()).unwrap_or_default(),
+        cmd: serde_json::from_str(&r.get::<_, String>("cmd").unwrap_or_default())
+            .unwrap_or_default(),
         agent: r.get::<_, i64>("agent").unwrap_or(0) != 0,
     })
 }
@@ -405,7 +426,11 @@ mod tests {
                 parent: None,
                 labels: [("lane".into(), "cli".into())].into(),
                 env: [("K".into(), "V".into())].into(),
-                ports: vec![PortMapping { host: 8080, guest: 80, protocol: None }],
+                ports: vec![PortMapping {
+                    host: 8080,
+                    guest: 80,
+                    protocol: None,
+                }],
                 cmd: vec!["echo".into(), "hi".into()],
                 workdir: Some("/".into()),
                 user: None,
@@ -416,6 +441,7 @@ mod tests {
                 console_log: "/c".into(),
                 vmm_log: "/v.log".into(),
                 agent: false,
+                last_error: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),
         }
@@ -464,8 +490,14 @@ mod tests {
             cmd: vec!["/bin/sh".into()],
         };
         s.insert_snapshot(&snap).unwrap();
-        assert!(s.insert_snapshot(&snap).is_err(), "duplicate name must fail");
+        assert!(
+            s.insert_snapshot(&snap).is_err(),
+            "duplicate name must fail"
+        );
         assert_eq!(s.list_snapshots(Some("vm1")).unwrap().len(), 1);
-        assert_eq!(s.get_snapshot_by_name("vm1", "base").unwrap().unwrap().id, "s1");
+        assert_eq!(
+            s.get_snapshot_by_name("vm1", "base").unwrap().unwrap().id,
+            "s1"
+        );
     }
 }

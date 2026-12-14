@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use flint_agent_client::{AgentClient, ReadyListener};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, has_event, log_tail_text, tail_of};
+use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, has_event, tail_of};
 use crate::config::Config;
 use crate::control;
 use crate::error::{DResult, DaemonError};
@@ -57,17 +57,16 @@ impl ProcessBackend {
     fn take_ready(&self, vm_id: &str) -> Option<std::sync::Arc<ReadyListener>> {
         self.ready.lock().unwrap().remove(vm_id)
     }
-
 }
 
 /// `flint-vmm` next to the daemon binary, else on PATH.
 fn default_vmm_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("flint-vmm");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("flint-vmm");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     std::env::var_os("PATH").and_then(|paths| {
@@ -82,8 +81,7 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
         return false;
     }
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    rc == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Guard against pid reuse when adopting: only treat it as ours if the process
@@ -146,13 +144,69 @@ async fn ping_until(uds: &Path, deadline: Instant) -> std::io::Result<AgentClien
     }
 }
 
+/// Actionable text for a boot failure: the first panic/init/fatal line we can
+/// find, then a short console tail. Never empty.
+fn failure_hint(spec: &StartSpec, detail: &str) -> String {
+    let console = tail_of(&spec.console_log, 16 * 1024);
+    let vmm = tail_of(&spec.vmm_log, 8 * 1024);
+    let mut cause = None;
+    for line in console.lines().chain(vmm.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("kernel panic")
+            || lower.contains("panic - not syncing")
+            || lower.contains("requested init")
+            || lower.contains("panicked at")
+            || lower.contains("fatal")
+            || lower.contains("error:")
+        {
+            cause = Some(line.trim().to_string());
+            break;
+        }
+    }
+    let tail: Vec<&str> = console
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut out = String::new();
+    if !detail.is_empty() {
+        out.push_str(detail);
+        out.push('\n');
+    }
+    if let Some(cause) = cause {
+        out.push_str(&cause);
+        out.push('\n');
+    }
+    if !tail.is_empty() {
+        out.push_str("console tail:\n");
+        out.push_str(&tail.join("\n"));
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        out.push_str(&format!(
+            "run `flint logs {}` for the guest console and `flint logs {} --vmm` for VMM diagnostics",
+            spec.name, spec.name
+        ));
+    } else {
+        out.push_str(&format!("`flint logs {}` shows the full output", spec.name));
+    }
+    out
+}
+
 fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     let mode = spec.net.as_deref().unwrap_or("none");
     match mode {
         "user" => Ok(vec!["--net".into(), "user".into()]),
         "none" => Ok(vec!["--net".into(), "none".into()]),
         "socket_vmnet" => {
-            let Some(sock) = std::env::var("FLINT_NET_SOCKET").ok().filter(|s| !s.is_empty()) else {
+            let Some(sock) = std::env::var("FLINT_NET_SOCKET")
+                .ok()
+                .filter(|s| !s.is_empty())
+            else {
                 return Err(DaemonError::unavailable(
                     "socket_vmnet networking needs a daemon socket",
                     "set FLINT_NET_SOCKET=/path/to/vmnet.sock (socket_vmnet must be running as root), or use --net user",
@@ -160,7 +214,9 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
             };
             Ok(vec!["--net-socket".into(), sock])
         }
-        other => Err(DaemonError::bad_request(format!("unknown network mode {other:?}"))),
+        other => Err(DaemonError::bad_request(format!(
+            "unknown network mode {other:?}"
+        ))),
     }
 }
 
@@ -272,22 +328,11 @@ impl VmmBackend for ProcessBackend {
 
         let dead_error = |backend: &Self, detail: String| {
             let code = backend.note_exit(pid);
-            let tail = log_tail_text(&spec.vmm_log, 4096);
             DaemonError::internal(format!(
                 "flint-vmm exited before the guest was ready{}",
                 code.map(|c| format!(" (exit {c})")).unwrap_or_default()
             ))
-            .with_hint(if tail.trim().is_empty() {
-                if detail.is_empty() {
-                    "check `flint doctor`; the VMM printed nothing".to_string()
-                } else {
-                    detail
-                }
-            } else if detail.is_empty() {
-                format!("last VMM output:\n{}", tail.trim_end())
-            } else {
-                format!("{detail}\nlast VMM output:\n{}", tail.trim_end())
-            })
+            .with_hint(failure_hint(spec, &detail))
         };
 
         if let Some(restore) = &spec.restore {
@@ -340,7 +385,10 @@ impl VmmBackend for ProcessBackend {
                     }
                     if Instant::now() >= sync_deadline {
                         return Err(last.unwrap_or_else(|| {
-                            std::io::Error::new(std::io::ErrorKind::TimedOut, "agent sync timed out")
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "agent sync timed out",
+                            )
                         }));
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -381,11 +429,10 @@ impl VmmBackend for ProcessBackend {
             };
             loop {
                 let l = std::sync::Arc::clone(&listener);
-                match tokio::task::spawn_blocking(move || l.wait(1, Duration::from_millis(100)))
-                    .await
+                if let Ok(Ok(_)) =
+                    tokio::task::spawn_blocking(move || l.wait(1, Duration::from_millis(100))).await
                 {
-                    Ok(Ok(_)) => return,
-                    _ => {}
+                    return;
                 }
             }
         };
@@ -421,20 +468,11 @@ impl VmmBackend for ProcessBackend {
                 if !self.is_alive(spec, pid).await {
                     return Err(dead_error(self, String::new()));
                 }
-                let tail = log_tail_text(&spec.vmm_log, 4096);
                 Err(DaemonError::internal(format!(
                     "guest did not become ready within {} ms: {e}",
                     timeout.as_millis()
                 ))
-                .with_hint(format!(
-                    "the VM is still running; inspect it with `flint logs {}`{}",
-                    spec.name,
-                    if tail.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — last VMM output:\n{}", tail.trim_end())
-                    }
-                )))
+                .with_hint(failure_hint(spec, "")))
             }
         }
     }
@@ -526,7 +564,10 @@ impl VmmBackend for ProcessBackend {
         if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(DaemonError::internal(format!(
                 "snapshot failed: {}",
-                reply.get("error").and_then(|e| e.as_str()).unwrap_or("unknown reason")
+                reply
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown reason")
             )));
         }
         let path = reply
@@ -541,12 +582,21 @@ impl VmmBackend for ProcessBackend {
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
         let kind = parsed
             .as_ref()
-            .and_then(|v| v.get("snapshot_type").and_then(|t| t.as_str()).map(|s| s.to_ascii_lowercase()))
+            .and_then(|v| {
+                v.get("snapshot_type")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
             .unwrap_or_else(|| "full".into());
         let parent = parsed
             .as_ref()
             .and_then(|v| v.get("parent").and_then(|p| p.as_str()).map(str::to_string));
-        Ok(SnapshotOutcome { path, kind, parent, ms })
+        Ok(SnapshotOutcome {
+            path,
+            kind,
+            parent,
+            ms,
+        })
     }
 
     async fn is_alive(&self, _spec: &StartSpec, pid: u32) -> bool {

@@ -20,6 +20,38 @@ pub const DEFAULT_MEM_MIB: u64 = 512;
 /// Default share of host RAM a user may hand to VMs.
 pub const DEFAULT_BUDGET_PERCENT: u64 = 60;
 
+/// Where release/install assets live, in lookup order.
+///
+/// `$FLINT_ASSETS`, then `<exe>/../share/flint` (release tarball layout), then
+/// `~/.flint/assets` (source/dev layout).
+pub fn asset_dirs() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut dirs = Vec::new();
+    if let Some(dir) = std::env::var_os("FLINT_ASSETS").filter(|d| !d.is_empty()) {
+        dirs.push(PathBuf::from(dir));
+    } else {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(bin) = exe.parent()
+            && let Some(prefix) = bin.parent()
+        {
+            dirs.push(prefix.join("share/flint"));
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        dirs.push(home.join(".flint/assets"));
+    }
+    dirs
+}
+
+/// Find a named asset (`vmlinux`, `flint-agent`) in [`asset_dirs`].
+pub fn find_asset(name: &str) -> Option<std::path::PathBuf> {
+    asset_dirs()
+        .into_iter()
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
 // ---------------------------------------------------------------------------
 // VM state
 // ---------------------------------------------------------------------------
@@ -51,7 +83,10 @@ impl VmState {
 
     /// True when the VM holds memory and therefore counts against the budget.
     pub fn is_active(self) -> bool {
-        matches!(self, VmState::Creating | VmState::Starting | VmState::Running | VmState::Paused)
+        matches!(
+            self,
+            VmState::Creating | VmState::Starting | VmState::Running | VmState::Paused
+        )
     }
 }
 
@@ -106,7 +141,11 @@ impl std::str::FromStr for PortMapping {
         let guest: u16 = guest
             .parse()
             .map_err(|_| format!("bad guest port {guest:?} (want 1-65535)"))?;
-        Ok(PortMapping { host, guest, protocol: None })
+        Ok(PortMapping {
+            host,
+            guest,
+            protocol: None,
+        })
     }
 }
 
@@ -162,6 +201,9 @@ pub struct VmInfo {
     /// True when the real guest agent answered a ping.
     #[serde(default)]
     pub agent: bool,
+    /// Last failure message, for `ls --wide` / `inspect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -279,7 +321,10 @@ pub struct ExecRequest {
 pub enum ExecEvent {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
-    Exit { code: Option<i32>, signal: Option<i32> },
+    Exit {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
     Error(String),
 }
 
@@ -302,12 +347,8 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 /// Serialise one exec frame as a JSON line (without the trailing newline).
 pub fn encode_exec_event(ev: &ExecEvent) -> String {
     match ev {
-        ExecEvent::Stdout(d) => {
-            serde_json::json!({"stream": "stdout", "data": b64(d)}).to_string()
-        }
-        ExecEvent::Stderr(d) => {
-            serde_json::json!({"stream": "stderr", "data": b64(d)}).to_string()
-        }
+        ExecEvent::Stdout(d) => serde_json::json!({"stream": "stdout", "data": b64(d)}).to_string(),
+        ExecEvent::Stderr(d) => serde_json::json!({"stream": "stderr", "data": b64(d)}).to_string(),
         ExecEvent::Exit { code, signal } => match (code, signal) {
             (Some(c), _) => serde_json::json!({"exit": c}).to_string(),
             (None, Some(s)) => serde_json::json!({"exit": null, "signal": s}).to_string(),
@@ -406,6 +447,13 @@ pub struct Info {
     pub socket: String,
     #[serde(default)]
     pub image_store: String,
+    /// Effective guest kernel path, agent binary and init command.
+    #[serde(default)]
+    pub kernel: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub init: String,
     pub budget_mib: u64,
     pub used_mib: u64,
     pub uptime_s: u64,
@@ -476,7 +524,11 @@ pub struct ApiErrorBody {
 
 impl ApiErrorBody {
     pub fn new(error: impl Into<String>, code: impl Into<String>) -> Self {
-        Self { error: error.into(), code: code.into(), hint: None }
+        Self {
+            error: error.into(),
+            code: code.into(),
+            hint: None,
+        }
     }
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
@@ -582,7 +634,9 @@ pub fn new_id() -> String {
         .unwrap_or(0);
     let mut z = nanos
         ^ ((std::process::id() as u64) << 32)
-        ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
@@ -621,7 +675,10 @@ mod tests {
         assert_eq!(decode_exec_event(&line).unwrap(), ev);
         assert_eq!(
             decode_exec_event(r#"{"exit":3}"#).unwrap(),
-            ExecEvent::Exit { code: Some(3), signal: None }
+            ExecEvent::Exit {
+                code: Some(3),
+                signal: None
+            }
         );
         assert_eq!(
             decode_exec_event(r#"{"stream":"stderr","data":"aGkK"}"#).unwrap(),
@@ -637,7 +694,11 @@ mod tests {
     fn port_mapping_parse() {
         assert_eq!(
             "8080:80".parse::<PortMapping>().unwrap(),
-            PortMapping { host: 8080, guest: 80, protocol: None }
+            PortMapping {
+                host: 8080,
+                guest: 80,
+                protocol: None
+            }
         );
         assert!("80".parse::<PortMapping>().is_err());
     }
@@ -652,7 +713,9 @@ mod tests {
 
     #[test]
     fn state_strings_round_trip() {
-        for s in ["creating", "starting", "running", "paused", "stopped", "error"] {
+        for s in [
+            "creating", "starting", "running", "paused", "stopped", "error",
+        ] {
             assert_eq!(s.parse::<VmState>().unwrap().as_str(), s);
         }
         assert!(VmState::Running.is_active());

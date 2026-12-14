@@ -29,13 +29,15 @@ pub async fn request(path: &Path, value: &Value, timeout: Duration) -> std::io::
         }
         serde_json::from_str(reply.trim()).map_err(std::io::Error::other)
     };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "control socket timed out"))?
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "control socket timed out")
+    })?
 }
 
 /// Send a JSON request and return the reply, mapping transport errors to a
 /// printable string.
 pub async fn request_soft(path: &Path, value: &Value, timeout: Duration) -> Result<Value, String> {
-    request(path, value, timeout).await.map_err(|e| e.to_string())
+    request(path, value, timeout)
+        .await
+        .map_err(|e| e.to_string())
 }

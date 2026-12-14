@@ -19,7 +19,10 @@ impl Ui {
         let tty = std::io::stdout().is_terminal();
         let env_color = std::env::var_os("NO_COLOR").is_none()
             && std::env::var("TERM").map(|t| t != "dumb").unwrap_or(true);
-        Self { color: tty && env_color && !no_color, quiet }
+        Self {
+            color: tty && env_color && !no_color,
+            quiet,
+        }
     }
 
     pub fn painter(&self, code: &str, s: &str) -> String {
@@ -96,16 +99,14 @@ pub fn visible_len(s: &str) -> usize {
     let mut out = 0;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
         out += 1;
     }
@@ -196,7 +197,11 @@ impl Spinner {
         let tty = std::io::stderr().is_terminal() && !ui.quiet;
         let stop = Arc::new(AtomicBool::new(false));
         if !tty {
-            return Self { stop, join: None, tty };
+            return Self {
+                stop,
+                join: None,
+                tty,
+            };
         }
         let stop_flag = Arc::clone(&stop);
         let msg = msg.to_string();
@@ -211,7 +216,11 @@ impl Spinner {
                 std::thread::sleep(Duration::from_millis(80));
             }
         });
-        Self { stop, join: Some(join), tty }
+        Self {
+            stop,
+            join: Some(join),
+            tty,
+        }
     }
 
     fn halt(&mut self) {
@@ -236,9 +245,16 @@ mod tests {
 
     #[test]
     fn table_aligns_ignoring_colour() {
-        let ui = Ui { color: true, quiet: false };
+        let ui = Ui {
+            color: true,
+            quiet: false,
+        };
         let mut t = Table::new(&["NAME", "STATE", "MEM"]).right_align(&[2]);
-        t.row(vec![ui.green("brave-otter"), "running".into(), "512 MiB".into()]);
+        t.row(vec![
+            ui.green("brave-otter"),
+            "running".into(),
+            "512 MiB".into(),
+        ]);
         t.row(vec!["owl".into(), "paused".into(), "1.5 GiB".into()]);
         let out = t.render();
         let lines: Vec<&str> = out.lines().collect();

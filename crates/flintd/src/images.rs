@@ -75,11 +75,12 @@ impl OciImageStore {
             ));
         }
         // No explicit kernel: fetch (or find) the pinned flint kernel.
-        flint_image::assets::ensure_default_kernel()
-            .map_err(|e| DaemonError::unavailable(
+        flint_image::assets::ensure_default_kernel().map_err(|e| {
+            DaemonError::unavailable(
                 format!("could not prepare the flint kernel: {e}"),
                 "set FLINT_KERNEL to an arm64 Linux Image, or make the kernel release reachable",
-            ))
+            )
+        })
     }
 
     fn agent(&self) -> Result<PathBuf, DaemonError> {
@@ -94,7 +95,10 @@ impl OciImageStore {
 
     fn open(&self) -> Result<flint_image::Store, DaemonError> {
         flint_image::Store::open(&self.root).map_err(|e| {
-            DaemonError::internal(format!("cannot open image store {}: {e}", self.root.display()))
+            DaemonError::internal(format!(
+                "cannot open image store {}: {e}",
+                self.root.display()
+            ))
         })
     }
 
@@ -198,9 +202,8 @@ impl ImageStore for OciImageStore {
             ..flint_image::BuildOptions::default()
         };
         let result = tokio::task::spawn_blocking(move || {
-            let store = flint_image::Store::open(&root).map_err(|e| {
-                DaemonError::internal(format!("cannot open image store: {e}"))
-            })?;
+            let store = flint_image::Store::open(&root)
+                .map_err(|e| DaemonError::internal(format!("cannot open image store: {e}")))?;
             let cb = progress.map(|p| {
                 move |ev: flint_image::Progress| {
                     p(ImageProgress {
@@ -215,7 +218,9 @@ impl ImageStore for OciImageStore {
                     });
                 }
             });
-            let cb_ref = cb.as_ref().map(|c| c as &(dyn Fn(flint_image::Progress) + Send + Sync));
+            let cb_ref = cb
+                .as_ref()
+                .map(|c| c as &(dyn Fn(flint_image::Progress) + Send + Sync));
             let image = store
                 .pull(&reference, &opts, cb_ref)
                 .map_err(|e| OciImageStore::map_error(&reference, e))?;
@@ -238,7 +243,10 @@ impl ImageStore for OciImageStore {
         })
         .await
         .map_err(|e| DaemonError::internal(format!("pull task failed: {e}")))??;
-        Ok(PullImageResponse { image: result, pulled: true })
+        Ok(PullImageResponse {
+            image: result,
+            pulled: true,
+        })
     }
 
     async fn remove(&self, reference: &str) -> Result<(), DaemonError> {
@@ -270,7 +278,10 @@ fn file_id(path: &Path) -> (u64, String) {
         .unwrap_or(0);
     let mut z = size
         ^ mtime.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ path.to_string_lossy().bytes().fold(0u64, |a, b| a.wrapping_mul(131) ^ b as u64);
+        ^ path
+            .to_string_lossy()
+            .bytes()
+            .fold(0u64, |a, b| a.wrapping_mul(131) ^ b as u64);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z ^= z >> 31;
     (size, format!("{:012x}", z & 0xffff_ffff_ffff))
@@ -340,7 +351,10 @@ impl ImageStore for LocalImageStore {
         if !self.matches(reference) {
             return Err(DaemonError::not_found(
                 format!("image {reference:?} is not available"),
-                format!("this daemon serves the local dev image {:?} only", self.reference),
+                format!(
+                    "this daemon serves the local dev image {:?} only",
+                    self.reference
+                ),
             ));
         }
         let info = self.info().ok_or_else(|| {
@@ -366,7 +380,10 @@ impl ImageStore for LocalImageStore {
         _progress: Option<ProgressFn>,
     ) -> Result<PullImageResponse, DaemonError> {
         let resolved = self.resolve(reference).await?;
-        Ok(PullImageResponse { image: resolved.info, pulled: false })
+        Ok(PullImageResponse {
+            image: resolved.info,
+            pulled: false,
+        })
     }
 
     async fn remove(&self, _reference: &str) -> Result<(), DaemonError> {

@@ -48,7 +48,11 @@ struct GuestCtx {
 }
 
 fn append_log(path: &Path, line: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -139,10 +143,19 @@ impl VmmBackend for FakeBackend {
     async fn wait_ready(&self, spec: &StartSpec, pid: u32) -> DResult<Ready> {
         tokio::time::sleep(std::time::Duration::from_millis(self.boot_ms)).await;
         if !self.running.lock().unwrap().contains(&spec.vm_id) {
-            return Err(DaemonError::internal("fake VM disappeared before it was ready"));
+            return Err(DaemonError::internal(
+                "fake VM disappeared before it was ready",
+            ));
         }
-        append_log(&spec.console_log, &format!("[flint-fake] guest ready, pid {pid}"));
-        Ok(Ready { boot_ms: self.boot_ms, agent: true, pid })
+        append_log(
+            &spec.console_log,
+            &format!("[flint-fake] guest ready, pid {pid}"),
+        );
+        Ok(Ready {
+            boot_ms: self.boot_ms,
+            agent: true,
+            pid,
+        })
     }
 
     async fn stop(&self, spec: &StartSpec, _pid: u32) -> DResult<()> {
@@ -230,13 +243,10 @@ impl VmmBackend for FakeBackend {
 /// Closing a unix socket with unread data makes macOS send a reset, which can
 /// discard the final frames we just wrote. Drain briefly first.
 fn drain(rd: &mut BufReader<UnixStream>) {
-    let _ = rd.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(200)));
-    loop {
-        match read_message::<_, Request>(rd) {
-            Ok(Some(_)) => continue,
-            _ => break,
-        }
-    }
+    let _ = rd
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    while let Ok(Some(_)) = read_message::<_, Request>(rd) {}
 }
 
 fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
@@ -275,7 +285,15 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     return;
                 }
             }
-            Request::Exec { argv, env: req_env, tty, rows: _, cols: _, cwd, user: _ } => {
+            Request::Exec {
+                argv,
+                env: req_env,
+                tty,
+                rows: _,
+                cols: _,
+                cwd,
+                user: _,
+            } => {
                 let mut env = ctx.env.clone();
                 env.extend(req_env);
                 if write_message(&mut wr, &Event::Started { pid: 1 }).is_err() {
@@ -307,7 +325,13 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     if !data.is_empty() {
                         let _ = write_message(&mut wr, &Event::stdout(&data));
                     }
-                    let _ = write_message(&mut wr, &Event::Exit { code: Some(0), signal: None });
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::Exit {
+                            code: Some(0),
+                            signal: None,
+                        },
+                    );
                     drain(&mut rd);
                     return;
                 }
@@ -316,7 +340,13 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     let _ = write_message(&mut wr, &Event::stdout(b"two\n"));
                     let _ = write_message(&mut wr, &Event::stderr(b"warn: fake stderr\n"));
-                    let _ = write_message(&mut wr, &Event::Exit { code: Some(3), signal: None });
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::Exit {
+                            code: Some(3),
+                            signal: None,
+                        },
+                    );
                     drain(&mut rd);
                     return;
                 }
@@ -327,48 +357,62 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 if !err.is_empty() {
                     let _ = write_message(&mut wr, &Event::stderr(err.as_bytes()));
                 }
-                let _ = write_message(&mut wr, &Event::Exit { code: Some(code), signal: None });
+                let _ = write_message(
+                    &mut wr,
+                    &Event::Exit {
+                        code: Some(code),
+                        signal: None,
+                    },
+                );
                 drain(&mut rd);
                 return;
             }
-            Request::ReadFile { path } => {
-                match read_fs(&ctx, &path) {
-                    Ok(data) => {
-                        let _ = write_message(
-                            &mut wr,
-                            &Event::File { mode: 0o644, size: data.len() as u64 },
-                        );
-                        for chunk in data.chunks(64 * 1024) {
-                            let _ = write_message(&mut wr, &Event::chunk(chunk));
-                        }
-                        let _ = write_message(&mut wr, &Event::Eof);
-                        drain(&mut rd);
-                        return;
+            Request::ReadFile { path } => match read_fs(&ctx, &path) {
+                Ok(data) => {
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::File {
+                            mode: 0o644,
+                            size: data.len() as u64,
+                        },
+                    );
+                    for chunk in data.chunks(64 * 1024) {
+                        let _ = write_message(&mut wr, &Event::chunk(chunk));
                     }
-                    Err(code) => {
-                        let _ = write_message(
-                            &mut wr,
-                            &Event::Error {
-                                message: format!("cannot read {path}"),
-                                code: code.into(),
-                            },
-                        );
-                        return;
-                    }
+                    let _ = write_message(&mut wr, &Event::Eof);
+                    drain(&mut rd);
+                    return;
                 }
-            }
-            Request::WriteFile { path, mode: _, mkdirs } => {
+                Err(code) => {
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::Error {
+                            message: format!("cannot read {path}"),
+                            code,
+                        },
+                    );
+                    return;
+                }
+            },
+            Request::WriteFile {
+                path,
+                mode: _,
+                mkdirs,
+            } => {
                 let Some(p) = fs_path(&ctx, &path) else {
                     let _ = write_message(
                         &mut wr,
-                        &Event::Error { message: "bad path".into(), code: "EINVAL".into() },
+                        &Event::Error {
+                            message: "bad path".into(),
+                            code: "EINVAL".into(),
+                        },
                     );
                     return;
                 };
-                if mkdirs.unwrap_or(false) {
-                    if let Some(parent) = p.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
+                if mkdirs.unwrap_or(false)
+                    && let Some(parent) = p.parent()
+                {
+                    let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = write_message(&mut wr, &Event::ready());
                 let mut data = Vec::new();
@@ -385,14 +429,22 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 }
                 match std::fs::write(&p, &data) {
                     Ok(()) => {
-                        let _ = write_message(&mut wr, &Event::Written { size: data.len() as u64 });
+                        let _ = write_message(
+                            &mut wr,
+                            &Event::Written {
+                                size: data.len() as u64,
+                            },
+                        );
                         drain(&mut rd);
                         return;
                     }
                     Err(e) => {
                         let _ = write_message(
                             &mut wr,
-                            &Event::Error { message: e.to_string(), code: "EIO".into() },
+                            &Event::Error {
+                                message: e.to_string(),
+                                code: "EIO".into(),
+                            },
                         );
                         return;
                     }
@@ -411,7 +463,10 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
             _ => {
                 let _ = write_message(
                     &mut wr,
-                    &Event::Error { message: "unsupported in fake guest".into(), code: "UNSUPPORTED".into() },
+                    &Event::Error {
+                        message: "unsupported in fake guest".into(),
+                        code: "UNSUPPORTED".into(),
+                    },
                 );
                 return;
             }
@@ -435,7 +490,9 @@ fn shell_session(
         };
         match req {
             Request::Stdin { data } => {
-                let Ok(bytes) = flint_proto::b64_decode(&data) else { continue };
+                let Ok(bytes) = flint_proto::b64_decode(&data) else {
+                    continue;
+                };
                 let mut echo = Vec::new();
                 for b in bytes {
                     if b == b'\r' || b == b'\n' {
@@ -444,11 +501,18 @@ fn shell_session(
                         line.clear();
                         if cmd == "exit" || cmd == "logout" {
                             let _ = write_message(wr, &Event::stdout(&echo));
-                            let _ = write_message(wr, &Event::Exit { code: Some(0), signal: None });
+                            let _ = write_message(
+                                wr,
+                                &Event::Exit {
+                                    code: Some(0),
+                                    signal: None,
+                                },
+                            );
                             return;
                         }
                         if !cmd.is_empty() {
-                            let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+                            let argv: Vec<String> =
+                                cmd.split_whitespace().map(str::to_string).collect();
                             let (out, err, _) = run_argv(&argv, ctx, env);
                             echo.extend_from_slice(out.as_bytes());
                             echo.extend_from_slice(err.as_bytes());
@@ -465,7 +529,13 @@ fn shell_session(
                 let _ = write_message(wr, &Event::stdout(&echo));
             }
             Request::StdinClose => {
-                let _ = write_message(wr, &Event::Exit { code: Some(0), signal: None });
+                let _ = write_message(
+                    wr,
+                    &Event::Exit {
+                        code: Some(0),
+                        signal: None,
+                    },
+                );
                 return;
             }
             Request::Resize { .. } | Request::Signal { .. } => {}
@@ -489,7 +559,9 @@ fn default_file(ctx: &GuestCtx, path: &str) -> Option<String> {
             ctx.image
         )),
         "/etc/hostname" => Some(format!("{}\n", ctx.hostname)),
-        "/proc/version" => Some("Linux version 6.6.30-flint (flint@build) #1 SMP PREEMPT aarch64\n".into()),
+        "/proc/version" => {
+            Some("Linux version 6.6.30-flint (flint@build) #1 SMP PREEMPT aarch64\n".into())
+        }
         "/etc/alpine-release" => Some("3.21.0\n".into()),
         _ => None,
     }
@@ -501,11 +573,19 @@ fn read_fs(ctx: &GuestCtx, path: &str) -> Result<Vec<u8>, String> {
     }
     let p = fs_path(ctx, path).ok_or_else(|| "EINVAL".to_string())?;
     std::fs::read(&p).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound { "ENOENT".into() } else { "EIO".into() }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "ENOENT".into()
+        } else {
+            "EIO".into()
+        }
     })
 }
 
-fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> (String, String, i32) {
+fn run_argv(
+    argv: &[String],
+    ctx: &GuestCtx,
+    env: &BTreeMap<String, String>,
+) -> (String, String, i32) {
     let cmd = argv[0].as_str();
     let args = &argv[1..];
     match cmd {
@@ -539,7 +619,10 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
         "whoami" => ("root\n".into(), String::new(), 0),
         "python3" => {
             // Enough for the demo commands the CLI tests run against a fake VM.
-            let script = args.iter().position(|a| a == "-c").and_then(|i| args.get(i + 1));
+            let script = args
+                .iter()
+                .position(|a| a == "-c")
+                .and_then(|i| args.get(i + 1));
             if let Some(script) = script {
                 if script.replace(' ', "") == "print(2+2)" {
                     return ("4\n".into(), String::new(), 0);
@@ -567,7 +650,11 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
             (out, err, code)
         }
         "ls" => {
-            let rel = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| "/".into());
+            let rel = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .cloned()
+                .unwrap_or_else(|| "/".into());
             if rel == "/" {
                 (
                     "bin  dev  etc  home  lib  media  mnt  opt  proc  root  run  sbin  srv  sys  tmp  usr  var\n"
@@ -585,17 +672,21 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
                         names.sort();
                         (format!("{}\n", names.join("  ")), String::new(), 0)
                     }
-                    None => (String::new(), format!("ls: {rel}: No such file or directory\n"), 1),
+                    None => (
+                        String::new(),
+                        format!("ls: {rel}: No such file or directory\n"),
+                        1,
+                    ),
                 }
             }
         }
         "true" => (String::new(), String::new(), 0),
         "false" => (String::new(), String::new(), 1),
         "sh" | "ash" | "bash" => {
-            if let Some(i) = args.iter().position(|a| a == "-c") {
-                if let Some(script) = args.get(i + 1) {
-                    return run_script(script, ctx, env);
-                }
+            if let Some(i) = args.iter().position(|a| a == "-c")
+                && let Some(script) = args.get(i + 1)
+            {
+                return run_script(script, ctx, env);
             }
             (String::new(), String::new(), 0)
         }
@@ -608,12 +699,24 @@ fn run_argv(argv: &[String], ctx: &GuestCtx, env: &BTreeMap<String, String>) -> 
             std::thread::sleep(std::time::Duration::from_secs_f64(secs));
             (String::new(), String::new(), 0)
         }
-        "exit" => (String::new(), String::new(), args.first().and_then(|s| s.parse().ok()).unwrap_or(0)),
-        other => (format!("flint-fake: {other}: command not found\n"), String::new(), 127),
+        "exit" => (
+            String::new(),
+            String::new(),
+            args.first().and_then(|s| s.parse().ok()).unwrap_or(0),
+        ),
+        other => (
+            format!("flint-fake: {other}: command not found\n"),
+            String::new(),
+            127,
+        ),
     }
 }
 
-fn run_script(script: &str, ctx: &GuestCtx, env: &BTreeMap<String, String>) -> (String, String, i32) {
+fn run_script(
+    script: &str,
+    ctx: &GuestCtx,
+    env: &BTreeMap<String, String>,
+) -> (String, String, i32) {
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
@@ -688,12 +791,19 @@ mod tests {
         assert_eq!(pong.version, flint_proto::AGENT_VERSION);
 
         let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
-        let out = c.run(vec!["echo".into(), "hi".into()], Default::default()).unwrap();
+        let out = c
+            .run(vec!["echo".into(), "hi".into()], Default::default())
+            .unwrap();
         assert_eq!(out.stdout, b"hi\n");
         assert_eq!(out.code, Some(0));
 
         let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
-        let out = c.run(vec!["sh".into(), "-c".into(), "exit 9".into()], Default::default()).unwrap();
+        let out = c
+            .run(
+                vec!["sh".into(), "-c".into(), "exit 9".into()],
+                Default::default(),
+            )
+            .unwrap();
         assert_eq!(out.code, Some(9));
 
         let snap = b.snapshot(&spec, "base").await.unwrap();
@@ -710,7 +820,8 @@ mod tests {
         let b = FakeBackend::new(0);
         b.start(&spec).await.unwrap();
         let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
-        c.write_file("/tmp/hello.txt", Some(0o644), true, b"hey").unwrap();
+        c.write_file("/tmp/hello.txt", Some(0o644), true, b"hey")
+            .unwrap();
         let mut c = flint_agent_client::AgentClient::connect(&spec.vsock_uds).unwrap();
         let (mode, data) = c.read_file("/tmp/hello.txt").unwrap();
         assert_eq!(mode, 0o644);

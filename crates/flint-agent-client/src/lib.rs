@@ -158,7 +158,7 @@ impl AgentClient {
             wr.set_read_timeout(Some(t))?;
             wr.set_write_timeout(Some(t))?;
         }
-        write!(wr, "CONNECT {port}\n")?;
+        writeln!(wr, "CONNECT {port}")?;
         wr.flush()?;
         let mut rd = BufReader::new(wr.try_clone()?);
         let mut line = String::new();
@@ -167,18 +167,14 @@ impl AgentClient {
             Err(e) => {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
-                    format!(
-                        "vsock CONNECT {port} failed: {e} (is the guest agent listening?)"
-                    ),
+                    format!("vsock CONNECT {port} failed: {e} (is the guest agent listening?)"),
                 ));
             }
         };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                format!(
-                    "vsock UDS closed during CONNECT {port} (is the guest agent listening?)"
-                ),
+                format!("vsock UDS closed during CONNECT {port} (is the guest agent listening?)"),
             ));
         }
         let line = line.trim_end();
@@ -192,7 +188,12 @@ impl AgentClient {
             let _ = wr.set_read_timeout(None);
             let _ = wr.set_write_timeout(None);
         }
-        Ok(Self { wr, rd, uds: uds.to_path_buf(), port })
+        Ok(Self {
+            wr,
+            rd,
+            uds: uds.to_path_buf(),
+            port,
+        })
     }
 
     /// [`AgentClient::connect`] with a bounded handshake.
@@ -208,7 +209,12 @@ impl AgentClient {
     /// Attach to an already-connected stream (no vsock handshake).
     pub fn from_stream(stream: UnixStream) -> io::Result<Self> {
         let wr = stream.try_clone()?;
-        Ok(Self { wr, rd: BufReader::new(stream), uds: PathBuf::new(), port: AGENT_PORT })
+        Ok(Self {
+            wr,
+            rd: BufReader::new(stream),
+            uds: PathBuf::new(),
+            port: AGENT_PORT,
+        })
     }
 
     /// Bound blocking reads (e.g. so a hung command cannot wedge a caller).
@@ -336,7 +342,11 @@ impl AgentClient {
         mkdirs: bool,
         src: &mut impl Read,
     ) -> io::Result<u64> {
-        self.send(&Request::WriteFile { path: path.to_string(), mode, mkdirs: Some(mkdirs) })?;
+        self.send(&Request::WriteFile {
+            path: path.to_string(),
+            mode,
+            mkdirs: Some(mkdirs),
+        })?;
         match self.recv()? {
             Event::Ready { .. } => {}
             other => return Err(unexpected("ready", &other)),
@@ -419,7 +429,9 @@ impl AgentClient {
 
     /// Ask the guest to power off (or reboot).
     pub fn shutdown(&mut self, reboot: bool) -> io::Result<()> {
-        self.send(&Request::Shutdown { reboot: Some(reboot) })?;
+        self.send(&Request::Shutdown {
+            reboot: Some(reboot),
+        })?;
         match self.recv()? {
             Event::Ok => Ok(()),
             other => Err(unexpected("ok", &other)),
@@ -482,7 +494,8 @@ mod tests {
     /// answers ping and a tiny exec.
     #[test]
     fn connect_and_ping_over_fake_agent() {
-        let dir = std::env::temp_dir().join(format!("flint-agent-client-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flint-agent-client-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("v.sock");
         let _ = std::fs::remove_file(&path);
@@ -491,14 +504,23 @@ mod tests {
         let handle = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = String::new();
-            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             assert_eq!(line, "CONNECT 5252\n");
             s.write_all(b"OK 1100\n").unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
             // ping
             let req: Request = read_message(&mut rd).unwrap().unwrap();
             assert_eq!(req, Request::Ping);
-            write_message(&mut s, &Event::Pong { version: "0.1.0".into(), uptime_ms: 7 }).unwrap();
+            write_message(
+                &mut s,
+                &Event::Pong {
+                    version: "0.1.0".into(),
+                    uptime_ms: 7,
+                },
+            )
+            .unwrap();
             // exec
             let req: Request = read_message(&mut rd).unwrap().unwrap();
             assert!(matches!(req, Request::Exec { .. }));
@@ -511,7 +533,13 @@ mod tests {
         });
 
         let mut c = AgentClient::connect(&path).unwrap();
-        assert_eq!(c.ping().unwrap(), Pong { version: "0.1.0".into(), uptime_ms: 7 });
+        assert_eq!(
+            c.ping().unwrap(),
+            Pong {
+                version: "0.1.0".into(),
+                uptime_ms: 7
+            }
+        );
         let out = c.run(vec!["x".into()], ExecOptions::default()).unwrap();
         assert_eq!(out.pid, 42);
         assert_eq!(out.code, Some(3));
@@ -543,7 +571,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Port forwarding (host 127.0.0.1:<local> -> guest 127.0.0.1:<guest>)
@@ -620,7 +647,11 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
-    pub fn bind(local: SocketAddr, vsock_uds: impl AsRef<Path>, guest_port: u16) -> io::Result<Self> {
+    pub fn bind(
+        local: SocketAddr,
+        vsock_uds: impl AsRef<Path>,
+        guest_port: u16,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(local)?;
         Ok(Self {
             listener,
@@ -683,10 +714,10 @@ fn forward_one(local: TcpStream, uds: &Path, guest_port: u16) {
         return;
     }
     let pipe = client.into_pipe();
-    if !pipe.pending.is_empty() {
-        if let Ok(mut w) = local.try_clone() {
-            let _ = w.write_all(&pipe.pending);
-        }
+    if !pipe.pending.is_empty()
+        && let Ok(mut w) = local.try_clone()
+    {
+        let _ = w.write_all(&pipe.pending);
     }
     let _ = bridge(pipe.stream, local);
 }
@@ -711,10 +742,7 @@ pub fn ready_socket_path(vsock_uds: &Path) -> PathBuf {
 }
 
 /// Read one frame body from a nonblocking socket, bounded by `timeout`.
-fn read_frame_deadline(
-    stream: &mut UnixStream,
-    timeout: Duration,
-) -> io::Result<Option<Vec<u8>>> {
+fn read_frame_deadline(stream: &mut UnixStream, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
     stream.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(256);
@@ -726,8 +754,7 @@ fn read_frame_deadline(
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if need.is_none() && buf.len() >= 4 {
-                    let len =
-                        u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                     if len > flint_proto::MAX_FRAME {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -736,11 +763,11 @@ fn read_frame_deadline(
                     }
                     need = Some(4 + len);
                 }
-                if let Some(total) = need {
-                    if buf.len() >= total {
-                        // Include the length prefix: read_message expects a frame.
-                        return Ok(Some(buf[..total].to_vec()));
-                    }
+                if let Some(total) = need
+                    && buf.len() >= total
+                {
+                    // Include the length prefix: read_message expects a frame.
+                    return Ok(Some(buf[..total].to_vec()));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -816,20 +843,22 @@ impl ReadyListener {
                     // SO_RCVTIMEO is unreliable on accepted AF_UNIX sockets on
                     // macOS, so bound the read with poll instead.
                     match read_frame_deadline(&mut stream, Duration::from_secs(5)) {
-                        Ok(Some(body)) => {
-                            match read_message::<_, Event>(&mut &body[..]) {
-                                Ok(Some(Event::Ready {
-                                    version: Some(version),
-                                    uptime_ms: Some(uptime_ms),
-                                    boot_id: Some(boot_id),
-                                })) => events.push(ReadyInfo { version, uptime_ms, boot_id }),
-                                Ok(Some(other)) => {
-                                    eprintln!("ready-listen: ignoring {}", describe(&other));
-                                }
-                                Ok(None) => {}
-                                Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                        Ok(Some(body)) => match read_message::<_, Event>(&mut &body[..]) {
+                            Ok(Some(Event::Ready {
+                                version: Some(version),
+                                uptime_ms: Some(uptime_ms),
+                                boot_id: Some(boot_id),
+                            })) => events.push(ReadyInfo {
+                                version,
+                                uptime_ms,
+                                boot_id,
+                            }),
+                            Ok(Some(other)) => {
+                                eprintln!("ready-listen: ignoring {}", describe(&other));
                             }
-                        }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("ready-listen: bad frame: {e}"),
+                        },
                         Ok(None) => {}
                         Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                             eprintln!("ready-listen: peer stalled mid-frame")
@@ -936,7 +965,9 @@ mod round2_tests {
         thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = String::new();
-            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             assert_eq!(line, "CONNECT 5252\n");
             s.write_all(b"OK 1100\n").unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());

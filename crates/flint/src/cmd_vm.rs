@@ -12,9 +12,9 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
         vms.retain(|v| v.state.is_active());
     }
     if let Some(filter) = &args.filter {
-        let wanted: VmState = filter
-            .parse()
-            .map_err(|e: String| CliError::new(e).hint("states: running, paused, stopped, error"))?;
+        let wanted: VmState = filter.parse().map_err(|e: String| {
+            CliError::new(e).hint("states: running, paused, stopped, error")
+        })?;
         vms.retain(|v| v.state == wanted);
     }
     if ctx.json {
@@ -25,8 +25,16 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
             .say(&ctx.ui.dim("no VMs — create one with `flint run alpine`"));
         return Ok(0);
     }
-    let mut t = Table::new(&["NAME", "STATE", "IMAGE", "CPUS", "MEM", "PORTS", "AGE", "ID"])
-        .right_align(&[3, 4]);
+    let headers: &[&str] = if args.wide {
+        &[
+            "NAME", "STATE", "IMAGE", "CPUS", "MEM", "PORTS", "AGE", "ID", "REASON",
+        ]
+    } else {
+        &[
+            "NAME", "STATE", "IMAGE", "CPUS", "MEM", "PORTS", "AGE", "ID",
+        ]
+    };
+    let mut t = Table::new(headers).right_align(&[3, 4]);
     for vm in &vms {
         let ports = if vm.ports.is_empty() {
             ctx.ui.dim("-")
@@ -37,7 +45,7 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        t.row(vec![
+        let mut cells = vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),
             vm.image.clone(),
@@ -46,7 +54,11 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
             ports,
             format_age(vm.created_at_ms, flint_api::now_ms()),
             ctx.ui.dim(&vm.id),
-        ]);
+        ];
+        if args.wide {
+            cells.push(ctx.ui.dim(vm.last_error.as_deref().unwrap_or("")));
+        }
+        t.row(cells);
     }
     print!("{}", t.render());
     Ok(0)
@@ -176,7 +188,15 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     if let Some(code) = vm.exit_code {
         lines.push(("exit", code.to_string()));
     }
-    lines.push(("agent", if vm.agent { ui.green("yes") } else { ui.dim("no (bootstrap init)") }.to_string()));
+    lines.push((
+        "agent",
+        if vm.agent {
+            ui.green("yes")
+        } else {
+            ui.dim("no (bootstrap init)")
+        }
+        .to_string(),
+    ));
     if let Some(parent) = &vm.parent {
         lines.push(("forked from", parent.clone()));
     }
@@ -190,6 +210,9 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     }
     if let Some(net) = &vm.net {
         lines.push(("network", net.clone()));
+    }
+    if let Some(err) = &vm.last_error {
+        lines.push(("last error", ui.red(err)));
     }
     if !vm.ports.is_empty() {
         let ports: Vec<String> = vm.ports.iter().map(|p| p.to_string()).collect();
@@ -206,10 +229,10 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
 }
 
 pub fn shorten(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        if let Some(rest) = path.strip_prefix(&home) {
-            return format!("~{rest}");
-        }
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = path.strip_prefix(&home)
+    {
+        return format!("~{rest}");
     }
     path.to_string()
 }

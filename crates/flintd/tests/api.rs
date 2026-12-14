@@ -102,7 +102,10 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
     let status = c
         .exec(
             "web",
-            &ExecRequest { argv: vec!["flint-fake-stream".into()], ..Default::default() },
+            &ExecRequest {
+                argv: vec!["flint-fake-stream".into()],
+                ..Default::default()
+            },
             |ev| match ev {
                 ExecEvent::Stdout(d) => order.push(format!("out:{}", String::from_utf8_lossy(&d))),
                 ExecEvent::Stderr(d) => order.push(format!("err:{}", String::from_utf8_lossy(&d))),
@@ -115,13 +118,18 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
 
     // Console log.
     let mut log = Vec::new();
-    c.logs("web", false, None, |chunk| log.extend_from_slice(chunk)).unwrap();
+    c.logs("web", false, None, |chunk| log.extend_from_slice(chunk))
+        .unwrap();
     let log = String::from_utf8_lossy(&log);
     assert!(log.contains("FLINT_AGENT_READY"), "log: {log}");
 
     // Files.
-    c.upload("web", "/tmp/notes.txt", 0o600, b"from the host").unwrap();
-    assert_eq!(c.download("web", "/tmp/notes.txt").unwrap(), b"from the host");
+    c.upload("web", "/tmp/notes.txt", 0o600, b"from the host")
+        .unwrap();
+    assert_eq!(
+        c.download("web", "/tmp/notes.txt").unwrap(),
+        b"from the host"
+    );
     let err = c.download("web", "/nope").unwrap_err();
     assert_eq!(err.status(), Some(400));
 
@@ -135,7 +143,13 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
     assert_eq!(c.list_snapshots(Some("web")).unwrap().len(), 1);
 
     let forks = c
-        .fork_vm("clean", &ForkRequest { count: Some(2), ..Default::default() })
+        .fork_vm(
+            "clean",
+            &ForkRequest {
+                count: Some(2),
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(forks.len(), 2);
     for f in &forks {
@@ -150,7 +164,13 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
 
     // Forking by VM name uses its latest snapshot.
     let more = c
-        .fork_vm("web", &ForkRequest { count: Some(1), ..Default::default() })
+        .fork_vm(
+            "web",
+            &ForkRequest {
+                count: Some(1),
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(more.len(), 1);
 
@@ -158,7 +178,16 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
     assert_eq!(c.pause_vm("web").unwrap().state, VmState::Paused);
     assert_eq!(c.resume_vm("web").unwrap().state, VmState::Running);
     assert_eq!(c.stop_vm("web").unwrap().state, VmState::Stopped);
-    let err = c.exec("web", &ExecRequest { argv: vec!["true".into()], ..Default::default() }, |_| {}).unwrap_err();
+    let err = c
+        .exec(
+            "web",
+            &ExecRequest {
+                argv: vec!["true".into()],
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .unwrap_err();
     assert_eq!(err.status(), Some(409));
     assert_eq!(c.start_vm("web").unwrap().state, VmState::Running);
     assert_eq!(c.get_vm("web").unwrap().state, VmState::Running);
@@ -191,10 +220,16 @@ fn admission_control_and_validation() {
     let (socket, handle) = start_daemon(dir.path(), Some(600));
     let c = Client::new(&socket);
 
-    c.create_vm(&CreateVmRequest { mem_mib: Some(512), ..Default::default() })
-        .unwrap();
+    c.create_vm(&CreateVmRequest {
+        mem_mib: Some(512),
+        ..Default::default()
+    })
+    .unwrap();
     let err = c
-        .create_vm(&CreateVmRequest { mem_mib: Some(512), ..Default::default() })
+        .create_vm(&CreateVmRequest {
+            mem_mib: Some(512),
+            ..Default::default()
+        })
         .unwrap_err();
     assert_eq!(err.status(), Some(409));
     let msg = err.to_string();
@@ -207,12 +242,18 @@ fn admission_control_and_validation() {
     // Stopped VMs do not hold budget.
     let vm = c.list_vms().unwrap().into_iter().next().unwrap();
     c.stop_vm(&vm.name).unwrap();
-    c.create_vm(&CreateVmRequest { mem_mib: Some(512), ..Default::default() })
-        .unwrap();
+    c.create_vm(&CreateVmRequest {
+        mem_mib: Some(512),
+        ..Default::default()
+    })
+    .unwrap();
 
     // Name validation.
     let err = c
-        .create_vm(&CreateVmRequest { name: Some("Bad Name".into()), ..Default::default() })
+        .create_vm(&CreateVmRequest {
+            name: Some("Bad Name".into()),
+            ..Default::default()
+        })
         .unwrap_err();
     assert_eq!(err.status(), Some(400));
     assert!(err.hint().unwrap().contains("--name"));
@@ -225,16 +266,27 @@ fn shell_upgrade_is_bidirectional() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
-    c.create_vm(&CreateVmRequest { name: Some("shell".into()), ..Default::default() })
-        .unwrap();
+    c.create_vm(&CreateVmRequest {
+        name: Some("shell".into()),
+        ..Default::default()
+    })
+    .unwrap();
 
     let mut session = c
         .shell(
             "shell",
-            &ExecRequest { argv: vec!["/bin/sh".into()], tty: true, rows: Some(30), cols: Some(100), ..Default::default() },
+            &ExecRequest {
+                argv: vec!["/bin/sh".into()],
+                tty: true,
+                rows: Some(30),
+                cols: Some(100),
+                ..Default::default()
+            },
         )
         .unwrap();
-    session.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    session
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let mut saw_prompt = false;
     let mut all = Vec::new();
     let mut buf = [0u8; 1024];
@@ -294,7 +346,12 @@ fn events_stream_reports_state_changes() {
     }
 
     let c = Client::new(&socket);
-    let vm = c.create_vm(&CreateVmRequest { name: Some("ev".into()), ..Default::default() }).unwrap();
+    let vm = c
+        .create_vm(&CreateVmRequest {
+            name: Some("ev".into()),
+            ..Default::default()
+        })
+        .unwrap();
     c.stop_vm(&vm.name).unwrap();
 
     let mut events = Vec::new();
@@ -317,7 +374,9 @@ fn events_stream_reports_state_changes() {
     }
     assert!(events.iter().any(|e| e.kind == "vm.created"), "{events:?}");
     assert!(
-        events.iter().any(|e| e.kind == "vm.state" && e.state == Some(VmState::Stopped)),
+        events
+            .iter()
+            .any(|e| e.kind == "vm.state" && e.state == Some(VmState::Stopped)),
         "{events:?}"
     );
     // Sequence numbers increase.
@@ -332,8 +391,11 @@ fn log_follow_ends_when_the_vm_stops() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
-    c.create_vm(&CreateVmRequest { name: Some("logs".into()), ..Default::default() })
-        .unwrap();
+    c.create_vm(&CreateVmRequest {
+        name: Some("logs".into()),
+        ..Default::default()
+    })
+    .unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel();
     let follow_client = Client::new(&socket);
@@ -348,7 +410,10 @@ fn log_follow_ends_when_the_vm_stops() {
     c.stop_vm("logs").unwrap();
     let (ok, text) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(ok);
-    assert!(text.contains("FLINT_AGENT_READY") || text.contains("powered off"), "{text}");
+    assert!(
+        text.contains("FLINT_AGENT_READY") || text.contains("powered off"),
+        "{text}"
+    );
     t.join().unwrap();
     stop_daemon(&socket, handle);
 }
@@ -359,7 +424,10 @@ fn restart_reconciles_running_vms_to_stopped() {
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
     let vm = c
-        .create_vm(&CreateVmRequest { name: Some("phoenix".into()), ..Default::default() })
+        .create_vm(&CreateVmRequest {
+            name: Some("phoenix".into()),
+            ..Default::default()
+        })
         .unwrap();
     assert_eq!(vm.state, VmState::Running);
     stop_daemon(&socket, handle);
@@ -378,14 +446,16 @@ fn http_shape_and_health() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n").unwrap();
+    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n")
+        .unwrap();
     let mut response = String::new();
     raw.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("\"ok\":true"));
 
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n").unwrap();
+    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n")
+        .unwrap();
     let mut response = String::new();
     raw.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
