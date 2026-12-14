@@ -52,13 +52,17 @@ cargo build --release --target aarch64-unknown-linux-musl
 `.cargo/config.toml` pins `rust-lld` and `link-self-contained=yes`, same as the
 original spike init.
 
-Host-side tests (framing, request parsing, cmdline parsing, netlink layout, and
-loopback tests that run the real serve loop and host client over a socketpair,
-including fork/exec, PTY, signal and file round-trips):
+Tests (framing, request parsing, cmdline parsing, netlink layout, and loopback
+tests that run the real serve loop and host client over a socketpair, including
+fork/exec, PTY, signal and file round-trips):
 
 ```sh
 cd crates/flint-agent && cargo test
 ```
+
+The agent crate only builds for Linux (`AF_VSOCK`, ioctls), so run these on a
+Linux host, not on macOS. `flint-proto`, `flint-agent-client` and
+`flint-devices` tests run on either.
 
 ## Test client
 
