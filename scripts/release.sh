@@ -224,7 +224,7 @@ case "$ENTITLEMENTS" in
   *com.apple.security.hypervisor*) ;;
   *) die "signed flint-vmm has no com.apple.security.hypervisor entitlement" ;;
 esac
-ARCHS="$(lipo -archs "$STAGE/bin/flint-vmm" 2>/dev/null || true)"
+ARCHS="$(lipo "$STAGE/bin/flint-vmm" -archs 2>/dev/null || true)"
 case "$ARCHS" in
   *arm64*) ;;
   *) die "flint-vmm is not an arm64 binary (lipo says: ${ARCHS:-unknown})" ;;
