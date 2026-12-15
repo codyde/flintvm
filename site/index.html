@@ -17,12 +17,12 @@
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="A fleet of VMs in your Mac. An exploded view of a compact Mac whose lid holds 64 lit VM tiles forked from a snapshot named warm." />
+    <meta property="og:image:alt" content="A fleet of VMs in your Mac. An exploded view of a compact Mac whose lid holds 64 lit VM tiles forked from a snapshot named store." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="flintvm — A Fleet of VMs in your Mac" />
     <meta name="twitter:description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
     <meta name="twitter:image" content="https://flint.hatchway.run/og.png" />
-    <meta name="twitter:image:alt" content="A fleet of VMs in your Mac. An exploded view of a compact Mac whose lid holds 64 lit VM tiles forked from a snapshot named warm." />
+    <meta name="twitter:image:alt" content="A fleet of VMs in your Mac. An exploded view of a compact Mac whose lid holds 64 lit VM tiles forked from a snapshot named store." />
     <style>
       * {
         box-sizing: border-box;
@@ -1448,7 +1448,7 @@
         <g class="flags" aria-hidden="true" pointer-events="none"></g>
         <path class="ring" d="M-24 0 0-12 24 0 0 12Z" fill="none" stroke="#fffbf1" stroke-width="2.4" aria-hidden="true" pointer-events="none" />
       </svg>
-            <p id="fleet-desc" class="sr">Illustrative animation of a VM fleet, not a measurement: one VM boots, is snapshotted as warm and forked; more VMs are created; forks fan out to 128 tiles; idle workspaces pause; then everything is removed. Lit tiles can be focused, and arrow keys move between them, to show a sample status card.</p>
+            <p id="fleet-desc" class="sr">Illustrative animation of a VM fleet, not a measurement: one VM boots, is snapshotted as store and forked; more VMs are created; forks fan out to 128 tiles; idle workspaces pause; then everything is removed. Lit tiles can be focused, and arrow keys move between them, to show a sample status card.</p>
             <div class="fleet-term" aria-hidden="true"
               ><div><span>$</span> <span id="fleet-cmd" style="color: inherit">flint run -d --name app --net llm agent</span></div
               ><div class="meta">vm_count: <b id="count">1</b> op: <i id="fleet-op" class="op-run">run</i></div></div
@@ -1817,12 +1817,12 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
       // [start, primitive, op label, command]
       const phases = [
         [0, "run", "run", "flint run -d --name app --net llm agent"],
-        [1700, "snapshot", "snapshot warm", "flint snapshot app --name warm"],
-        [3300, "fork", "fork -n 7", "flint fork warm -n 7"],
+        [1700, "snapshot", "snapshot store", "flint snapshot app --name store"],
+        [3300, "fork", "fork -n 7", "flint fork store -n 7"],
         [5400, "create", "create ×8", "flint workspace create blog --idle 1800 ×8"],
-        [7700, "fork", "fork -n 16", "flint fork warm -n 16"],
-        [9500, "fork", "fork -n 32", "flint fork warm -n 32"],
-        [11100, "fork", "fork -n 64", "flint fork warm -n 64"],
+        [7700, "fork", "fork -n 16", "flint fork store -n 16"],
+        [9500, "fork", "fork -n 32", "flint fork store -n 32"],
+        [11100, "fork", "fork -n 64", "flint fork store -n 64"],
         [13300, "idle", "idle-pause", "flint ls --filter paused"],
         [15500, "rm", "rm -f ×119", "flint rm -f quiet-gecko brave-ibex …"],
         [17500, "rm", "workspace rm", "flint workspace rm blog ×8"],
@@ -1853,7 +1853,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
       kind[0] = "app";
       events[0].push([150, "boot"], [SNAP, "snap"], [END, "gone"]);
       flag(0, 150, 1650, "run", "run");
-      flag(0, SNAP, 3250, "snapshot", "snapshot warm");
+      flag(0, SNAP, 3250, "snapshot", "snapshot store");
       flag(0, END - 150, END + 700, "rm", "rm");
 
       const free = [...tiles.keys()].filter((i) => i > 7);
@@ -2166,7 +2166,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
         if (state === "boot" && t - since < 800) status = "booting";
         if (state === "paused") status = "paused · idle, wakes on next request";
         if (kind[i] === "fork") status = "running · fork";
-        if (kind[i] === "app" && t >= SNAP) status = "running · snapshot warm";
+        if (kind[i] === "app" && t >= SNAP) status = "running · snapshot store";
         const ws = space[i];
         bar.textContent = ws ? `$ flint workspace inspect ${name}` : `$ flint inspect ${name}`;
         row("state", status, `st st-${status.split(" ")[0]}`);
@@ -2175,7 +2175,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
         const secs = Math.floor(random() * 540) + 4;
         row("up", ws ? ws[4] : kind[i] === "app" ? "48m" : secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`);
         row("ip", "10.0.2.15");
-        row("parent", kind[i] === "fork" && "snapshot warm ← app");
+        row("parent", kind[i] === "fork" && "snapshot store ← app");
         row("net", ws ? ws[3] : "llm");
         row(
           "doing",

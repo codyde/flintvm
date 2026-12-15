@@ -255,3 +255,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - Hero lead trimmed (user): removed "Pull the winner back as a Git branch — your checkout never moves."
 - Mobile: installer command stays on one line (horizontal scroll + right-edge fade) instead of breaking mid-word; copy button copies the full command.
 - Social title (og:title, twitter:title): "flintvm — A Fleet of VMs in your Mac" (user request).
+- Demo snapshot renamed warm → store (user request; avoids confusion with warm restore / warm stop). Captions: flint snapshot app --name store; flint fork store -n N.
