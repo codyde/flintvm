@@ -8,20 +8,19 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/flint-net-e2e.XXXXXX")
+BASE=${TMPDIR:-/tmp}
+TMP=$(mktemp -d "${BASE%/}/flint-net-e2e.XXXXXX")
 export FLINT_DATA_DIR="$TMP/data" FLINT_SOCKET="$TMP/data/flintd.sock" FLINT_IMAGE_STORE="$TMP/images"
 export FLINT_KERNEL=${FLINT_KERNEL:-$HOME/flint/assets/vmlinux}
 export FLINT_AGENT=${FLINT_AGENT:-$HOME/flint/assets/flint-agent}
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -TERM "$pid" 2>/dev/null
-  done
+  pids=$(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null || true)
+  [ -n "$pids" ] && kill -TERM $pids 2>/dev/null
   sleep 0.3
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -KILL "$pid" 2>/dev/null
-  done
+  pids=$(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null || true)
+  [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM

@@ -11,7 +11,8 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
 FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintd}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/flint-e2e.XXXXXX")
+BASE=${TMPDIR:-/tmp}
+TMP=$(mktemp -d "${BASE%/}/flint-e2e.XXXXXX")
 
 export FLINT_DATA_DIR="$TMP/data"
 export FLINT_SOCKET="$TMP/data/flintd.sock"
