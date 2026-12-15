@@ -58,7 +58,9 @@ reason (an older agent: rebuild the image). Restores and forks keep their
 snapshot's disk and skip the check. During `exec`, the agent streams stdin
 frames as they arrive, returns when the main child exits, drains output already
 buffered in the pipes, and does not wait for background descendants that
-inherited stdout/stderr.
+inherited stdout/stderr. Every process the agent starts (`exec`,
+detached `exec`, the service, `on_fork`) gets only stdin, stdout and stderr;
+no agent descriptor is inherited.
 
 **Raw RNG reseed listener (vsock port 9000, guest → host is 5253).** Newer
 agents listen on VSOCK port **9000** for `flintvm-vmm`'s post-restore push. The
