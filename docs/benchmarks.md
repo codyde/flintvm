@@ -374,6 +374,50 @@ Every clone answered ping (`all_pinged: true`); idle CPU per clone after each
 round was p50 0.5%, max 3.4% across 64 samples. Snapshot of a 4-vCPU guest;
 load at start 5.47.
 
+### 4-vCPU snapshot, restore and fork (lane/vmm, merged with main)
+
+Measured on the same M1 Pro with the merged lane/vmm VMM (`6b0e2fb9cf83b2d5`,
+kernel `128a279a921cf965`, 512 MiB/4-vCPU guests) and the same harness/methods
+as above. Each command passed the load gate (`--max-foreign 1`): **load at start
+6.91 / 4.11 / 3.30**, pressure level 1, and **1 foreign `flint-vmm`** — the
+long-lived hatchway-host production guest (idle and not touched); no zero-foreign
+window was available on the shared M1, so treat these as shared-host numbers
+rather than zero-foreign gate-quality.
+
+| Phase | n | load at start | min | p50 | p90 | p99 | max | notes |
+|---|---|---|---|---|---|---|---|---|
+| Cold boot (4 vCPU, 512 MiB) | 50 | 6.91 | 161.5 ms | **174.3 ms** | 184.3 | 319.8 | 438.8 ms | guest uptime at pong p50 123 ms; 0 failures |
+| Warm restore → pong (4 vCPU, 512 MiB) | 50 | 4.11 | 17.6 ms | **18.5 ms** | 19.6 | 25.0 | 26.5 ms | footprint p50 6.4 MiB (max 6.7); 0 failures |
+| Fork 8 (4 vCPU, 512 MiB, 3 reps) | 24 clones | 3.30 | — | **35.3 ms** wall median | — | — | 188.9 ms | per-run walls 188.9, 35.3, 34.1 ms; 24/24 replied; footprint p50 6.8 MiB |
+
+The first cold-boot sample (438.8 ms max) is a cold-host outlier; p50/p90 match
+the 1–2 vCPU boot costs with four cores brought up. The snapshot used for restore
+and fork had `vcpu_count: 4` in `manifest.json`.
+
+### Multi-vCPU snapshot/restore/fork stress
+
+`tests/stress-vcpus.py` drives the raw `flint-vmm` with 512 MiB Alpine guests:
+per cycle it snapshots, then concurrently restores one clone and forks two more,
+and verifies each clone's `nproc`, advancing `/proc/stat` non-idle counters for
+every CPU (pinned per-CPU busy loops, or spawned per-CPU after an idle restore),
+guest `sleep`/timer progress, and network reachability (gateway ping + HTTP).
+Every VMM/control/agent operation has a timeout and the script kills its process
+groups on exit.
+
+* **1, 2, 3 and 4 vCPU, busy (one pinned spinner per vCPU) and idle (WFI at
+  capture):** 30 cycles each = **240 cycles, 720 restored/forked clones, zero
+  failures**, zero leftover instances/processes. 4-vCPU busy snapshot p50
+  24.9 ms / restore p50 57.4 ms; 4-vCPU idle snapshot p50 29.9 ms / restore p50
+  26.3 ms (shared-host load, all verification checks included).
+* **After merging main** (parallel extent prefetch + idle auto-pause), re-ran
+  the 4-vCPU busy and idle sets: 60 cycles, 180 clones, **zero failures**.
+* **PSCI CPU_OFF:** offline `cpu3`, snapshot, restore, confirmed it stayed
+  offline (`nproc` 3), then `CPU_ON` brought it back to 4 CPUs with per-CPU
+  progress, timers and networking working.
+* **Workspace path:** `tests/e2e-mac.sh` 36/36 passed, including a 4-vCPU
+  workspace warm stop/resume with a live background process intact, `workspace
+  fork`, `diff` and `pull` round trip.
+
 ## Known outliers
 
 * **First restore after eviction**: with snapshot files evicted by the

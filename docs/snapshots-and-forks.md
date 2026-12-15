@@ -94,9 +94,12 @@ Measured on the M1 Pro testbed:
 | Measurement | Result |
 |---|---|
 | Restore → first agent reply | 18.9 ms p50 (p90 19.9 ms, n=50) |
+| Restore → first agent reply (4 vCPU, 512 MiB) | 18.5 ms p50 (p90 19.6 ms, n=50) |
+| Cold boot (4 vCPU, 512 MiB) | 174 ms p50 (p90 184 ms, n=50) |
 | Cold-cache restore, snapshot files evicted (512 MiB–2 GiB, 1–4 vCPU) | 25–34 ms p50 (was 49–53 ms; measured with idle foreign VMMs present; not gate-quality; see docs/benchmarks.md) |
 | Fork 8 cold (512 MiB snapshot) | 37–43 ms p50 (was 55–59 ms) |
 | Fork fan-out (raw VMM) 1 / 8 / 16 / 32 | 18.5 / 37 / 72 / 115 ms |
+| Fork 8 (4 vCPU, 512 MiB) | 35 ms median wall (3 reps, zero failures) |
 | Fork 8 via the CLI | ~110–130 ms |
 | Snapshot (2 vCPU, 512 MiB, sparse disk) | 37–100 ms |
 | Idle density | 64 of 64 clones in 395.5 MiB total (~6.1 MiB each) |
