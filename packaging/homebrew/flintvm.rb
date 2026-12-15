@@ -14,7 +14,7 @@
 class Flintvm < Formula
   desc "Linux microVMs on Apple silicon, fast enough to feel local"
   homepage "https://flint.hatchway.run/"
-  url "https://flint.hatchway.run/dist/v0.3.1/flintvm-0.3.1-darwin-arm64.tar.gz"
+  url "https://flint.hatchway.run/dist/v0.3.2/flintvm-0.3.2-darwin-arm64.tar.gz"
   sha256 "e95faf11f94afc05684529b0239e8398675f0194d7f75f08e622035659029167"
   license "Apache-2.0"
 
@@ -61,7 +61,7 @@ class Flintvm < Formula
 
       The first flintvm command moves a flint 0.1 store from ~/.flint to
       ~/.flintvm. The `flint`, `flintd` and `flint-vmm` names keep working
-      until 0.3.1.
+      until 0.3.2.
     EOS
   end
 

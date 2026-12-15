@@ -49,7 +49,7 @@ const COMPONENTS: &[Component] = &[
         note: "Guest kernel config base (microvm-kernel-ci-aarch64-6.1.config) and hybrid-vsock protocol compatibility",
     },
     Component {
-        name: "rust-vmm (vm-fdt 0.3.1, vm-superio 0.8.2 and virtio/vhost crates)",
+        name: "rust-vmm (vm-fdt 0.3.2, vm-superio 0.8.2 and virtio/vhost crates)",
         license: "Apache-2.0 OR BSD-3-Clause (per crate)",
         source: "https://github.com/rust-vmm",
         note: "Device tree, serial console and virtio building blocks",
