@@ -128,9 +128,11 @@ fn a_01_store_vm_moves_with_its_disk_snapshot_and_image() {
     let vm = c.get_vm("old-box").unwrap();
     let data = std::fs::canonicalize(lab.data()).unwrap();
     for p in [&vm.rootfs, &vm.vm_dir, &vm.console_log, &vm.kernel] {
+        // The daemon records its configured data dir; on macOS that may be
+        // `/var/…` while the canonical form is `/private/var/…`.
         assert!(
-            Path::new(p).starts_with(&data),
-            "{p} points into this store"
+            Path::new(p).starts_with(&data) || Path::new(p).starts_with(lab.data()),
+            "{p} should point into this store"
         );
         assert!(!p.contains("old-flint"), "{p}");
     }
@@ -147,7 +149,9 @@ fn a_01_store_vm_moves_with_its_disk_snapshot_and_image() {
     // The snapshot and its manifest's absolute paths.
     let snap = c.get_snapshot(&s.snap_id).unwrap();
     assert_eq!(snap.name, "base");
-    assert!(Path::new(&snap.path).starts_with(&data));
+    assert!(
+        Path::new(&snap.path).starts_with(&data) || Path::new(&snap.path).starts_with(lab.data())
+    );
     let manifest = std::fs::read_to_string(Path::new(&snap.path).join("manifest.json")).unwrap();
     assert!(
         !manifest.contains("old-flint") && manifest.contains(&vm.vm_dir),
