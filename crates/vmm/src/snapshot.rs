@@ -138,11 +138,18 @@ impl SnapshotWriter {
 }
 
 /// One vCPU's saved state plus the MPIDR identifying which core it is. A
-/// multi-vCPU snapshot carries one of these per online core.
+/// multi-vCPU snapshot carries one of these per configured core, including
+/// cores parked in PSCI CPU_OFF (`offline = true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VcpuCheckpoint {
     pub mpidr: u64,
     pub state: VcpuState,
+    /// True when this vCPU was parked in PSCI CPU_OFF at capture time. Such a
+    /// core is restored into the offline state and only starts running on a
+    /// later PSCI CPU_ON. Defaults false for snapshots written before the field
+    /// existed.
+    #[serde(default)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -721,6 +728,7 @@ mod tests {
             vec![VcpuCheckpoint {
                 mpidr: 0,
                 state: sample_vcpu(),
+                offline: false,
             }],
             vec![DeviceRecord {
                 id: "serial".into(),
@@ -799,6 +807,7 @@ mod tests {
             vec![VcpuCheckpoint {
                 mpidr: 0,
                 state: sample_vcpu(),
+                offline: false,
             }],
             vec![],
         );
@@ -824,6 +833,7 @@ mod tests {
             vec![VcpuCheckpoint {
                 mpidr: 0,
                 state: sample_vcpu(),
+                offline: false,
             }],
             vec![],
         );
@@ -920,18 +930,22 @@ mod tests {
                 VcpuCheckpoint {
                     mpidr: 0,
                     state: sample_vcpu(),
+                    offline: false,
                 },
                 VcpuCheckpoint {
                     mpidr: 1,
                     state: sample_vcpu(),
+                    offline: false,
                 },
                 VcpuCheckpoint {
                     mpidr: 2,
                     state: sample_vcpu(),
+                    offline: false,
                 },
                 VcpuCheckpoint {
                     mpidr: 3,
                     state: sample_vcpu(),
+                    offline: false,
                 },
             ],
             vec![],
@@ -942,6 +956,26 @@ mod tests {
         assert_eq!(back.vcpus.len(), 4);
         let mpidrs: Vec<u64> = back.vcpus.iter().map(|c| c.mpidr).collect();
         assert_eq!(mpidrs, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn offline_vcpu_checkpoint_roundtrips_and_defaults_false() {
+        let cp = VcpuCheckpoint {
+            mpidr: 3,
+            state: sample_vcpu(),
+            offline: true,
+        };
+        let json = serde_json::to_value(&cp).unwrap();
+        let back: VcpuCheckpoint = serde_json::from_value(json).unwrap();
+        assert!(back.offline);
+        assert_eq!(back.mpidr, 3);
+        // Snapshots written before the field existed deserialize as online.
+        let old = serde_json::json!({
+            "mpidr": 1,
+            "state": serde_json::to_value(sample_vcpu()).unwrap(),
+        });
+        let old_back: VcpuCheckpoint = serde_json::from_value(old).unwrap();
+        assert!(!old_back.offline);
     }
 
     fn put_manifest(store: &Path, manifest: &SnapshotManifest) {

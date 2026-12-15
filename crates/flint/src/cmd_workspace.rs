@@ -106,7 +106,7 @@ pub struct WorkspaceCreateArgs {
     /// Guest image (e.g. agent, ubuntu:24.04, alpine).
     #[arg(long, value_name = "IMAGE")]
     pub image: Option<String>,
-    /// vCPUs (1-2; snapshot/restore limit in 1.0).
+    /// vCPUs (1-4; snapshots, forks and warm stop support at most 4).
     #[arg(long)]
     pub cpus: Option<u32>,
     /// Memory, e.g. 512m or 2g.

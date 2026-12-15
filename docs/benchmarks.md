@@ -27,9 +27,10 @@ enforces that with a gate and skips (rather than collects) a section otherwise.
 # on the Mac, from the worktree root; builds+signs the VMM, builds the agent,
 # builds a throwaway Alpine rootfs with /sbin/flint-agent
 python3 bench/bench.py all            # every section, gated per section
-python3 bench/bench.py cold --n-cold 50 --cpus 1,2
-python3 bench/bench.py restore --n-restore 50
-python3 bench/bench.py fork --fork 1,2,4,8,16,32
+python3 bench/bench.py cold --n-cold 50 --cpus 1,2,4
+python3 bench/bench.py restore --n-restore 50 --cpus 4
+python3 bench/bench.py fork --fork 1,2,4,8,16,32 --cpus 4
+python3 tests/stress-vcpus.py --cycles 30   # 1-4 vCPU busy/idle snapshot+restore+fork cycles
 python3 bench/bench.py density --max-clones 64
 python3 bench/bench.py soak --n-soak 500
 python3 bench/bench.py soak4 --n-soak4 200 --soak4-rounds 4 --soak4-concurrent 16

@@ -103,4 +103,4 @@ for 8 VMs); the first run above included the 1567 ms image pull.
 - "Secure isolation" — 0.1 is for trusted workloads.
 - "Docker replacement" — it is a machine where Docker runs, not a container
   manager.
-- "Unlimited vCPUs" — 0.1 snapshots at most 2 vCPU VMs; the CLI enforces it.
+- "Unlimited vCPUs" — snapshots/forks/warm stop support at most 4 vCPU VMs; the CLI enforces it.

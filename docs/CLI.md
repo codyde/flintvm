@@ -95,7 +95,7 @@ never written into the image; they are runtime secrets.
 | `cp SRC DST` | `NAME:/path` on exactly one side; files **and directories** (tar over exec) |
 | `stop` / `start` / `rm [-f]` | accept names, ids or unique prefixes |
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
-| `snapshot NAME [--name S] [--label k=v] [--allow-secrets-in-snapshot]` | snapshot a running VM with at most 2 vCPUs (0.1 restore limit; more is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels. Refuses if managed secrets cannot be confirmed cleared; the override snapshots anyway with a `snapshot.warning` event |
+| `snapshot NAME [--name S] [--label k=v] [--allow-secrets-in-snapshot]` | snapshot a running VM with at most 4 vCPUs (5+ is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels. Refuses if managed secrets cannot be confirmed cleared; the override snapshots anyway with a `snapshot.warning` event |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; prune removes orphaned records/dirs |
 | `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p HOST:GUEST] [--mount HOST:GUEST[:ro]] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace |
 | `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
@@ -296,7 +296,7 @@ flint workspace rm demo
   scrubbed) and restores N clones in parallel; clones are regular VMs with
   `flint.workspace_src` / `flint.secrets` labels, so `workspace diff/exec/pull`
   accept fork names. Workspace forks with `keep` labels are also treated as
-  secret-bearing for scrub checks even if the source secret file changed. Workspaces support at most 2 vCPUs in 0.1 (snapshot limit).
+  secret-bearing for scrub checks even if the source secret file changed. Workspaces support at most 4 vCPUs (the snapshot, fork and warm-stop limit).
 - **Ports:** `-p HOST:GUEST` forwards are owned by the workspace VM: they are
   bound on create/start, closed on stop and re-bound on resume. A connection to
   a paused workspace's forward resumes it before the guest is contacted (the
@@ -386,4 +386,4 @@ macOS 15+ on Apple silicon and a signed `flint-vmm`.
   exposed yet.
 - No TCP listener/bearer token yet (unix socket only).
 - `cp` needs `tar` in the guest for directories (busybox tar is enough).
-- Fork vCPUs/memory are fixed by the snapshot in 0.1 (mismatched overrides are refused).
+- Fork vCPUs/memory are fixed by the snapshot (mismatched overrides are refused).

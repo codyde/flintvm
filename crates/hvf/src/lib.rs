@@ -255,6 +255,11 @@ pub trait Vcpus {
     fn get_pending_irq(&self, vcpuid: u64) -> u32;
     fn handle_sysreg_read(&self, vcpuid: u64, reg: u32) -> Option<u64>;
     fn handle_sysreg_write(&self, vcpuid: u64, reg: u32, val: u64) -> bool;
+    /// PSCI AFFINITY_INFO state for a configured MPIDR: 0 = ON, 1 = OFF.
+    /// `None` means the MPIDR is not configured (PSCI INVALID_PARAMS).
+    fn cpu_state(&self, _mpidr: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// A `Vcpus` impl for the in-kernel GIC: the userspace IRQ/sysreg path is stubbed
@@ -393,6 +398,7 @@ impl HvfVm {
 pub enum VcpuExit<'a> {
     Breakpoint,
     Canceled,
+    CpuOff,
     CpuOn(u64, u64, u64),
     DirtyFault(u64),
     HypervisorCall,
@@ -424,6 +430,11 @@ pub struct HvfVcpu<'a> {
     dirty_tracking: bool,
     ram_base: u64,
     ram_size: u64,
+    /// Architectural reset state captured when this HVF vCPU was created. Used
+    /// when a PSCI CPU_ON brings an offline core back: PSCI starts a core in
+    /// its reset state, so stale sysregs/GP regs from before CPU_OFF must not
+    /// leak into the new boot (Linux's secondary entry relies on reset state).
+    reset_state: Option<Box<VcpuState>>,
 }
 
 /// Write the low `len` little-endian bytes of `val` into `buf` (the MMIO data
@@ -504,7 +515,7 @@ impl HvfVcpu<'_> {
 
         let vcpu_exit: &hv_vcpu_exit_t = unsafe { vcpu_exit_ptr.as_mut().unwrap() };
 
-        Ok(Self {
+        let mut vcpu = Self {
             vcpuid,
             vcpu_exit,
             cntfrq,
@@ -515,7 +526,37 @@ impl HvfVcpu<'_> {
             dirty_tracking: false,
             ram_base: 0,
             ram_size: 0,
-        })
+            reset_state: None,
+        };
+        // Capture the fresh vCPU's reset registers now, before any guest code
+        // or snapshot restore mutates them.
+        if let Ok(state) = vcpu.save_state() {
+            vcpu.reset_state = Some(Box::new(state));
+        }
+        Ok(vcpu)
+    }
+
+    /// Reset this vCPU to its architectural power-on state and start it at
+    /// `entry_addr`/`context_id` for a PSCI CPU_ON that brings an offline core
+    /// back online. Uses the one shared `vtimer_offset` so CNTVCT stays in sync
+    /// with the other cores (zero on a fresh boot, the snapshot offset on restore).
+    pub fn reset_for_cpu_on(
+        &mut self,
+        entry_addr: u64,
+        context_id: u64,
+        vtimer_offset: u64,
+    ) -> Result<(), Error> {
+        let base = self
+            .reset_state
+            .as_ref()
+            .ok_or(Error::VcpuInitialRegisters)?
+            .clone();
+        self.restore_state(&base, vtimer_offset)?;
+        self.setup_registers(entry_addr, context_id)?;
+        self.pending_mmio_read = None;
+        self.pending_advance_pc = false;
+        self.vtimer_masked = false;
+        Ok(())
     }
 
     /// Enable dirty-page tracking and set the guest-RAM window used to
@@ -757,7 +798,7 @@ impl HvfVcpu<'_> {
         }
     }
 
-    fn handle_psci_request(&self) -> Result<VcpuExit<'_>, Error> {
+    fn handle_psci_request(&self, vcpu_list: &dyn Vcpus) -> Result<VcpuExit<'_>, Error> {
         match self.read_reg(hv_reg_t_HV_REG_X0)? {
             0x8400_0000 /* QEMU_PSCI_0_2_FN_PSCI_VERSION */ => {
                 self.write_reg(hv_reg_t_HV_REG_X0, 2)?;
@@ -773,12 +814,31 @@ impl HvfVcpu<'_> {
             0x8400_0009 /* QEMU_PSCI_0_2_FN_SYSTEM_RESET */ => {
                 Ok(VcpuExit::Shutdown)
             },
+            0x8400_0002 /* QEMU_PSCI_0_2_FN_CPU_OFF */ |
+            0xc400_0002 /* QEMU_PSCI_0_2_FN64_CPU_OFF */ => {
+                // Never return to the guest: PSCI CPU_OFF is not expected to
+                // return, and Linux BUGs in cpu_die() if it does. The manager
+                // parks this vCPU (still participating in snapshots) until a
+                // matching CPU_ON.
+                Ok(VcpuExit::CpuOff)
+            },
             0xc400_0003 /* QEMU_PSCI_0_2_FN64_CPU_ON */ => {
                 let mpidr = self.read_reg(hv_reg_t_HV_REG_X1)?;
                 let entry = self.read_reg(hv_reg_t_HV_REG_X2)?;
                 let context_id = self.read_reg(hv_reg_t_HV_REG_X3)?;
                 self.write_reg(hv_reg_t_HV_REG_X0, 0)?;
                 Ok(VcpuExit::CpuOn(mpidr, entry, context_id))
+            }
+            0x8400_0004 /* QEMU_PSCI_0_2_FN_AFFINITY_INFO */ |
+            0xc400_0004 /* QEMU_PSCI_0_2_FN64_AFFINITY_INFO */ => {
+                // Report whether a configured core is ON (0) or OFF (1) so
+                // CPU hotplug does not time out waiting for CPU_OFF to settle.
+                let target = self.read_reg(hv_reg_t_HV_REG_X1)?;
+                let ret = vcpu_list
+                    .cpu_state(target)
+                    .unwrap_or_else(|| (-2_i64) as u64);
+                self.write_reg(hv_reg_t_HV_REG_X0, ret)?;
+                Ok(VcpuExit::PsciHandled)
             }
             val => {
                 // Unknown PSCI/HVC function: return NOT_SUPPORTED instead of
@@ -970,10 +1030,10 @@ impl HvfVcpu<'_> {
                 let timeout = Duration::from_nanos((cval - cntvct) * (1_000_000_000 / self.cntfrq));
                 Ok(VcpuExit::WaitForEventTimeout(timeout))
             }
-            EC_AA64_HVC => self.handle_psci_request(),
+            EC_AA64_HVC => self.handle_psci_request(&*vcpu_list),
             EC_AA64_SMC => {
                 self.pending_advance_pc = true;
-                self.handle_psci_request()
+                self.handle_psci_request(&*vcpu_list)
             }
             _ => panic!("unexpected exception: 0x{ec:x}"),
         }

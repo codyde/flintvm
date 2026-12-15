@@ -34,7 +34,7 @@ guest instead. The base commit is recorded for `diff`/`pull`. A 506 MiB repo
 (250 MiB file + 256 MiB `.git`) streams into the guest in ~3.7 s; the tar is
 streamed in 64 KiB frames, not buffered in memory.
 
-`--image`, `--cpus` (1–2 in 0.1), `--mem`, `--mount`, `--net`, `--env`,
+`--image`, `--cpus` (1–4), `--mem`, `--mount`, `--net`, `--env`,
 `--secret` and `--idle` are available on create. `--net` uses the same policy
 grammar as `flint run` (`full`, `none`, `dev`, `llm`, `allow:…`, JSON or
 `@file`) and is enforced by the userspace gateway.
@@ -291,7 +291,8 @@ demo  189.7 MiB          2
 Idle auto-pause is off by default; enable it per workspace with `--idle 30m`, or
 globally with `FLINT_IDLE_PAUSE_SECS=1800` / `flint daemon config set idle_pause
 30m`. The next exec, shell, connect, file op or forwarded connection resumes a
-paused workspace transparently.
+paused workspace transparently. Workspaces with up to 4 vCPUs warm-stop, resume
+with running processes intact, and fork; 5+ vCPUs are refused.
 
 ## Driving workspaces from an agent: `flint mcp`
 
@@ -340,7 +341,8 @@ the simplest way to edit live.
 
 ## Limits
 
-- Workspaces are limited to 2 vCPUs in 0.1 because warm stop/fork use snapshots.
+- Workspaces are limited to 4 vCPUs because warm stop/fork use snapshots
+  (5+ vCPUs are refused with a clear error; plain VMs support up to 8).
 - Memory/disk snapshots are plaintext. Pre-snapshot scrub is fail-closed: it
   clears and confirms the agent's managed map and `/run/secrets` (or refuses
   the snapshot/fork/warm stop unless `--allow-secrets-in-snapshot`). It cannot

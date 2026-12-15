@@ -102,7 +102,7 @@ daemon and APFS clone work; VMM-level numbers are lower.
 
 ```sh
 flint run -d --name base -m 256m alpine   # keep a warm VM
-flint snapshot base --name clean          # 37–100 ms, at most 2 vCPU
+flint snapshot base --name clean          # 37–100 ms, at most 4 vCPU
 flint snapshots ls                        # VM NAME KIND MEM SIZE AGE ID
 flint fork clean -n 8                     # 8 running clones, ~110–130 ms
 flint exec <clone> -- make test
@@ -120,10 +120,12 @@ was restored from (as long as that parent is immutable).
   VMM build and this Mac. Restoring on a different macOS build or chip is not
   supported; a host fingerprint check is planned. Treat snapshots as a fast
   local checkpoint, not a portable image format.
-- **At most 2 vCPUs in 0.1.** VMs with more than 2 actual vCPUs are refused with a
+- **At most 4 vCPUs.** VMs with more than 4 actual vCPUs are refused with a
   hint (requested vCPUs are clamped to the host's core count at create, so a
-  2-core CI runner cannot end up with a 3-vCPU VM);
-  multi-vCPU restore is on the roadmap.
+  2-core CI runner cannot end up with a 3-vCPU VM). 1–4 vCPU snapshots restore
+  all vCPU checkpoints, per-vCPU GIC/vtimer state and device IRQ routes;
+  vCPUs parked in WFI or PSCI CPU_OFF at capture time restore correctly (an
+  offline core stays offline until a later PSCI CPU_ON).
 - **Size is RAM + disk, logical.** A 512 MiB VM with a 2 GiB root disk reports
   ~2.5 GiB logical because the disk is cloned alongside guest RAM. APFS clones
   share blocks until something writes, so the allocated size is much smaller;

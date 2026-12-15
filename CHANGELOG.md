@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Snapshots, forks and warm stops now support 3- and 4-vCPU VMs** (up from 2).
+  5+ vCPUs are refused with a clear error that names the 4-vCPU limit. Multi-vCPU
+  capture/restore keeps one `VcpuCheckpoint` per core (including an `offline`
+  marker for cores parked in PSCI CPU_OFF), restores all GIC redistributors and
+  per-vCPU ICC/vtimer state, re-applies device IRQ lines, and forces the vtimer
+  unmasked so idle secondary cores cannot restore with a dead timer. Workspaces
+  can be created with `--cpus` up to 4, and the MCP schema allows 4 vCPUs.
+
+### Fixed
+
+- **PSCI CPU_OFF / CPU_ON on secondary vCPUs.** CPU_OFF previously returned
+  `NOT_SUPPORTED`, which made Linux BUG in `cpu_die()`; offline cores are now
+  parked (still participating in snapshot/pause rendezvous) and restored
+  offline, and a later CPU_ON resets the core to its architectural reset state
+  with the shared CNTVCT offset before starting it. PSCI AFFINITY_INFO reports
+  ON/OFF so hotplug does not wait for a timeout.
+- **Secondary-core vtimer restore.** Restored vCPUs are unmasked even if the
+  snapshot captured `vtimer_mask=true` mid timer activation, matching the reset
+  path and preventing a wedged timer/RCU stall on idle cores.
+- **Snapshot/fork error text** no longer mentions a stale version number.
+
 All notable changes to flint are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

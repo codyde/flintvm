@@ -8,7 +8,7 @@
 // spawned lazily on PSCI CPU_ON. In-kernel hv_gic handles SGIs/IPIs and per-cpu
 // vtimers, so no userspace IRQ routing is needed here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -58,8 +58,47 @@ pub enum Claim {
     Unknown,
     /// Already running — duplicate CPU_ON, reject.
     AlreadyRunning,
+    /// Currently parked in PSCI CPU_OFF — wake that parked thread with the new
+    /// entry point instead of spawning a second thread.
+    Resumed,
     /// A snapshot is in progress — CPU_ON is frozen, reject.
     Frozen,
+}
+
+/// `Vcpus` view for the normal run loop: no userspace IRQ routing (in-kernel
+/// GIC), but exposes configured CPU ON/OFF state for PSCI AFFINITY_INFO.
+struct ManagerVcpus {
+    mpidrs: HashSet<u64>,
+    offline: Arc<Mutex<HashSet<u64>>>,
+}
+
+impl Vcpus for ManagerVcpus {
+    fn set_vtimer_irq(&self, _vcpuid: u64) {}
+    fn should_wait(&self, _vcpuid: u64) -> bool {
+        false
+    }
+    fn has_pending_irq(&self, _vcpuid: u64) -> bool {
+        false
+    }
+    fn get_pending_irq(&self, _vcpuid: u64) -> u32 {
+        0
+    }
+    fn handle_sysreg_read(&self, _vcpuid: u64, _reg: u32) -> Option<u64> {
+        Some(0)
+    }
+    fn handle_sysreg_write(&self, _vcpuid: u64, _reg: u32, _val: u64) -> bool {
+        true
+    }
+    fn cpu_state(&self, mpidr: u64) -> Option<u64> {
+        if !self.mpidrs.contains(&mpidr) {
+            return None;
+        }
+        Some(if self.offline.lock().unwrap().contains(&mpidr) {
+            1
+        } else {
+            0
+        })
+    }
 }
 
 struct SnapshotRequest {
@@ -70,10 +109,21 @@ struct SnapshotRequest {
 pub struct VcpuManager {
     bus: Arc<Bus>,
     mpidrs: HashSet<u64>,
-    /// MPIDRs that have been brought up. Bring-up-only: entries are never
-    /// cleared (PSCI bring-up is one-way here; CPU_OFF/hotplug is out of scope),
-    /// so a second CPU_ON for a live MPIDR is rejected as AlreadyRunning.
+    /// MPIDRs whose vCPU is currently running (online). A PSCI CPU_OFF moves the
+    /// MPIDR from `running` to `offline`; a later CPU_ON claims it again and
+    /// resumes the parked thread. A duplicate CPU_ON for a live MPIDR is
+    /// rejected as AlreadyRunning.
     running: Mutex<HashSet<u64>>,
+    /// MPIDRs parked in PSCI CPU_OFF. Their threads stay alive (and still take
+    /// part in snapshot/pause rendezvous) but never enter guest code until a
+    /// matching CPU_ON wakes them. Shared with the vCPU run loop's `Vcpus` view
+    /// so PSCI AFFINITY_INFO can report ON/OFF without a second lock ordering.
+    offline: Arc<Mutex<HashSet<u64>>>,
+    /// Shared CNTVCT offset for CPU_ON on a restored VM (0 on a fresh boot).
+    vtimer_offset: AtomicU64,
+    /// Pending CPU_ON `(entry, context_id)` for an offline MPIDR, consumed by
+    /// that MPIDR's parked vCPU thread.
+    pending_cpu_on: Mutex<HashMap<u64, (u64, u64)>>,
     /// Live hvf vCPU ids, registered before each vCPU's first run() for the shutdown broadcast.
     vcpuids: Mutex<Vec<u64>>,
     threads: Mutex<Vec<JoinHandle<Result<(), flint_hvf::Error>>>>,
@@ -102,9 +152,9 @@ pub struct VcpuManager {
     /// Per-rendezvous barrier sized to the participant count, published by
     /// `request_*` and read by each vCPU thread at the rendezvous.
     snap_barrier: Mutex<Option<Arc<Barrier>>>,
-    /// Each participating vCPU thread pushes `(mpidr, save_state())` here; the
-    /// leader drains it after the barrier.
-    collected: Mutex<Vec<(u64, Result<flint_hvf::VcpuState, flint_hvf::Error>)>>,
+    /// Each participating vCPU thread pushes `(mpidr, offline, save_state())`
+    /// here; the leader drains it after the barrier.
+    collected: Mutex<Vec<(u64, bool, Result<flint_hvf::VcpuState, flint_hvf::Error>)>>,
     /// Installed by the boot harness before `run`; invoked on the leader thread.
     snapshot_handler: Option<SnapshotHandler>,
     /// Installed by the boot harness before `run`; invoked on the leader thread
@@ -152,6 +202,9 @@ impl VcpuManager {
             bus,
             mpidrs,
             running: Mutex::new(HashSet::new()),
+            offline: Arc::new(Mutex::new(HashSet::new())),
+            vtimer_offset: AtomicU64::new(0),
+            pending_cpu_on: Mutex::new(HashMap::new()),
             vcpuids: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
@@ -404,7 +457,8 @@ impl VcpuManager {
     }
 
     /// Try to claim `mpidr` for a bring-up. Idempotent guard against unknown or
-    /// duplicate CPU_ON targets; inserts into `running` on success.
+    /// duplicate CPU_ON targets; inserts into `running` on success and
+    /// distinguishes a fresh secondary (spawn) from an offline one (resume).
     fn claim(&self, mpidr: u64) -> Claim {
         if !self.mpidrs.contains(&mpidr) {
             return Claim::Unknown;
@@ -417,8 +471,29 @@ impl VcpuManager {
             Claim::AlreadyRunning
         } else {
             running.insert(mpidr);
-            Claim::Claimed
+            if self.offline.lock().unwrap().contains(&mpidr) {
+                Claim::Resumed
+            } else {
+                Claim::Claimed
+            }
         }
+    }
+
+    /// Park this vCPU as offline after PSCI CPU_OFF. `running` is cleared so a
+    /// later CPU_ON can claim it, while `offline` keeps it visible to snapshots.
+    fn mark_offline(&self, mpidr: u64) {
+        let mut running = self.running.lock().unwrap();
+        running.remove(&mpidr);
+        self.offline.lock().unwrap().insert(mpidr);
+    }
+
+    /// Consume a pending CPU_ON for an offline vCPU, marking it online again.
+    fn take_pending_cpu_on(&self, mpidr: u64) -> Option<(u64, u64)> {
+        let pending = self.pending_cpu_on.lock().unwrap().remove(&mpidr);
+        if pending.is_some() {
+            self.offline.lock().unwrap().remove(&mpidr);
+        }
+        pending
     }
 
     /// Spawn the primary vCPU (MPIDR 0) and block until every vCPU thread exits
@@ -444,8 +519,13 @@ impl VcpuManager {
         let gic_blob = Arc::new(gic_blob);
         {
             let mut running = self.running.lock().unwrap();
+            let mut offline = self.offline.lock().unwrap();
             for cp in &checkpoints {
-                running.insert(cp.mpidr);
+                if cp.offline {
+                    offline.insert(cp.mpidr);
+                } else {
+                    running.insert(cp.mpidr);
+                }
             }
         }
         // CNTVCT is system-wide: compute ONE vtimer offset (single mach read,
@@ -458,6 +538,7 @@ impl VcpuManager {
             .map(|c| c.state.host_counter)
             .unwrap_or(0);
         let vtimer_offset = flint_hvf::shared_vtimer_offset(primary_hc);
+        self.vtimer_offset.store(vtimer_offset, Ordering::Release);
         // Create vCPUs in checkpoint (MPIDR) order. HVF associates a vCPU with a
         // GIC redistributor when it is created, while MPIDR is set immediately
         // after; concurrent creation can therefore pair redistributors with the
@@ -542,7 +623,12 @@ impl VcpuManager {
 
         let vcpu = vcpu.expect("not shutdown implies every vcpu was created");
         vcpu.restore_state(&cp.state, vtimer_offset)?;
-        self.run_loop(cp.mpidr, vcpu)
+        // Force the vtimer UNMASKED after restore, like the reset path. A vCPU
+        // captured just after HVF reported VTIMER_ACTIVATED (common on idle
+        // secondary cores) carries vtimer_mask=true; the resumed code never
+        // reaches the re-arm that would clear it, leaving that core's timer dead.
+        let _ = flint_hvf::vcpu_set_vtimer_mask(vcpu.id(), false);
+        self.run_loop(cp.mpidr, vcpu, cp.offline)
     }
 
     fn run_primary(self: &Arc<Self>, entry: u64, fdt_addr: u64) -> Result<(), flint_hvf::Error> {
@@ -551,7 +637,7 @@ impl VcpuManager {
         let vcpu = HvfVcpu::new(mpidr)?;
         self.vcpuids.lock().unwrap().push(vcpu.id());
         vcpu.set_initial_state(entry, fdt_addr)?;
-        self.run_loop(mpidr, vcpu)
+        self.run_loop(mpidr, vcpu, false)
     }
 
     /// Run the single-vCPU fuzz loop. Boots the primary normally; once the guest
@@ -686,7 +772,7 @@ impl VcpuManager {
         // Register before the first run() so a shutdown broadcast reaches us.
         self.vcpuids.lock().unwrap().push(vcpu.id());
         vcpu.set_secondary_state(entry, ctx)?;
-        self.run_loop(mpidr, vcpu)
+        self.run_loop(mpidr, vcpu, false)
     }
 
     /// Spawn a secondary for a PSCI CPU_ON, guarding against unknown/duplicate
@@ -697,6 +783,16 @@ impl VcpuManager {
         }
         match self.claim(mpidr) {
             Claim::Claimed => {}
+            Claim::Resumed => {
+                // The offline vCPU thread is still parked on its own HvfVcpu
+                // (HVF thread-affinity): hand it the new entry point and let it
+                // call set_secondary_state before running guest code again.
+                self.pending_cpu_on
+                    .lock()
+                    .unwrap()
+                    .insert(mpidr, (entry, ctx));
+                return;
+            }
             Claim::Unknown => {
                 log::warn!("CPU_ON for unconfigured mpidr {mpidr:#x} ignored");
                 return;
@@ -734,7 +830,12 @@ impl VcpuManager {
     /// cancel surface as the device exit instead of `Canceled`, never diverting
     /// otherwise. The request flags are monotonic until the leader clears them, so
     /// every vCPU observes them here within one run().
-    fn try_rendezvous(self: &Arc<Self>, mpidr: u64, vcpu: &mut HvfVcpu) -> bool {
+    fn try_rendezvous(
+        self: &Arc<Self>,
+        mpidr: u64,
+        vcpu: &mut HvfVcpu,
+        offline: &mut bool,
+    ) -> bool {
         if self.pause_req.load(Ordering::Acquire) {
             // Barrier 1: every vCPU parked; the leader latches `paused` while all
             // others are held, so nobody can sneak another run() in.
@@ -766,7 +867,7 @@ impl VcpuManager {
             // Save our own registers (HVF thread-affinity) and meet every other
             // vCPU at the barrier.
             let st = vcpu.save_state();
-            self.collected.lock().unwrap().push((mpidr, st));
+            self.collected.lock().unwrap().push((mpidr, *offline, st));
             let bar = self
                 .snap_barrier
                 .lock()
@@ -784,7 +885,7 @@ impl VcpuManager {
         }
         if self.checkpoint_req.load(Ordering::Acquire) {
             let st = vcpu.save_state();
-            self.collected.lock().unwrap().push((mpidr, st));
+            self.collected.lock().unwrap().push((mpidr, *offline, st));
             let bar = self
                 .snap_barrier
                 .lock()
@@ -817,9 +918,22 @@ impl VcpuManager {
             let off = self.reset_vtimer_offset.load(Ordering::Acquire);
             if let Some(rp) = self.reset_point.lock().unwrap().as_ref()
                 && let Some(cp) = rp.vcpus.iter().find(|c| c.mpidr == mpidr)
-                && let Err(e) = vcpu.restore_state(&cp.state, off)
             {
-                log::error!("reset: vcpu {mpidr:#x} restore_state failed: {e}");
+                if let Err(e) = vcpu.restore_state(&cp.state, off) {
+                    log::error!("reset: vcpu {mpidr:#x} restore_state failed: {e}");
+                }
+                *offline = cp.offline;
+                {
+                    let mut running = self.running.lock().unwrap();
+                    let mut offs = self.offline.lock().unwrap();
+                    if cp.offline {
+                        running.remove(&mpidr);
+                        offs.insert(mpidr);
+                    } else {
+                        offs.remove(&mpidr);
+                        running.insert(mpidr);
+                    }
+                }
             }
             // Force the vtimer UNMASKED after reset, overriding the checkpoint's
             // mask. A checkpoint marked while the guest was mid-timer-handling
@@ -834,8 +948,16 @@ impl VcpuManager {
     }
 
     /// The shared per-vCPU run loop (primary and secondary).
-    fn run_loop(self: &Arc<Self>, mpidr: u64, mut vcpu: HvfVcpu) -> Result<(), flint_hvf::Error> {
-        let vcpus: Arc<dyn Vcpus> = Arc::new(NoIrqVcpus);
+    fn run_loop(
+        self: &Arc<Self>,
+        mpidr: u64,
+        mut vcpu: HvfVcpu,
+        mut offline: bool,
+    ) -> Result<(), flint_hvf::Error> {
+        let vcpus: Arc<dyn Vcpus> = Arc::new(ManagerVcpus {
+            mpidrs: self.mpidrs.clone(),
+            offline: self.offline.clone(),
+        });
         // Arm dirty-page tracking on this vCPU before it runs (every vCPU must
         // have the window set, else its in-RAM write faults are misclassified).
         // The tracker handle is cloned per thread; its bitmap is shared (Arc).
@@ -864,7 +986,28 @@ impl VcpuManager {
             if self.shutdown.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if self.try_rendezvous(mpidr, &mut vcpu) {
+            if offline {
+                if let Some((entry, ctx)) = self.take_pending_cpu_on(mpidr) {
+                    // A PSCI CPU_ON targeted this offline core. PSCI starts a
+                    // core in its architectural reset state, so reset all
+                    // registers/sysregs (stale pre-CPU_OFF state makes Linux's
+                    // secondary entry crash) and start at the new entry point on
+                    // this thread (HVF thread-affinity).
+                    let offset = self.vtimer_offset.load(Ordering::Acquire);
+                    vcpu.reset_for_cpu_on(entry, ctx, offset)?;
+                    offline = false;
+                } else {
+                    // Stay parked but still join pause/snapshot/reset
+                    // rendezvous. Poll at 2 ms: CPU_ON hotplug latency is not
+                    // latency-sensitive, and snapshots wake every 2 ms.
+                    if self.try_rendezvous(mpidr, &mut vcpu, &mut offline) {
+                        continue;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            }
+            if self.try_rendezvous(mpidr, &mut vcpu, &mut offline) {
                 continue;
             }
             // Capture the wake generation immediately before entering the guest:
@@ -875,6 +1018,12 @@ impl VcpuManager {
                 VcpuExit::MmioWrite(addr, data) => self.bus.write(addr, data),
                 VcpuExit::MmioRead(addr, data) => self.bus.read(addr, data),
                 VcpuExit::CpuOn(mpidr, entry, ctx) => self.spawn(mpidr, entry, ctx),
+                VcpuExit::CpuOff => {
+                    log::info!("vcpu {mpidr:#x} parked by PSCI CPU_OFF");
+                    self.mark_offline(mpidr);
+                    offline = true;
+                    continue;
+                }
                 VcpuExit::DirtyFault(pa) => {
                     // A guest write trapped on the write-protected RAM window.
                     // Record the page, re-grant WRITE on its granule, and resume
@@ -940,13 +1089,17 @@ impl VcpuManager {
         what: &str,
     ) {
         let mut items = std::mem::take(&mut *self.collected.lock().unwrap());
-        items.sort_by_key(|(mpidr, _)| *mpidr);
+        items.sort_by_key(|(mpidr, _, _)| *mpidr);
 
         let mut checkpoints = Vec::with_capacity(items.len());
         let mut failed = None;
-        for (mpidr, res) in items {
+        for (mpidr, offline, res) in items {
             match res {
-                Ok(state) => checkpoints.push(VcpuCheckpoint { mpidr, state }),
+                Ok(state) => checkpoints.push(VcpuCheckpoint {
+                    mpidr,
+                    state,
+                    offline,
+                }),
                 Err(e) => {
                     failed = Some((mpidr, e));
                     break;
@@ -1007,10 +1160,9 @@ impl VcpuManager {
             })
             .map(|c| c.state.host_counter)
             .unwrap_or(0);
-        self.reset_vtimer_offset.store(
-            flint_hvf::shared_vtimer_offset(primary_hc),
-            Ordering::Release,
-        );
+        let offset = flint_hvf::shared_vtimer_offset(primary_hc);
+        self.reset_vtimer_offset.store(offset, Ordering::Release);
+        self.vtimer_offset.store(offset, Ordering::Release);
 
         self.reset_req.store(false, Ordering::Release);
         self.rendezvous_active.store(false, Ordering::Relaxed);
@@ -1077,7 +1229,7 @@ mod tests {
         m.collected
             .lock()
             .unwrap()
-            .push((0, Err(flint_hvf::Error::VcpuReadRegister)));
+            .push((0, false, Err(flint_hvf::Error::VcpuReadRegister)));
         let (done, result) = mpsc::channel();
         *m.snapshot_request.lock().unwrap() = Some(SnapshotRequest { name: None, done });
         m.run_collect_leader(&m.snapshot_handler, &m.snapshot_req, "snapshot");
@@ -1101,6 +1253,28 @@ mod tests {
     fn claim_rejects_unconfigured_mpidr() {
         let m = mgr(2); // mpidrs {0, 1}
         assert_eq!(m.claim(2), Claim::Unknown);
+    }
+
+    #[test]
+    fn claim_resumes_offline_vcpu() {
+        let m = mgr(2);
+        m.offline.lock().unwrap().insert(1);
+        assert_eq!(m.claim(1), Claim::Resumed);
+        assert!(m.running.lock().unwrap().contains(&1));
+        assert_eq!(m.claim(1), Claim::AlreadyRunning);
+    }
+
+    #[test]
+    fn mark_offline_allows_later_cpu_on() {
+        let m = mgr(2);
+        assert_eq!(m.claim(1), Claim::Claimed);
+        m.mark_offline(1);
+        assert!(!m.running.lock().unwrap().contains(&1));
+        assert!(m.offline.lock().unwrap().contains(&1));
+        assert_eq!(m.claim(1), Claim::Resumed);
+        m.pending_cpu_on.lock().unwrap().insert(1, (0x1000, 7));
+        assert_eq!(m.take_pending_cpu_on(1), Some((0x1000, 7)));
+        assert!(!m.offline.lock().unwrap().contains(&1));
     }
 
     #[test]

@@ -30,7 +30,7 @@ fn tool_defs() -> Value {
                     "name": {"type": "string", "description": "Workspace name (lowercase letters, digits, . _ -)"},
                     "image": {"type": "string", "description": "Guest image, e.g. 'agent' or 'ubuntu:24.04'"},
                     "repo": {"type": "string", "description": "Host git repo path to copy into /work, or git URL to clone inside the guest"},
-                    "cpus": {"type": "integer", "minimum": 1, "maximum": 2},
+                    "cpus": {"type": "integer", "minimum": 1, "maximum": 4},
                     "mem": {"type": "string", "description": "Memory size, e.g. '512m' or '2g'"},
                     "mem_mib": {"type": "integer"},
                     "mounts": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST[:ro] virtio-fs mounts (live host directories)"},
