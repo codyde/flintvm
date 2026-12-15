@@ -5281,7 +5281,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..1000 {
             let name = d.unique_generated_name("rng-").unwrap();
-            assert!(name.starts_with("rng-") && names::valid_name(&name), "{name}");
+            assert!(
+                name.starts_with("rng-") && names::valid_name(&name),
+                "{name}"
+            );
             assert!(seen.insert(name.clone()), "duplicate {name}");
         }
         let long = "x".repeat(60);
