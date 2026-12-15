@@ -7,6 +7,31 @@ footers, chart labels and accessible versions share evidence. Changed means revi
 checked against the cited evidence; removed records the old claim. Instructional step
 numbers and graph axes are presentation, not additional observations.
 
+## flintvm 0.2.0 · 14 December 2026
+
+flint was renamed to flintvm in 0.2.0. This section supersedes the version labels,
+command names, vCPU limit and download size in the sections below. Commands and flags
+were checked against `docs/CLI.md` on `main` at `040f2fe`; nothing below was rerun on
+0.2.0, so the earlier run evidence (I, A, F, L, M, N, W, D) still describes 0.1.3 with
+the old command names.
+
+| Area | Status | Current copy | Evidence |
+|---|---|---|---|
+| Names | changed | Every shown command is `flintvm …` (9 copy blocks on `/`; the other 3 are the installer twice and `read -r trial`; 11 hero-loop captions, 2 status-card titles, `flintvm doctor`, `flintvm net log demo`). MCP registration is `claude mcp add flintvm -- flintvm mcp`. Prose, `<title>`, meta description, `og:site_name`, wordmarks and the `FLINTVM / VM ARRAY` lid label say flintvm. Headline and social titles unchanged. | `CHANGELOG.md` 0.2.0 rename table; `docs/CLI.md` Commands and MCP server (`claude mcp add flintvm -- flintvm mcp`). All shown flags are still listed for 0.2.0. |
+| Copy buttons | checked | 13 buttons (12 on `/`, 1 on `/benchmarks/`). Each copies its sibling `<code>` `textContent`, so copied text equals displayed text. Install URL unchanged. | Page script; extracted every code/button pair. |
+| Kept `flint` strings | kept | `Linux … 6.18.67-flint` (sample `uname`, benchmark testbed): the kernel still sets `CONFIG_LOCALVERSION="-flint"`. `flint-example.txt`: a file the example creates, matching run F. `flint-benchmarks-2026-12-14.json`: name of the historical data download. `flint.hatchway.run`: unchanged domain. “Upgrading from flint 0.1?”: names the old release. | `images/kernel/config-flint-aarch64`; CHANGELOG “install URL” kept. |
+| H01, B01 | changed | `v0.2.0` nav badge on both pages | Live `/dist/latest` = `0.2.0`. |
+| H35 | changed | The v0.2.0 download is about 26 MiB … installs under `~/.flintvm` | `/dist/v0.2.0/flintvm-0.2.0-darwin-arm64.tar.gz` content-length 27,246,660 B = 25.98 MiB; `docs/CLI.md` Files. |
+| H32 | changed | Snapshots, forks and warm stops support up to 4 vCPUs. Add `--publish 8081+:3000` to a fork to give each clone its own host port. | `docs/workspaces.md` (4 vCPUs, 5+ refused); `docs/CLI.md` `snapshot`, `fork` and `workspace fork` rows (`HOST+:GUEST`, clone i gets `8081+i`). |
+| H33 | changed | Added: run `flintvm network create app` and start each VM with `--network app` to reach each other by name. | `docs/CLI.md` `network create` row and Quick start; `docs/NETWORKING.md`. |
+| H37 | changed | Added: `--idle` works on any VM, including `flintvm run` and forks. | `docs/CLI.md` `run`/`fork` `--idle`, “Idle handling (all VMs)”. |
+| H38 | changed | Added: `flintvm run -d postgres:17-alpine` runs the image’s own command in the background. | `docs/CLI.md` `run -d` service path (Entrypoint + Cmd). The documented example also passes `-e POSTGRES_PASSWORD=…`; the copy claims only that the image command runs. |
+| FAQ (new) | added | Upgrading from flint 0.1? Re-run the installer; your data moves to `~/.flintvm` automatically. | `CHANGELOG.md` “Migrating from 0.1”; `docs/getting-started.md` “Upgrading from flint 0.1”; `install.sh` runs `flintvm migrate`. |
+| H36 | kept | “MCP execution by fork name failed in our v0.1.3 test.” Historical test result; not retested on 0.2.0 and no fix is listed in the 0.2.0 changelog. | M. |
+| B02 | kept | “measurements from before v0.1.3”: still true. | J. |
+| B-four | changed | “These runs predate flintvm 0.2.0, which supports snapshots, forks and warm stops with up to 4 vCPUs.” Replaces the 2-vCPU 0.1 limit. The soak4 data is unchanged and is still a VMM test. | `docs/workspaces.md`; CHANGELOG 0.2.0. |
+| Hero loop | note | Idle auto-pause now applies to any VM with `--idle`, but in the illustration only the 8 workspaces are created with `--idle 1800`, so only they pause. Status-card workspaces (1–2 vCPUs) are within the 4-vCPU limit. | `docs/CLI.md` Idle handling. |
+
 ## Fleet illustration and removals · v0.1.3
 
 This update supersedes the historical inventory and research notes below.

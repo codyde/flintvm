@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>flint — Linux microVMs for coding agents on your Mac</title>
-    <meta name="description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
+    <title>flintvm — Linux microVMs for coding agents on your Mac</title>
+    <meta name="description" content="flintvm runs each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
     <link rel="canonical" href="https://flint.hatchway.run/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="theme-color" content="#ff5c23" />
     <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="flint" />
+    <meta property="og:site_name" content="flintvm" />
     <meta property="og:title" content="flintvm — A Fleet of VMs in your Mac" />
     <meta property="og:description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
     <meta property="og:url" content="https://flint.hatchway.run/" />
@@ -1116,7 +1116,7 @@
   ><body id="top"
     ><header class="wrap"
       ><a class="logo" href="#top"
-        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flint<small>v0.1.3</small></a
+        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.2.0</small></a
       ><nav
         ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
         ><a class="gh" href="#install">Install</a></nav
@@ -1271,7 +1271,7 @@
             font-size="14"
             letter-spacing="2"
           >
-            <text>FLINT / VM ARRAY</text>
+            <text>FLINTVM / VM ARRAY</text>
             <path stroke="#ff692d" stroke-width="3" d="M210 -5h26" />
           </g>
           <path stroke="#ffba81" stroke-width="3.5" d="M405 419.0v13" />
@@ -1450,7 +1450,7 @@
       </svg>
             <p id="fleet-desc" class="sr">Illustrative animation of a VM fleet, not a measurement: one VM boots, is snapshotted as store and forked; more VMs are created; forks fan out to 128 tiles; idle workspaces pause; then everything is removed. Lit tiles can be focused, and arrow keys move between them, to show a sample status card.</p>
             <div class="fleet-term" aria-hidden="true"
-              ><div><span>$</span> <span id="fleet-cmd" style="color: inherit">flint run -d --name app --net llm agent</span></div
+              ><div><span>$</span> <span id="fleet-cmd" style="color: inherit">flintvm run -d --name app --net llm agent</span></div
               ><div class="meta">vm_count: <b id="count">1</b> op: <i id="fleet-op" class="op-run">run</i></div></div
             ><div id="vmcard" role="tooltip" hidden></div>
           </div>
@@ -1462,8 +1462,8 @@
           ><div class="rows"
             ><article
               ><div
-                ><h3><b>1</b>Install flint</h3
-                ><p>The installer downloads the latest release and adds flint to your PATH for new terminals. To keep using this one, paste the final command it prints.</p></div
+                ><h3><b>1</b>Install flintvm</h3
+                ><p>The installer downloads the latest release and adds flintvm to your PATH for new terminals. To keep using this one, paste the final command it prints.</p></div
               ><div
                 ><div class="cmd"
                   ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
@@ -1482,10 +1482,10 @@
             ><article
               ><div
                 ><h3><b>2</b>Boot Linux</h3
-                ><p>You’ll need internet access to pull Alpine. Look for <code>aarch64 Linux</code>. If something looks off, run <code>flint doctor</code>.</p></div
+                ><p>You’ll need internet access to pull Alpine. Look for <code>aarch64 Linux</code>. If something looks off, run <code>flintvm doctor</code>.</p></div
               ><div
                 ><div class="cmd"
-                  ><code>flint run alpine -- uname -a</code><button aria-label="Copy flint run alpine -- uname -a"
+                  ><code>flintvm run alpine -- uname -a</code><button aria-label="Copy flintvm run alpine -- uname -a"
                     ><svg
                       width="19"
                       height="19"
@@ -1505,11 +1505,11 @@ Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
               ><div
                 ><h3><b>3</b>Bring your repo</h3
                 ><p
-                  >On your Mac, start in a Git repo with at least one commit. flint copies it to <code>/work</code>. The one-time agent build needs internet access and about 3 GB of disk space. Allow about 2½ minutes on an M1 Pro. Progress updates appear between steps.</p
+                  >On your Mac, start in a Git repo with at least one commit. flintvm copies it to <code>/work</code>. The one-time agent build needs internet access and about 3 GB of disk space. Allow about 2½ minutes on an M1 Pro. Progress updates appear between steps.</p
                 ></div
               ><div
                 ><div class="cmd"
-                  ><code>flint workspace create demo --image agent --repo . --net llm</code><button aria-label="Copy flint workspace create demo --image agent --repo . --net llm"
+                  ><code>flintvm workspace create demo --image agent --repo . --net llm</code><button aria-label="Copy flintvm workspace create demo --image agent --repo . --net llm"
                     ><svg
                       width="19"
                       height="19"
@@ -1528,7 +1528,7 @@ Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
                 ></div
               ><div
                 ><div class="cmd"
-                  ><code>flint workspace shell demo</code><button aria-label="Copy flint workspace shell demo"
+                  ><code>flintvm workspace shell demo</code><button aria-label="Copy flintvm workspace shell demo"
                     ><svg
                       width="19"
                       height="19"
@@ -1573,7 +1573,7 @@ Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
                 ></div
               ><div
                 ><div class="cmd"
-                  ><code>flint workspace fork demo -n 4 --name-prefix task-</code><button aria-label="Copy flint workspace fork demo -n 4 --name-prefix task-"
+                  ><code>flintvm workspace fork demo -n 4 --name-prefix task-</code><button aria-label="Copy flintvm workspace fork demo -n 4 --name-prefix task-"
                     ><svg
                       width="19"
                       height="19"
@@ -1604,8 +1604,8 @@ Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
                       <rect x="8" y="8" width="13" height="13" rx="2" />
                       <path d="M15 5V3H3V15H5" /></svg></button></div>
                 <div class="cmd"
-                  ><code>flint workspace exec "$trial" -- sh -c 'cd /work &amp;&amp; echo hello &gt; flint-example.txt'
-flint workspace diff "$trial"</code><button aria-label="Copy edit and diff commands"
+                  ><code>flintvm workspace exec "$trial" -- sh -c 'cd /work &amp;&amp; echo hello &gt; flint-example.txt'
+flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff commands"
                     ><svg
                       width="19"
                       height="19"
@@ -1622,7 +1622,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
                 ><p>Stay in the same terminal. Pull the change into a new branch named <code>result-1</code>. Your current working tree stays untouched.</p></div
               ><div
                 ><div class="cmd"
-                  ><code>flint workspace pull "$trial" --branch result-1</code><button aria-label="Copy branch command"
+                  ><code>flintvm workspace pull "$trial" --branch result-1</code><button aria-label="Copy branch command"
                     ><svg
                       width="19"
                       height="19"
@@ -1644,7 +1644,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
                 ></div
               ><div
                 ><div class="cmd"
-                  ><code>flint pull agent</code><button aria-label="Copy flint pull agent"
+                  ><code>flintvm pull agent</code><button aria-label="Copy flintvm pull agent"
                     ><svg
                       width="19"
                       height="19"
@@ -1663,7 +1663,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
                 ></div
               ><div
                 ><div class="cmd"
-                  ><code>flint workspace create web --image alpine --mount .:/work</code><button aria-label="Copy flint workspace create web --image alpine --mount .:/work"
+                  ><code>flintvm workspace create web --image alpine --mount .:/work</code><button aria-label="Copy flintvm workspace create web --image alpine --mount .:/work"
                     ><svg
                       width="19"
                       height="19"
@@ -1678,11 +1678,11 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
               ><div
                 ><h3>Connect an agent</h3
                 ><p
-                  >With Claude Code and flint on your Mac’s PATH, register <code>flint mcp</code> as a stdio server. Run this on the Mac, not in the guest.</p
+                  >With Claude Code and flintvm on your Mac’s PATH, register <code>flintvm mcp</code> as a stdio server. Run this on the Mac, not in the guest.</p
                 ></div
               ><div
                 ><div class="cmd"
-                  ><code>claude mcp add flint -- flint mcp</code><button aria-label="Copy claude mcp add flint -- flint mcp"
+                  ><code>claude mcp add flintvm -- flintvm mcp</code><button aria-label="Copy claude mcp add flintvm -- flintvm mcp"
                     ><svg
                       width="19"
                       height="19"
@@ -1704,12 +1704,12 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
             ><div
               ><h3>Copy-on-write forks</h3
               ><p
-                >Forks share snapshot memory pages until a guest writes to them. In flint 0.1, snapshots, forks and warm stops support at most 2 vCPUs per workspace.</p
+                >Forks share snapshot memory pages until a guest writes to them. Snapshots, forks and warm stops support up to 4 vCPUs. Add <code>--publish 8081+:3000</code> to a fork to give each clone its own host port.</p
               ></div
             ><div
               ><h3>Built on ignition</h3
               ><p
-                >flint extends Vadim Likholetov’s ignition virtual machine monitor (VMM). Its Hypervisor.framework (HVF) backend derives from libkrun. flint adds its Linux kernel build, guest agent, daemon, CLI, workspaces and userspace networking.</p
+                >flintvm extends Vadim Likholetov’s ignition virtual machine monitor (VMM). Its Hypervisor.framework (HVF) backend derives from libkrun. flintvm adds its Linux kernel build, guest agent, daemon, CLI, workspaces and userspace networking.</p
               ></div
             ><div
               ><h3>Upstream projects</h3
@@ -1721,14 +1721,16 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
               ><p
                 >The default <code>full</code> allows public internet access but blocks LAN and cloud metadata addresses. Domain allowlists use IP addresses learned from DNS, so services sharing an IP can be reachable too.</p
               ><p
-                >Use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound traffic. Configured host-to-guest forwards still work. Try <code>--net allow:github.com,pypi.org</code> for a custom list. Check demo with <code>flint net log demo</code>.</p
+                >Use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound traffic. Configured host-to-guest forwards still work. Try <code>--net allow:github.com,pypi.org</code> for a custom list. Check demo with <code>flintvm net log demo</code>.</p
+              ><p
+                >To let VMs reach each other by name, run <code>flintvm network create app</code> and start each one with <code>--network app</code>.</p
               ></div
             ><div
               ><h3>Secret handling</h3
               ><p
                 >Add <code>--secret KEY=@file</code> at creation to supply <code>KEY</code> from a local file named <code>file</code>. Keep it outside your repo.</p
               ><p
-                >Before a snapshot, fork or warm stop, flint removes managed secrets from the guest agent’s environment and <code>/run/secrets</code>, and refuses to capture unless the agent confirms both are empty (override with <code>--allow-secrets-in-snapshot</code>). Running processes may still hold copies they already read. Snapshot RAM and disk images are stored in plaintext on your Mac.</p
+                >Before a snapshot, fork or warm stop, flintvm removes managed secrets from the guest agent’s environment and <code>/run/secrets</code>, and refuses to capture unless the agent confirms both are empty (override with <code>--allow-secrets-in-snapshot</code>). Running processes may still hold copies they already read. Snapshot RAM and disk images are stored in plaintext on your Mac.</p
               ></div
             ></div
           ></section
@@ -1738,27 +1740,32 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
             ><details
               ><summary>What do I need to install?</summary
               ><p
-                >You need Apple silicon, macOS 15 or newer and internet access. The v0.1.3 download is about 25 MiB, plus images. It installs under <code>~/.flint</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
+                >You need Apple silicon, macOS 15 or newer and internet access. The v0.2.0 download is about 26 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
               ></details
             ><details
-              ><summary>Can my agent drive flint directly?</summary
+              ><summary>Can my agent drive flintvm directly?</summary
               ><p
-                >Yes. With <code>flint mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.3 test.</p
+                >Yes. With <code>flintvm mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.3 test.</p
               ></details
             ><details
               ><summary>Can I come back to a running process?</summary
               ><p
-                >Run <code>flint workspace stop demo</code>, then <code>flint workspace start demo</code>. A warm resume kept our running process alive. To pause after 30 idle minutes, add <code>--idle 1800</code> when creating the workspace.</p
+                >Run <code>flintvm workspace stop demo</code>, then <code>flintvm workspace start demo</code>. A warm resume kept our running process alive. To pause after 30 idle minutes, add <code>--idle 1800</code> when creating the workspace. <code>--idle</code> works on any VM, including <code>flintvm run</code> and forks.</p
               ></details
             ><details
               ><summary>Can a VM restore while the screen is locked?</summary
               ><p
-                >In our tests, a guest restored with the screen locked. flint uses its own snapshot files with Hypervisor.framework, not Virtualization.framework saves. This test didn’t cover logged-out sessions or a full coding-agent workflow.</p
+                >In our tests, a guest restored with the screen locked. flintvm uses its own snapshot files with Hypervisor.framework, not Virtualization.framework saves. This test didn’t cover logged-out sessions or a full coding-agent workflow.</p
               ></details
             ><details
               ><summary>Can I use Docker images?</summary
               ><p
-                >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready.</p
+                >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. <code>flintvm run -d postgres:17-alpine</code> runs the image’s own command in the background.</p
+              ></details
+            ><details
+              ><summary>Upgrading from flint 0.1?</summary
+              ><p
+                >Re-run the installer; your data moves to <code>~/.flintvm</code> automatically.</p
               ></details
             ></div
           ></section
@@ -1767,8 +1774,8 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
     ><div class="wrap"
       ><footer
         ><a href="#top" class="logo"
-          ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flint</a
-        ><span class="credits">flint extends Vadim Likholetov’s ignition VMM, whose HVF backend derives from libkrun.<br />Firecracker kernel configuration · rust-vmm · smoltcp · Linux and e2fsprogs tools (GPL-2.0)</span
+          ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm</a
+        ><span class="credits">flintvm extends Vadim Likholetov’s ignition VMM, whose HVF backend derives from libkrun.<br />Firecracker kernel configuration · rust-vmm · smoltcp · Linux and e2fsprogs tools (GPL-2.0)</span
         ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
       ></div
     ><div id="status" role="status"></div
@@ -1795,7 +1802,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
             timer = setTimeout(() => (statusBox.textContent = ""), 2000);
           }),
       );
-      // The hero fleet illustrates flint's primitives. It is not a benchmark replay.
+      // The hero fleet illustrates flintvm's primitives. It is not a benchmark replay.
       const machine = document.querySelector(".machine");
       const fleet = document.querySelector(".fleet");
       const links = machine.querySelector(".links");
@@ -1816,17 +1823,17 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
       const STILL = 11000;
       // [start, primitive, op label, command]
       const phases = [
-        [0, "run", "run", "flint run -d --name app --net llm agent"],
-        [1700, "snapshot", "snapshot store", "flint snapshot app --name store"],
-        [3300, "fork", "fork -n 7", "flint fork store -n 7"],
-        [5400, "create", "create ×8", "flint workspace create blog --idle 1800 ×8"],
-        [7700, "fork", "fork -n 16", "flint fork store -n 16"],
-        [9500, "fork", "fork -n 32", "flint fork store -n 32"],
-        [11100, "fork", "fork -n 64", "flint fork store -n 64"],
-        [13300, "idle", "idle-pause", "flint ls --filter paused"],
-        [15500, "rm", "rm -f ×119", "flint rm -f quiet-gecko brave-ibex …"],
-        [17500, "rm", "workspace rm", "flint workspace rm blog ×8"],
-        [19100, "rm", "rm app", "flint rm -f app"],
+        [0, "run", "run", "flintvm run -d --name app --net llm agent"],
+        [1700, "snapshot", "snapshot store", "flintvm snapshot app --name store"],
+        [3300, "fork", "fork -n 7", "flintvm fork store -n 7"],
+        [5400, "create", "create ×8", "flintvm workspace create blog --idle 1800 ×8"],
+        [7700, "fork", "fork -n 16", "flintvm fork store -n 16"],
+        [9500, "fork", "fork -n 32", "flintvm fork store -n 32"],
+        [11100, "fork", "fork -n 64", "flintvm fork store -n 64"],
+        [13300, "idle", "idle-pause", "flintvm ls --filter paused"],
+        [15500, "rm", "rm -f ×119", "flintvm rm -f quiet-gecko brave-ibex …"],
+        [17500, "rm", "workspace rm", "flintvm workspace rm blog ×8"],
+        [19100, "rm", "rm app", "flintvm rm -f app"],
       ];
       // One glyph per primitive, shared by the op label and the tile flags.
       const glyph = { run: "◆", snapshot: "◇", fork: "⑂", create: "+", idle: "‖", rm: "✕" };
@@ -2168,7 +2175,7 @@ flint workspace diff "$trial"</code><button aria-label="Copy edit and diff comma
         if (kind[i] === "fork") status = "running · fork";
         if (kind[i] === "app" && t >= SNAP) status = "running · snapshot store";
         const ws = space[i];
-        bar.textContent = ws ? `$ flint workspace inspect ${name}` : `$ flint inspect ${name}`;
+        bar.textContent = ws ? `$ flintvm workspace inspect ${name}` : `$ flintvm inspect ${name}`;
         row("state", status, `st st-${status.split(" ")[0]}`);
         row("image", ws ? ws[1] : "agent");
         row("vm", ws ? ws[2] : "2 vCPU · 512 MiB");
