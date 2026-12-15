@@ -1760,7 +1760,7 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             ><details
               ><summary>Can I use Docker images?</summary
               ><p
-                >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. <code>flintvm run -d postgres:17-alpine</code> runs the image’s own command in the background.</p
+                >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. <code>flintvm run -d -e POSTGRES_PASSWORD=flint postgres:17-alpine</code> runs the image’s own command in the background.</p
               ></details
             ><details
               ><summary>Upgrading from flint 0.1?</summary

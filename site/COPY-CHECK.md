@@ -282,3 +282,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - Social title (og:title, twitter:title): "flintvm — A Fleet of VMs in your Mac" (user request).
 - Demo snapshot renamed warm → store (user request; avoids confusion with warm restore / warm stop). Captions: flint snapshot app --name store; flint fork store -n N.
 - Hero lead (user copy): "Run Firecracker-style microVMs on Apple silicon. Give each agent an entire fleet of computers. Create, fork and snapshot them. Build workspaces and run Docker images." 'Firecracker-style' not 'Firecracker-based': NOTICE says modeled on Firecracker, shares no Firecracker source. Docker images = OCI images pulled from registries incl. Docker Hub (README, docs/CLI.md pull).
+- og.png regenerated with the flintvm wordmark and lid label; Docker FAQ postgres example adds -e POSTGRES_PASSWORD (the image exits without it; docs/CLI.md example).
