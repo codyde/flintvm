@@ -28,7 +28,8 @@ make -j "${JOBS:-3}" libs
 make -C misc -j "${JOBS:-3}" mke2fs
 make -C debugfs -j "${JOBS:-3}" debugfs
 for tool in misc/mke2fs debugfs/debugfs; do
-  lipo -verify_arch arm64 "$tool"
+  # Older lipo (Xcode 16.x) requires the input file before the command.
+  lipo "$tool" -verify_arch arm64
   otool -L "$tool" | awk 'NR>1 && $1 != "/usr/lib/libSystem.B.dylib" {print; exit 1}'
   codesign --verify "$tool"
   install -m 0755 "$tool" "$out/"

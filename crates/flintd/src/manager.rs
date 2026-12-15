@@ -119,9 +119,7 @@ fn resolve_command_service(
     let explicit = req.entrypoint.is_some() || !req.cmd.is_empty();
     let mut argv = entry;
     argv.extend(tail);
-    let service = if req.no_cmd || argv.is_empty() {
-        None
-    } else if !explicit && is_interactive_shell(&argv) {
+    let service = if req.no_cmd || argv.is_empty() || (!explicit && is_interactive_shell(&argv)) {
         None
     } else {
         Some(ServiceSpec {
@@ -1694,11 +1692,10 @@ impl Daemon {
             && row.info.service_spec.is_some()
             && let Ok(spec) = self.spec_for(&row)
             && let Ok(Some(status)) = self.service_status_on_agent(&row, &spec).await
+            && row.info.service.as_ref() != Some(&status)
         {
-            if row.info.service.as_ref() != Some(&status) {
-                row.info.service = Some(status);
-                let _ = self.store.update_vm(&row);
-            }
+            row.info.service = Some(status);
+            let _ = self.store.update_vm(&row);
         }
         Ok(row.info)
     }

@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Apple Hypervisor.framework backend, lifted from libkrun (krun-hvf)"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_hvf"

@@ -3,6 +3,7 @@ name = "flint-vmm-bin"
 version = "0.1.3"
 edition = "2024"
 license.workspace = true
+publish = false
 description = "flint per-VM microVM process (macOS/HVF)"
 autobins = false
 
