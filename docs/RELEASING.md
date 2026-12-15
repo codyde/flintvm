@@ -1,4 +1,4 @@
-# Releasing flint
+# Releasing flintvm
 
 Releases are built on an Apple-silicon Mac with `scripts/release.sh` (or by the
 tag workflow in `.github/workflows/release.yml`). No release may be published
@@ -16,14 +16,14 @@ complete set:
 
 | File | What |
 |---|---|
-| `flint-<version>-darwin-arm64.tar.gz` | Signed `flint`, `flintd`, `flint-vmm`, kernel Image, agent, `Flintfile`, presets, bundled `mke2fs`/`debugfs` + `mke2fs.conf`, e2fsprogs NOTICE + source + rebuild script, `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `third_party/`, `README.md` |
-| `flint-<version>-darwin-arm64.tar.gz.sha256` | sha256 of the tarball |
+| `flintvm-<version>-darwin-arm64.tar.gz` | Signed `flintvm`, `flintvmd`, `flintvm-vmm`, kernel Image, agent, `Flintfile`, presets, bundled `mke2fs`/`debugfs` + `mke2fs.conf`, e2fsprogs NOTICE + source + rebuild script, `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `third_party/`, `README.md` |
+| `flintvm-<version>-darwin-arm64.tar.gz.sha256` | sha256 of the tarball |
 | `flint-kernel-<kernel>-source.tar.xz` + `.sha256` | Linux kernel GPL-2.0 corresponding source: unmodified upstream tarball, `COPYING.linux`, pinned config, build scripts, manifest |
 | `flint-kernel-<kernel>-source-metadata.tar.xz` + `.sha256` | Metadata / written-offer bundle: upstream URL + sha256, config, build scripts |
-| `e2fsprogs-<version>.tar.xz` + `.sha256` | e2fsprogs GPL-2.0 corresponding source (also inside the tarball at `share/flint/`) |
+| `e2fsprogs-<version>.tar.xz` + `.sha256` | e2fsprogs GPL-2.0 corresponding source (also inside the tarball at `share/flintvm/`) |
 | `e2fsprogs-NOTICE` | Upstream e2fsprogs NOTICE (also inside the tarball) |
 | `RELEASE_NOTES.md` | User-facing notes; **must link** every corresponding-source file above |
-| `install.sh` (self-hosted directory) | Installer matching the release (default `FLINT_DIST_URL=https://flint.hatchway.run/dist`) |
+| `install.sh` (self-hosted directory) | Installer matching the release (default `FLINTVM_DIST_URL=https://flint.hatchway.run/dist`) |
 
 ## Build
 
@@ -34,7 +34,7 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
 
 `release.sh`:
 
-1. builds `flint`, `flintd`, `flint-vmm` and the reproducible guest agent;
+1. builds `flintvm`, `flintvmd`, `flintvm-vmm` and the reproducible guest agent;
 2. stages the tarball and builds the bundled `mke2fs`/`debugfs` + e2fsprogs
    source;
 3. runs `scripts/check-attribution.sh` (NOTICE, THIRD_PARTY.md, license texts,
@@ -74,7 +74,7 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
 - [ ] Kernel source and metadata bundles are attached / present in
       `dist/v<version>/` and linked from `RELEASE_NOTES.md`.
 - [ ] e2fsprogs source, NOTICE and rebuild script are in the tarball
-      (`share/flint/`) and as standalone assets.
+      (`share/flintvm/`) and as standalone assets.
 - [ ] Tarball signature/entitlement verified; checksums verify.
 - [ ] `tests/ftue-mac.sh <tarball>` and `tests/e2e-mac.sh` pass against the
-      installed binaries; `flint licenses` prints the component list.
+      installed binaries; `flintvm licenses` prints the component list.

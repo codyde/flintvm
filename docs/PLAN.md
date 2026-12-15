@@ -1,11 +1,11 @@
-# flint: plan and architecture (MVP cycle)
+# flintvm: plan and architecture (MVP cycle)
 
-flint is an open-source (Apache-2.0) Rust microVM runtime for Apple silicon Macs:
+flintvm is an open-source (Apache-2.0) Rust microVM runtime for Apple silicon Macs:
 Firecracker-style ARM64 Linux microVMs with sub-second boot, millisecond
 snapshot restore and copy-on-write forks, and a developer experience that makes
-`flint run alpine` feel like `docker run`. It must be useful on its own.
-Hatchway integration lives in hatchway's repo (a driver that uses flint's public
-API); flint never depends on hatchway code.
+`flintvm run alpine` feel like `docker run`. It must be useful on its own.
+Hatchway integration lives in hatchway's repo (a driver that uses flintvm's public
+API); flintvm never depends on hatchway code.
 
 ## Principles
 
@@ -19,11 +19,11 @@ API); flint never depends on hatchway code.
 ## Architecture
 
 ```
-flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
+flintvm (CLI) ──HTTP/JSON over ~/.flintvm/flintvmd.sock──▶ flintvmd (daemon)
                                                        │ SQLite state, image store,
                                                        │ VM lifecycle, warm pools, events
                                                        ▼
-                                   one flint-vmm process per VM (HVF allows one VM per process)
+                                   one flintvm-vmm process per VM (HVF allows one VM per process)
                                      ├─ control socket: pause, resume, snapshot, stop, info
                                      ├─ vsock UDS (Firecracker hybrid-vsock protocol, both directions)
                                      ├─ console log file
@@ -39,15 +39,15 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
 | `crates/hvf`, `arch`, `devices`, `vmm` | VMM core, imported from ignition (Apache-2.0, HVF layer from libkrun). Keep attribution in `NOTICE` and file headers. |
 | `crates/flint-vmm` | The per-VM binary: JSON config in, control socket, vsock UDS, snapshot/restore/clone. |
 | `crates/flint-agent` | Guest agent (static aarch64-musl): exec with stdout/stderr/exit code and PTY, file read/write, readiness, clock/RNG reseed after restore. Separate workspace (cross target). |
-| `crates/flint-api` | Shared API types (serde) for flintd's HTTP API and agent protocol. |
+| `crates/flint-api` | Shared API types (serde) for flintvmd's HTTP API and agent protocol. |
 | `crates/flintd` | Daemon: API server on a unix socket, SQLite state, image store, lifecycle, pools, event stream. |
-| `crates/flint` | CLI. Auto-starts flintd. Human output by default, `--json` everywhere. |
-| `crates/flint-client` | Rust client for flintd (used by the CLI and third parties, e.g. hatchway's driver). |
+| `crates/flint` | CLI. Auto-starts flintvmd. Human output by default, `--json` everywhere. |
+| `crates/flint-client` | Rust client for flintvmd (used by the CLI and third parties, e.g. hatchway's driver). |
 | `images/` | Kernel config + build script, rootfs builder (OCI image → ext4). |
 
 ### Key interfaces
 
-- **flint-vmm config** (`flint-vmm --config vm.json`), Firecracker-flavoured:
+- **flintvm-vmm config** (`flintvm-vmm --config vm.json`), Firecracker-flavoured:
   `{ "kernel": path, "cmdline": str, "rootfs": path, "vcpus": n, "mem_mib": n,
   "vsock_uds": path, "control": path, "console_log": path, "net": {...}?,
   "restore_from": snapshot_dir? }`
@@ -63,7 +63,7 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
 - **flint-agent protocol** on vsock port 5252: length-prefixed JSON frames
   (request id, op, payload; streamed stdout/stderr chunks; exit). Details in
   `crates/flint-api`.
-- **flintd API**: REST + JSON on `~/.flint/flintd.sock`:
+- **flintvmd API**: REST + JSON on `~/.flintvm/flintvmd.sock`:
   `GET/POST /v1/vms`, `GET/DELETE /v1/vms/{id}`, `POST /v1/vms/{id}/{start,stop,pause,resume}`,
   `POST /v1/vms/{id}/exec` (streams), `POST /v1/vms/{id}/snapshots`, `POST /v1/vms/{id}/fork`,
   `GET /v1/images`, `POST /v1/images/pull`, `GET /v1/events` (SSE), `GET /v1/info`
@@ -72,18 +72,18 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
 ### Target CLI (DX contract)
 
 ```
-flint run [IMAGE] [-- CMD]       # create + boot + (attach shell | run CMD and exit); IMAGE defaults to alpine
-flint ls                          # table: NAME  STATE  IMAGE  CPUS  MEM  AGE
-flint exec NAME -- CMD            # stream output, propagate exit code
-flint shell NAME                  # interactive PTY
-flint cp SRC DST                  # NAME:/path on either side
-flint stop|start|rm NAME
-flint snapshot NAME [--name S]    # save; flint snapshots ls
-flint fork NAME|SNAPSHOT [-n N]   # N clones from a snapshot in milliseconds
-flint pull IMAGE                  # OCI image → flint rootfs
-flint logs NAME [-f]              # console log
-flint doctor                      # checks macOS version, chip, entitlement/signing, disk, assets
-flint daemon status|install|uninstall
+flintvm run [IMAGE] [-- CMD]       # create + boot + (attach shell | run CMD and exit); IMAGE defaults to alpine
+flintvm ls                          # table: NAME  STATE  IMAGE  CPUS  MEM  AGE
+flintvm exec NAME -- CMD            # stream output, propagate exit code
+flintvm shell NAME                  # interactive PTY
+flintvm cp SRC DST                  # NAME:/path on either side
+flintvm stop|start|rm NAME
+flintvm snapshot NAME [--name S]    # save; flintvm snapshots ls
+flintvm fork NAME|SNAPSHOT [-n N]   # N clones from a snapshot in milliseconds
+flintvm pull IMAGE                  # OCI image → flintvm rootfs
+flintvm logs NAME [-f]              # console log
+flintvm doctor                      # checks macOS version, chip, entitlement/signing, disk, assets
+flintvm daemon status|install|uninstall
 ```
 
 ## Testbed
@@ -100,8 +100,8 @@ under 1 GiB unless a test needs more, and clean up VMs you start.
 
 1. **Foundation (lead):** import ignition into the workspace, verify Linux boot and
    snapshot on the M1 with the screen locked, set up the feed and tooling.
-2. **Lanes in parallel:** VMM (flint-vmm), guest (agent + images), daemon + CLI (DX), docs.
-3. **Integration:** `flint run alpine -- echo hi` end to end; fork; snapshot; pools.
+2. **Lanes in parallel:** VMM (flintvm-vmm), guest (agent + images), daemon + CLI (DX), docs.
+3. **Integration:** `flintvm run alpine -- echo hi` end to end; fork; snapshot; pools.
 4. **Hardening and release:** tests, soak, locked-screen gates, install script,
    Homebrew formula, v0.1.3.
 5. **Stretch:** hatchway driver (in hatchway's own repo).

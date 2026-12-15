@@ -1,8 +1,8 @@
-# flint @VERSION@
+# flintvm @VERSION@
 
 **Linux microVMs on Apple silicon, fast enough to feel local.**
 
-flint runs real ARM64 Linux virtual machines on your Mac — with fast cold
+flintvm runs real ARM64 Linux virtual machines on your Mac — with fast cold
 boots, millisecond snapshot restores, copy-on-write forks, OCI images,
 userspace networking, virtio-fs host mounts, and persistent agent workspaces.
 
@@ -32,15 +32,15 @@ components next to the binary tarball (and the same files are served under
   [`@KERNEL_META@`](https://flint.hatchway.run/dist/v@VERSION@/@KERNEL_META@)
   ([sha256](https://flint.hatchway.run/dist/v@VERSION@/@KERNEL_META@.sha256)).
 - e2fsprogs @E2FS_VERSION@ (GPL-2.0 with library exceptions; bundled
-  `mke2fs`/`debugfs` in the tarball's `share/flint/`):
+  `mke2fs`/`debugfs` in the tarball's `share/flintvm/`):
   [`@E2FS_SOURCE@`](https://flint.hatchway.run/dist/v@VERSION@/@E2FS_SOURCE@)
   ([sha256](https://flint.hatchway.run/dist/v@VERSION@/@E2FS_SOURCE@.sha256)),
   [`e2fsprogs-NOTICE`](https://flint.hatchway.run/dist/v@VERSION@/e2fsprogs-NOTICE),
-  and the rebuild script `share/flint/build-e2fsprogs.sh` inside the tarball.
+  and the rebuild script `share/flintvm/build-e2fsprogs.sh` inside the tarball.
 - Notices and third-party license texts ship in the tarball (`LICENSE`,
   `NOTICE`, `THIRD_PARTY.md`, `third_party/`); the bundled Rust dependency
   license list is `third_party/dependency-licenses.tsv` and the audit is in
-  `docs/license-audit.md`. `flint licenses` prints the bundled components and
+  `docs/license-audit.md`. `flintvm licenses` prints the bundled components and
   their licenses.
 
 ## Binary artifact
@@ -52,9 +52,10 @@ components next to the binary tarball (and the same files are served under
 Tarball layout:
 
 ```
-flint-@VERSION@-darwin-arm64/
-  bin/{flint,flintd,flint-vmm}
-  share/flint/{vmlinux,flint-agent,Flintfile,presets.json,
+flintvm-@VERSION@-darwin-arm64/
+  bin/{flintvm,flintvmd,flintvm-vmm}
+  bin/{flint,flintd,flint-vmm}   0.1 names until 0.3.0 (shim, symlinks)
+  share/flintvm/{vmlinux,flint-agent,Flintfile,presets.json,
                mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE,
                @E2FS_SOURCE@,build-e2fsprogs.sh}
   third_party/{licenses/,dependency-licenses.tsv}

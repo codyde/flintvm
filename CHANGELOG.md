@@ -1,35 +1,86 @@
 # Changelog
 
-All notable changes to flint are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
+All notable changes to flintvm (formerly flint) are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - Unreleased
+
+### Renamed to flintvm
+
+flint is now **flintvm**. Nothing about how VMs run changes; the names do:
+
+| 0.1 | 0.2 |
+|---|---|
+| `flint` | `flintvm` |
+| `flintd` | `flintvmd` |
+| `flint-vmm` | `flintvm-vmm` |
+| `~/.flint/` (install prefix and data) | `~/.flintvm/` |
+| `share/flint/` | `share/flintvm/` |
+| `~/.flint/flintd.sock` | `~/.flintvm/flintvmd.sock` |
+| `flint-VERSION-darwin-arm64.tar.gz` | `flintvm-VERSION-darwin-arm64.tar.gz` |
+| `FLINT_*` environment variables | `FLINTVM_*` |
+| launchd job `com.flint.flintd` | `com.flintvm.flintvmd` |
+| MCP server name `flint` | `flintvm` |
+
+Kept as they are, so existing images, snapshots and integrations keep working:
+the guest agent `flint-agent` (`/sbin/flint-agent`), guest paths such as
+`/run/flint/…` and `/run/secrets`, the vsock protocol, the `flint.*` label
+keys, the HTTP API (`/v1`) and the install URL
+(`https://flint.hatchway.run/install.sh`). The post-restore hook gets
+`FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` and `FLINTVM_PARENT` and, until 0.3.0,
+the same values under their `FLINT_*` names.
+
+### Migrating from 0.1
+
+- **Your data moves by itself.** Re-run the installer (or run any `flintvm`
+  command). If `~/.flintvm` has no state yet and `~/.flint` does, flintvm stops
+  the old `flintd`, moves VMs, snapshots, workspaces, images, kernels, logs,
+  `state.db` and `config.json` to `~/.flintvm`, rewrites the absolute paths
+  stored in the database, snapshot manifests and image metadata, and leaves
+  `~/.flint/MOVED_TO_FLINTVM`. The move is a rename on the same volume, so it
+  takes well under a second even with large images.
+- **Stop running VMs first.** If the old daemon still has running or paused
+  VMs, nothing moves and flintvm says so; run `flint stop --all`, then any
+  flintvm command.
+- **PATH.** The installer rewrites the `~/.flint/bin` PATH line it added before
+  to `~/.flintvm/bin` in place (zsh, bash and fish). Open a new terminal.
+- **Old names keep working until 0.3.0.** `flint` prints
+  `flint is now flintvm; use flintvm …` on stderr and runs `flintvm`;
+  `flintd` and `flint-vmm` are symlinks to the new binaries, and
+  `~/.flint/bin/{flint,flintd,flint-vmm}` point at them too. `FLINT_*`
+  environment variables are read when the `FLINTVM_*` one is not set, with a
+  one-time note on stderr. The installer still honours `FLINT_DIST_URL` and the
+  other `FLINT_*` settings.
+- **launchd.** If `flint daemon install` was used, the `com.flint.flintd` job is
+  replaced by `com.flintvm.flintvmd` during the move.
+- **Clean up.** `flintvm doctor` reports a leftover `~/.flint`; once no shell or
+  integration uses `~/.flint/bin`, remove it with `rm -rf ~/.flint`.
 
 ### Added
 
-- **Post-restore hooks and env overrides.** `flint snapshot`, `flint fork` and
-  `flint workspace fork` accept `--on-fork CMD` and repeatable `--env K=V`.
+- **Post-restore hooks and env overrides.** `flintvm snapshot`, `flintvm fork` and
+  `flintvm workspace fork` accept `--on-fork CMD` and repeatable `--env K=V`.
   `snapshot` records defaults for later forks; fork flags override them per
   clone. The guest agent runs `/bin/sh -c CMD` in each clone after the RNG
   reseed and `/run/flint/env` write, before replying `synced`/reporting ready,
-  with `FLINT_FORK_INDEX`, `FLINT_VM_NAME` and `FLINT_PARENT` plus image
+  with `FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` and `FLINTVM_PARENT` plus image
   defaults/secrets/overrides. A non-zero hook fails the restore/fork closed.
   `--env` overrides are written to `/run/flint/env` and merged into later exec
   defaults. The agent advertises `on-fork`/`fork-env`; old images get a clear
-  `flint pull IMAGE --refresh` hint.
-- **`flint exec -d/--detach`** starts a process detached (`setsid`, stdin
+  `flintvm pull IMAGE --refresh` hint.
+- **`flintvm exec -d/--detach`** starts a process detached (`setsid`, stdin
   `/dev/null`, stdout/stderr to the VM console log) and prints its PID. Added
   the additive agent `spawn` op / `spawned` event (`exec-detach` feature) and
   `ExecRequest.detach` (`POST /v1/vms/{key}/exec` returns `{"pid":N}`).
-- **Exec stdin streaming and docker-like exit semantics.** `flint exec` (and
-  `flint run` with piped stdin) now streams stdin as an HTTP chunked request
+- **Exec stdin streaming and docker-like exit semantics.** `flintvm exec` (and
+  `flintvm run` with piped stdin) now streams stdin as an HTTP chunked request
   body instead of reading it to EOF first, preserving EOF/half-close semantics.
   The agent drains output already buffered when the main child exits and
-  returns immediately without waiting for inherited stdio; flintd aborts an
+  returns immediately without waiting for inherited stdio; flintvmd aborts an
   open stdin body pump when the command exits, so background children holding
   stdio cannot hang the CLI.
-- **Reliable `flint connect`.** Upgraded streams preserve bytes buffered with
+- **Reliable `flintvm connect`.** Upgraded streams preserve bytes buffered with
   the HTTP 101 response, stdin EOF half-closes the write side while replies
   continue, and the VMM vsock muxer preserves pipelined `CONNECT` bytes,
   supports virtio-vsock half-close (`OP_SHUTDOWN` flags), and drops stale
@@ -45,13 +96,13 @@ All notable changes to flint are documented here. The format follows
   `rng-reseed`: measured 20 repetitions × 8 clones gave 16/16 unique
   `getrandom` + `/dev/urandom` outputs every rep from VMGenID alone, so they
   are allowed by default with a one-line warning and
-  `rng_reseed: "vmgenid-only"`; `FLINT_STRICT_RESEED=1` / config
-  `strict_reseed` keeps the previous fail-closed behavior (`flint pull IMAGE
+  `rng_reseed: "vmgenid-only"`; `FLINTVM_STRICT_RESEED=1` / config
+  `strict_reseed` keeps the previous fail-closed behavior (`flintvm pull IMAGE
   --refresh` hint). Requested `--on-fork`/`--env` features still fail closed
   when missing, and fail only when actually requested. Documented in
   `SECURITY.md`.
 
-- **Named networks: VM-to-VM by name.** `flint network create NAME` / `ls` /
+- **Named networks: VM-to-VM by name.** `flintvm network create NAME` / `ls` /
   `rm` manage private `10.89.N.0/24` overlay networks; `run`, `fork`,
   `workspace create` and `workspace fork` accept `--network NAME` and repeatable
   `--alias NAME` (plus additive API fields `network`/`aliases` on create/fork
@@ -60,8 +111,8 @@ All notable changes to flint are documented here. The format follows
   (`10.0.2.3`); the VM's own name resolves to `127.0.0.1`. TCP goes directly
   between VMMs over a per-member `peer.sock` (unix stream, peer overlay IP/port
   preserved) and UDP over `udp.sock` (framed unix datagrams, ≤1472-byte payload);
-  flintd owns the address plan and pushes live membership over the additive
-  `net_directory` VMM control op. No sudo, no new daemon/helper, no flintd data
+  flintvmd owns the address plan and pushes live membership over the additive
+  `net_directory` VMM control op. No sudo, no new daemon/helper, no flintvmd data
   path. Different networks and network-less VMs stay isolated (all non-directory
   `10.89.0.0/16` traffic is refused before egress policy). Same-network peers
   are allowed even under `--net none --network NAME`/allowlists (documented as
@@ -84,16 +135,16 @@ All notable changes to flint are documented here. The format follows
 
 ### Fixed
 
-- `flint connect` no longer discards bytes that arrive together with the HTTP
+- `flintvm connect` no longer discards bytes that arrive together with the HTTP
   upgrade response (`ShellSession` now retains the reader buffer), and
   sequential/concurrent connections no longer lose pipelined data or tear down
   half-closed streams.
-- `flint exec` no longer buffers piped stdin until EOF, returns promptly when
+- `flintvm exec` no longer buffers piped stdin until EOF, returns promptly when
   a child leaves a background process holding stdout/stderr, and no longer
   joins a writer blocked on an open client stdin after the command exits.
 - Fork/restore clones no longer warn that the vmid reseed listener never
   answered: the agent now actually binds the reseed port and acks only after
-  reseeding, and flintd's `sync` forces an immediate `RNDRESEEDCRNG`.
+  reseeding, and flintvmd's `sync` forces an immediate `RNDRESEEDCRNG`.
 - The VMM vsock muxer no longer resets the whole stream on host EOF (breaking
   half-closed clients), no longer leaks stale LocalInit connections, and no
   longer drops bytes pipelined after `CONNECT <port>`.
@@ -110,9 +161,9 @@ All notable changes to flint are documented here. The format follows
   divergence was measured separately on the M1 (20 × 8 clones, 16/16 unique
   every rep).
 
-- **`flint run -d IMAGE` runs the image's ENTRYPOINT + CMD as a supervised main
+- **`flintvm run -d IMAGE` runs the image's ENTRYPOINT + CMD as a supervised main
   service, like `docker run -d`.** The guest agent (PID 1) starts and supervises
-  the process; output goes to the guest console (`flint logs`); `flint inspect`
+  the process; output goes to the guest console (`flintvm logs`); `flintvm inspect`
   reports `service: running` / `service: exited(CODE)` and its exit code/restart
   count. The OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` (name or
   `uid:gid` via `/etc/passwd`/`/etc/group`) and `StopSignal` are honoured;
@@ -121,18 +172,18 @@ All notable changes to flint are documented here. The format follows
   `--restart no|on-failure|always` supervises restarts (default `no`), and
   `--no-cmd` boots an exec-driven VM with no service. Single-shell image CMDs
   (`/bin/sh`, `bash`, …; alpine/ubuntu/agent) are treated as "no service" for
-  `-d`; foreground `flint run` is unchanged and `flint build`/workspace VMs never
+  `-d`; foreground `flintvm run` is unchanged and `flintvm build`/workspace VMs never
   start a service. Snapshots/forks restore a running service and its supervision
-  state; images with an older guest agent fail with a `flint pull IMAGE
+  state; images with an older guest agent fail with a `flintvm pull IMAGE
   --refresh` hint. Additive agent ops `service_start` / `service_status` and a
   `"service"` entry in `AGENT_FEATURES`. E2E covers Postgres + psql, fork of a
   running Postgres, override args/`--entrypoint`, `--no-cmd`, non-root User,
   nginx `--publish`+curl, the ExposedPorts hint and `--restart on-failure`.
-- **Idle auto-pause for every VM, not just workspaces.** `flint run --idle SECS`
-  and `flint fork --idle SECS` (plus `workspace fork --idle`) set a per-VM
+- **Idle auto-pause for every VM, not just workspaces.** `flintvm run --idle SECS`
+  and `flintvm fork --idle SECS` (plus `workspace fork --idle`) set a per-VM
   timeout (`0`/`off` disables; `30s`/`30m`/`1h` accepted); forks inherit the
   snapshot/source timeout unless overridden. The existing daemon-wide
-  `FLINT_IDLE_PAUSE_SECS` / `idle_pause_secs` config now applies to all VMs with
+  `FLINTVM_IDLE_PAUSE_SECS` / `idle_pause_secs` config now applies to all VMs with
   no per-VM setting, and remains **off (0) by default** because `run -d`
   services look idle while waiting for requests. `--idle 0` opts out even with
   a global default.
@@ -160,16 +211,16 @@ All notable changes to flint are documented here. The format follows
 
 ### Ports, forks and API hardening
 
-- **Forks can publish ports.** `flint fork SNAP -p/--publish [ADDR:]HOST:GUEST`
-  and `flint workspace fork --publish` assign forwards to clones (API
+- **Forks can publish ports.** `flintvm fork SNAP -p/--publish [ADDR:]HOST:GUEST`
+  and `flintvm workspace fork --publish` assign forwards to clones (API
   `ForkRequest.ports` / `WorkspaceForkRequest.ports`; previously silently
   ignored). `HOST+:GUEST` (e.g. `8081+:3000`) increments the host port per
   clone (`clone i = host + i`); the whole fork fails up front if any clone port
   duplicates or is already taken (another VM or a host listener), and the fork
   output prints the PORTS mapping per clone. Forks without `--publish` still
   start with no forwards.
-- **Live port changes.** `flint port add VM [ADDR:]HOST:GUEST`, `flint port rm
-  VM HOST`, `flint port ls VM` plus `GET/POST /v1/vms/{key}/ports` and `DELETE
+- **Live port changes.** `flintvm port add VM [ADDR:]HOST:GUEST`, `flintvm port rm
+  VM HOST`, `flintvm port ls VM` plus `GET/POST /v1/vms/{key}/ports` and `DELETE
   /v1/vms/{key}/ports/{host}` add/remove forwarders on running (or paused)
   VMs immediately and persist them for stopped VMs; daemon-managed via the
   existing agent `tcp_connect` path (no new VMM control op; documented in
@@ -177,7 +228,7 @@ All notable changes to flint are documented here. The format follows
 - **Bind address.** `--publish`/`-p` accepts `[ADDR:]HOST:GUEST`, defaulting
   to `127.0.0.1`; binding a non-loopback address prints a one-line warning and
   is stored as `ports[].bind` in JSON/inspect.
-- **Lineage in `ls`.** `flint ls` gained a `FROM` column (`snap:<snapshot>` /
+- **Lineage in `ls`.** `flintvm ls` gained a `FROM` column (`snap:<snapshot>` /
   `ws:<workspace>`) and `--tree` to nest forks under their source VM; `VmInfo`
   JSON carries `lineage`.
 - **Strict request bodies.** API request types use `deny_unknown_fields` and a
@@ -187,10 +238,10 @@ All notable changes to flint are documented here. The format follows
   `ImageConfigInfo`) remain lenient on deserialize so clients can read
   responses from a newer daemon. The hatchway driver (`vmd-flint`) sends only
   known fields, so no compatibility exceptions were needed.
-- **Papercuts.** `flint rm` reports snapshots removed with a VM (`removed N
-  snapshot(s): a, b`), `flint snapshots rm` on a missing name hints that
+- **Papercuts.** `flintvm rm` reports snapshots removed with a VM (`removed N
+  snapshot(s): a, b`), `flintvm snapshots rm` on a missing name hints that
   snapshots go with their VM, and removing a running VM hints the exact force
-  command with its resolved name (`flint rm -f web-test`).
+  command with its resolved name (`flintvm rm -f web-test`).
 - **Tests.** Fake-backend unit tests cover fork port expansion/conflict refusal,
   workspace fork ports/lineage, live add/list/remove/bind, lineage, snapshots/
   running-rm hints, strict 400s (including nested fields and hatchway's create
@@ -259,12 +310,12 @@ All notable changes to flint are documented here. The format follows
 
 - 8 unit tests in `crates/vmm/src/memory_prefetch.rs` for extent discovery,
   hole skipping, chunk/worker planning, asynchronous prefetch, warm-cache skip
-  and non-fatal no-op paths; `cargo test -p flint-vmm` 77/77 passed and
+  and non-fatal no-op paths; `cargo test -p flintvm-vmm` 77/77 passed and
   `tests/e2e-mac.sh` 36/36 passed (after merging main, including the 4-vCPU
   workspace warm-stop/fork/diff/pull step added by lane/vmm).
 - Service supervision tests: `crates/flint-agent` 48/48 (service lifecycle
   running/exited status, `on-failure` restart, default SIGTERM stop, StopSignal
-  parsing, env parsing); `cargo test -p flintd -p flint -p flint-client` passed
+  parsing, env parsing); `cargo test -p flintd -p flintvm -p flint-client` passed
   (52+16+11+9+4 tests) plus `flint-proto`, `flint-api`, `flint-image`; real-HVF
   `tests/e2e-mac.sh` **49/49 passed** on the M1 Pro (merged with `lane/cli`) with the new `run -d`
   service steps (Postgres+psql, fork of running Postgres, override args,
@@ -599,5 +650,6 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.2.0]: https://github.com/codyde/flint/releases/tag/v0.2.0
 [0.1.3]: https://github.com/codyde/flint/releases/tag/v0.1.3
 [0.1.2]: https://github.com/codyde/flint/releases/tag/v0.1.2

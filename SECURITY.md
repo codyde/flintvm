@@ -1,6 +1,6 @@
 # Security policy
 
-flint runs virtual machines. The VMM and the guest agent are security-sensitive
+flintvm runs virtual machines. The VMM and the guest agent are security-sensitive
 code, and the project is **alpha**: it has not been audited, fuzzed to the level
 of production hypervisors, or hardened against hostile guests.
 
@@ -20,7 +20,7 @@ contact a maintainer directly on GitHub and ask for a private channel.
 
 Include:
 
-- the flint version (`flint --version`), macOS version and Mac model,
+- the flintvm version (`flintvm --version`), macOS version and Mac model,
 - the guest image/kernel if relevant (`uname -a` in the guest),
 - a description, impact, and the smallest reproduction you can manage,
 - whether you are willing to be credited.
@@ -37,23 +37,23 @@ private keys or personal data; redact logs.
 
 ## Threat model (1.0)
 
-**What flint tries to protect**
+**What flintvm tries to protect**
 
 - Your Mac from a malicious *guest*: the hypervisor boundary is the intended
   isolation boundary, but it is not yet claimed as proven. Treat the guest as
   trusted code.
 - Your account from other local users: the daemon API is a unix socket with mode
-  0600 under `~/.flint`; there is no TCP listener.
+  0600 under `~/.flintvm`; there is no TCP listener.
 - The supply chain: release tarballs are published with a sha256, and
   `install.sh` refuses to install a tarball whose checksum is missing or wrong.
-  `flint-vmm` is ad-hoc signed with the single entitlement it needs.
+  `flintvm-vmm` is ad-hoc signed with the single entitlement it needs.
 
 **Out of scope for 1.0**
 
 - Running untrusted or multi-tenant workloads. Do not do it.
 - Guest-to-host escapes through a deliberately malicious kernel or device
   driver. Report them anyway; they matter.
-- A compromised local account with access to your `~/.flint` (it can read
+- A compromised local account with access to your `~/.flintvm` (it can read
   snapshots and talk to the daemon).
 - Port forwards reachable from your LAN: the userspace NAT binds local
   interfaces by design. Do not publish ports you would not expose.
@@ -69,7 +69,7 @@ private keys or personal data; redact logs.
   keep mutually untrusted VMs on different networks or no network.
   Cross-network traffic is denied in the gateway (all `10.89.0.0/16` addresses
   not in this VM's live directory are reset/prohibited/audited as `isolated`).
-  `flintd` owns the directory and may push membership updates over each VMM's
+  `flintvmd` owns the directory and may push membership updates over each VMM's
   control socket; a compromised VMM or local same-user process could spoof a
   peer handshake source address (same-user processes are already in scope for
   the API/socket and snapshots). See `docs/NETWORKING.md` and
@@ -94,14 +94,14 @@ private keys or personal data; redact logs.
 
 ## Hardening notes
 
-- HVF requires the `com.apple.security.hypervisor` entitlement; flint does not
+- HVF requires the `com.apple.security.hypervisor` entitlement; flintvm does not
   request broad entitlements, and the signature is ad-hoc (no Developer ID).
 - The VMM applies a seatbelt sandbox profile (`crates/sandbox`) for its own
   process; see the code for the current allowlist.
 - Images are resolved as `linux/arm64` and layers are verified by digest before
   extraction. The ext4 builder runs `mke2fs`/`debugfs` as your user, not root.
 - Release artifacts are built from tags in CI; the release job verifies the
-  tarball checksum and the `flint-vmm` entitlement before publishing.
+  tarball checksum and the `flintvm-vmm` entitlement before publishing.
 - Snapshot/fork/warm-stop secret scrubbing fails closed unless
   `--allow-secrets-in-snapshot` is passed; see `docs/SECURITY.md` for exactly
   what is and is not removed.
@@ -109,15 +109,15 @@ private keys or personal data; redact logs.
   `RNDRESEEDCRNG`) plus the kernel VMGenID interrupt. Images with an older
   agent fall back to **VMGenID-only** by default (measured to diverge across
   20 × 8-clone forks), get a one-line warning, and are recorded as
-  `rng_reseed: "vmgenid-only"`; set `FLINT_STRICT_RESEED=1` or config
+  `rng_reseed: "vmgenid-only"`; set `FLINTVM_STRICT_RESEED=1` or config
   `strict_reseed` to fail closed instead. Requested `--on-fork`/`--env`
   features always fail closed when the agent lacks them. See
   `docs/SECURITY.md` for guarantees and residual window.
-- Named networks keep isolation in `flint-net` (no flintd data-plane relay):
+- Named networks keep isolation in `flint-net` (no flintvmd data-plane relay):
   the gateway answers local DNS only from the flintd-pushed directory and only
   opens TCP/UDP to live same-network peer VMMs (`peer.sock`/`udp.sock` under the
   0700 run directory); all other `10.89.0.0/16` destinations are refused before
-  egress policy checks. `flintd` runs a best-effort directory push over each
+  egress policy checks. `flintvmd` runs a best-effort directory push over each
   VMM's authenticated-by-0700-dir control socket.
 
 ## If you are unsure

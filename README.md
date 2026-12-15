@@ -1,26 +1,31 @@
-# flint
+# flintvm
 
 **Linux microVMs on Apple silicon, fast enough to feel local.**
 
-flint runs real ARM64 Linux virtual machines on your Mac — not containers in a
+flintvm runs real ARM64 Linux virtual machines on your Mac — not containers in a
 shared Linux VM — with Firecracker-class boot times, millisecond-scale snapshot
-restores, and copy-on-write forks. `flint run alpine` should feel like
+restores, and copy-on-write forks. `flintvm run alpine` should feel like
 `docker run`, except `uname -a` says `aarch64 Linux` and the VM is yours.
 
 > **Status: 0.1.3.** Apple silicon and macOS 15+ only. Built for
 > trusted workloads — there is no security boundary between guest and Mac yet.
 > See [Status and limitations](#status-and-limitations).
 
+> **flint is now flintvm.** From 0.2.0 the commands are `flintvm`, `flintvmd`
+> and `flintvm-vmm`, and data lives in `~/.flintvm`. Upgrading moves an existing
+> `~/.flint` over automatically, and the old names keep working until 0.3.0. See
+> [Migrating from 0.1](CHANGELOG.md#migrating-from-01).
+
 ## Why
 
 Containers are great until you need a kernel of your own, a different init, a
 real IP stack, or reproducible state. Full VMs traditionally cost seconds of
-boot and gigabytes of disk. flint closes the gap:
+boot and gigabytes of disk. flintvm closes the gap:
 
 - **Cold boot p50 122 ms (1 vCPU) / 151 ms (2 vCPU)** to guest init, measured
   on the raw VMM with a 512 MiB guest; snapshots take 37–100 ms.
 - **Restore → guest reply 18.9 ms p50** (19.9 ms p90, n=50), and a fork fan-out
-  of 8 / 16 / 32 clones in 37 / 72 / 115 ms at the VMM; `flint fork -n 8`
+  of 8 / 16 / 32 clones in 37 / 72 / 115 ms at the VMM; `flintvm fork -n 8`
   lands in ~110–130 ms through the CLI.
 - **Dense:** 64 of 64 idle 512 MiB clones ran with a 395.5 MiB total footprint
   (~6.1 MiB each) and no vCPU spin.
@@ -48,16 +53,16 @@ boot and gigabytes of disk. flint closes the gap:
   surviving snapshot restore.
 - **Egress policy.** Per-VM network allowlists with `dev`/`llm` presets, DNS
   name filtering and an audit log.
-- **`docker run -d` services.** `flint run -d IMAGE` runs the OCI ENTRYPOINT+CMD
+- **`docker run -d` services.** `flintvm run -d IMAGE` runs the OCI ENTRYPOINT+CMD
   as a supervised main service (Env, WorkingDir, User, StopSignal, logs via
-  `flint logs`, status/exit code in `flint inspect`), with `--entrypoint`,
+  `flintvm logs`, status/exit code in `flintvm inspect`), with `--entrypoint`,
   trailing-arg overrides, `--no-cmd` and `--restart`; snapshots and forks
   restore the service running.
 
 ## Ten-second demo
 
 ```console
-$ flint run alpine -- uname -a
+$ flintvm run alpine -- uname -a
 image alpine is not local; pulling it
 ...
 done: image ready in 1567 ms
@@ -65,14 +70,14 @@ done: image ready in 1567 ms
 Linux brave-ibex 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
 brave-ibex removed in the background · total 1.76 s
 
-$ flint run -d --name app alpine
+$ flintvm run -d --name app alpine
 ✓ app  alpine:latest · 2 vCPU · 512 MiB · net user  booted in 148 ms
 app
 
-$ flint snapshot app --name clean
+$ flintvm snapshot app --name clean
 ✓ app  snapshot clean saved in 140 ms · 2.50 GiB logical
 
-$ flint fork clean -n 8
+$ flintvm fork clean -n 8
 NAME          STATE    BOOT
 hidden-tapir  running  568 ms
 wild-falcon   running  569 ms
@@ -87,7 +92,7 @@ forked 8 VMs from clean in 604 ms
 
 Real output from the 0.1.3 build on an M1 Pro / macOS 27.2.1 (shared testbed).
 The official benchmark run — cold boot p50 122 ms (1 vCPU) / 146 ms (2 vCPU),
-`flint run alpine -- echo hi` p50 ~200 ms, fork 8 ~110–130 ms, 64 idle clones
+`flintvm run alpine -- echo hi` p50 ~200 ms, fork 8 ~110–130 ms, 64 idle clones
 in 393 MiB, 714 MiB/s network — is in [docs/benchmarks.md](docs/benchmarks.md).
 Host load moves these numbers; the first run includes the image pull.
 
@@ -101,24 +106,29 @@ curl -fsSL https://flint.hatchway.run/install.sh | sh
 ```
 
 It checks your Mac, downloads the latest release tarball, verifies its sha256,
-installs into `~/.flint` (binaries in `~/.flint/bin`, guest assets in
-`~/.flint/share/flint`), and includes the ext4 tools. For zsh, bash or fish it
+installs into `~/.flintvm` (binaries in `~/.flintvm/bin`, guest assets in
+`~/.flintvm/share/flintvm`), and includes the ext4 tools. For zsh, bash or fish it
 announces and adds a PATH entry for new terminals. Paste its final line to
-run `flint doctor` in this one. Pass `sh -s -- --no-modify-path` to opt out.
+run `flintvm doctor` in this one. Pass `sh -s -- --no-modify-path` to opt out.
 To install elsewhere:
 
 ```sh
 curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --prefix /opt/homebrew
 ```
 
-A Homebrew formula is prepared under `packaging/homebrew/flint.rb` for the
+A Homebrew formula is prepared under `packaging/homebrew/flintvm.rb` for the
 `codyde/homebrew-flint` tap. Until the tap is published, the installer is the
 supported path.
+
+Upgrading from flint 0.1: run the installer again. It installs into
+`~/.flintvm`, moves your VMs, snapshots, workspaces and images over from
+`~/.flint` (stop running VMs first with `flint stop --all`), and points the PATH
+line it added before at `~/.flintvm/bin`.
 
 ### Build from source
 
 For direct Cargo builds, install e2fsprogs or run
-`bash scripts/build-e2fsprogs.sh target/share/flint` on the Mac.
+`bash scripts/build-e2fsprogs.sh target/share/flintvm` on the Mac.
 
 ```sh
 git clone https://github.com/codyde/flint
@@ -129,7 +139,7 @@ crates/flint-agent/scripts/build-agent.sh
 
 # host binaries
 cargo build --release -p flint -p flintd -p flint-vmm-bin
-codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm
+codesign -s - -f --entitlements flint.entitlements target/release/flintvm-vmm
 
 # the pinned guest kernel (Linux build host), or a prebuilt arm64 Image
 images/kernel/build.sh
@@ -138,81 +148,82 @@ images/kernel/build.sh
 The release tarball has this layout:
 
 ```
-flint-<version>-darwin-arm64/
-  bin/{flint,flintd,flint-vmm}
-  share/flint/{vmlinux,flint-agent,Flintfile,presets.json}
-  share/flint/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE}
-  share/flint/{e2fsprogs-*.tar.xz,build-e2fsprogs.sh}
+flintvm-<version>-darwin-arm64/
+  bin/{flintvm,flintvmd,flintvm-vmm}
+  bin/{flint,flintd,flint-vmm}       0.1 names until 0.3.0 (shim, symlinks)
+  share/flintvm/{vmlinux,flint-agent,Flintfile,presets.json}
+  share/flintvm/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE}
+  share/flintvm/{e2fsprogs-*.tar.xz,build-e2fsprogs.sh}
   LICENSE  NOTICE  README.md
 ```
 
-`flint` finds `flintd` and `flint-vmm` next to itself and guest assets at
-`<exe>/../share/flint` (or `$FLINT_ASSETS`), falling back to
-`~/.flint/assets`. That directory also ships the bundled agent `Flintfile` and
+`flintvm` finds `flintvmd` and `flintvm-vmm` next to itself and guest assets at
+`<exe>/../share/flintvm` (or `$FLINTVM_ASSETS`), falling back to
+`~/.flintvm/assets`. That directory also ships the bundled agent `Flintfile` and
 the network policy presets (`presets.json`; both also have embedded fallbacks).
 Images are pulled from OCI registries at runtime and cached in
-`~/.flint/images`. The separate GPL-2.0 ext4 programs ship with their
+`~/.flintvm/images`. The separate GPL-2.0 ext4 programs ship with their
 corresponding source and build script; see [NOTICE](NOTICE).
 
 ## Quickstart
 
 ```sh
-flint doctor                       # every prerequisite, with a fix for each
-flint run                          # boot the default image, open a shell
-flint run alpine -- uname -a       # run a command, exit with its status
-flint run --name web -p 8080:80 nginx
-flint run -d --name web alpine     # boot in the background (shell CMD = no service)
-flint run -d --name pg -e POSTGRES_PASSWORD=flint postgres:17-alpine  # ENTRYPOINT+CMD as a service
-flint exec pg -- psql -U postgres -tAc 'select version()'   # psql via exec
-flint logs pg --tail 20             # service stdout/stderr on the console log
-flint run --net dev -- pip install requests   # egress allowlist (registries, git)
-flint run --net none -- ip addr    # no egress at all; forwards still work
-flint ls                           # NAME STATE IMAGE CPUS MEM PORTS AGE ID
-flint exec web -- cat /etc/os-release
-flint shell web                    # interactive PTY; Ctrl-] detaches
-flint connect web 5252             # raw guest vsock (agent); Ctrl-] detaches
-flint logs web --tail 20           # the guest console
-flint cp ./src web:/srv/src        # files and directories
+flintvm doctor                       # every prerequisite, with a fix for each
+flintvm run                          # boot the default image, open a shell
+flintvm run alpine -- uname -a       # run a command, exit with its status
+flintvm run --name web -p 8080:80 nginx
+flintvm run -d --name web alpine     # boot in the background (shell CMD = no service)
+flintvm run -d --name pg -e POSTGRES_PASSWORD=flintvm postgres:17-alpine  # ENTRYPOINT+CMD as a service
+flintvm exec pg -- psql -U postgres -tAc 'select version()'   # psql via exec
+flintvm logs pg --tail 20             # service stdout/stderr on the console log
+flintvm run --net dev -- pip install requests   # egress allowlist (registries, git)
+flintvm run --net none -- ip addr    # no egress at all; forwards still work
+flintvm ls                           # NAME STATE IMAGE CPUS MEM PORTS AGE ID
+flintvm exec web -- cat /etc/os-release
+flintvm shell web                    # interactive PTY; Ctrl-] detaches
+flintvm connect web 5252             # raw guest vsock (agent); Ctrl-] detaches
+flintvm logs web --tail 20           # the guest console
+flintvm cp ./src web:/srv/src        # files and directories
 
-flint snapshot web --name clean    # ≤4 vCPU VMs (see limits)
-flint fork clean -n 8              # 8 running clones, parallel restore
-flint snapshots ls
-flint stop web && flint rm web
+flintvm snapshot web --name clean    # ≤4 vCPU VMs (see limits)
+flintvm fork clean -n 8              # 8 running clones, parallel restore
+flintvm snapshots ls
+flintvm stop web && flintvm rm web
 
 # Agent workspaces (persistent microVMs for coding agents)
-flint pull agent                                        # optional prewarm (~2–3 min, ~3 GB once)
-flint workspace create demo --image agent --repo .      # clone mode: isolated /work copy
-flint workspace exec demo -- sh -c 'cd /work && git status'
-flint workspace fork demo --clone-name trial
-flint workspace exec trial -- sh -c 'cd /work && echo hello > flint-example.txt'
-flint workspace diff trial && flint workspace pull trial --branch attempt-1
-flint rm -f trial                                       # the fork is a VM
-flint workspace stop demo && flint workspace start demo # warm snapshot / ~ms resume
-flint workspace create web --image agent --mount .:/work  # live edit via virtio-fs
-flint workspace secrets set demo ANTHROPIC_API_KEY=…    # 0600, delivered over vsock
-flint mcp                                               # stdio MCP server for agents
-flint build -f Flintfile -t myimage                     # build an image in a throwaway VM
-flint net policy web dev                                # egress allowlist at runtime
+flintvm pull agent                                        # optional prewarm (~2–3 min, ~3 GB once)
+flintvm workspace create demo --image agent --repo .      # clone mode: isolated /work copy
+flintvm workspace exec demo -- sh -c 'cd /work && git status'
+flintvm workspace fork demo --clone-name trial
+flintvm workspace exec trial -- sh -c 'cd /work && echo hello > flint-example.txt'
+flintvm workspace diff trial && flintvm workspace pull trial --branch attempt-1
+flintvm rm -f trial                                       # the fork is a VM
+flintvm workspace stop demo && flintvm workspace start demo # warm snapshot / ~ms resume
+flintvm workspace create web --image agent --mount .:/work  # live edit via virtio-fs
+flintvm workspace secrets set demo ANTHROPIC_API_KEY=…    # 0600, delivered over vsock
+flintvm mcp                                               # stdio MCP server for agents
+flintvm build -f Flintfile -t myimage                     # build an image in a throwaway VM
+flintvm net policy web dev                                # egress allowlist at runtime
 ```
 
-`flint run` auto-pulls a missing image (progress on stderr; `-q` silences it).
+`flintvm run` auto-pulls a missing image (progress on stderr; `-q` silences it).
 Every read command accepts `--json`; `ls --filter label=k=v` filters by label.
-`flint --help` and `flint <command> --help` are the reference;
+`flintvm --help` and `flintvm <command> --help` are the reference;
 [docs/CLI.md](docs/CLI.md) has the long version.
 
-Environment overrides: `FLINT_DATA_DIR`, `FLINT_SOCKET`, `FLINT_KERNEL`,
-`FLINT_AGENT`, `FLINT_ASSETS`, `FLINT_VMM`, `FLINT_NET`,
-`FLINT_VM_BUDGET_MIB`, `FLINT_NET_PRESETS`. The daemon also reads `~/.flint/config.json`
-(`flint daemon config set kernel …`).
+Environment overrides: `FLINTVM_DATA_DIR`, `FLINTVM_SOCKET`, `FLINTVM_KERNEL`,
+`FLINTVM_AGENT`, `FLINTVM_ASSETS`, `FLINTVM_VMM`, `FLINTVM_NET`,
+`FLINTVM_VM_BUDGET_MIB`, `FLINTVM_NET_PRESETS`. The daemon also reads `~/.flintvm/config.json`
+(`flintvm daemon config set kernel …`).
 
 ## How it works
 
 ```
-flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
+flintvm (CLI) ──HTTP/JSON over ~/.flintvm/flintvmd.sock──▶ flintvmd (daemon)
                                                        │ SQLite state, image store,
                                                        │ VM lifecycle, snapshots, events
                                                        ▼
-                             one flint-vmm process per VM (HVF: one VM per process)
+                             one flintvm-vmm process per VM (HVF: one VM per process)
                                ├─ control socket: pause, resume, snapshot, stop, info
                                ├─ vsock UDS (Firecracker hybrid-vsock, both directions)
                                ├─ console + vmm logs
@@ -222,20 +233,20 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
                              guest: Linux 6.18.67-flint + flint-agent (vsock 5252)
 ```
 
-- **Our HVF runtime extends ignition.** flint's VMM is built on Vadim
+- **Our HVF runtime extends ignition.** flintvm's VMM is built on Vadim
   Likholetov's [ignition](https://github.com/vadika/ignition) (commit
   `0282ea0f317e6fc8992acc330af797d857422888`), including ignition's
   libkrun-derived Hypervisor.framework backend: `crates/arch`, `crates/hvf`,
   `crates/devices`, `crates/vmm`, `crates/vmnet`, `crates/sandbox` and the
   launcher in `crates/flint-vmm` originate there and are modified and extended
-  by flint (CLI/daemon integration, user-space networking, virtio-fs mounts,
+  by flintvm (CLI/daemon integration, user-space networking, virtio-fs mounts,
   guest agent, snapshot/restore fixes and more). We do not use
   Virtualization.framework, because its save files are encrypted with a key
   held by the Secure Enclave and cannot be restored while the screen is locked.
   See [docs/snapshots-and-forks.md](docs/snapshots-and-forks.md) and
   [NOTICE](NOTICE).
-- **One process per VM.** HVF allows one VM per process, so `flint-vmm` owns a
-  VM, its memory and devices. `flintd` supervises them and exposes a unix-socket
+- **One process per VM.** HVF allows one VM per process, so `flintvm-vmm` owns a
+  VM, its memory and devices. `flintvmd` supervises them and exposes a unix-socket
   HTTP API; the CLI auto-starts the daemon on first use.
 - **Snapshots are plain files.** `vmstate`, `memory`, `gic`, `disk`, and a
   manifest. Restore maps memory `MAP_PRIVATE`, so clones share clean pages until
@@ -252,13 +263,13 @@ flint (CLI) ──HTTP/JSON over ~/.flint/flintd.sock──▶ flintd (daemon)
   filters DNS by name (denied names get `REFUSED`, allowed answers become
   allowed IPs for their TTL), blocks raw IPs, the host LAN and cloud metadata,
   and resets denied TCP/UDP with RST / ICMP. Policies change live
-  (`flint net policy NAME …`), and every decision lands in a bounded audit log
-  (`flint net log NAME`, `net.denied` events).
+  (`flintvm net policy NAME …`), and every decision lands in a bounded audit log
+  (`flintvm net log NAME`, `net.denied` events).
 - **Docker inside a guest.** `docker:27-dind` boots, a plain `dockerd` starts in
   the guest, containers get the guest's userspace network, and images can be
-  pulled from Docker Hub. Try `flint run -d --name docker docker:27-dind`, then
-  `flint exec docker -- sh -c 'dockerd >/tmp/dockerd.log 2>&1 &'` and
-  `flint exec docker -- docker run --rm hello-world`.
+  pulled from Docker Hub. Try `flintvm run -d --name docker docker:27-dind`, then
+  `flintvm exec docker -- sh -c 'dockerd >/tmp/dockerd.log 2>&1 &'` and
+  `flintvm exec docker -- docker run --rm hello-world`.
 
 More: [docs/architecture.md](docs/architecture.md) ·
 [docs/getting-started.md](docs/getting-started.md) ·
@@ -266,7 +277,7 @@ More: [docs/architecture.md](docs/architecture.md) ·
 
 ## Performance
 
-Measured on an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, flint kernel
+Measured on an M1 Pro (8 cores, 16 GiB), macOS 27.2.1, flintvm kernel
 `vmlinux-flint`, 512 MiB guests, with **no other VMs and 1-minute load 1.7–5.5**
 (gated run; every section recorded its load). Full methodology, distributions
 and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
@@ -274,10 +285,10 @@ and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
 
 | Metric | Measured | Conditions |
 |---|---|---|
-| Cold boot | **122 ms** p50, 132 p90 (1 vCPU) · **151 ms** p50, 165 p90 (2 vCPU) | raw `flint-vmm` → agent pong, n=50 |
+| Cold boot | **122 ms** p50, 132 p90 (1 vCPU) · **151 ms** p50, 165 p90 (2 vCPU) | raw `flintvm-vmm` → agent pong, n=50 |
 | Restore → guest reply | **18.9 ms** p50, 19.9 p90, 22.1 p99 | snapshot → agent pong, n=50 |
 | Fork fan-out 1 / 8 / 16 / 32 | **18.5 / 37 / 72 / 115 ms** | raw VMM, all clones answered, 3 runs each |
-| Fork 8 via CLI | **~110–130 ms** | `flint fork -n 8`, parallel restore |
+| Fork 8 via CLI | **~110–130 ms** | `flintvm fork -n 8`, parallel restore |
 | Density | **64 of 64 clones in 395.5 MiB** total (~6.1 MiB each) | 64 × 512 MiB guests at the cap |
 | Idle VM CPU | 0.25% p50, 1.4% max per clone | CPU-time delta after restore |
 | Snapshot | 37–100 ms | 2 vCPU, 512 MiB, sparse memory |
@@ -285,7 +296,7 @@ and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
 | 4-vCPU soak | 200 sequential + 4×16 concurrent restores, **0 failures** | p50 18.4 ms; every clone pinged |
 | Guest network throughput | **556–714 MiB/s** | userspace NAT, 50 MiB download |
 | Guest network latency | **0.7 ms** per tiny GET | 100 sequential requests |
-| `flint run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 0.1.3 |
+| `flintvm run alpine -- echo hi` | p50 **~200 ms** | CLI end to end, warm image, 0.1.3 |
 | Exec round trip | 0.66 ms p50 | vsock |
 | Agent ping | 0.24 ms p50 | vsock |
 
@@ -298,8 +309,8 @@ foreign VMMs present; not gate-quality); about one restore in 500 still shows a
 re-measured with prefetch.
 
 First-run experience on 0.1.3, measured end to end: `install.sh` **0.43 s**,
-then `flint run alpine -- uname -a` **2.38 s** including the 1.57 s image pull;
-the guest itself booted in 158 ms. Warm `flint run alpine -- echo hi` was
+then `flintvm run alpine -- uname -a` **2.38 s** including the 1.57 s image pull;
+the guest itself booted in 158 ms. Warm `flintvm run alpine -- echo hi` was
 164–187 ms end to end in three consecutive runs.
 
 Workspace and host-share numbers (measured on the M1 Pro; details in
@@ -310,29 +321,29 @@ mode, large sequential virtio-fs I/O 1–2 GiB/s write+fsync and 5+ GiB/s read;
 the built-in `agent` image builds on first use in ~2m10s–2m44s and is 12 GiB
 sparse (~3.0 GB allocated).
 
-## How flint compares
+## How flintvm compares
 
 All of these are good tools; the difference is the shape of the abstraction and
 where the snapshots come from.
 
-| Tool | What it is | Where flint differs |
+| Tool | What it is | Where flintvm differs |
 |---|---|---|
-| **Docker Desktop** | Linux containers in one shared VM, with a polished GUI | flint gives each workload its own kernel and VM, with no container runtime in between — but you can run Docker inside a flint guest when you want containers. Docker is far more mature for building and sharing images. |
-| **OrbStack** | Fast, polished containers and Linux VMs on macOS (closed source) | Similar speed goals. flint is Apache-2.0, VM-per-command, and treats snapshot/fork as first-class primitives rather than VM management features. |
-| **Lima** | General-purpose Linux VMs with containerd/nerdctl, backs Colima | Lima boots in seconds and manages long-lived VMs. flint targets sub-second boot and millisecond-scale restore/fork, and is not a Kubernetes/container runtime wrapper. |
-| **Tart** | macOS and Linux VMs on Virtualization.framework, popular for CI | Tart excels at macOS images and CI fleets. Virtualization.framework snapshots need an unlocked screen; flint's HVF snapshots work locked. |
-| **Firecracker** | Production microVM monitor for Linux/KVM, the serverless workhorse | The closest architectural cousin. Firecracker does not run on macOS; flint brings the model to Hypervisor.framework and adds developer-facing CLI, images and forks. |
-| **libkrun** | Embeddable library for lightweight VMs/containers on macOS and Linux | flint's HVF layer descends from libkrun. libkrun is a library for other runtimes; flint is a batteries-included runtime with a daemon, CLI, image store and snapshot format. |
+| **Docker Desktop** | Linux containers in one shared VM, with a polished GUI | flintvm gives each workload its own kernel and VM, with no container runtime in between — but you can run Docker inside a flintvm guest when you want containers. Docker is far more mature for building and sharing images. |
+| **OrbStack** | Fast, polished containers and Linux VMs on macOS (closed source) | Similar speed goals. flintvm is Apache-2.0, VM-per-command, and treats snapshot/fork as first-class primitives rather than VM management features. |
+| **Lima** | General-purpose Linux VMs with containerd/nerdctl, backs Colima | Lima boots in seconds and manages long-lived VMs. flintvm targets sub-second boot and millisecond-scale restore/fork, and is not a Kubernetes/container runtime wrapper. |
+| **Tart** | macOS and Linux VMs on Virtualization.framework, popular for CI | Tart excels at macOS images and CI fleets. Virtualization.framework snapshots need an unlocked screen; flintvm's HVF snapshots work locked. |
+| **Firecracker** | Production microVM monitor for Linux/KVM, the serverless workhorse | The closest architectural cousin. Firecracker does not run on macOS; flintvm brings the model to Hypervisor.framework and adds developer-facing CLI, images and forks. |
+| **libkrun** | Embeddable library for lightweight VMs/containers on macOS and Linux | flintvm's HVF layer descends from libkrun. libkrun is a library for other runtimes; flintvm is a batteries-included runtime with a daemon, CLI, image store and snapshot format. |
 
 ## Status and limitations
 
-flint 0.1 is usable today, with deliberate limits:
+flintvm 0.1 is usable today, with deliberate limits:
 
 - **Apple silicon + macOS 15+.** No Intel Macs, no Linux host. The VMM uses the
   in-kernel GICv3 API added in macOS 15.
 - **ARM64 Linux guests only.** x86-64 images do not run; there is no emulation.
 - **Trusted workloads only.** The guest is not yet a security boundary against
-  the host. Do not run untrusted code in flint.
+  the host. Do not run untrusted code in flintvm.
 - **Snapshots are limited to VMs with at most 4 vCPUs.** A 5+-vCPU VM is
   refused with a hint; workspaces inherit the same limit because warm stop and
   fork use snapshots. 1–4 vCPU snapshots, restores, forks and warm stops are
@@ -366,10 +377,10 @@ flint 0.1 is usable today, with deliberate limits:
 - **Fork semantics are honest but not magic.** Clones share clean memory
   copy-on-write and get fresh disk copies. Hostnames and some device state come
   from the snapshot; the agent reseeds clock/RNG and sets a distinct MAC.
-- **Docker works, flint is not a container runtime.** Docker runs inside the
-  guest with its own daemon; flint does not manage images, volumes or containers
+- **Docker works, flintvm is not a container runtime.** Docker runs inside the
+  guest with its own daemon; flintvm does not manage images, volumes or containers
   for you, and guest memory/disk limits still apply.
-- **Single-user daemon.** `~/.flint/flintd.sock` is mode 0600, unix-socket only.
+- **Single-user daemon.** `~/.flintvm/flintvmd.sock` is mode 0600, unix-socket only.
   No multi-user mode, no TCP listener, no Kubernetes integration.
 - **Snapshots are full memory + disk images.** Dirty-tracked diff snapshots
   exist in the snapshot layer but are not exposed by the CLI.
@@ -410,15 +421,15 @@ HVF; GitHub's hosted macOS runners are VMs without nested virtualization.
 
 ## Acknowledgements
 
-flint stands on a lot of shoulders, and much of its VMM is inherited rather
+flintvm stands on a lot of shoulders, and much of its VMM is inherited rather
 than invented:
 
 - **[ignition](https://github.com/vadika/ignition)** (commit
   `0282ea0f317e6fc8992acc330af797d857422888`, Copyright 2026 Vadim Likholetov,
-  Apache-2.0) — the HVF-native VMM flint's VMM crates derive from. Most of the
+  Apache-2.0) — the HVF-native VMM flintvm's VMM crates derive from. Most of the
   code in `crates/arch`, `crates/hvf`, `crates/devices`, `crates/vmm`,
-  `crates/vmnet`, `crates/sandbox` and the `flint-vmm` launcher originates in
-  ignition; flint modifies and extends it and adds the CLI, daemon, images,
+  `crates/vmnet`, `crates/sandbox` and the `flintvm-vmm` launcher originates in
+  ignition; flintvm modifies and extends it and adds the CLI, daemon, images,
   guest agent, workspaces, MCP server and network stack.
 - **[libkrun](https://github.com/containers/libkrun)** (commit
   `5b6dc943c3534649b98721cbf9ce241280d817b0`, Copyright the libkrun authors,
@@ -435,7 +446,7 @@ than invented:
 - **[rust-vmm](https://github.com/rust-vmm)** — `vm-fdt`, `vm-superio` and the
   virtio/vhost building blocks.
 - **[smoltcp](https://github.com/smoltcp-rs/smoltcp)** (0BSD) — the TCP/IP
-  stack inside flint's user-space gateway.
+  stack inside flintvm's user-space gateway.
 - **[e2fsprogs](https://e2fsprogs.sourceforge.net/)** (GPL-2.0 with library
   exceptions) — the bundled `mke2fs` and `debugfs`.
 - **The Linux kernel** (GPL-2.0) and the **Alpine** project, whose work makes
@@ -443,7 +454,7 @@ than invented:
 
 Full component-by-component licenses, source links and corresponding-source
 locations are in [THIRD_PARTY.md](THIRD_PARTY.md), [NOTICE](NOTICE),
-[docs/license-audit.md](docs/license-audit.md) and `flint licenses`.
+[docs/license-audit.md](docs/license-audit.md) and `flintvm licenses`.
 
 ## License
 

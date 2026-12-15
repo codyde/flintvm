@@ -1,18 +1,18 @@
-# flint agent image
+# flintvm agent image
 
-The built-in coding-agent workspace image. It is built by `flint build` from
+The built-in coding-agent workspace image. It is built by `flintvm build` from
 [`Flintfile`](Flintfile) and registered under the name **`agent`**:
 
 ```sh
-flint build -f images/agent/Flintfile -t agent   # explicit
-flint run agent                                  # builds on first use, then shells as agent in /work
-flint workspace create myws --image agent        # builds on first use, then creates a workspace
+flintvm build -f images/agent/Flintfile -t agent   # explicit
+flintvm run agent                                  # builds on first use, then shells as agent in /work
+flintvm workspace create myws --image agent        # builds on first use, then creates a workspace
 ```
 
-The Flintfile is also compiled into `flint` and `flintd`: `flint run agent` /
-`flint workspace create --image agent` build it from the bundled copy when
+The Flintfile is also compiled into `flintvm` and `flintvmd`: `flintvm run agent` /
+`flintvm workspace create --image agent` build it from the bundled copy when
 `agent` is not registered yet, stream progress, and reuse the cached image
-afterwards (`flint build -f images/agent/Flintfile -t agent` reports `cached`
+afterwards (`flintvm build -f images/agent/Flintfile -t agent` reports `cached`
 when the recipe hash matches).
 
 ## Contents
@@ -43,8 +43,8 @@ lane's secrets support.
 | | |
 |---|---|
 | Disk | 12.0 GiB sparse (logical), about **3.0 GB** allocated on APFS |
-| Explicit `flint build -f images/agent/Flintfile -t agent --no-cache` | **2m10s** |
-| First-use build via `flint run agent` (includes boot + shell) | **2m44s** |
+| Explicit `flintvm build -f images/agent/Flintfile -t agent --no-cache` | **2m10s** |
+| First-use build via `flintvm run agent` (includes boot + shell) | **2m44s** |
 | Cached rebuild (same recipe hash) | **1 ms** |
 | Boot to agent ping / shell | ~0.3–0.7 s |
 

@@ -1,6 +1,6 @@
 # flint-image
 
-OCI images → bootable **arm64 ext4 root disks** for flint microVMs.
+OCI images → bootable **arm64 ext4 root disks** for flintvm microVMs.
 
 `flintvm run ubuntu` / `flintvm pull python:3.12` need a root filesystem that the
 guest kernel can mount, with the image's ownership and metadata intact, built
@@ -12,7 +12,7 @@ reference ──▶ resolve linux/arm64/v8 manifest ──▶ layer blobs (sha25
                                                         │
                                           flatten in order, apply whiteouts
                                                         ▼
-                                             rootfs.tar (+ flint bits)
+                                             rootfs.tar (+ flintvm bits)
                                                         │
                                   extract → mke2fs -d staging → debugfs fixups
                                                         ▼
@@ -87,7 +87,7 @@ draw both per-layer and whole-pull bars. Layers download in parallel
 
 ## What gets injected
 
-Only flint's own bits are added on top of the image; everything else is left
+Only flintvm's own bits are added on top of the image; everything else is left
 alone:
 
 - `/sbin/flint-agent` (from `BuildOptions::agent`, mode 0755, uid 0) and
@@ -111,7 +111,7 @@ disk.
 
 ## Guest kernel assets
 
-`assets.rs` pins flint's own kernel (`images/kernel/`, Linux 6.18.67 LTS,
+`assets.rs` pins flintvm's own kernel (`images/kernel/`, Linux 6.18.67 LTS,
 `uname` `6.18.67-flint`, 18,266,624 bytes, sha256
 `128a279a…`). `fetch_kernel` downloads the asset by URL, streams it to a
 `.part` file while hashing, verifies the sha256 and renames it into
@@ -151,7 +151,7 @@ completed blob is skipped on the next pull via its `.ok` marker.
 
 ### Injection and merged usr
 
-flint adds its agent and placeholders after flattening, but does not blindly
+flintvm adds its agent and placeholders after flattening, but does not blindly
 create `/sbin/flint-agent`: Ubuntu and Debian use merged-usr, where `/sbin`,
 `/bin` and `/lib` are symlinks into `/usr`. Parent symlinks are resolved against
 the merged tree, so the agent lands in `usr/sbin/flint-agent` and
@@ -208,7 +208,7 @@ path can be added later if Homebrew enables libarchive.
 
 Some images (the official `golang` image has both
 `xt_connmark.h` and `xt_CONNMARK.h`) cannot be staged on default
-case-insensitive APFS. flint detects case-colliding paths and switches to a
+case-insensitive APFS. flintvm detects case-colliding paths and switches to a
 `debugfs` populator that creates the tree inside the ext4 image itself
 (`mkdir`, `write`, `symlink`, `ln`, `mknod`, then `sif`/`ea_set`), so names never
 touch the host filesystem. `FLINTVM_DEBUGFS_POPULATE=1` forces that path for
@@ -262,7 +262,7 @@ All six install `curl` over the network, fetch `https://example.com` with HTTP
 lands in `/go`, Node uses its entrypoint). `docker:27-dind` starts with a plain
 `dockerd` (no flags) in 3.4 s, runs hello-world, publishes nginx on `:8080`
 inside the guest, and a container reaches `https://example.com` through
-Docker's bridge NAT plus flint's userspace network.
+Docker's bridge NAT plus flintvm's userspace network.
 
 Boot timings vary with host load (earlier runs: 430–760 ms; the kernel bench
 with the spike init is 154–218 ms). The kernel Image is 18,266,624 bytes,

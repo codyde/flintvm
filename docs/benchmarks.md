@@ -1,7 +1,7 @@
-# flint benchmarks
+# flintvm benchmarks
 
-Performance and soak testing of flint microVMs on Apple silicon, driven by
-`bench/bench.py` against the real `flint-vmm` binary and the real guest agent
+Performance and soak testing of flintvm microVMs on Apple silicon, driven by
+`bench/bench.py` against the real `flintvm-vmm` binary and the real guest agent
 (`crates/flint-agent`). No mocks.
 
 ## Testbed
@@ -10,15 +10,15 @@ Performance and soak testing of flint microVMs on Apple silicon, driven by
 |---|---|
 | Machine | Apple M1 Pro, 8 cores, 16 GiB |
 | OS | macOS 27.2.1 (26B131) |
-| Hypervisor | Hypervisor.framework, one `flint-vmm` process per VM |
-| Guest kernel | `~/flint/assets/vmlinux-flint` (Linux 6.18.67 flint build) |
+| Hypervisor | Hypervisor.framework, one `flintvm-vmm` process per VM |
+| Guest kernel | `~/flint/assets/vmlinux-flint` (Linux 6.18.67 flintvm build) |
 | Guest agent | `crates/flint-agent`, static aarch64-musl, built by `scripts/build-agent.sh` |
 | Guests | 512 MiB, 1–4 vCPU, 256 MiB Alpine ext4 rootfs |
 
-The Mac is shared with the other flint lanes. Every run records the 1-minute
-load average, the number of `flint-vmm` processes the benchmark did not start,
+The Mac is shared with the other flintvm lanes. Every run records the 1-minute
+load average, the number of `flintvm-vmm` processes the benchmark did not start,
 and the macOS memory-pressure level. **A run is only publishable if it started
-with 1-min load < 8 and zero foreign `flint-vmm` processes**; the harness
+with 1-min load < 8 and zero foreign `flintvm-vmm` processes**; the harness
 enforces that with a gate and skips (rather than collects) a section otherwise.
 
 ## How to run
@@ -50,7 +50,7 @@ shows a red banner so dirty data cannot be mistaken for a published run.
 
 ## What is measured
 
-* **Cold boot** — wall time from `Popen(flint-vmm)` to the first valid `pong`
+* **Cold boot** — wall time from `Popen(flintvm-vmm)` to the first valid `pong`
   frame from the agent on vsock 5252 (`CONNECT 5252\n` on the VMM UDS, then a
   length-prefixed JSON request). The guest's own `uptime_ms` from the pong is
   recorded to separate host-side setup from guest boot. n=50 per CPU count.
@@ -106,7 +106,7 @@ Fix (lane/net `30e73e0`): `BusDevice::reassert_irq` (no-op by default),
 leader calls `Bus::reassert_irqs()` right after `gic_restore`, before any vCPU
 runs. This covers vsock, net and input alike. **Restore → first pong went from
 225 ms to 18.9 ms p50**, matching the VMM lane (30 ms including different
-instrumentation) and flintd (49–59 ms end to end).
+instrumentation) and flintvmd (49–59 ms end to end).
 
 One edge effect remains, documented below: roughly one restore in 500 shows a
 ~1.015 s first reply (suspiciously exactly 1 s: looks like a timeout in the
@@ -200,14 +200,14 @@ VMM setup is not the cold cost:
 ### Before/after measurements
 
 M1 Pro (8-core, 16 GiB), macOS 27.2.1, kernel `vmlinux-flint`, 256 MiB Alpine
-rootfs with `flint-agent`, raw `flint-vmm` start→first vCPU pong. **Condition:
+rootfs with `flint-agent`, raw `flintvm-vmm` start→first vCPU pong. **Condition:
 snapshot files evicted** by the rootless `msync(MS_INVALIDATE)` method above
 (not a system-wide purge). Each row is n=20 warm + n=20 cold sequential
 restores of a fresh snapshot (one untimed warmup); fork-8 cold is 10 reps of 8
 concurrent restores evicted before each rep. Baseline VMM sha
 `9722d1ea141f8089`; prefetch VMM sha `ba955c3aa339995e`. Load is the 1-minute
 average at section start; **measured with idle foreign VMMs present; not
-gate-quality**: 6 idle foreign `flint-vmm` processes were present throughout
+gate-quality**: 6 idle foreign `flintvm-vmm` processes were present throughout
 (one persistent host VM + five orphaned leftovers from another lane's e2e, all
 ~0 % CPU; load 2.7–5.8). We did not kill other lanes' processes; repeated
 checks during the session never found a zero-foreign window, so the raw JSON
@@ -272,7 +272,7 @@ it is independent of the host's background load. Unit regression test added.
 ## Results — 2026-12-14, quiet host
 
 One gated suite plus three targeted re-runs (cold boot, fork, soak). Every
-section below started with **0 foreign `flint-vmm` processes** and the 1-minute
+section below started with **0 foreign `flintvm-vmm` processes** and the 1-minute
 load shown in its row (the gate requires < 8). Guests were 512 MiB, 2 vCPU
 unless noted; kernel `vmlinux-flint` (`128a279a921cf965`), VMM
 `41c9749e657de985`.
@@ -350,7 +350,7 @@ soak (before the warmup) had one 1.0148 s sample too — the value tracking ~1.0
 suggests a timeout somewhere in the guest/vsock path rather than host noise; it
 is rare and still open.
 
-Leak checks after 1000 cycles: **0** `flint-vmm` processes left, **0** instance
+Leak checks after 1000 cycles: **0** `flintvm-vmm` processes left, **0** instance
 dirs, 6 socket files (three reused tag pairs; the VMM unlinks stale ones on
 start), free memory 113.7 → 93.1 MiB (after cycles) → 105.3 MiB (after cleanup),
 pressure normal. A control-socket stop removes its instance dir (verified in the
@@ -379,7 +379,7 @@ load at start 5.47.
 Measured on the same M1 Pro with the merged lane/vmm VMM (`6b0e2fb9cf83b2d5`,
 kernel `128a279a921cf965`, 512 MiB/4-vCPU guests) and the same harness/methods
 as above. Each command passed the load gate (`--max-foreign 1`): **load at start
-6.91 / 4.11 / 3.30**, pressure level 1, and **1 foreign `flint-vmm`** — the
+6.91 / 4.11 / 3.30**, pressure level 1, and **1 foreign `flintvm-vmm`** — the
 long-lived hatchway-host production guest (idle and not touched); no zero-foreign
 window was available on the shared M1, so treat these as shared-host numbers
 rather than zero-foreign gate-quality.
@@ -396,7 +396,7 @@ and fork had `vcpu_count: 4` in `manifest.json`.
 
 ### Multi-vCPU snapshot/restore/fork stress
 
-`tests/stress-vcpus.py` drives the raw `flint-vmm` with 512 MiB Alpine guests:
+`tests/stress-vcpus.py` drives the raw `flintvm-vmm` with 512 MiB Alpine guests:
 per cycle it snapshots, then concurrently restores one clone and forks two more,
 and verifies each clone's `nproc`, advancing `/proc/stat` non-idle counters for
 every CPU (pinned per-CPU busy loops, or spawned per-CPU after an idle restore),

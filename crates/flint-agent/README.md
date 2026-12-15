@@ -1,6 +1,6 @@
 # flint-agent
 
-The flint guest agent: a static aarch64-musl binary that runs as PID 1
+The flintvm guest agent: a static aarch64-musl binary that runs as PID 1
 (`init=/sbin/flint-agent`) in every flintvm microVM and serves the host on vsock
 port **5252**. Its contract is [docs/PROTOCOL.md](../../docs/PROTOCOL.md) §1;
 the wire types are shared with host tooling through
@@ -112,7 +112,7 @@ Linux host, not on macOS. `flint-proto`, `flint-agent-client` and
 `crates/flint-agent-client` (main workspace) is a library plus
 `flint-agent-client` CLI that speaks the Firecracker hybrid-vsock UDS protocol:
 connect, `CONNECT 5252\n`, expect `OK <port>\n`, then frames. The library
-(`AgentClient`) is what the flint CLI should reuse for `flintvm exec`,
+(`AgentClient`) is what the flintvm CLI should reuse for `flintvm exec`,
 `flintvm shell` and `flintvm cp`.
 
 ```sh
