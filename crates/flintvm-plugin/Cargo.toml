@@ -10,6 +10,10 @@ description = "flintvm plugin manifests: strict schema, minisign verification, s
 # Test and publisher tooling: key generation, signing and a local HTTPS
 # fixture server. Never enabled in the shipped CLI.
 fixtures = ["dep:minisign", "dep:rustls", "dep:rcgen"]
+# Test seams for CI and fault injection: FLINTVM_PLUGIN_CRASH_AT, a fake
+# launchd, a directory-backed secret store and native (non-Mach-O) test
+# programs. Enabled only by dev-dependencies; never in a shipped binary.
+test-hooks = []
 
 [dependencies]
 base64 = "0.22"
@@ -29,8 +33,11 @@ minisign = { version = "0.11", optional = true }
 rustls = { version = "0.23", optional = true }
 rcgen = { version = "0.14", optional = true, default-features = false, features = ["aws_lc_rs", "pem"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
 [dev-dependencies]
-flintvm-plugin = { path = ".", features = ["fixtures"] }
+flintvm-plugin = { path = ".", features = ["fixtures", "test-hooks"] }
 
 [[example]]
 name = "sign"
@@ -38,4 +45,8 @@ required-features = ["fixtures"]
 
 [[example]]
 name = "serve"
+required-features = ["fixtures"]
+
+[[example]]
+name = "hello-agent"
 required-features = ["fixtures"]

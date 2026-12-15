@@ -1,7 +1,7 @@
 # Dependency license audit
 
 Audit date: 2026-12-14; dependency list refreshed 2026-12-15 for the plugin
-crate (`crates/flintvm-plugin`). Scope: every third-party crate linked into the flintvm
+crate (`crates/flintvm-plugin`, milestones 1-2). Scope: every third-party crate linked into the flintvm
 CLI, daemon, VMM, image builder, network stack and guest agent (main workspace
 plus `crates/flint-agent`), and the non-Cargo components bundled in a release.
 This is an engineering license-metadata audit, not legal advice.
@@ -38,7 +38,7 @@ Accepted license identifiers in `about.toml`:
 
 ## Results
 
-- **262 third-party crates** across the two workspaces (deduplicated). Full
+- **266 third-party crates** across the two workspaces (deduplicated). Full
   list: [third_party/dependency-licenses.tsv](../third_party/dependency-licenses.tsv).
 - **No GPL, AGPL or LGPL-only crate is linked.** Every dual/triple-licensed
   crate offers a permissive option that flintvm relies on.
@@ -46,7 +46,7 @@ Accepted license identifiers in `about.toml`:
 
 | Crates | Expression |
 |---:|---|
-| 154 | MIT OR Apache-2.0 |
+| 158 | MIT OR Apache-2.0 |
 | 42 | MIT |
 | 13 | Apache-2.0 OR MIT |
 | 10 | MIT/Apache-2.0 (legacy SPDX form) |
@@ -77,6 +77,7 @@ Accepted license identifiers in `about.toml`:
 | `minisign-verify` | 0.3.2 | MIT | Plugin manifest/index signature verification in `crates/flintvm-plugin` (linked into `flintvm`). No dependencies. |
 | `plist`, `quick-xml`, `time`, `toml`, `semver` | 1.10.5, 0.42.0, 0.3.55, 1.2.3, 1.0.28 | MIT / MIT OR Apache-2.0 | Plugin plans: LaunchAgent property lists, manifest parsing, version checks (`crates/flintvm-plugin`). |
 | `minisign` (+ `scrypt`, `salsa20`, `pbkdf2`, `hmac`, `ct-codecs`, `rpassword`, `rtoolbox`) | 0.11.0 | MIT / Apache-2.0 / MIT OR Apache-2.0 | **Test and publisher tooling only** (`flintvm-plugin` feature `fixtures`: key generation and signing for fixtures). Not linked into shipped binaries. |
+| `security-framework`, `security-framework-sys`, `core-foundation`, `core-foundation-sys` | 3.7.0, 2.17.0, 0.10.1, 0.8.7 | MIT OR Apache-2.0 | macOS only: the plugin Keychain broker (login Keychain generic passwords) in `crates/flintvm-plugin`. |
 | `rcgen` (+ `pem`, `yasna`; `x509-parser`/`asn1-rs` family listed by cargo metadata as optional) | 0.14.12 | MIT OR Apache-2.0 / MIT / ISC | **Test and publisher tooling only** (`fixtures` feature): throwaway TLS CA and leaf certificates generated at test time, so no private keys are committed. Not linked into shipped binaries. |
 
 ### cargo-deny findings and fixes (2026-12-14)

@@ -79,6 +79,8 @@ pub struct Request<'a> {
     pub launcher: &'a Path,
     pub local_hostname: Option<String>,
     pub flintvm_version: &'a str,
+    /// Where LaunchAgent plists go (`~/Library/LaunchAgents`).
+    pub launch_agents_dir: &'a Path,
     pub index: Option<IndexSource>,
     /// Unix seconds, for index expiry.
     pub now: i64,
@@ -230,11 +232,37 @@ fn missing_sig(url: &str, e: &Error) -> Error {
 }
 
 /// Resolve, verify and plan. `say` receives one-line progress messages.
-pub fn resolve(
+/// A manifest that has been fetched, verified, parsed, validated and checked
+/// for compatibility and index freshness. Nothing has been written.
+pub struct Resolved {
+    pub manifest: manifest::Manifest,
+    /// The exact signed bytes and their detached signature.
+    pub bytes: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub manifest_sha256: String,
+    pub key: PublicKey,
+    pub url: HttpsUrl,
+    pub index: Option<IndexInfo>,
+}
+
+impl Resolved {
+    pub fn source(&self) -> SourceInfo {
+        SourceInfo {
+            kind: if self.index.is_some() { "index" } else { "url" },
+            manifest_url: self.url.to_string(),
+            signature_url: self.url.signature().to_string(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+/// Steps 1-4: find, fetch, verify, parse and check a manifest.
+pub fn verify_manifest(
     req: &Request<'_>,
     fetcher: &dyn Fetch,
     say: &mut dyn FnMut(&str),
-) -> Result<Outcome> {
+) -> Result<Resolved> {
     let target = resolve_target(req, fetcher, say)?;
 
     say(&format!("Fetching {}", target.url));
@@ -290,34 +318,42 @@ pub fn resolve(
         state::check_min_release(&m, info.min_release)?;
     }
     manifest::check_compat(&m, req.flintvm_version)?;
-    let store = Store::new(req.data_dir);
-    let installed = state::check_receipt(
-        &m,
-        &target.key,
-        &manifest_sha256,
-        store.receipt(&m.name)?.as_ref(),
-    )?;
+    Ok(Resolved {
+        manifest: m,
+        bytes,
+        signature: sig,
+        manifest_sha256,
+        key: target.key,
+        url: target.url,
+        index: target.index.map(|(i, _)| i),
+    })
+}
 
+/// The dry run: verify, plan, and verify every artifact in a temporary
+/// directory that is removed afterwards.
+pub fn resolve(
+    req: &Request<'_>,
+    fetcher: &dyn Fetch,
+    say: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
+    let r = verify_manifest(req, fetcher, say)?;
+    let m = &r.manifest;
+    let store = Store::new(req.data_dir);
+    let receipt = store.receipt(&m.name)?;
+    let installed = state::check_receipt(m, &r.key, &r.manifest_sha256, receipt.as_ref())?;
+    let no_outputs = Default::default();
     let plan = plan::build(
-        &m,
+        m,
         plan::Inputs {
-            key: &target.key,
-            source: SourceInfo {
-                kind: if target.index.is_some() {
-                    "index"
-                } else {
-                    "url"
-                },
-                manifest_url: target.url.to_string(),
-                signature_url: sig_url.to_string(),
-                manifest_sha256,
-                index: target.index.as_ref().map(|(i, _)| i.clone()),
-            },
+            key: &r.key,
+            source: r.source(),
             installed,
             data_dir: req.data_dir,
             launcher: req.launcher,
             local_hostname: req.local_hostname.clone(),
             sets: req.sets,
+            launch_agents_dir: req.launch_agents_dir,
+            auth_outputs: receipt.as_ref().map(|r| &r.outputs).unwrap_or(&no_outputs),
         },
     )?;
     let digest = plan::digest(&plan);

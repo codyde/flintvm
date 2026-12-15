@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use flintvm_plugin::fetch::{FetchOptions, HttpsFetcher, ResolveOverride};
-use flintvm_plugin::fixtures::{self, FixtureServer, Reply, World};
+use flintvm_plugin::fixtures::{self, Reply, World};
 use flintvm_plugin::{IndexSource, Outcome, PublicKey, Request};
 
 const HELLO_URL: &str = "https://hello.example/hello-agent/plugin.toml";
@@ -18,7 +18,6 @@ fn fixtures() -> PathBuf {
 
 struct Env {
     world: World,
-    server: FixtureServer,
     fetcher: HttpsFetcher,
     tmp: tempfile::TempDir,
     data: PathBuf,
@@ -27,9 +26,7 @@ struct Env {
 impl Env {
     fn new() -> Self {
         let world = World::prepare(&fixtures()).unwrap();
-        let server = FixtureServer::start(&world.tls).unwrap();
-        server.put_dir(world.dir.path()).unwrap();
-        let addr = server.addr();
+        let addr = world.server.addr();
         let opts = FetchOptions {
             ca_pem: Some(std::fs::read(&world.tls.ca_file).unwrap()),
             resolve: ["hello.example", "hatchway.example", "index.example"]
@@ -48,7 +45,6 @@ impl Env {
         let data = tmp.path().join("data");
         Self {
             world,
-            server,
             fetcher,
             tmp,
             data,
@@ -89,6 +85,7 @@ impl Env {
             launcher: Path::new("/usr/local/bin/flintvm"),
             local_hostname: Some("Ada's Studio.local".into()),
             flintvm_version: "0.2.0",
+            launch_agents_dir: Path::new("/nonexistent/LaunchAgents"),
             index: None,
             now: flintvm_plugin::index::now_unix(),
             stage: true,
@@ -111,12 +108,13 @@ impl Env {
 
     fn publish_signed(&self, path: &str, text: &str, sig: &str) {
         let sig = sig.to_string();
-        self.server.put(path, text.as_bytes().to_vec());
-        self.server.put(&format!("{path}.minisig"), sig);
+        self.world.server.put(path, text.as_bytes().to_vec());
+        self.world.server.put(&format!("{path}.minisig"), sig);
     }
 
     fn artifact_hits(&self) -> Vec<String> {
-        self.server
+        self.world
+            .server
             .hits()
             .into_iter()
             .filter(|h| !h.ends_with("plugin.toml") && !h.ends_with(".minisig"))
@@ -171,8 +169,31 @@ fn hello_agent_plans_by_url() {
     assert!(web.plist.contains("org.flintvm.plugin.hello-agent.web"));
     assert!(web.plist.contains("<key>SuccessfulExit</key>"));
     assert!(p.vms.is_none());
-    assert!(p.auth.is_none());
-    assert!(p.keychain.is_empty());
+    let auth = p.auth.as_ref().unwrap();
+    assert_eq!(auth.origin, "https://hello.example");
+    assert_eq!(auth.writes_credentials, ["hello-token"]);
+    assert_eq!(p.keychain.len(), 1);
+    assert_eq!(web.reads_credentials, ["hello-token"]);
+    let cfg = p
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("config/hello.toml"))
+        .unwrap();
+    assert_eq!(
+        cfg.pending,
+        ["${auth.label}"],
+        "label is filled in at enrolment"
+    );
+    assert!(
+        web.plist_path
+            .ends_with("/LaunchAgents/org.flintvm.plugin.hello-agent.web.plist")
+    );
+    assert!(out.digest.starts_with("sha256:"));
+    assert_eq!(p.consent.manifest_sha256, p.source.manifest_sha256);
+    assert!(
+        p.consent.settings.is_empty(),
+        "defaults are not part of consent"
+    );
     assert_eq!(p.network.inbound, ["127.0.0.1:47800"]);
     assert_eq!(p.network.downloads, ["hello.example:443"]);
     let title = p.settings.iter().find(|s| s.key == "title").unwrap();
@@ -328,7 +349,7 @@ fn tampered_manifest_fails_signature_check() {
     let text = env
         .read("hello-agent/plugin.toml")
         .replace("HELLO_LOG = \"info\"", "HELLO_LOG = \"debug\"");
-    env.server.put("/hello-agent/plugin.toml", text);
+    env.world.server.put("/hello-agent/plugin.toml", text);
     let err = fails(
         &env,
         env.url(HELLO_URL, &env.public("hello-publisher")),
@@ -338,7 +359,7 @@ fn tampered_manifest_fails_signature_check() {
     assert!(
         env.artifact_hits().is_empty(),
         "no artifact may be fetched: {:?}",
-        env.server.hits()
+        env.world.server.hits()
     );
 }
 
@@ -352,7 +373,8 @@ fn tampered_signature_fails() {
     let at = line.len() - 3;
     let c = if &line[at..at + 1] == "A" { "B" } else { "A" };
     line.replace_range(at..at + 1, c);
-    env.server
+    env.world
+        .server
         .put("/hello-agent/plugin.toml.minisig", lines.join("\n") + "\n");
     fails(
         &env,
@@ -363,14 +385,17 @@ fn tampered_signature_fails() {
     // A trusted comment edit is also covered by the signature.
     assert!(sig.contains("trusted comment: fixture"));
     let edited = sig.replace("trusted comment: fixture", "trusted comment: edited");
-    env.server.put("/hello-agent/plugin.toml.minisig", edited);
+    env.world
+        .server
+        .put("/hello-agent/plugin.toml.minisig", edited);
     fails(
         &env,
         env.url(HELLO_URL, &env.public("hello-publisher")),
         "signature_invalid",
     );
 
-    env.server
+    env.world
+        .server
         .put("/hello-agent/plugin.toml.minisig", "not a signature");
     fails(
         &env,
@@ -378,7 +403,8 @@ fn tampered_signature_fails() {
         "signature_invalid",
     );
 
-    env.server
+    env.world
+        .server
         .reply("/hello-agent/plugin.toml.minisig", Reply::Status(404));
     fails(
         &env,
@@ -426,7 +452,9 @@ fn artifact_hash_mismatch_fails_and_cleans_staging() {
     let env = Env::new();
     let mut bytes = std::fs::read(env.world.path("hatchway/releases/1.2.0/vmlink")).unwrap();
     bytes.extend_from_slice(b"backdoor");
-    env.server.put("/hatchway/releases/1.2.0/vmlink", bytes);
+    env.world
+        .server
+        .put("/hatchway/releases/1.2.0/vmlink", bytes);
     let err = fails(
         &env,
         env.url(HATCHWAY_URL, &env.public("hatchway-publisher")),
@@ -438,11 +466,12 @@ fn artifact_hash_mismatch_fails_and_cleans_staging() {
     let mut big =
         std::fs::read(env.world.path("hatchway/releases/1.2.0/runner-arm64.ext4")).unwrap();
     big.extend_from_slice(&[0u8; 4096]);
-    env.server.put(
+    env.world.server.put(
         "/hatchway/releases/1.2.0/vmlink",
         std::fs::read(env.world.path("hatchway/releases/1.2.0/vmlink")).unwrap(),
     );
-    env.server
+    env.world
+        .server
         .put("/hatchway/releases/1.2.0/runner-arm64.ext4", big);
     fails(
         &env,
@@ -457,7 +486,8 @@ fn wrong_architecture_fails() {
     // A correctly hashed and signed x86_64 build is still refused.
     let x86 = flintvm_plugin::stage::fake_macho(false);
     let sha = flintvm_plugin::trust::sha256_hex(&x86);
-    env.server
+    env.world
+        .server
         .put("/hello-agent/artifacts/hello-agent", x86.clone());
     let text = env
         .read("hello-agent/plugin.toml")
@@ -494,7 +524,9 @@ fn wrong_architecture_fails() {
             &flintvm_plugin::trust::sha256_hex(&script),
         )
         .replace("size = 105", &format!("size = {}", script.len()));
-    env.server.put("/hello-agent/artifacts/hello-agent", script);
+    env.world
+        .server
+        .put("/hello-agent/artifacts/hello-agent", script);
     env.publish("/hello-agent/plugin.toml", &text, "hello-publisher");
     let err = fails(
         &env,
@@ -510,7 +542,9 @@ fn plant_receipt(env: &Env, name: &str, release: u64, sha: &str) {
     let receipt = serde_json::json!({
         "schema": 1, "name": name, "version": "1.3.0", "release": release,
         "publisher_id": "example.hatchway", "publisher_key": env.public("hatchway-publisher"),
-        "manifest_url": HATCHWAY_URL, "manifest_sha256": sha, "state": "active"
+        "manifest_url": HATCHWAY_URL, "manifest_sha256": sha, "state": "active",
+        "installation": "i_test", "source": "url", "consent_digest": "sha256:00",
+        "installed_at": 0, "updated_at": 0
     });
     std::fs::write(dir.join("receipt.json"), receipt.to_string()).unwrap();
 }
@@ -773,8 +807,8 @@ fn hostile_values_are_refused() {
         ("\"--config\"", "\"--config\\u202e\"", "invisible character"),
         ("\"--config\"", "\"${env.HOME}\"", "not a known reference"),
         (
-            "[permissions]",
-            "[permissions]\nhost_outbound = [\"h\u{0430}tchway.example:443\"]",
+            "host_outbound = [\"hello.example:443\"]",
+            "host_outbound = [\"hello.example:443\", \"h\u{0430}tchway.example:443\"]",
             "hostname",
         ),
         (
@@ -803,7 +837,7 @@ fn hostile_values_are_refused() {
 #[test]
 fn redirects_are_refused() {
     let env = Env::new();
-    env.server.reply(
+    env.world.server.reply(
         "/hello-agent/artifacts/hello-agent",
         Reply::Redirect("https://evil.example/hello-agent".into()),
     );

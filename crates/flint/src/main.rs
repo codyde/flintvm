@@ -127,7 +127,7 @@ pub enum Cmd {
     Network(NetworkArgs),
     /// Manage the flintvmd daemon.
     Daemon(DaemonArgs),
-    /// Review and install publisher plugins (signed manifests; dry run for now).
+    /// Install, run and remove publisher plugins (signed, per-user LaunchAgents).
     Plugin(cmd_plugin::PluginArgs),
     /// Print shell completions.
     Completions(CompletionsArgs),

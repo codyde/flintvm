@@ -419,13 +419,16 @@ pub fn full(p: &Plan, digest: &str, style: &Style) -> String {
         style.path(&p.root)
     );
     for f in &p.files {
-        let rel = f
-            .path
-            .strip_prefix(&p.root)
-            .map(|r| r.trim_start_matches('/'))
-            .filter(|r| !r.is_empty());
-        let Some(rel) = rel else { continue };
-        let mut line = format!("  {:<52} {} {}", escape(rel), f.mode, f.kind);
+        if f.path == p.root {
+            continue;
+        }
+        // Inside the plugin directory: relative. Elsewhere (the LaunchAgent
+        // plists in ~/Library/LaunchAgents): the full path.
+        let shown = match f.path.strip_prefix(&p.root) {
+            Some(r) => escape(r.trim_start_matches('/')),
+            None => style.path(&f.path),
+        };
+        let mut line = format!("  {:<52} {} {}", shown, f.mode, f.kind);
         if let Some(h) = &f.sha256 {
             line.push_str(&format!(" sha256:{h}"));
         }

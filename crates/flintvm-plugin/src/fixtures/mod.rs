@@ -1,6 +1,10 @@
 //! Test and publisher tooling (feature `fixtures`): minisign key generation
-//! and signing, and a small HTTPS server for serving fixture plugins from
-//! loopback. Never compiled into the shipped CLI.
+//! and signing, throwaway TLS, a small HTTPS server for serving fixture
+//! plugins from loopback, a mock device-login server, and the `hello-agent`
+//! fake publisher program. Never compiled into the shipped CLI.
+
+pub mod device;
+pub mod hello_agent;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -61,12 +65,16 @@ pub fn public_of(secret_file: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A dynamic route: `(method, body) -> (status, body)`.
+pub type Handler = Arc<dyn Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
+
 /// What the fixture server answers for one path.
 #[derive(Clone)]
 pub enum Reply {
     Body(Vec<u8>),
     Redirect(String),
     Status(u16),
+    Handler(Handler),
 }
 
 /// A loopback HTTPS server answering GETs from an in-memory path table,
@@ -155,14 +163,25 @@ impl Tls {
     }
 }
 
-/// The fixture plugins, ready to serve: a temporary copy of
-/// `tests/fixtures/plugins` with freshly generated publisher and index keys
-/// substituted for the `FIXTURE:<name>` placeholders, every manifest and the
-/// index signed, and a throwaway TLS identity. Secret keys never touch disk;
-/// `keys/<name>.pub` and `tls/ca.pem` are written for convenience.
+/// The fixture plugins, served: a temporary copy of `tests/fixtures/plugins`
+/// with freshly generated publisher and index keys substituted for the
+/// `FIXTURE:<key>` placeholders, a throwaway TLS identity, an HTTPS server on
+/// loopback serving the copy, and the mock device-login server for
+/// `hello.example`. Then:
+///
+/// * `FIXTURE:test-tls` becomes `ca=<ca.pem>;resolve=<host:port=addr>,…`,
+///   the hello-agent's (test-only) way to reach this server;
+/// * `FIXTURE:sha256(<path>)` and `FIXTURE:size(<path>)` become the digest and
+///   size of that fixture file (after `hello_agent` replaced it, if given);
+/// * every manifest and the index are signed.
+///
+/// Secret keys never touch disk; `keys/<name>.pub` and `tls/ca.pem` are
+/// written for convenience.
 pub struct World {
     pub dir: tempfile::TempDir,
     pub tls: Tls,
+    pub server: FixtureServer,
+    pub device: device::Device,
     keys: BTreeMap<&'static str, KeyPair>,
 }
 
@@ -173,13 +192,28 @@ pub const FIXTURE_KEYS: &[(&str, &[&str])] = &[
     ("fixture-index", &["index.toml"]),
 ];
 
+/// The hello-agent artifact inside the fixture tree.
+pub const HELLO_ARTIFACT: &str = "hello-agent/artifacts/hello-agent";
+
 impl World {
+    /// Prepare with the committed (fake, never-run) hello-agent artifact.
     pub fn prepare(src: &Path) -> Result<Self, String> {
+        Self::prepare_with(src, None)
+    }
+
+    /// Prepare, replacing the hello-agent artifact with a runnable program
+    /// (built from `examples/hello-agent.rs`, or any binary that dispatches
+    /// to [`hello_agent::run`]).
+    pub fn prepare_with(src: &Path, hello_agent: Option<&Path>) -> Result<Self, String> {
         let dir = tempfile::Builder::new()
             .prefix("flintvm-plugin-fixtures-")
             .tempdir()
             .map_err(|e| e.to_string())?;
         copy_tree(src, dir.path()).map_err(|e| format!("copying fixtures: {e}"))?;
+        if let Some(bin) = hello_agent {
+            std::fs::copy(bin, dir.path().join(HELLO_ARTIFACT))
+                .map_err(|e| format!("{}: {e}", bin.display()))?;
+        }
         std::fs::create_dir_all(dir.path().join("keys")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(dir.path().join("tls")).map_err(|e| e.to_string())?;
         let mut keys = BTreeMap::new();
@@ -189,9 +223,15 @@ impl World {
                 .map_err(|e| e.to_string())?;
             keys.insert(*name, kp);
         }
+        let tls = Tls::generate(&dir.path().join("tls/ca.pem"))?;
+        let server = FixtureServer::start(&tls).map_err(|e| e.to_string())?;
+        let device = device::Device::default();
+        device.mount(&server, "https://hello.example");
         let world = Self {
-            tls: Tls::generate(&dir.path().join("tls/ca.pem"))?,
+            tls,
             dir,
+            server,
+            device,
             keys,
         };
         for (name, files) in FIXTURE_KEYS {
@@ -200,6 +240,10 @@ impl World {
                 world.publish_file(file, &world.substitute(&text), name)?;
             }
         }
+        world
+            .server
+            .put_dir(world.dir.path())
+            .map_err(|e| e.to_string())?;
         Ok(world)
     }
 
@@ -227,22 +271,63 @@ impl World {
         sign(&self.keys[name].secret_file, data, "fixture").expect("sign")
     }
 
-    /// Replace every `FIXTURE:<name>` placeholder with that key.
-    pub fn substitute(&self, text: &str) -> String {
-        self.keys.iter().fold(text.to_string(), |t, (name, kp)| {
-            t.replace(&format!("FIXTURE:{name}"), &kp.public)
-        })
+    /// `host:443=addr` for every fixture host.
+    pub fn resolve(&self) -> String {
+        FIXTURE_HOSTS
+            .iter()
+            .map(|h| format!("{h}:443={}", self.server.addr()))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
-    /// Write `text` to `rel` and sign it with key `name`.
+    /// Replace the `FIXTURE:` placeholders.
+    pub fn substitute(&self, text: &str) -> String {
+        let mut t = self.keys.iter().fold(text.to_string(), |t, (name, kp)| {
+            t.replace(&format!("FIXTURE:{name}"), &kp.public)
+        });
+        t = t.replace(
+            "FIXTURE:test-tls",
+            &format!(
+                "ca={};resolve={}",
+                self.tls.ca_file.display(),
+                self.resolve()
+            ),
+        );
+        for (prefix, f) in [("FIXTURE:sha256(", 0usize), ("FIXTURE:size(", 1usize)] {
+            while let Some(i) = t.find(prefix) {
+                let Some(j) = t[i..].find(')') else { break };
+                let rel = t[i + prefix.len()..i + j].to_string();
+                let bytes = std::fs::read(self.path(&rel)).unwrap_or_default();
+                let value = if f == 0 {
+                    crate::trust::sha256_hex(&bytes)
+                } else {
+                    bytes.len().to_string()
+                };
+                t.replace_range(i..i + j + 1, &value);
+            }
+        }
+        t
+    }
+
+    /// Write `text` to `rel`, sign it with key `name`, and serve both.
     pub fn publish_file(&self, rel: &str, text: &str, name: &str) -> Result<(), String> {
         let path = self.path(rel);
+        let sig = self.sign(name, text.as_bytes());
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-        std::fs::write(
-            format!("{}.minisig", path.display()),
-            self.sign(name, text.as_bytes()),
-        )
-        .map_err(|e| format!("{}.minisig: {e}", path.display()))
+        std::fs::write(format!("{}.minisig", path.display()), &sig)
+            .map_err(|e| format!("{}.minisig: {e}", path.display()))?;
+        self.server
+            .put(&format!("/{rel}"), text.as_bytes().to_vec());
+        self.server
+            .put(&format!("/{rel}.minisig"), sig.into_bytes());
+        Ok(())
+    }
+
+    /// Serve a different artifact file (and re-sign the manifest that pins
+    /// it with the new digest): a new release of a fixture program.
+    pub fn replace_artifact(&self, rel: &str, bytes: &[u8]) {
+        std::fs::write(self.path(rel), bytes).unwrap();
+        self.server.put(&format!("/{rel}"), bytes.to_vec());
     }
 }
 
@@ -378,8 +463,32 @@ fn serve_one(
         }
         head.extend_from_slice(&buf[..n]);
     }
-    let line = String::from_utf8_lossy(&head);
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let end = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(head.len())
+        + 4;
+    let text = String::from_utf8_lossy(&head[..end.min(head.len())]).into_owned();
+    let mut words = text.split_whitespace();
+    let method = words.next().unwrap_or("GET").to_string();
+    let path = words.next().unwrap_or("/").to_string();
+    let length = text
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let mut body = head[end.min(head.len())..].to_vec();
+    while body.len() < length {
+        let n = tls.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
     hits.lock().unwrap().push(path.clone());
     let reply = routes.lock().unwrap().get(&path).cloned();
     let (status, extra, body) = match reply {
@@ -390,6 +499,14 @@ fn serve_one(
             Vec::new(),
         ),
         Some(Reply::Status(code)) => (format!("{code} Status"), String::new(), Vec::new()),
+        Some(Reply::Handler(h)) => {
+            let (code, b) = h(&method, &body);
+            (
+                format!("{code} Status"),
+                "Content-Type: application/json\r\n".to_string(),
+                b,
+            )
+        }
         None => (
             "404 Not Found".to_string(),
             String::new(),
