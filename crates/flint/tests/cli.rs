@@ -82,6 +82,49 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
 
+/// Hard per-child deadline: a hung `flintvm connect` fails the test with a
+/// clear message instead of stalling CI until the job timeout.
+const CHILD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// `wait_with_output`, but SIGKILL the child and panic after `limit`.
+fn output_within(child: std::process::Child, limit: Duration, what: &str) -> Output {
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let out = child.wait_with_output();
+        let _ = tx.send(());
+        out
+    });
+    if rx.recv_timeout(limit).is_err() {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let _ = waiter.join();
+        panic!("{what} did not finish within {limit:?}; killed pid {pid}");
+    }
+    waiter.join().unwrap().expect("wait for child")
+}
+
+/// One `flintvm connect vm PORT` round trip: send `payload`, half-close,
+/// collect the echo.
+fn connect_echo(f: &Fixture, payload: &[u8], what: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
+        .args(["connect", "vm", "7000"])
+        .env("FLINTVM_DATA_DIR", f.dir.path())
+        .env("FLINTVM_SOCKET", &f.socket)
+        .env("FLINTVM_FAKE_VMM", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload).unwrap();
+    drop(stdin);
+    output_within(child, CHILD_DEADLINE, what)
+}
+
 fn code(o: &Output) -> i32 {
     o.status
         .code()
@@ -741,70 +784,52 @@ fn exec_detach_prints_pid() {
 
 #[test]
 fn connect_sequential_and_concurrent_echo_is_byte_exact() {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-
-    let f = Fixture::new();
+    let f = std::sync::Arc::new(Fixture::new());
     let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
-    let echo_once = |payload: Vec<u8>| -> Vec<u8> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
-            .args(["connect", "vm", "7000"])
-            .env("FLINTVM_DATA_DIR", f.dir.path())
-            .env("FLINTVM_SOCKET", &f.socket)
-            .env("FLINTVM_FAKE_VMM", "1")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(&payload).unwrap();
-        drop(stdin);
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out.stdout
-    };
-
     for i in 0..50u32 {
         let payload = format!("sequential-{i}-{}-payload", "a".repeat(64)).into_bytes();
-        assert_eq!(echo_once(payload.clone()), payload, "seq {i}");
+        let out = connect_echo(&f, &payload, &format!("sequential connect {i}"));
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert_eq!(out.stdout, payload, "seq {i}");
     }
     let mut threads = Vec::new();
     for i in 0..10u32 {
         let payload = format!("concurrent-{i}-{}-payload", "b".repeat(256)).into_bytes();
-        let data_dir = f.dir.path().to_path_buf();
-        let socket = f.socket.clone();
+        let f = std::sync::Arc::clone(&f);
         threads.push(std::thread::spawn(move || {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
-                .args(["connect", "vm", "7000"])
-                .env("FLINTVM_DATA_DIR", &data_dir)
-                .env("FLINTVM_SOCKET", &socket)
-                .env("FLINTVM_FAKE_VMM", "1")
-                .env("NO_COLOR", "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(&payload).unwrap();
-            drop(stdin);
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success());
+            let out = connect_echo(&f, &payload, &format!("concurrent connect {i}"));
+            assert!(out.status.success(), "stderr: {}", stderr(&out));
             assert_eq!(out.stdout, payload, "concurrent {i}");
         }));
     }
     for t in threads {
         t.join().unwrap();
     }
-    let _ = std::io::stdin().read(&mut [0u8; 0]);
+}
+
+/// Guard against per-process slowness on the connect path (a `flintvm
+/// connect` round trip against the fake VM takes a few ms).
+#[test]
+fn connect_round_trip_is_fast() {
+    let f = Fixture::new();
+    let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let fastest = (0..3)
+        .map(|i| {
+            let start = std::time::Instant::now();
+            let out = connect_echo(&f, b"ping", &format!("connect round trip {i}"));
+            assert!(out.status.success(), "stderr: {}", stderr(&out));
+            assert_eq!(out.stdout, b"ping");
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        fastest < Duration::from_secs(1),
+        "fastest fake connect round trip took {fastest:?} (want < 1 s)"
+    );
 }
 
 #[test]

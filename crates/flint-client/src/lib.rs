@@ -297,9 +297,16 @@ impl Client {
     ) -> Result<(ResponseHead, BufReader<UnixStream>)> {
         let mut s = self.connect()?;
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: flintvmd\r\nUser-Agent: flint-client/{}\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: flintvmd\r\nUser-Agent: flint-client/{}\r\n",
             env!("CARGO_PKG_VERSION")
         );
+        // One Connection header: upgrades send their own `Connection: Upgrade`.
+        if !extra
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        {
+            req.push_str("Connection: close\r\n");
+        }
         if let Some((ct, body)) = &body {
             req.push_str(&format!(
                 "Content-Type: {ct}\r\nContent-Length: {}\r\n",
@@ -726,7 +733,7 @@ impl Client {
         let (head, reader) = self.open(
             "POST",
             &format!("/v1/vms/{}/connect?port={port}", percent(id)),
-            Some(("application/json", b"{}")),
+            None,
             &[("Connection", "Upgrade"), ("Upgrade", "flint-connect")],
         )?;
         if head.status != 101 {
