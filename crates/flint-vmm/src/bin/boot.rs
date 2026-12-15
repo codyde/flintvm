@@ -430,6 +430,8 @@ struct ControlCtx {
     net_policy: Option<flint_net::PolicyHandle>,
     /// Shared userspace-net counters for the additive `stats` op.
     net_stats: Option<Arc<flint_net::NetStats>>,
+    /// Named-network peer directory, updated live by flintd.
+    net_directory: Option<flint_net::PeerDirectoryHandle>,
 }
 
 struct ControlReply {
@@ -598,6 +600,33 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                         "policy": handle.policy_json(),
                     })),
                     Err(e) => json_line(serde_json::json!({"ok": false, "error": e})),
+                };
+                ControlReply { line, stop: false }
+            }
+            "net_directory" => {
+                let Some(dir) = ctx.net_directory.clone() else {
+                    return ControlReply {
+                        line: json_line(serde_json::json!({
+                            "ok": false,
+                            "error": "network directory needs a named network (--net-config)"
+                        })),
+                        stop: false,
+                    };
+                };
+                let members: Result<Vec<flint_net::NetMember>, _> = match v.get("members") {
+                    Some(m) => serde_json::from_value(m.clone()),
+                    None => Ok(Vec::new()),
+                };
+                let line = match members {
+                    Ok(members) => {
+                        dir.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replace(&members);
+                        json_line(serde_json::json!({"ok": true, "members": members.len()}))
+                    }
+                    Err(e) => json_line(
+                        serde_json::json!({"ok": false, "error": format!("bad members: {e}")}),
+                    ),
                 };
                 ControlReply { line, stop: false }
             }
@@ -1390,6 +1419,8 @@ struct FileConfig {
     net_policy: Option<String>,
     /// Allow the host LAN / link-local / metadata ranges in `full` mode.
     allow_lan: Option<bool>,
+    /// Named-network membership file written by flintd.
+    net_config: Option<PathBuf>,
     store: Option<PathBuf>,
     /// Stable per-clone identity; sets a deterministic virtio-net MAC.
     clone_id: Option<u64>,
@@ -1602,7 +1633,7 @@ fn print_usage(bin: &str) {
         env!("CARGO_PKG_VERSION")
     );
     println!(
-        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--net-policy SPEC|@FILE] [--allow-lan] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--share TAG=/host/path[:ro]] [--share-owner UID[:GID]] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
+        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--net-policy SPEC|@FILE] [--allow-lan] [--net-config <path>] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--share TAG=/host/path[:ro]] [--share-owner UID[:GID]] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
     );
     println!(
         "   or: {bin} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]"
@@ -1639,6 +1670,7 @@ fn main() {
     let mut net_dhcp = true;
     let mut net_policy: Option<String> = None;
     let mut net_allow_lan = false;
+    let mut net_config_path: Option<PathBuf> = None;
     let mut vsock_uds: Option<PathBuf> = None;
     let mut store: Option<PathBuf> = None;
     let mut name: Option<String> = None;
@@ -1733,6 +1765,10 @@ fn main() {
                 );
             }
             "--allow-lan" => net_allow_lan = true,
+            "--net-config" => {
+                net_config_path =
+                    Some(PathBuf::from(it.next().expect("--net-config needs a path")));
+            }
             "--store" => {
                 store = Some(PathBuf::from(it.next().expect("--store needs a path")));
             }
@@ -1881,6 +1917,21 @@ fn main() {
     if net_policy.is_none() {
         net_policy = cfg.net_policy.clone();
     }
+    if net_config_path.is_none() {
+        net_config_path = cfg
+            .net_config
+            .as_deref()
+            .map(|p| path_or_exit("config net_config", p, &cwd));
+    }
+    if net_config_path.is_some() {
+        if matches!(net_mode, NetMode::None) {
+            net_mode = NetMode::User;
+        }
+        if matches!(net_mode, NetMode::Vmnet(_)) {
+            eprintln!("--net-config needs the userspace network stack (--net user)");
+            process::exit(2);
+        }
+    }
     if cfg.allow_lan == Some(true) {
         net_allow_lan = true;
     }
@@ -1960,6 +2011,29 @@ fn main() {
         process::exit(2);
     }
 
+    // Named-network membership (optional): overlay IP, self names and the peer
+    // directory. Parsed before the sandbox is applied.
+    let overlay_cfg = match &net_config_path {
+        Some(path) => {
+            let text = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("--net-config {}: {e}", path.display());
+                process::exit(2);
+            });
+            let parsed: flint_net::NetConfigFile =
+                serde_json::from_str(&text).unwrap_or_else(|e| {
+                    eprintln!("--net-config {}: {e}", path.display());
+                    process::exit(2);
+                });
+            Some(
+                flint_net::OverlayConfig::from_file(&parsed).unwrap_or_else(|e| {
+                    eprintln!("--net-config: {e}");
+                    process::exit(2);
+                }),
+            )
+        }
+        None => None,
+    };
+
     // Build the userspace config once so the virtio device and the guest cmdline
     // agree. The guest MAC is stable unless a clone id selects a distinct one;
     // the gateway MAC is always stable (a restore keeps the guest's ARP cache
@@ -1976,6 +2050,7 @@ fn main() {
             net_cfg.policy = policy;
         }
         net_cfg.emit_denial_events = true;
+        net_cfg.overlay = overlay_cfg;
         if let Some(dns) = net_dns {
             net_cfg.dns_server = Some(std::net::SocketAddrV4::new(dns, 53));
         }
@@ -2398,6 +2473,7 @@ fn main() {
                 stop_requested: stop_requested.clone(),
                 net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
                 net_stats: ctx.user_net.as_ref().map(|n| n.stats_handle()),
+                net_directory: ctx.user_net.as_ref().and_then(|n| n.overlay_directory()),
             }),
         );
     }
@@ -3055,6 +3131,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
                 stop_requested: stop_requested.clone(),
                 net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
                 net_stats: ctx.user_net.as_ref().map(|n| n.stats_handle()),
+                net_directory: ctx.user_net.as_ref().and_then(|n| n.overlay_directory()),
             }),
         );
     }
@@ -3346,6 +3423,7 @@ mod control_tests {
             stop_requested: Arc::new(AtomicBool::new(false)),
             net_policy: None,
             net_stats: None,
+            net_directory: None,
         }
     }
     #[test]

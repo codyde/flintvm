@@ -21,6 +21,10 @@ flint run -d --name web            # boot in the background (detach)
 flint ls                           # NAME FROM STATE IMAGE CPUS MEM PORTS AGE ID
 flint logs web                     # guest console
 flint stop web && flint rm web
+
+flint network create app           # named network: peer DNS + direct TCP/UDP
+flint run -d --name db --network app --alias database postgres
+flint run --network app -- psql -h database   # resolves db/database from any member
 ```
 
 `flint run --timings` prints where a create spent its time (image resolve, disk
@@ -125,7 +129,7 @@ never written into the image; they are runtime secrets.
 
 | Command | Notes |
 |---|---|
-| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p/--publish [ADDR:]HOST:GUEST` (default binds 127.0.0.1; non-loopback prints a warning), `--net full\|none\|dev\|llm\|allow:<…>`, `--label`, `--idle SECS` (0/off disables, 30m/1h accepted; default off), `-t`, `-d`, `--keep`, `--entrypoint CMD`, `--no-cmd`, `--restart no\|on-failure\|always`. `-d` runs the image ENTRYPOINT+CMD as a supervised service (single-shell CMDs are treated as no service); override CMD with trailing args, ENTRYPOINT with `--entrypoint`, status via `inspect` and output via `logs` |
+| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p/--publish [ADDR:]HOST:GUEST` (default binds 127.0.0.1; non-loopback prints a warning), `--net full\|none\|dev\|llm\|allow:<…>`, `--network NETWORK`, `--alias NAME` (repeatable), `--label`, `--idle SECS` (0/off disables, 30m/1h accepted; default off), `-t`, `-d`, `--keep`, `--entrypoint CMD`, `--no-cmd`, `--restart no\|on-failure\|always`. `-d` runs the image ENTRYPOINT+CMD as a supervised service (single-shell CMDs are treated as no service); override CMD with trailing args, ENTRYPOINT with `--entrypoint`, status via `inspect` and output via `logs` |
 | `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error` or `--filter label=k=v`, `--tree` (nest forks under their source VM), `--json` (array). `FROM` shows fork lineage (`snap:<snapshot>` / `ws:<workspace>`; JSON `lineage`). Idle-paused VMs show `paused (idle)` and JSON `paused_reason: "idle"`; `idle_secs` is the per-VM override |
 | `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` cwd, `-u` user |
 | `shell NAME [-- SHELL]` | interactive PTY, resize forwarded (Ctrl-] detaches) |
@@ -136,16 +140,16 @@ never written into the image; they are runtime secrets.
 | `pause` / `resume` | hidden; process freeze until the VMM grows pause ops |
 | `snapshot NAME [--name S] [--label k=v] [--allow-secrets-in-snapshot]` | snapshot a running VM with at most 4 vCPUs (5+ is refused with a hint). `run --cpus N` is clamped to the host's core count at create, so the guard is on the VM's actual vCPUs; inherits VM labels. Refuses if managed secrets cannot be confirmed cleared; the override snapshots anyway with a `snapshot.warning` event |
 | `snapshots ls [--vm NAME] [--label k=v]` / `inspect KEY` / `rm KEY [--force]` / `prune [--dry-run]` | `KEY` is a name, id or `VM/NAME`; deleting a snapshot with forks needs `--force`; a missing `rm` name hints that snapshots go with their VM (`flint rm VM`); prune removes orphaned records/dirs |
-| `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p [ADDR:]HOST:GUEST] [--mount HOST:GUEST[:ro]] [--net full\|none\|dev\|llm\|allow:…] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace (`-p` binds 127.0.0.1 by default; non-loopback warns) |
+| `workspace create NAME [--repo PATH\|URL] [--image agent\|IMAGE] [--cpus N] [-m SIZE] [-p [ADDR:]HOST:GUEST] [--mount HOST:GUEST[:ro]] [--net full\|none\|dev\|llm\|allow:…] [--network NETWORK] [--alias NAME] [-e K=V] [--secret NAME=@file\|env:VAR\|value] [--idle SECS]` | persistent agent workspace: named VM, own disk, `/work` repo, warm stop/resume, secrets stored 0600 outside the VM disk, forwards tied to the workspace (`-p` binds 127.0.0.1 by default; non-loopback warns) |
 | `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
 | `workspace exec NAME -- CMD` / `workspace shell NAME` | starts/resumes the workspace first; also works on forks |
 | `workspace stop NAME [--cold] [--allow-secrets-in-snapshot]` / `workspace start NAME` | default warm stop snapshots memory+disk (~20 ms resume, processes intact); `--cold` keeps only the disk; refuses if managed secrets cannot be confirmed cleared unless overridden |
-| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--allow-secrets-in-snapshot] [--idle SECS] [--publish [ADDR:]HOST:GUEST] [--no-start]` | parallel clones from the workspace's current state; secrets are scrubbed and confirmed cleared before the internal snapshot (fail-closed unless `--allow-secrets-in-snapshot`); clones get secrets cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely); `--idle` overrides the inherited timeout; `-p/--publish` repeats per clone, or uses `HOST+:GUEST` to increment per clone (`8081+:3000` → clone i host `8081+i`), fails up front if any host port is taken and prints the PORTS mapping per clone |
+| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--allow-secrets-in-snapshot] [--idle SECS] [--publish [ADDR:]HOST:GUEST] [--no-start] [--network NET] [--alias NAME]` | parallel clones from the workspace's current state; secrets are scrubbed and confirmed cleared before the internal snapshot (fail-closed unless `--allow-secrets-in-snapshot`); clones get secrets cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely); `--idle` overrides the inherited timeout; `-p/--publish` repeats per clone, or uses `HOST+:GUEST` to increment per clone (`8081+:3000` → clone i host `8081+i`), fails up front if any host port is taken and prints the PORTS mapping per clone; network inherited from the workspace unless `--network` is given (`--alias` single-clone only) |
 | `workspace diff NAME` / `workspace pull NAME [--branch B]` | clone mode: git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree). With a `--mount …:/work` live workspace, `pull` reports that the host directory is already the source of truth |
 | `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
 | `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
 | `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
-| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [-p/--publish [ADDR:]HOST:GUEST] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--publish` repeats per clone or `HOST+:GUEST` increments per clone (`8081+:3000` → clone i host `8081+i`), validates all host ports up front and prints the PORTS mapping per clone; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
+| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [-p/--publish [ADDR:]HOST:GUEST] [--no-start] [--timings] [--network NET] [--alias NAME]` | restores in parallel; each clone gets a distinct MAC, a clock/RNG reseed and (if the source was on a named network) its own network name/overlay IP; `--network` overrides the network, `--alias` is single-clone only; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--publish` repeats per clone or `HOST+:GUEST` increments per clone (`8081+:3000` → clone i host `8081+i`), validates all host ports up front and prints the PORTS mapping per clone; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops, resumes a paused VM and keeps it awake while followed; `--vmm` shows VMM events/diagnostics |
 | `build -f Flintfile -t NAME` | build an image from a Flintfile in a throwaway VM (see below); `--no-cache`, `--cpus`, `-m`, `--disk`, `--label` |
@@ -155,6 +159,7 @@ never written into the image; they are runtime secrets.
 | `events` | SSE stream of state changes, one line per event, `--json`; includes `net.denied` for blocked egress |
 | `net log NAME [--since N] [--limit N]` | recent egress decisions (action, protocol, destination, domain, reason, bytes) |
 | `net policy NAME [SPEC]` | print the live policy, or replace it (`full`, `none`, `dev`, `llm`, `allow:<…>`, JSON) |
+| `network create NAME` / `network ls` / `network rm NAME` | named userspace networks: private `10.89.N.0/24` overlay, DNS by VM name/alias, direct VMM-to-VMM TCP/UDP. `rm` refuses while VMs or snapshots reference it. Same-network peers are allowed even under `--net none --network NAME`/allowlists; other traffic and other networks stay isolated. See `docs/NETWORKING.md` |
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintd.plist` |
 | `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`) |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |
@@ -163,6 +168,13 @@ never written into the image; they are runtime secrets.
 
 Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color`,
 `-q/--quiet`.
+
+`--net none` without `--network` boots the VM with **no network device at all**
+(only loopback; no `eth0`) — a stronger boundary than a policy-blocked NIC.
+`--net none --network NAME` instead keeps the userspace NIC with policy `none`
+so same-network peers resolve/connect while all other egress is blocked; live
+`flint net policy NAME none` / JSON policy `none` blocks egress on an existing
+userspace NIC. `--alias` requires `--network`.
 
 ## Files
 
@@ -180,11 +192,14 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
     disk.img           APFS clone of the image base (writable copy)
     console.log        guest console
     vmm.log            VMM diagnostics + machine-readable events
+    net.json           named-network membership + peer directory (written at start)
     snapshots/<name>/  vmstate, memory, gic, disk, manifest
 
 /tmp/flint-<uid>/<id>/ # short socket paths (AF_UNIX limit is 104 bytes)
     vsock.sock          Firecracker-style vsock UDS (+ vsock.sock_5253)
-    control.sock        line-JSON VMM control
+    control.sock        line-JSON VMM control (also receives net_directory pushes)
+    peer.sock           named-network peer TCP listener (per network member)
+    udp.sock            named-network peer UDP datagram socket
 ```
 
 ## Environment
@@ -216,7 +231,9 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
 ```
 GET  /v1/info                      host, versions, capabilities, budget
 GET  /v1/vms                       {"vms": [...]}; `?label=k=v` filters (repeatable)
-POST /v1/vms                       create (and boot unless start=false); optional idle_secs, entrypoint, no_cmd, restart ("no"|"on-failure"|"always"); response includes service_spec/service status
+GET/POST /v1/networks              list {"networks":[...]} / create {"name": "..."} (subnet 10.89.N.0/24)
+GET/DELETE /v1/networks/{name}     inspect (members in vms[]) / remove (409 while VMs or snapshots use it)
+POST /v1/vms                       create (and boot unless start=false); optional idle_secs, network, aliases[], entrypoint, no_cmd, restart ("no"|"on-failure"|"always"); response includes service_spec/service status
 GET/DELETE /v1/vms/{key}           ?force=1 to remove a running VM
 POST /v1/vms/{key}/start|stop|pause|resume
 POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}; body may set env/cwd/user/stdin/image_exec
@@ -228,19 +245,19 @@ GET  /v1/vms/{key}/shell           HTTP upgrade to a raw bidirectional stream
 GET  /v1/vms/{key}/logs            ?follow=1&tail=N
 GET/PUT /v1/vms/{key}/files?path=  guest agent file access
 POST /v1/vms/{key}/snapshots       {"name": "...", "labels": {...}, "allow_secrets_in_snapshot": false}
-POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "idle_secs"?: N, "ports"?: [{host, guest, bind?, stride?}], "start": true}
+POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "idle_secs"?: N, "ports"?: [{host, guest, bind?, stride?}], "start": true, "network"?: "NET", "aliases"?: ["ALIAS"]}
                                    ports default empty; stride: 1 expands HOST+:GUEST per clone; all bindable/unique ports validated before any clone is created
                                    → {"vms": [...], "timings": [{name, total_ms, chain_copy_ms, db_insert_ms, spawn_ms, vmm_running_ms, agent_sync_ms, finalize_ms}]}
 GET  /v1/snapshots?vm=NAME&label=k=v   list
 POST /v1/snapshots/prune           {"dry_run": false} → {"pruned": ["vm/name", ...]}
 DELETE /v1/snapshots/{key}?force=1 remove (refuses if live forks use it)
-GET/POST /v1/workspaces           list (?size=1 adds disk_bytes) {"workspaces":[...]} / create {name, image?, repo?, cpus?, mem_mib?, mounts?, ports?, net?, env?, secrets?, host_repo?, idle_secs?}
+GET/POST /v1/workspaces           list (?size=1 adds disk_bytes) {"workspaces":[...]} / create {name, image?, repo?, cpus?, mem_mib?, mounts?, ports?, net?, network?, aliases?, env?, secrets?, host_repo?, idle_secs?}
 POST /v1/workspaces/gc            {freed_bytes, pruned, workspaces:[{name,disk_bytes,snapshots}]}
 GET/DELETE /v1/workspaces/{name}  inspect / remove (?force=1 survives forks)
 GET/POST /v1/workspaces/{name}/secrets   names only / {set:{...}, unset:[names]} → names
 POST /v1/workspaces/{name}/start  start or resume (warm restore or cold boot)
 POST /v1/workspaces/{name}/stop   {"cold": false, "allow_secrets_in_snapshot": false} → warm snapshot+stop; {"cold": true} keeps disk only
-POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "allow_secrets_in_snapshot", "idle_secs"?, "ports"?, "start"} → {"vms": [...]}
+POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "allow_secrets_in_snapshot", "idle_secs"?, "ports"?, "start", "network"?, "aliases"?} → {"vms": [...]}
 POST /v1/workspaces/{name}/diff   {"diff": "...", "base_commit": "..."}
 POST /v1/workspaces/{name}/pull   {"branch"?} → {"branch", "commit", "host_repo"}
 GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress; "agent" builds the bundled image)
@@ -438,6 +455,9 @@ keep_secrets, allow_shared_writes, allow_secrets_in_snapshot, idle_secs, ports, 
 
 ```sh
 cargo test -p flint-api -p flint-client -p flintd -p flint
+cargo test -p flint-net --test overlay      # two-guest DNS/TCP/UDP/isolation
+tests/net-vm-e2e.sh                         # M1: named networks, postgres, forks, perf
+tests/e2e-mac.sh                            # M1: full suite
 ```
 
 All of it runs on any host with the fake backend; the process backend needs

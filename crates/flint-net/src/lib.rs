@@ -32,6 +32,7 @@
 pub mod audit;
 pub mod dhcp;
 pub mod dns;
+pub mod overlay;
 pub mod policy;
 pub mod resolver;
 mod runner;
@@ -39,6 +40,10 @@ mod stack;
 pub mod wire;
 
 pub use audit::{AuditEntry, AuditLog};
+pub use overlay::{
+    NetConfigFile, NetMember, OverlayConfig, PeerDirectory, PeerDirectoryHandle, PeerTcpHello,
+    UdpHeader,
+};
 pub use policy::{Cidr, Decision, Mode, Policy, PolicyHandle};
 pub use runner::{UserNet, UserNetBackend, start};
 pub use stack::{NetConfig, NetStack, NetStats, PortForward, StatsSnapshot};

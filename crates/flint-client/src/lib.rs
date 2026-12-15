@@ -734,6 +734,31 @@ impl Client {
         self.request_body("POST", &format!("/v1/vms/{}/fork", percent(id)), req)
     }
 
+    // -- named networks ----------------------------------------------------
+
+    pub fn list_networks(&self) -> Result<Vec<NetworkInfo>> {
+        let list: NetworkList = self.request("GET", "/v1/networks")?;
+        Ok(list.networks)
+    }
+
+    pub fn create_network(&self, name: &str) -> Result<NetworkInfo> {
+        self.request_body(
+            "POST",
+            "/v1/networks",
+            &CreateNetworkRequest {
+                name: name.to_string(),
+            },
+        )
+    }
+
+    pub fn get_network(&self, name: &str) -> Result<NetworkInfo> {
+        self.request("GET", &format!("/v1/networks/{}", percent(name)))
+    }
+
+    pub fn remove_network(&self, name: &str) -> Result<()> {
+        self.request_no_body("DELETE", &format!("/v1/networks/{}", percent(name)))
+    }
+
     // -- workspaces --------------------------------------------------------
 
     pub fn create_workspace(&self, req: &WorkspaceCreateRequest) -> Result<WorkspaceInfo> {

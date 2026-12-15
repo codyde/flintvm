@@ -103,6 +103,39 @@ pub fn refusal_response(query: &[u8], info: &QueryInfo) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build a local authoritative-style response for a named-network peer. An A
+/// question gets the overlay address (or 127.0.0.1 for the VM's own name); any
+/// other query type gets NOERROR with no answers, so clients that probe AAAA
+/// alongside A do not fall through to the host resolver.
+pub fn peer_response(query: &[u8], info: &QueryInfo, ip: Ipv4Addr, ttl: u32) -> Option<Vec<u8>> {
+    if query.len() < 12 || info.question_end > query.len() {
+        return None;
+    }
+    let qflags = u16::from_be_bytes([query[2], query[3]]);
+    let rd = qflags & 0x0100;
+    let opcode = qflags & 0x7800;
+    let answer = info.qtype == 1;
+    let flags = 0x8000 | opcode | rd | 0x0400 /* AA */ | 0x0080 /* RA */;
+    let mut out = Vec::with_capacity(info.question_end + if answer { 16 } else { 0 });
+    out.extend_from_slice(&query[..2]);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&(if answer { 1u16 } else { 0 }).to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    out.extend_from_slice(&query[12..info.question_end]);
+    if answer {
+        // Name pointer to the question at offset 12.
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        out.extend_from_slice(&1u16.to_be_bytes()); // type A
+        out.extend_from_slice(&1u16.to_be_bytes()); // class IN
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+    }
+    Some(out)
+}
+
 /// All IPv4 A records in a response as (address, TTL seconds).
 pub fn parse_a_answers(pkt: &[u8]) -> Vec<(Ipv4Addr, u32)> {
     let mut out = Vec::new();
@@ -203,6 +236,25 @@ mod tests {
         assert_eq!(u16::from_be_bytes([r[4], r[5]]), 1);
         assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0);
         assert_eq!(&r[12..], &q[12..], "question echoed verbatim");
+    }
+
+    #[test]
+    fn peer_response_answers_a_and_noerrors_other_types() {
+        let q = query("db", 0x4242);
+        let info = parse_query(&q).unwrap();
+        let r = peer_response(&q, &info, Ipv4Addr::new(10, 89, 1, 2), 5).unwrap();
+        assert_eq!(&r[0..2], &[0x42, 0x42]);
+        assert_eq!(r[3] & 0x0F, 0, "NOERROR");
+        assert_eq!(u16::from_be_bytes([r[6], r[7]]), 1);
+        let answers = parse_a_answers(&r);
+        assert_eq!(answers, vec![(Ipv4Addr::new(10, 89, 1, 2), 5)]);
+        // AAAA gets NOERROR with zero answers instead of being forwarded.
+        let mut q6 = q.clone();
+        q6[q.len() - 3] = 28;
+        let info6 = parse_query(&q6).unwrap();
+        let r6 = peer_response(&q6, &info6, Ipv4Addr::new(10, 89, 1, 2), 5).unwrap();
+        assert_eq!(u16::from_be_bytes([r6[6], r6[7]]), 0);
+        assert!(parse_a_answers(&r6).is_empty());
     }
 
     #[test]

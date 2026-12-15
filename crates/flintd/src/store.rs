@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS vms (
     workdir TEXT,
     user TEXT,
     net TEXT,
+    network TEXT,
+    network_ip TEXT,
+    aliases TEXT NOT NULL DEFAULT '[]',
     agent INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     cmdline_extra TEXT NOT NULL DEFAULT '',
@@ -113,6 +116,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     cpus INTEGER NOT NULL,
     image TEXT NOT NULL,
     net TEXT,
+    network TEXT,
     env TEXT NOT NULL DEFAULT '{}',
     workdir TEXT,
     user TEXT,
@@ -153,6 +157,11 @@ CREATE TABLE IF NOT EXISTS images (
     created_at_ms INTEGER NOT NULL,
     labels TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS networks (
+    name TEXT PRIMARY KEY,
+    subnet_octet INTEGER NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL
+);
 "#;
 
 impl StateStore {
@@ -191,6 +200,10 @@ impl StateStore {
             "ALTER TABLE snapshots ADD COLUMN exposed_ports TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE snapshots ADD COLUMN service_spec TEXT",
             "ALTER TABLE snapshots ADD COLUMN service TEXT",
+            "ALTER TABLE vms ADD COLUMN network TEXT",
+            "ALTER TABLE vms ADD COLUMN network_ip TEXT",
+            "ALTER TABLE vms ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE snapshots ADD COLUMN network TEXT",
             "ALTER TABLE vms ADD COLUMN lineage TEXT",
         ] {
             let _ = conn.execute(sql, []);
@@ -215,9 +228,9 @@ impl StateStore {
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,exposed_ports,
                 service_spec,service,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason,lineage)
+                idle_secs,paused_reason,lineage,network,network_ip,aliases)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
+                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38)",
             params![
                 i.id,
                 i.name,
@@ -258,6 +271,9 @@ impl StateStore {
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
                 i.lineage,
+                i.network,
+                i.network_ip,
+                serde_json::to_string(&i.aliases).unwrap_or_else(|_| "[]".into()),
             ],
         )?;
         Ok(())
@@ -271,7 +287,8 @@ impl StateStore {
                 ports=?15,cmd=?16,exposed_ports=?17,service_spec=?18,service=?19,kernel=?20,
                 rootfs=?21,vm_dir=?22,console_log=?23,vmm_log=?24,
                 workdir=?25,user=?26,net=?27,agent=?28,last_error=?29,cmdline_extra=?30,
-                volumes=?31,idle_secs=?32,paused_reason=?33,lineage=?34 WHERE id=?1",
+                volumes=?31,idle_secs=?32,paused_reason=?33,lineage=?34,network=?35,
+                network_ip=?36,aliases=?37 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -311,6 +328,9 @@ impl StateStore {
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
                 i.lineage,
+                i.network,
+                i.network_ip,
+                serde_json::to_string(&i.aliases).unwrap_or_else(|_| "[]".into()),
             ],
         )?;
         Ok(())
@@ -490,9 +510,9 @@ impl StateStore {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
                 mem_mib,cpus,image,net,env,workdir,user,cmd,exposed_ports,service_spec,service,
-                labels,agent,volumes,idle_secs)
+                labels,agent,volumes,idle_secs,network)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24)",
+                ?21,?22,?23,?24,?25)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
                 s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
@@ -505,7 +525,8 @@ impl StateStore {
                 serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
                 s.agent as i64,
                 serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
-                s.idle_secs.map(|v| v as i64)
+                s.idle_secs.map(|v| v as i64),
+                s.network
             ],
         )?;
         Ok(())
@@ -560,6 +581,79 @@ impl StateStore {
         Ok(())
     }
 
+    // -- networks ----------------------------------------------------------
+
+    fn map_network(r: &rusqlite::Row<'_>) -> rusqlite::Result<NetworkInfo> {
+        let octet: i64 = r.get("subnet_octet")?;
+        Ok(NetworkInfo {
+            name: r.get("name")?,
+            subnet: flint_net_subnet(octet as u8),
+            created_at_ms: r.get("created_at_ms")?,
+            vms: Vec::new(),
+        })
+    }
+
+    pub fn insert_network(&self, name: &str, octet: u8, created_at_ms: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO networks (name,subnet_octet,created_at_ms) VALUES (?1,?2,?3)",
+            params![name, octet as i64, created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_network(&self, name: &str) -> Result<Option<NetworkInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT * FROM networks WHERE name=?1",
+                [name],
+                Self::map_network,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_networks(&self) -> Result<Vec<NetworkInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM networks ORDER BY name")?;
+        let rows = stmt.query_map([], Self::map_network)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_network(&self, name: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM networks WHERE name=?1", [name])?;
+        Ok(())
+    }
+
+    pub fn network_octet(&self, name: &str) -> Result<Option<u8>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT subnet_octet FROM networks WHERE name=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|v| v as u8))
+    }
+
+    pub fn next_network_octet(&self) -> Result<Option<u8>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT subnet_octet FROM networks ORDER BY subnet_octet")?;
+        let used: Vec<u8> = stmt
+            .query_map([], |r| Ok(r.get::<_, i64>(0)? as u8))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for octet in 1..=254u8 {
+            if !used.contains(&octet) {
+                return Ok(Some(octet));
+            }
+        }
+        Ok(None)
+    }
+
     // -- images ------------------------------------------------------------
 
     pub fn upsert_image(&self, img: &ImageInfo) -> Result<()> {
@@ -612,6 +706,10 @@ fn json_map(s: String) -> std::collections::BTreeMap<String, String> {
     serde_json::from_str(&s).unwrap_or_default()
 }
 
+fn flint_net_subnet(octet: u8) -> String {
+    format!("10.89.{octet}.0/24")
+}
+
 fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
     let state: String = r.get("state")?;
     let ports: String = r.get("ports")?;
@@ -655,6 +753,10 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             workdir: r.get("workdir")?,
             user: r.get("user")?,
             net: r.get("net")?,
+            network: r.get("network").unwrap_or(None),
+            network_ip: r.get("network_ip").unwrap_or(None),
+            aliases: serde_json::from_str(&r.get::<_, String>("aliases").unwrap_or_default())
+                .unwrap_or_default(),
             volumes: serde_json::from_str(&r.get::<_, String>("volumes").unwrap_or_default())
                 .unwrap_or_default(),
             agent: r.get::<_, i64>("agent")? != 0,
@@ -686,6 +788,7 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         cpus: r.get::<_, i64>("cpus")?.max(0) as u32,
         image: r.get("image")?,
         net: r.get("net")?,
+        network: r.get("network").unwrap_or(None),
         volumes: serde_json::from_str(&r.get::<_, String>("volumes").unwrap_or_default())
             .unwrap_or_default(),
         env: json_map(r.get::<_, String>("env").unwrap_or_default()),
@@ -750,6 +853,9 @@ mod tests {
                 workdir: Some("/".into()),
                 user: None,
                 net: Some("user".into()),
+                network: None,
+                network_ip: None,
+                aliases: vec![],
                 volumes: vec![],
                 kernel: "/k".into(),
                 rootfs: "/r".into(),
@@ -810,6 +916,9 @@ mod tests {
         });
         r.info.idle_secs = Some(42);
         r.info.paused_reason = Some("idle".into());
+        r.info.network = Some("backend".into());
+        r.info.network_ip = Some("10.89.3.7".into());
+        r.info.aliases = vec!["db".into(), "postgres".into()];
         s.insert_vm(&r).unwrap();
 
         let got = s.get_vm("fields").unwrap().unwrap().info;
@@ -829,6 +938,9 @@ mod tests {
         assert_eq!(svc.restarts, 3);
         assert_eq!(got.idle_secs, Some(42));
         assert_eq!(got.paused_reason.as_deref(), Some("idle"));
+        assert_eq!(got.network.as_deref(), Some("backend"));
+        assert_eq!(got.network_ip.as_deref(), Some("10.89.3.7"));
+        assert_eq!(got.aliases, vec!["db", "postgres"]);
 
         // Exercise the UPDATE path/placeholder numbering too.
         let mut updated = s.get_vm("fields").unwrap().unwrap();
@@ -845,6 +957,9 @@ mod tests {
         });
         updated.info.idle_secs = Some(0);
         updated.info.paused_reason = None;
+        updated.info.network = Some("frontend".into());
+        updated.info.network_ip = Some("10.89.4.2".into());
+        updated.info.aliases = vec!["web".into()];
         s.update_vm(&updated).unwrap();
         let got = s.get_vm("fields").unwrap().unwrap().info;
         assert_eq!(got.lineage.as_deref(), Some("ws:blog"));
@@ -857,6 +972,9 @@ mod tests {
         assert_eq!(svc.error.as_deref(), Some("boom"));
         assert_eq!(got.idle_secs, Some(0));
         assert_eq!(got.paused_reason, None);
+        assert_eq!(got.network.as_deref(), Some("frontend"));
+        assert_eq!(got.network_ip.as_deref(), Some("10.89.4.2"));
+        assert_eq!(got.aliases, vec!["web"]);
     }
 
     #[test]
@@ -876,6 +994,7 @@ mod tests {
             cpus: 2,
             image: "alpine".into(),
             net: Some("user".into()),
+            network: None,
             volumes: vec![],
             agent: true,
             env: [("PATH".into(), "/bin".into())].into(),
@@ -898,5 +1017,52 @@ mod tests {
             s.get_snapshot_by_name("vm1", "base").unwrap().unwrap().id,
             "s1"
         );
+    }
+
+    #[test]
+    fn snapshot_network_and_service_fields_round_trip() {
+        let s = StateStore::open_memory().unwrap();
+        let snap = SnapshotInfo {
+            id: "s2".into(),
+            name: "net-base".into(),
+            vm_id: "vm2".into(),
+            vm_name: "two".into(),
+            created_at_ms: 6,
+            path: "/p2".into(),
+            kind: "full".into(),
+            parent: None,
+            size_bytes: 20,
+            mem_mib: 256,
+            cpus: 1,
+            image: "postgres".into(),
+            net: Some("none".into()),
+            network: Some("backend".into()),
+            volumes: vec![],
+            agent: true,
+            env: Default::default(),
+            workdir: None,
+            user: Some("postgres".into()),
+            cmd: vec!["postgres".into()],
+            exposed_ports: vec!["5432/tcp".into()],
+            service_spec: Some(ServiceSpec {
+                argv: vec!["postgres".into()],
+                env: Default::default(),
+                cwd: None,
+                user: Some("postgres".into()),
+                restart: RestartPolicy::Always,
+                stop_signal: Some("SIGINT".into()),
+            }),
+            service: None,
+            labels: Default::default(),
+            idle_secs: Some(30),
+        };
+        s.insert_snapshot(&snap).unwrap();
+        let got = s.get_snapshot("s2").unwrap().unwrap();
+        assert_eq!(got.network.as_deref(), Some("backend"));
+        assert_eq!(got.net.as_deref(), Some("none"));
+        assert_eq!(got.exposed_ports, vec!["5432/tcp"]);
+        assert_eq!(got.service_spec.unwrap().restart, RestartPolicy::Always);
+        assert_eq!(got.user.as_deref(), Some("postgres"));
+        assert_eq!(got.idle_secs, Some(30));
     }
 }

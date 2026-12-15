@@ -11,7 +11,8 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
 FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintd}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/flint-e2e.XXXXXX")
+BASE=${TMPDIR:-/tmp}
+TMP=$(mktemp -d "${BASE%/}/flint-e2e.XXXXXX")
 
 export FLINT_DATA_DIR="$TMP/data"
 export FLINT_SOCKET="$TMP/data/flintd.sock"
@@ -201,6 +202,40 @@ if event.get("kind") != "pong":
     sys.exit(f"unexpected frame: {event}")
 PY
 then pass "raw vsock connect + agent ping"; else fail "raw vsock connect + ping"; fi
+
+# 8b. named network: DNS by name/alias + direct VM-to-VM TCP ----------------
+begin "named network DNS + TCP"
+if "$FLINT" network create e2eapp >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-db --network e2eapp --alias dbalias alpine >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-client --network e2eapp alpine >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-db -- sh -c '(while true; do printf "HTTP/1.0 200 OK\r\n\r\nnet-ok\n" | nc -l -p 7070; done) >/dev/null 2>&1 & echo up' >/dev/null 2>&1; then
+  sleep 1
+  dns_out=$("$FLINT" exec e2e-client -- nslookup dbalias 2>&1)
+  http_out=$("$FLINT" exec e2e-client -- sh -c 'wget -qO- -T 5 http://e2e-db:7070' 2>&1)
+  if echo "$dns_out" | grep -q "10.89." && echo "$http_out" | grep -q "net-ok"; then
+    pass "named network: alias DNS + direct TCP"
+  else
+    fail "named network DNS + TCP" "dns=$dns_out http=$http_out"
+  fi
+  "$FLINT" rm -f e2e-db e2e-client >/dev/null 2>&1
+  "$FLINT" network rm e2eapp >/dev/null 2>&1
+else
+  fail "named network DNS + TCP" "setup failed"
+fi
+
+# 8c. plain --net none boots with no network device at all ------------------
+begin "plain --net none has no NIC"
+if "$FLINT" run -d --name e2e-nonet --net none alpine >/dev/null 2>&1; then
+  links=$("$FLINT" exec e2e-nonet -- sh -c 'ls /sys/class/net' 2>/dev/null | tr -d '\r\n ')
+  if [ "$links" = "lo" ]; then
+    pass "plain --net none has only loopback (no eth0)"
+  else
+    fail "plain --net none has no NIC" "net devices: $links"
+  fi
+  "$FLINT" rm -f e2e-nonet >/dev/null 2>&1
+else
+  fail "plain --net none has no NIC" "boot failed"
+fi
 
 # 9. snapshot list/inspect, prune no-op -----------------------------------
 begin "snapshot metadata"

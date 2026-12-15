@@ -47,6 +47,8 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         start: Some(true),
         parent: None,
         net: args.net.clone(),
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
         kernel: None,
         rootfs: None,
         volumes,
@@ -220,6 +222,14 @@ fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
         && net != "none"
     {
         meta.push_str(&format!(" · net {net}"));
+    }
+    if let Some(network) = &vm.network {
+        let ip = vm
+            .network_ip
+            .as_deref()
+            .map(|ip| format!(" {ip}"))
+            .unwrap_or_default();
+        meta.push_str(&format!(" · network {network}{ip}"));
     }
     if !vm.ports.is_empty() {
         let ports: Vec<String> = vm.ports.iter().map(|p| p.to_string()).collect();

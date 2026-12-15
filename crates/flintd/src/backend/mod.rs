@@ -95,6 +95,8 @@ pub struct StartSpec {
     pub ports: Vec<flint_api::PortMapping>,
     /// "user", "socket_vmnet" or "none".
     pub net: Option<String>,
+    /// Named-network membership file (`--net-config`), written by flintd.
+    pub network_config: Option<PathBuf>,
     /// Host directory shares passed as `--share volN=HOST[:ro]`.
     pub volumes: Vec<flint_api::Volume>,
     /// How long to wait for the guest before declaring boot failure.
@@ -198,6 +200,10 @@ pub trait VmmBackend: Send + Sync {
         let _ = std::fs::remove_file(&spec.control_sock);
         let ready = flint_agent_client::ready_socket_path(&spec.vsock_uds);
         let _ = std::fs::remove_file(&ready);
+        if let Some(dir) = spec.control_sock.parent() {
+            let _ = std::fs::remove_file(dir.join("peer.sock"));
+            let _ = std::fs::remove_file(dir.join("udp.sock"));
+        }
         if let Some(dir) = spec.vsock_uds.parent()
             && let Ok(entries) = std::fs::read_dir(dir)
         {
