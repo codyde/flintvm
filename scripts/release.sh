@@ -158,6 +158,11 @@ note "staging $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/share/flintvm"
 install -m 0755 target/release/flintvm "$STAGE/bin/flintvm"
+# Plugin test seams (fake launchd, crash injection, plain-http login) live
+# behind the dev-only `plugin-test-hooks` feature; never ship them.
+if LC_ALL=C grep -a -q -e FLINTVM_PLUGIN_CRASH_AT -e FLINTVM_PLUGIN_TEST_ "$STAGE/bin/flintvm"; then
+  die "flintvm was built with plugin test hooks; rebuild without --features plugin-test-hooks"
+fi
 install -m 0755 target/release/flintvmd "$STAGE/bin/flintvmd"
 install -m 0755 target/release/flintvm-vmm "$STAGE/bin/flintvm-vmm"
 # 0.1 names, for one minor release: `flint` prints a note and runs flintvm;
