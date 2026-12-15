@@ -16,6 +16,8 @@ fixtures = ["dep:minisign", "dep:rustls", "dep:rcgen"]
 test-hooks = []
 
 [dependencies]
+flint-api = { path = "../flint-api" }
+flint-client = { path = "../flint-client" }
 base64 = "0.22"
 hex = "0.4"
 libc = "0.2"

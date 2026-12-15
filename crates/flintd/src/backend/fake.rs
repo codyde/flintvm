@@ -468,6 +468,42 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
             _ => return,
         };
         match req {
+            Request::TcpConnect { port } => {
+                // A stand-in guest TCP service: an SSH-style banner on 22,
+                // then echo, until the host closes.
+                if write_message(&mut wr, &Event::Connected).is_err() {
+                    return;
+                }
+                if port == 22 {
+                    let _ = wr.write_all(b"SSH-2.0-flint-fake-guest\r\n");
+                    let _ = wr.flush();
+                }
+                let _ = rd
+                    .get_ref()
+                    .set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                let mut buf = [0u8; 8192];
+                loop {
+                    match rd.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            if wr.write_all(&buf[..n]).is_err() || wr.flush().is_err() {
+                                return;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
             Request::Ping => {
                 if write_message(
                     &mut wr,

@@ -14,7 +14,9 @@
 
 pub mod auth;
 pub mod broker;
+pub mod daemon;
 pub mod error;
+pub mod fdpass;
 pub mod fetch;
 pub mod frame;
 pub mod fsx;

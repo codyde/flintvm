@@ -6,8 +6,31 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Changed
+
+- The `flint.owner` label and names starting with `plugin.` are reserved
+  for plugin namespaces. On the main API, create, fork, snapshot and image
+  import refuse the label; create, fork (including `name_prefix`), workspace
+  create/fork and image import refuse the names (400). Nothing else about
+  the main API changed.
+
 ### Added
 
+- **Plugins, milestone 3 (scoped daemon).** flintvmd serves a restricted,
+  capability-gated listener (`flintvmd-plugins.sock`) and the plugin channel
+  answers `{"op":"daemon"}` with a pre-authenticated connection to it
+  (`SCM_RIGHTS`), for the manifest's `[flintvmd].service` only. Each
+  installation gets an owner-stamped namespace (VMs, snapshots, images);
+  foreign objects are indistinguishable from missing ones. Only declared
+  operations, events, guest ports and egress presets; no host mounts or
+  paths, no raw agent port, loopback forwards only; daemon-enforced
+  VM/CPU/memory quotas; mediated guest TCP (`/tcp?port=22`); owner-filtered
+  events. Install and upgrade register the plugin's guest images by digest;
+  `rm`, `auth logout` and upgrade revoke daemon sessions and close their
+  streams; `rm` lists the VMs left behind. New `flintvm plugin adopt NAME
+  VM...`. Main socket: `POST /v1/plugins/sessions`, `DELETE
+  /v1/plugins/{installation}/sessions`, `POST /v1/plugins/images`, `POST
+  /v1/plugins/{installation}/adopt`.
 - **Plugins, milestone 2 (local lifecycle).** `flintvm plugin install` now
   installs: after consent (an interactive prompt, or `--accept-plan-digest`
   with a portable digest of the signed manifest, key and `--set` values) it

@@ -37,6 +37,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 struct Channel {
     r: Box<dyn Read>,
     w: Box<dyn Write>,
+    sock: Option<UnixStream>,
 }
 
 impl Channel {
@@ -49,14 +50,17 @@ impl Channel {
                 // SAFETY: flintvm hands us this descriptor for exactly this purpose.
                 let s = unsafe { UnixStream::from_raw_fd(fd) };
                 let r = s.try_clone().map_err(|e| e.to_string())?;
+                let raw = s.try_clone().map_err(|e| e.to_string())?;
                 Ok(Self {
                     r: Box::new(r),
                     w: Box::new(s),
+                    sock: Some(raw),
                 })
             }
             _ if stdio_ok => Ok(Self {
                 r: Box::new(std::io::stdin()),
                 w: Box::new(std::io::stdout()),
+                sock: None,
             }),
             _ => Err("no FLINTVM_PLUGIN_FD channel".into()),
         }
@@ -78,6 +82,17 @@ impl Channel {
             "value" => Ok(v["value"].as_str().map(str::to_string)),
             "error" if v["code"] == "not_found" => Ok(None),
             _ => Err(format!("broker: {v}")),
+        }
+    }
+
+    /// `daemon`: a fresh connection to the restricted flintvmd listener.
+    fn daemon(&mut self) -> Result<(Value, UnixStream), String> {
+        self.send(&json!({"op": "daemon"}))?;
+        let sock = self.sock.as_ref().ok_or("no channel socket")?;
+        let (v, fd) = crate::fdpass::recv_frame_with_fd(sock).map_err(|e| e.to_string())?;
+        match fd {
+            Some(fd) if frame::op(&v) == "daemon_ok" => Ok((v, UnixStream::from(fd))),
+            _ => Err(format!("daemon: {v}")),
         }
     }
 
@@ -134,6 +149,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         TcpListener::bind(get("listen")).map_err(|e| format!("bind {}: {e}", get("listen")))?;
     println!("hello-agent listening on {}", get("listen"));
     ch.report("ready");
+    let use_daemon = std::env::var("HELLO_DAEMON").is_ok_and(|v| v == "1");
     let page = json!({
         "greeting": get("greeting"),
         "title": get("title"),
@@ -149,6 +165,13 @@ fn serve(args: &[String]) -> Result<(), String> {
         let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 2048];
         let _ = c.read(&mut buf);
+        let page = if use_daemon {
+            let mut p: Value = serde_json::from_str(&page).unwrap_or(Value::Null);
+            p["daemon"] = daemon_probe(&mut ch);
+            p.to_string()
+        } else {
+            page.clone()
+        };
         let _ = c.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
@@ -166,6 +189,25 @@ fn serve(args: &[String]) -> Result<(), String> {
         ch.report("heartbeat");
     }
     Ok(())
+}
+
+/// List VMs through a fresh restricted-listener connection.
+fn daemon_probe(ch: &mut Channel) -> Value {
+    let (ok, mut conn) = match ch.daemon() {
+        Ok(x) => x,
+        Err(e) => return json!({"error": e}),
+    };
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = conn.write_all(b"GET /v1/vms HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let mut out = String::new();
+    let _ = conn.read_to_string(&mut out);
+    let body = out.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+    let vms: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    json!({
+        "images": ok["images"],
+        "status": out.split_whitespace().nth(1).unwrap_or(""),
+        "vms": vms["vms"].as_array().map(|a| a.iter().map(|v| v["name"].clone()).collect::<Vec<_>>()),
+    })
 }
 
 struct Client {

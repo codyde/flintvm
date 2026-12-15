@@ -1,9 +1,9 @@
 # Plugins
 
-**Status: preview, milestone 2 of 5 (local lifecycle).** `flintvm plugin`
+**Status: preview, milestone 3 of 5 (scoped daemon).** `flintvm plugin`
 installs, runs, logs in, upgrades and removes plugins as per-user
-LaunchAgents with Keychain-brokered credentials. Not yet: the scoped
-flintvmd listener that lets a plugin manage VMs (milestone 3), Developer ID
+LaunchAgents with Keychain-brokered credentials, and gives a plugin's
+declared service its own namespace in flintvmd. Not yet: Developer ID
 and notarization checks (milestones 4-5) and the public index (milestone 5).
 The design is in [design/plugins.md](design/plugins.md).
 
@@ -168,6 +168,23 @@ upgrade is in progress, `releases/`, `config/`, `state/` (the plugin's own
 data), `logs/`, `health/` and `r/` (sockets). Plugins install into
 `~/.flintvm` only: launchd starts them at login without your shell's
 environment, so a custom `FLINTVM_DATA_DIR` is refused (`data_dir_unsupported`).
+
+### VMs a plugin manages
+
+A plugin that declares `[flintvmd]` gets its own namespace: it sees and
+manages only the VMs, snapshots and images it created, within the quotas
+the plan showed you. In `flintvm ls` they appear as `plugin.<tag>.<name>`
+(you keep full control of them; `flintvm rm` works as usual). The plugin
+can't see your VMs, workspaces or another plugin's. Its guest images are
+registered with flintvmd by digest at install and upgrade, so flintvmd must
+be running (`flintvm daemon start`).
+
+* `flintvm plugin rm NAME` ends the plugin's daemon access at once and lists
+  the VMs it leaves behind; they stay until you remove them.
+* `flintvm plugin adopt NAME VM...` moves existing VMs of yours (and their
+  snapshots) into a plugin's namespace, for example boxes a host created
+  before the plugin existed. It is the only way a VM changes hands; VMs
+  already owned by a plugin and workspace VMs are refused.
 
 ### Errors
 
@@ -385,7 +402,22 @@ big-endian `u32` length, then that many bytes of JSON, at most 64 KiB.
 * The `[[credentials]]` table is enforced: a **reader** may `get`; the
   **writer** may `put`, `delete` and `get` back what it wrote (to roll back).
   Codes: `not_found`, `denied`, `keychain_locked`, `keychain_failed`,
-  `protocol`, and `unsupported` for `{"op":"daemon"}` until milestone 3.
+  `protocol`.
+* The manifest's `[flintvmd].service` may also ask for a daemon connection:
+
+  ```text
+  → {"op":"daemon"}
+  ← {"op":"daemon_ok","api":1,"images":{"runner":"sha256:<digest>"}}  + one connected socket (SCM_RIGHTS)
+  ← {"op":"error","code":"denied"|"daemon_unavailable","message":M}
+  ```
+
+  The descriptor arrives with the frame's first bytes (`recvmsg`). It is
+  already authenticated to the restricted listener
+  ([PROTOCOL.md §6](PROTOCOL.md#6-restricted-listener-for-plugins-milestone-3)):
+  speak HTTP/1.1 on it for one request (`Connection: close`) or one upgrade,
+  then ask again. `images` are the digests flintvmd registered for you; check
+  your pinned one. Any other service gets `denied`. Connections close when
+  the plugin is removed, logged out or upgraded.
 * `report` drives health: install, upgrade and `status` wait for the status
   your manifest's `health.expect` names (`ready`, `connected`, …). Report
   `degraded`/`hub-offline`/`error` when things go wrong; `heartbeat` refreshes
@@ -433,9 +465,7 @@ example of both roles.
 
 ## What is not here yet
 
-Milestone 3 adds the restricted flintvmd listener and the `daemon` channel
-request (scoped VM access, image registration, mediated guest TCP, filtered
-events); milestone 4 adds Developer ID/notarization checks, revocation
+Milestone 4 adds Developer ID/notarization checks, revocation
 feeds and the publisher-side health probes; milestone 5 the public index.
 Key rotation is not supported yet: a changed publisher key is refused
 (`key_changed`); remove and reinstall to trust a new key.

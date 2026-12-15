@@ -15,6 +15,7 @@ pub mod images;
 pub mod manager;
 pub mod migrate;
 pub mod names;
+pub mod scoped;
 pub mod server;
 pub mod shell;
 pub mod store;

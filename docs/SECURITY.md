@@ -221,6 +221,39 @@ Post-restore hooks and overrides: `--on-fork` and `--env` are daemon inputs
 from the local user (like `--secret`); `/run/flint/env` is mode 0644 tmpfs and
 must not contain secrets. Hook failure fails the restore/fork closed.
 
+## Plugins and the restricted listener
+
+A plugin that declares `[flintvmd]` reaches flintvmd only through
+`flintvmd-plugins.sock` with a capability its launcher minted
+([PROTOCOL.md §6](PROTOCOL.md#6-restricted-listener-for-plugins-milestone-3)).
+What that gives:
+
+- **Namespaces.** A plugin sees, changes and streams only VMs, snapshots and
+  images stamped with its installation (`flint.owner`). Another
+  installation's objects and your local VMs and workspaces look exactly like
+  keys that don't exist, by ID, prefix, name, label filter or snapshot chain.
+- **No host reach through the daemon.** No host kernel/rootfs paths, host
+  mounts, named networks, image imports, `full` or custom egress, raw agent
+  vsock 5252, non-loopback or undeclared port forwards, or VMM logs. Guest TCP
+  is mediated by the daemon, to declared ports only.
+- **Daemon-enforced quotas** and manifest-declared operations and events;
+  everything else is 403/404.
+- **Revocation.** `plugin rm`, `auth logout`, upgrade and failed installs
+  revoke the installation's sessions; open connections, upgraded streams and
+  event subscriptions close. Sessions expire after at most an hour.
+
+What it does not give: **plugin programs run as you, with your UID, outside
+any sandbox.** A malicious plugin binary doesn't need the restricted listener:
+it can connect to `flintvmd.sock` (mode 0600, your UID), read
+`~/.flintvm`, or ptrace your processes like any app you install. The
+restricted listener stops a well-behaved or compromised-through-its-API
+plugin (a hosted control plane, a bad request, a confused deputy) from
+reaching beyond its grants; it is not a boundary against native code you
+chose to install. Trust a plugin's publisher as you would trust an app's.
+The `flint.owner` label and `plugin.` names are reserved on the main API so
+local tools can't accidentally put objects into a plugin's namespace;
+`flintvm plugin adopt` is the explicit way to do it.
+
 ## Reporting
 
 See the repository `LICENSE`/`NOTICE` for provenance. Security issues should go

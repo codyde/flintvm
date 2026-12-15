@@ -58,6 +58,13 @@ pub enum PluginCmd {
     Rm(RmArgs),
     /// Make LaunchAgents match installed plugins (runs at login).
     Reconcile,
+    /// Explicitly move existing VMs (and their snapshots) into a plugin's
+    /// namespace, e.g. boxes of a host connected before the plugin existed.
+    Adopt {
+        name: String,
+        #[arg(value_name = "VM", required = true)]
+        vms: Vec<String>,
+    },
     /// Run one plugin service (what each LaunchAgent runs).
     #[command(hide = true)]
     Launch {
@@ -297,6 +304,22 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Upgrade(a) => upgrade(ctx, a),
         PluginCmd::Rm(a) => remove(ctx, a),
         PluginCmd::Reconcile => reconcile(ctx),
+        PluginCmd::Adopt { name, vms } => {
+            let mc = machine()?;
+            let r = lifecycle::adopt(&mc, &name, &vms).map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&r);
+            }
+            println!(
+                "{} {} now manages {} ({} snapshot{})",
+                ctx.ui.green("✓"),
+                escape(&name),
+                r.adopted.join(", "),
+                r.snapshots,
+                if r.snapshots == 1 { "" } else { "s" }
+            );
+            Ok(0)
+        }
         PluginCmd::Launch {
             plugin,
             release,
@@ -781,6 +804,17 @@ fn remove(ctx: &Ctx, a: RmArgs) -> Result<i32, CliError> {
         println!(
             "  {} the publisher may still list this Mac; remove it there",
             ctx.ui.yellow("note:")
+        );
+    }
+    if !s.vms_left.is_empty() {
+        println!(
+            "  {} VMs it created stay, under your control: {} (`flintvm rm NAME` removes one)",
+            s.vms_left.len(),
+            s.vms_left
+                .iter()
+                .map(|v| escape(v))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     for r in &s.retained {

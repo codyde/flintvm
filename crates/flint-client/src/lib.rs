@@ -73,8 +73,13 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Opens a connection to a daemon API: plugin clients get theirs from the
+/// flintvm launcher (a pre-authenticated restricted-listener connection).
+pub type Connector = std::sync::Arc<dyn Fn() -> std::io::Result<UnixStream> + Send + Sync>;
+
 pub struct Client {
     socket: PathBuf,
+    connector: Option<Connector>,
 }
 
 /// Outcome of a finished exec.
@@ -270,6 +275,15 @@ impl Client {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            connector: None,
+        }
+    }
+
+    /// A client whose connections come from `connector` (one per request).
+    pub fn with_connector(connector: Connector) -> Self {
+        Self {
+            socket: PathBuf::from("(connector)"),
+            connector: Some(connector),
         }
     }
 
@@ -283,7 +297,10 @@ impl Client {
     }
 
     fn connect(&self) -> Result<UnixStream> {
-        let s = UnixStream::connect(&self.socket)?;
+        let s = match &self.connector {
+            Some(c) => c()?,
+            None => UnixStream::connect(&self.socket)?,
+        };
         let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
         Ok(s)
     }
@@ -365,6 +382,66 @@ impl Client {
         let (head, reader) = self.open(method, path, None, &[])?;
         ResponseBody::new(&head, reader).collect(&head)?;
         Ok(())
+    }
+
+    // -- plugins (main socket) ----------------------------------------------
+
+    pub fn plugin_session(&self, req: &PluginSessionRequest) -> Result<PluginSession> {
+        self.request_body("POST", "/v1/plugins/sessions", req)
+    }
+
+    pub fn plugin_revoke(&self, installation: &str) -> Result<serde_json::Value> {
+        self.request("DELETE", &format!("/v1/plugins/{installation}/sessions"))
+    }
+
+    pub fn plugin_image(&self, req: &PluginImageRequest) -> Result<ImageInfo> {
+        self.request_body("POST", "/v1/plugins/images", req)
+    }
+
+    pub fn plugin_adopt(
+        &self,
+        installation: &str,
+        req: &PluginAdoptRequest,
+    ) -> Result<PluginAdoptResponse> {
+        self.request_body("POST", &format!("/v1/plugins/{installation}/adopt"), req)
+    }
+
+    /// Any JSON request (tests and tools that probe arbitrary routes).
+    pub fn json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        match body {
+            Some(b) => self.request_body(method, path, b),
+            None => {
+                let raw = self.raw(method, path)?;
+                if raw.is_empty() {
+                    return Ok(serde_json::Value::Null);
+                }
+                serde_json::from_slice(&raw).map_err(|e| Error::Protocol(format!("bad JSON: {e}")))
+            }
+        }
+    }
+
+    /// Open an HTTP upgrade (`connect`, `tcp`) and return the raw stream.
+    pub fn upgrade(&self, path: &str, protocol: &str) -> Result<(UnixStream, Vec<u8>)> {
+        let (head, reader) = self.open(
+            "POST",
+            path,
+            None,
+            &[("Connection", "Upgrade"), ("Upgrade", protocol)],
+        )?;
+        if head.status != 101 {
+            let body = ResponseBody::new(&head, reader).collect(&head);
+            return Err(match body {
+                Err(e) => e,
+                Ok(_) => Error::Protocol(format!("expected 101, got {}", head.status)),
+            });
+        }
+        let pending = reader.buffer().to_vec();
+        Ok((reader.into_inner(), pending))
     }
 
     // -- info / read -------------------------------------------------------
