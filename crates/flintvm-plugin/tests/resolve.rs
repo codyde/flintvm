@@ -242,6 +242,16 @@ fn hatchway_shaped_plugin_plans_by_url() {
     assert_eq!(vms.max_vms, 2, "--set max_boxes flows into the VM limit");
     assert_eq!(vms.max_cpus_per_vm, 2);
     assert_eq!(vms.max_total_mem_mib, 4096);
+    assert_eq!(
+        (vms.max_disk_gib, vms.default_disk_gib),
+        (Some(32), Some(16))
+    );
+    assert!(flintvm_plugin::plan::grants(p).contains("up to 32 GiB of disk per VM"));
+    let consent = flintvm_plugin::render::summary(p, &flintvm_plugin::render::Style { home: None });
+    assert!(
+        consent.contains("disks up to 32 GiB each (default 16 GiB)"),
+        "{consent}"
+    );
     assert_eq!(vms.images[0].id, "runner");
     assert_eq!(vms.egress, ["dev", "none"]);
     assert!(!vms.operations.contains(&"guest.raw".to_string()));
@@ -897,4 +907,31 @@ fn settings_are_typed() {
         let err = fails(&env, res, "setting_invalid");
         assert!(err.message.contains(k), "{err}");
     }
+}
+
+/// A higher disk cap is a new grant on upgrade; a lower one is not.
+#[test]
+fn a_larger_disk_cap_needs_consent_again() {
+    let env = Env::new();
+    let sets = vec![("host_name".to_string(), "studio".to_string())];
+    let key = env.public("hatchway-publisher");
+    let plan = |text: &str| {
+        env.publish_signed(
+            "/hatchway/plugin.toml",
+            text,
+            &env.world.sign("hatchway-publisher", text.as_bytes()),
+        );
+        env.resolve(&env.request(HATCHWAY_URL, Some(&key), &sets))
+            .unwrap()
+            .plan
+    };
+    let text = env.read("hatchway/plugin.toml");
+    let old = plan(&text);
+    let bigger = plan(&text.replace("max_disk_gib = 32", "max_disk_gib = 64"));
+    assert_eq!(
+        flintvm_plugin::plan::new_grants(&old, &bigger),
+        ["disks up to 64 GiB each (was 32)"]
+    );
+    let smaller = plan(&text.replace("max_disk_gib = 32", "max_disk_gib = 20"));
+    assert!(flintvm_plugin::plan::new_grants(&old, &smaller).is_empty());
 }

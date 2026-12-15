@@ -108,7 +108,8 @@ CREATE TABLE IF NOT EXISTS vms (
     on_fork TEXT,
     fork_env TEXT NOT NULL DEFAULT '{}',
     fork_index INTEGER,
-    rng_reseed TEXT
+    rng_reseed TEXT,
+    disk_gib INTEGER
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -138,6 +139,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     idle_secs INTEGER,
     on_fork TEXT,
     fork_env TEXT NOT NULL DEFAULT '{}',
+    disk_gib INTEGER,
     UNIQUE(vm_id, name)
 );
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -221,6 +223,8 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN fork_env TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE vms ADD COLUMN fork_index INTEGER",
             "ALTER TABLE vms ADD COLUMN rng_reseed TEXT",
+            "ALTER TABLE vms ADD COLUMN disk_gib INTEGER",
+            "ALTER TABLE snapshots ADD COLUMN disk_gib INTEGER",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -321,6 +325,10 @@ impl StateStore {
                 row.fork_index.map(|v| v as i64),
                 i.rng_reseed,
             ],
+        )?;
+        self.conn.lock().unwrap().execute(
+            "UPDATE vms SET disk_gib=?2 WHERE id=?1",
+            rusqlite::params![i.id, i.disk_gib.map(|v| v as i64)],
         )?;
         Ok(())
     }
@@ -745,6 +753,10 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             paused_reason: r.get("paused_reason").unwrap_or(None),
             lineage: r.get("lineage").unwrap_or(None),
             rng_reseed: r.get("rng_reseed").unwrap_or(None),
+            disk_gib: r
+                .get::<_, Option<i64>>("disk_gib")
+                .unwrap_or(None)
+                .map(|v| v.max(0) as u64),
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
@@ -759,6 +771,10 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
 
 fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
     Ok(SnapshotInfo {
+        disk_gib: r
+            .get::<_, Option<i64>>("disk_gib")
+            .unwrap_or(None)
+            .map(|v| v.max(0) as u64),
         id: r.get("id")?,
         name: r.get("name")?,
         vm_id: r.get("vm_id")?,
@@ -864,6 +880,10 @@ fn insert_vm_on(conn: &Connection, row: &VmRow) -> Result<()> {
             i.rng_reseed,
         ],
     )?;
+    conn.execute(
+        "UPDATE vms SET disk_gib=?2 WHERE id=?1",
+        rusqlite::params![i.id, i.disk_gib.map(|v| v as i64)],
+    )?;
     Ok(())
 }
 
@@ -908,6 +928,10 @@ fn insert_snapshot_on(conn: &Connection, s: &SnapshotInfo) -> Result<()> {
             serde_json::to_string(&s.fork_env).unwrap_or_else(|_| "{}".into()),
         ],
     )?;
+    conn.execute(
+        "UPDATE snapshots SET disk_gib=?2 WHERE id=?1",
+        rusqlite::params![s.id, s.disk_gib.map(|v| v as i64)],
+    )?;
     Ok(())
 }
 
@@ -918,6 +942,7 @@ mod tests {
     fn row(name: &str, mem: u64, state: VmState) -> VmRow {
         VmRow {
             info: VmInfo {
+                disk_gib: None,
                 id: name.to_string(),
                 name: name.to_string(),
                 image: "alpine".into(),
@@ -1105,6 +1130,7 @@ mod tests {
     fn snapshot_uniqueness_per_vm() {
         let s = StateStore::open_memory().unwrap();
         let snap = SnapshotInfo {
+            disk_gib: None,
             id: "s1".into(),
             name: "base".into(),
             vm_id: "vm1".into(),
@@ -1149,6 +1175,7 @@ mod tests {
     fn snapshot_network_service_and_fork_defaults_round_trip() {
         let s = StateStore::open_memory().unwrap();
         let snap = SnapshotInfo {
+            disk_gib: None,
             id: "s2".into(),
             name: "svc".into(),
             vm_id: "vm2".into(),

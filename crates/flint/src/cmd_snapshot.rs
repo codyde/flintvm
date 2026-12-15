@@ -207,6 +207,7 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
     };
     let ports = crate::publish::parse_for_fork(&args.ports, args.count)?;
     let req = ForkRequest {
+        disk_gib: args.disk,
         count: Some(args.count),
         name: args.name.clone(),
         name_prefix: args.name_prefix.clone(),

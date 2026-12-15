@@ -23,7 +23,7 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 
 | op | fields | agent replies |
 |---|---|---|
-| `ping` | – | `{"kind":"pong","version":"0.3.0","uptime_ms":N}` (or with additive `features: [str]`) |
+| `ping` | – | `{"kind":"pong","version":"0.3.0","uptime_ms":N}` (or with additive `features: [str]`, and from `grow-root` agents `root_bytes: n` / `root_error: str`) |
 | `exec` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `tty?: bool`, `rows?: n`, `cols?: n`, `user?: str` | `{"kind":"started","pid":N}`, then any number of `{"kind":"stdout","data":b64}` / `{"kind":"stderr","data":b64}` (no stderr when `tty`), then `{"kind":"exit","code":N}` or `{"kind":"exit","signal":N}` |
 | `read_file` | `path` | `{"kind":"file","mode":N,"size":N}`, then `{"kind":"chunk","data":b64}` frames, then `{"kind":"eof"}` |
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
@@ -41,9 +41,21 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 **Agent features.** `ping` (and the readiness frame) carries an additive
 `features: [str]` list. Current names: `virtiofs-mounts`, `secrets`,
 `secrets-status`, `image_exec`, `files`, `tcp_connect`, `rng-reseed`,
-`fork-env`, `on-fork`, `exec-detach`. Older agents omit the field; flintvmd
+`fork-env`, `on-fork`, `exec-detach`, `grow-root`. Older agents omit the field; flintvmd
 treats a missing feature as unsupported, fails closed where required, and
-hints `flintvm pull IMAGE --refresh`. During `exec`, the agent streams stdin
+hints `flintvm pull IMAGE --refresh`.
+
+**Growing the root filesystem (`grow-root`).** A VM created with `disk_gib`
+gets its disk clone extended (sparse) to that size before it boots. As init,
+right after mounting `/proc`, `/sys` and `/dev`, the agent compares the root
+block device's size (`/sys/dev/block/MAJ:MIN/size`) with the ext4 superblock
+and, when the device is at least 16 MiB larger, grows the mounted filesystem
+online with `EXT4_IOC_RESIZE_FS` (no `resize2fs` in the image). `pong` then
+reports `root_bytes` (the filesystem size) or `root_error`. After a cold boot
+of a `disk_gib` VM, flintvmd requires the feature and a `root_bytes` within
+64 MiB of the disk; otherwise the VM is stopped and the create fails with the
+reason (an older agent: rebuild the image). Restores and forks keep their
+snapshot's disk and skip the check. During `exec`, the agent streams stdin
 frames as they arrive, returns when the main child exits, drains output already
 buffered in the pipes, and does not wait for background descendants that
 inherited stdout/stderr.
@@ -227,12 +239,12 @@ including nested `ports`, `volumes`, `mounts`, `config` objects):
 
 | type | new fields |
 |---|---|
-| `CreateVmRequest` | `network?: str`, `aliases?: [str]` |
-| `ForkRequest` | `network?: str`, `aliases?: [str]` |
-| `WorkspaceCreateRequest` | `network?: str`, `aliases?: [str]` |
+| `CreateVmRequest` | `network?: str`, `aliases?: [str]`, `disk_gib?: n` (grow the disk; 1-4096, never below the image's; see `grow-root` in §1) |
+| `ForkRequest` | `network?: str`, `aliases?: [str]`, `disk_gib?: n` (must equal the snapshot's) |
+| `WorkspaceCreateRequest` | `network?: str`, `aliases?: [str]`, `disk_gib?: n` |
 | `WorkspaceForkRequest` | `network?: str`, `aliases?: [str]` |
-| `VmInfo` | `network?: str`, `network_ip?: str` (`10.89.N.x`), `aliases: [str]` (default `[]`) |
-| `SnapshotInfo` | `network?: str` (the source VM's network; forks inherit it) |
+| `VmInfo` | `network?: str`, `network_ip?: str` (`10.89.N.x`), `aliases: [str]` (default `[]`), `disk_gib?: n` (as created; clones keep it) |
+| `SnapshotInfo` | `network?: str` (the source VM's network; forks inherit it), `disk_gib?: n` |
 | `WorkspaceInfo` | `network?: str` |
 
 `--alias`/`aliases` require a named network and are unique within the network
@@ -348,7 +360,10 @@ take `[flintvmd.defaults]`. `host: 0` (`auto`) picks a free loopback port.
 **Quotas** (`max_vms`, `max_cpus_per_vm`, `max_total_mem_mib`) are checked
 under a per-installation lock at create, start and fork: 409
 `quota_exceeded`. Every owned VM counts toward `max_vms`; only running ones
-hold memory. Other installations' and local usage don't count.
+hold memory. Other installations' and local usage don't count. Disks: a create without
+`disk_gib` gets `default_disk_gib`; anything above `max_disk_gib` (else the
+default) is 409 `quota_exceeded`, and a plugin with neither may not ask for
+a size (403). Grants carry them as `max_disk_gib` / `default_disk_gib`.
 
 **Events** are `ScopedEvent{seq, at_ms, kind, vm_id, vm_name?, state?}`:
 owned VMs only, kinds limited to the grant (`vm.created`, `vm.ready`,

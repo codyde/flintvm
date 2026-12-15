@@ -8,6 +8,18 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ### Added
 
+- **Grow VM disks at create.** `flintvm run --disk 20g` (also `workspace
+  create --disk`; `disk_gib` on `POST /v1/vms` and workspaces) extends the
+  VM's disk clone (sparse) and the guest agent grows the root ext4 online at
+  boot (`EXT4_IOC_RESIZE_FS`; new agent feature `grow-root`, `pong` reports
+  `root_bytes`). Shrinking is refused; snapshots and forks keep the size (a
+  different `fork --disk` is refused); an image whose agent predates the
+  feature is refused with a rebuild hint instead of booting a small disk.
+  Plugin manifests may declare `[flintvmd] max_disk_gib` and
+  `[flintvmd.defaults] disk_gib`; the scoped daemon applies the default and
+  enforces the cap, and the plan shows "disks up to N GiB each". Additive:
+  schema stays 1 (set `min_flintvm = "0.3.1"` when using them).
+
 - **Plugin publishing without a key step.** `flintvm plugin sign MANIFEST`
   creates an Ed25519 minisign key for the manifest's publisher ID the first
   time (secret only in the login Keychain, service

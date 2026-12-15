@@ -46,6 +46,10 @@ pub const AGENT_FEATURES: &[&str] = &[
     // replying `synced`.
     "fork-env",
     "on-fork",
+    // As init, the agent grows the root ext4 to fill its disk
+    // (EXT4_IOC_RESIZE_FS, for VMs created with `disk_gib`); `pong` carries
+    // the resulting `root_bytes` (or `root_error`).
+    "grow-root",
     // `spawn` starts a detached process and returns its pid.
     "exec-detach",
     "service",
@@ -533,6 +537,12 @@ pub enum Event {
         uptime_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         features: Vec<String>,
+        /// Size of the root filesystem after boot-time growing (`grow-root`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_bytes: Option<u64>,
+        /// Why growing the root filesystem failed, if it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_error: Option<String>,
     },
     /// Reply to `exec` once the child exists.
     Started { pid: u32 },
@@ -935,6 +945,8 @@ mod tests {
                     version: AGENT_VERSION.into(),
                     uptime_ms: 42,
                     features: Vec::new(),
+                    root_bytes: None,
+                    root_error: None,
                 })
                 .unwrap()
             ),

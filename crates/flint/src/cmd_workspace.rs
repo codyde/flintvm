@@ -112,6 +112,9 @@ pub struct WorkspaceCreateArgs {
     /// Memory, e.g. 512m or 2g.
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub mem: Option<String>,
+    /// Grow the workspace VM's disk, e.g. 40g (default: the image's size).
+    #[arg(long, value_name = "SIZE", value_parser = flint_api::parse_disk_gib)]
+    pub disk: Option<u64>,
     /// Mount a host directory HOST:GUEST[:ro] (virtio-fs; live edits).
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
     pub mounts: Vec<String>,
@@ -350,6 +353,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
         crate::cmd_build::ensure_agent_for_run(ctx, image)?;
     }
     let req = WorkspaceCreateRequest {
+        disk_gib: args.disk,
         name: args.name.clone(),
         image: args.image.clone(),
         repo,

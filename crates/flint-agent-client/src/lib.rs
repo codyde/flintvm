@@ -275,10 +275,14 @@ impl AgentClient {
                 version,
                 uptime_ms,
                 features,
+                root_bytes,
+                root_error,
             } => Ok(Pong {
                 version,
                 uptime_ms,
                 features,
+                root_bytes,
+                root_error,
             }),
             other => Err(unexpected("pong", &other)),
         }
@@ -571,6 +575,9 @@ pub struct Pong {
     pub uptime_ms: u64,
     /// Capability names reported by the agent (empty for older agents).
     pub features: Vec<String>,
+    /// Root filesystem size after boot-time growing (`grow-root` agents).
+    pub root_bytes: Option<u64>,
+    pub root_error: Option<String>,
 }
 
 /// Residual managed-secret state reported by the agent (`secrets_status`).
@@ -660,6 +667,8 @@ mod tests {
                     version: "0.3.0".into(),
                     uptime_ms: 7,
                     features: Vec::new(),
+                    root_bytes: Some(8 << 30),
+                    root_error: None,
                 },
             )
             .unwrap();
@@ -680,7 +689,9 @@ mod tests {
             Pong {
                 version: "0.3.0".into(),
                 uptime_ms: 7,
-                features: Vec::new()
+                features: Vec::new(),
+                root_bytes: Some(8 << 30),
+                root_error: None,
             }
         );
         let out = c.run(vec!["x".into()], ExecOptions::default()).unwrap();
