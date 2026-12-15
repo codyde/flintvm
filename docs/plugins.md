@@ -1,10 +1,12 @@
 # Plugins
 
-**Status: preview, milestone 3 of 5 (scoped daemon).** `flintvm plugin`
-installs, runs, logs in, upgrades and removes plugins as per-user
-LaunchAgents with Keychain-brokered credentials, and gives a plugin's
-declared service its own namespace in flintvmd. Not yet: Developer ID
-and notarization checks (milestones 4-5) and the public index (milestone 5).
+**Status: preview, milestone 4 of 5 (end-to-end Mac).** `flintvm plugin`
+installs, runs, logs in, upgrades (rolling back by itself) and removes
+plugins (even offline) as per-user LaunchAgents with Keychain-brokered
+credentials, gives a plugin's declared service its own namespace in
+flintvmd, keeps it running across logins and daemon restarts, and reports
+its health in `status` and `flintvm doctor`. Not yet: Developer ID and
+notarization checks and the public index (milestone 5).
 The design is in [design/plugins.md](design/plugins.md).
 
 A flintvm plugin is native software from a publisher you trust, such as a
@@ -155,12 +157,29 @@ URL the bytes were served from are not part of it.
 | Command | What it does |
 |---|---|
 | `flintvm plugin ls` | installed plugins: version, release, publisher, state, enrolled identity |
-| `flintvm plugin status NAME` | each job (loaded, pid, last report), Keychain items (stored or missing, never values), retained data, what to do next |
-| `flintvm plugin logs NAME [--service ID] [--tail N] [-f]` | service output, launcher and login logs; credential values are replaced by `[redacted]` |
+| `flintvm plugin status NAME` | each job (loaded, pid, last report and its age), the program's channel, its flintvmd link and sessions, Keychain items (stored or missing, never values), the last failed upgrade, pending remote revokes, everything that needs attention and the one command to run next |
+| `flintvm doctor` | also checks every installed plugin (services ready, flintvmd sessions, first problem and its fix), pending remote revokes, and that plugins are reconciled at login |
+| `flintvm plugin logs NAME [--service ID] [--tail N] [-f]` | service output, launcher and login logs; credential values are replaced by `[redacted]`. Each log rotates at 1 MiB and keeps 3 old files (`.log.1`–`.log.3`); lines over 16 KiB are cut |
+| `flintvm plugin restart NAME [--service ID]` | starts the jobs again, in order, waiting until each is ready; clears a crash loop |
 | `flintvm plugin auth NAME [login\|status\|logout]` | `logout` stops the jobs, revokes the remote identity and deletes the Keychain items (files stay); `login` signs in again with the same installation and restarts |
-| `flintvm plugin upgrade NAME [--plan]` | installs the publisher's newer release from the pinned URL and key. No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If the new release doesn't become healthy, the previous one is restored. Never installs an older release |
-| `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs and config. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip) |
-| `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone. A small `org.flintvm.plugins.reconcile` agent runs it at login |
+| `flintvm plugin upgrade NAME [--plan]` | installs the publisher's newer release from the pinned URL and key. No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If anything after the old release stops fails (config, image registration, a job that doesn't report ready), the previous release is restored by itself, without asking again, and `status` says what failed. Never installs an older release |
+| `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs, config and registered guest images. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip). If the publisher's hub is unreachable, everything local is removed anyway and the revoke is kept pending (see below) |
+| `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone, and retries pending remote revokes. A small `org.flintvm.plugins.reconcile` agent runs it at login (and every 15 minutes while a revoke is pending) |
+
+**Offline removal.** When `rm` can't reach the publisher's hub, it still
+removes the jobs, plists, programs, config and data, and keeps only what the
+revoke needs: the login program's own Keychain items and a copy of the
+verified manifest and revoke program under `~/.flintvm/plugins/.revoke/`.
+`plugin ls`, `status` and `doctor` show it as pending; reconcile retries it
+(re-hashing the kept program first) and deletes the rest once the hub
+confirms. `flintvm plugin rm NAME` retries at once; `flintvm plugin rm NAME
+--abandon-revoke` gives up (the publisher may then still list this Mac).
+
+**Logins and daemon restarts.** Jobs are LaunchAgents with `RunAtLoad`, and
+the reconcile agent repairs anything missing at login. A plugin's flintvmd
+client isn't started until flintvmd answers (`status` shows `waiting` and
+suggests `flintvm daemon start`); when flintvmd restarts, the launcher mints
+a new session on the next request, so the service carries on.
 
 `~/.flintvm/plugins/NAME/` holds `receipt.json` (the active release, pinned
 key and digest, public login outputs), `journal.json` while an install or
@@ -185,6 +204,36 @@ be running (`flintvm daemon start`).
   snapshots) into a plugin's namespace, for example boxes a host created
   before the plugin existed. It is the only way a VM changes hands; VMs
   already owned by a plugin and workspace VMs are refused.
+
+### Migrating boxes from another store
+
+A host connected with `hatchway hosts connect` (and any flint 0.1 setup)
+keeps its VMs in its own flint data directory, not in flintvmd's. To bring
+them along:
+
+```sh
+flintvm plugin adopt NAME --from-data-dir DIR VM...   # [--from-image-store DIR]
+```
+
+It imports stopped VMs from `DIR` (the other store's data directory, with
+its `state.db` and `vms/`) into flintvmd and stamps them with the plugin's
+installation in the same step, per VM:
+
+* refused while the other store's daemon is serving it or any of its VMs
+  run, for VMs that aren't stopped, workspace VMs, VMs already moved, and
+  names or IDs that exist here;
+* the VM's directory (disk, logs, snapshots and their chains) is copied
+  (APFS clones: no extra space until either side writes), its image base if
+  flintvmd doesn't have it, and its kernel unless an identical one is here
+  (snapshots need the exact kernel); absolute paths in the rows, JSON
+  metadata and symlinks are rewritten, including 0.1's `share/flint/`;
+* the VM and its snapshots are recorded in one transaction; only then is the
+  source row marked `flint.moved_to=<data dir>` (if that fails, the import is
+  undone). The source files stay: delete the old directory when you no longer
+  need it.
+
+The 0.1 layout and 0.2's are both understood. The daemon API is
+`POST /v1/vms/import` (PROTOCOL.md §6).
 
 ### Errors
 
@@ -463,9 +512,22 @@ The repository's fake publisher (`hello-agent` in
 `crates/flintvm-plugin/src/fixtures/hello_agent.rs`) is a complete, small
 example of both roles.
 
+### 9. End to end on a Mac
+
+`tests/plugin-acceptance-mac.sh` runs a whole plugin on an Apple-silicon
+Mac against a mock of your hub: real launchd, the launcher, the restricted
+listener and real VMs. It renders and signs your manifest template under a
+test name, serves it over HTTPS with a throwaway CA, installs with one
+device approval, creates a box through your flintvmd client, SSHes in over
+`guest.tcp` 22, pushes config, upgrades, forces a bad release (it must roll
+back), boots every job out and back in as at login, restarts flintvmd,
+removes the plugin with the hub down and checks the revoke completes when it
+returns. It prints timings and leaves nothing behind. hatchway's programs
+are the reference (`HATCHWAY_DIR`; see the script's header).
+
 ## What is not here yet
 
-Milestone 4 adds Developer ID/notarization checks, revocation
-feeds and the publisher-side health probes; milestone 5 the public index.
+Milestone 5 adds Developer ID/notarization checks, revocation feeds,
+publisher-side health probes and the public index.
 Key rotation is not supported yet: a changed publisher key is refused
 (`key_changed`); remove and reinstall to trust a new key.

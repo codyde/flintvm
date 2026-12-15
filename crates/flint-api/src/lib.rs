@@ -1777,6 +1777,65 @@ pub struct PluginSession {
     pub expires_in: u64,
 }
 
+/// `GET /v1/plugins/sessions[?installation=]` (main socket only): live
+/// restricted-listener sessions, for `flintvm plugin status` and `doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginSessionInfo {
+    pub installation: String,
+    pub plugin: String,
+    pub service: String,
+    pub release: u64,
+    pub expires_in: u64,
+    /// Capability connections open now (requests, upgrades, event streams).
+    pub connections_open: u64,
+    /// Capability connections accepted over the session's lifetime.
+    pub connections_total: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginSessionList {
+    pub sessions: Vec<PluginSessionInfo>,
+}
+
+/// `POST /v1/vms/import` (main socket only): move stopped VMs from another
+/// flint/flintvm data directory (0.1 `~/.flint` layout or 0.2) into this
+/// daemon's store, with their disks, snapshots and needed image bases.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmImportRequest {
+    /// The other store's data directory (holds its `state.db` and `vms/`).
+    pub data_dir: String,
+    /// Its image store, if not `<data_dir>/images`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_store: Option<String>,
+    /// VM names or IDs in that store.
+    pub vms: Vec<String>,
+    /// Stamp the imported VMs and snapshots with this plugin installation
+    /// (`flint.owner`), in the same transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportedVm {
+    pub source_id: String,
+    pub id: String,
+    pub name: String,
+    pub snapshots: usize,
+    /// The image reference and whether its base was copied over.
+    pub image: String,
+    pub image_copied: bool,
+    pub kernel: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VmImportResponse {
+    pub imported: Vec<ImportedVm>,
+    /// Things worth knowing (a missing image base, a replaced kernel, …).
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 /// `POST /v1/plugins/images` (main socket only): register a verified guest
 /// disk as an installation's image alias.
 #[derive(Debug, Clone, Serialize, Deserialize)]

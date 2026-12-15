@@ -238,66 +238,28 @@ impl StateStore {
     }
 
     pub fn insert_vm(&self, row: &VmRow) -> Result<()> {
-        let i = &row.info;
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
-                stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,exposed_ports,
-                service_spec,service,kernel,rootfs,
-                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason,lineage,network,network_ip,aliases,on_fork,fork_env,
-                fork_index,rng_reseed)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
-                ?41,?42)",
-            params![
-                i.id,
-                i.name,
-                i.image,
-                i.state.as_str(),
-                i.cpus,
-                i.mem_mib as i64,
-                i.created_at_ms,
-                i.started_at_ms,
-                i.stopped_at_ms,
-                i.pid,
-                i.exit_code,
-                i.boot_ms.map(|v| v as i64),
-                i.parent,
-                serde_json::to_string(&i.labels).unwrap_or_else(|_| "{}".into()),
-                serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
-                serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&i.exposed_ports).unwrap_or_else(|_| "[]".into()),
-                i.service_spec
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_default()),
-                i.service
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_default()),
-                i.kernel,
-                i.rootfs,
-                i.vm_dir,
-                i.console_log,
-                i.vmm_log,
-                i.workdir,
-                i.user,
-                i.net,
-                i.agent as i64,
-                i.last_error,
-                row.cmdline_extra,
-                serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
-                i.idle_secs.map(|v| v as i64),
-                i.paused_reason,
-                i.lineage,
-                i.network,
-                i.network_ip,
-                serde_json::to_string(&i.aliases).unwrap_or_else(|_| "[]".into()),
-                row.on_fork,
-                serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
-                row.fork_index.map(|v| v as i64),
-                i.rng_reseed,
-            ],
-        )?;
+        insert_vm_on(&self.conn.lock().unwrap(), row)
+    }
+
+    /// Insert a VM and its snapshots in one transaction (cross-store import).
+    pub fn insert_vm_with_snapshots(&self, row: &VmRow, snaps: &[SnapshotInfo]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        insert_vm_on(&tx, row)?;
+        for s in snaps {
+            insert_snapshot_on(&tx, s)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a VM and its snapshot rows in one transaction.
+    pub fn delete_vm_with_snapshots(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM snapshots WHERE vm_id=?1", [id])?;
+        tx.execute("DELETE FROM vms WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -534,31 +496,7 @@ impl StateStore {
     // -- snapshots ---------------------------------------------------------
 
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image,net,env,workdir,user,cmd,exposed_ports,service_spec,service,
-                labels,agent,volumes,idle_secs,network,on_fork,fork_env)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27)",
-            params![
-                s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
-                s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
-                serde_json::to_string(&s.env).unwrap_or_else(|_| "{}".into()),
-                s.workdir, s.user,
-                serde_json::to_string(&s.cmd).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&s.exposed_ports).unwrap_or_else(|_| "[]".into()),
-                s.service_spec.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
-                s.service.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
-                serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
-                s.agent as i64,
-                serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
-                s.idle_secs.map(|v| v as i64),
-                s.network,
-                s.on_fork,
-                serde_json::to_string(&s.fork_env).unwrap_or_else(|_| "{}".into()),
-            ],
-        )?;
-        Ok(())
+        insert_snapshot_on(&self.conn.lock().unwrap(), s)
     }
 
     pub fn get_snapshot(&self, id: &str) -> Result<Option<SnapshotInfo>> {
@@ -863,6 +801,114 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         on_fork: r.get("on_fork").unwrap_or(None),
         fork_env: json_map(r.get::<_, String>("fork_env").unwrap_or_default()),
     })
+}
+
+fn insert_vm_on(conn: &Connection, row: &VmRow) -> Result<()> {
+    let i = &row.info;
+    conn.execute(
+        "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
+                stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,exposed_ports,
+                service_spec,service,kernel,rootfs,
+                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
+                idle_secs,paused_reason,lineage,network,network_ip,aliases,on_fork,fork_env,
+                fork_index,rng_reseed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
+                ?41,?42)",
+        params![
+            i.id,
+            i.name,
+            i.image,
+            i.state.as_str(),
+            i.cpus,
+            i.mem_mib as i64,
+            i.created_at_ms,
+            i.started_at_ms,
+            i.stopped_at_ms,
+            i.pid,
+            i.exit_code,
+            i.boot_ms.map(|v| v as i64),
+            i.parent,
+            serde_json::to_string(&i.labels).unwrap_or_else(|_| "{}".into()),
+            serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
+            serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&i.exposed_ports).unwrap_or_else(|_| "[]".into()),
+            i.service_spec
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            i.service
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            i.kernel,
+            i.rootfs,
+            i.vm_dir,
+            i.console_log,
+            i.vmm_log,
+            i.workdir,
+            i.user,
+            i.net,
+            i.agent as i64,
+            i.last_error,
+            row.cmdline_extra,
+            serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
+            i.idle_secs.map(|v| v as i64),
+            i.paused_reason,
+            i.lineage,
+            i.network,
+            i.network_ip,
+            serde_json::to_string(&i.aliases).unwrap_or_else(|_| "[]".into()),
+            row.on_fork,
+            serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
+            row.fork_index.map(|v| v as i64),
+            i.rng_reseed,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_snapshot_on(conn: &Connection, s: &SnapshotInfo) -> Result<()> {
+    conn.execute(
+        "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
+                mem_mib,cpus,image,net,env,workdir,user,cmd,exposed_ports,service_spec,service,
+                labels,agent,volumes,idle_secs,network,on_fork,fork_env)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                ?21,?22,?23,?24,?25,?26,?27)",
+        params![
+            s.id,
+            s.name,
+            s.vm_id,
+            s.vm_name,
+            s.created_at_ms,
+            s.path,
+            s.kind,
+            s.parent,
+            s.size_bytes as i64,
+            s.mem_mib as i64,
+            s.cpus,
+            s.image,
+            s.net,
+            serde_json::to_string(&s.env).unwrap_or_else(|_| "{}".into()),
+            s.workdir,
+            s.user,
+            serde_json::to_string(&s.cmd).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&s.exposed_ports).unwrap_or_else(|_| "[]".into()),
+            s.service_spec
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            s.service
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
+            s.agent as i64,
+            serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
+            s.idle_secs.map(|v| v as i64),
+            s.network,
+            s.on_fork,
+            serde_json::to_string(&s.fork_env).unwrap_or_else(|_| "{}".into()),
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

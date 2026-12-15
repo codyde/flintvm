@@ -15,8 +15,13 @@
 //!   (any short status; the manifest's `health.expect` names the ready one),
 //!   which the launcher records in `health/<service>.json` for install,
 //!   upgrade and status.
-//! * stdout/stderr go to `logs/<service>.log` (1 MiB, one rotation), with every
-//!   value that crossed the broker replaced by `[redacted]`.
+//! * stdout/stderr go to `logs/<service>.log` (bounded and rotated, see
+//!   [`crate::logs`]), with every value that crossed the broker replaced by
+//!   `[redacted]`.
+//! * The manifest's flintvmd client also gets `daemon` connections
+//!   ([`crate::daemon`]). It isn't started until flintvmd answers (state
+//!   `waiting`), so a login that starts plugins before the daemon, or a
+//!   daemon restart, doesn't burn the crash-loop budget.
 //!
 //! SIGTERM/SIGINT are forwarded; the launcher exits with the program's code
 //! so launchd's `KeepAlive { SuccessfulExit = false }` restarts real failures.
@@ -25,8 +30,7 @@
 //! why, so launchd stops retrying.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +45,6 @@ use crate::keychain;
 use crate::lifecycle::Machine;
 use crate::state::{InstallState, Layout, Store};
 
-pub const MAX_LOG: u64 = 1024 * 1024;
 const CRASH_WINDOW_SECS: i64 = 120;
 const CRASH_STARTS: usize = 5;
 
@@ -65,6 +68,29 @@ pub struct Health {
     /// Recent start times (seconds), newest last.
     #[serde(default)]
     pub starts: Vec<i64>,
+    /// The program's channel: `open` while it is connected, `closed` if the
+    /// program closed it while still running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The flintvmd client's daemon link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonHealth>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct DaemonHealth {
+    /// `connected`, `waiting` (flintvmd not answering), `unavailable` (a
+    /// request failed), `refused` (flintvmd refused the session).
+    pub state: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    pub at_ms: u64,
+    /// Connections handed to the program since it started.
+    #[serde(default)]
+    pub connections: u64,
+    /// When the cached session expires (it is renewed before then).
+    #[serde(default)]
+    pub session_expires_ms: Option<u64>,
 }
 
 pub fn now_ms() -> u64 {
@@ -122,49 +148,6 @@ pub fn redact(buf: &[u8], secrets: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Append-only log with one rotation at [`MAX_LOG`].
-struct Log {
-    path: PathBuf,
-    file: Option<std::fs::File>,
-}
-
-impl Log {
-    fn open(path: &Path) -> Self {
-        let mut l = Self {
-            path: path.to_path_buf(),
-            file: None,
-        };
-        l.reopen();
-        l
-    }
-
-    fn reopen(&mut self) {
-        use std::os::unix::fs::OpenOptionsExt;
-        self.file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path)
-            .ok();
-    }
-
-    fn write(&mut self, line: &[u8]) {
-        if self
-            .file
-            .as_ref()
-            .and_then(|f| f.metadata().ok())
-            .is_some_and(|m| m.len() > MAX_LOG)
-        {
-            let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
-            self.reopen();
-        }
-        if let Some(f) = &mut self.file {
-            let _ = f.write_all(line);
-        }
-    }
-}
-
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static STOP: AtomicI32 = AtomicI32::new(0);
 
@@ -189,6 +172,8 @@ fn install_signal_handlers() {
 pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i32 {
     let store = Store::new(&machine.data_dir);
     let layout = store.layout(plugin);
+    // launchd appends our own messages here; keep it bounded too.
+    crate::logs::rotate_if_large(&layout.logs().join("launcher.log"));
     let mut health = read_health(&layout, service).unwrap_or_default();
     health.service = service.to_string();
     health.release = release;
@@ -332,6 +317,20 @@ pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i
         )),
         _ => None,
     };
+    install_signal_handlers();
+    if let Some(l) = &link {
+        match wait_for_daemon(&layout, l, &mut health) {
+            Wait::Ready => {}
+            Wait::Stopped => {
+                return refuse(
+                    &mut health,
+                    "stopped",
+                    "stopped while waiting for flintvmd".into(),
+                );
+            }
+            Wait::Refused(why) => return refuse(&mut health, "refused", why),
+        }
+    }
     match run(&layout, &agent, &broker, link.as_ref(), &mut health) {
         Ok(code) => code,
         Err(e) => {
@@ -342,6 +341,56 @@ pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i
             write_health(&layout, &health);
             1
         }
+    }
+}
+
+enum Wait {
+    Ready,
+    Stopped,
+    Refused(String),
+}
+
+/// Wait until flintvmd accepts this service's session (it may start after
+/// login, or be restarting). Backs off to 10 s; SIGTERM ends the wait.
+fn wait_for_daemon(layout: &Layout, link: &crate::daemon::DaemonLink, health: &mut Health) -> Wait {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        match link.connect() {
+            Ok(_) => {
+                health.daemon = Some(DaemonHealth {
+                    state: "connected".into(),
+                    detail: None,
+                    at_ms: now_ms(),
+                    connections: 0,
+                    session_expires_ms: link.session_expires_ms(),
+                });
+                return Wait::Ready;
+            }
+            Err(e) if e.code == "denied" => return Wait::Refused(e.message),
+            Err(e) => {
+                if health.state != "waiting" {
+                    health.state = "waiting".into();
+                    health.since_ms = now_ms();
+                }
+                health.detail = Some(e.message.clone());
+                health.at_ms = now_ms();
+                health.daemon = Some(DaemonHealth {
+                    state: "waiting".into(),
+                    detail: Some(e.message),
+                    at_ms: now_ms(),
+                    ..Default::default()
+                });
+                write_health(layout, health);
+            }
+        }
+        let until = std::time::Instant::now() + delay;
+        while std::time::Instant::now() < until {
+            if STOP.load(Ordering::SeqCst) != 0 {
+                return Wait::Stopped;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
     }
 }
 
@@ -373,10 +422,10 @@ fn run(
         .map_err(|e| fail(&format!("cannot start {}", agent.argv[0]), e))?;
     drop(theirs);
     CHILD.store(child.id() as i32, Ordering::SeqCst);
-    install_signal_handlers();
 
     health.state = "starting".into();
     health.detail = None;
+    health.channel = Some("open".into());
     health.pid = Some(child.id());
     health.at_ms = now_ms();
     health.since_ms = health.at_ms;
@@ -391,9 +440,34 @@ fn run(
             let mut reader = sock.try_clone().map_err(|e| fail("plugin channel", e))?;
             let mut writer = sock;
             scope.spawn(move || {
+                let mut daemon_written = 0u64;
                 while let Ok(v) = frame::read_frame(&mut reader) {
                     if frame::op(&v) == "daemon" {
-                        let sent = match link.map(|l| (l, l.connect())) {
+                        let result = link.map(|l| (l, l.connect()));
+                        if let Some((l, r)) = &result {
+                            let mut h = shared.lock().unwrap();
+                            let d = h.daemon.get_or_insert_with(Default::default);
+                            let before = d.state.clone();
+                            match r {
+                                Ok(_) => {
+                                    d.state = "connected".into();
+                                    d.detail = None;
+                                    d.connections += 1;
+                                }
+                                Err(e) => {
+                                    d.state = if e.code == "denied" { "refused" } else { "unavailable" }.into();
+                                    d.detail = Some(e.message.clone());
+                                }
+                            }
+                            d.at_ms = now_ms();
+                            d.session_expires_ms = l.session_expires_ms();
+                            // Every state change, else at most every 5 s.
+                            if before != d.state || d.at_ms.saturating_sub(daemon_written) > 5000 {
+                                daemon_written = d.at_ms;
+                                write_health(layout, &h);
+                            }
+                        }
+                        let sent = match result {
                             Some((l, Ok(conn))) => {
                                 use std::os::fd::AsRawFd;
                                 crate::fdpass::send_frame_with_fd(&writer, &l.ok_frame(), conn.as_raw_fd())
@@ -453,11 +527,18 @@ fn run(
                     }
                     write_health(layout, &h);
                 }
+                // The program closed its channel (or exited).
+                let mut h = shared.lock().unwrap();
+                h.channel = Some("closed".into());
+                h.at_ms = now_ms();
+                write_health(layout, &h);
             })
         };
 
-        // Output → redacted log.
-        let log = Arc::new(Mutex::new(Log::open(&layout.log(&agent.service))));
+        // Output → redacted, bounded log.
+        let log = Arc::new(Mutex::new(crate::logs::Log::open(
+            &layout.log(&agent.service),
+        )));
         let pumps: Vec<_> = [
             child
                 .stdout
@@ -472,21 +553,7 @@ fn run(
         .flatten()
         .map(|r| {
             let (log, secrets) = (log.clone(), secrets.clone());
-            scope.spawn(move || {
-                let mut r = std::io::BufReader::new(r);
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    match r.read_until(b'\n', &mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let known = secrets.lock().map(|s| s.clone()).unwrap_or_default();
-                            let clean = redact(&line, &known);
-                            log.lock().unwrap().write(&clean);
-                        }
-                    }
-                }
-            })
+            scope.spawn(move || crate::logs::pump(r, &log, &secrets))
         })
         .collect();
 
@@ -521,6 +588,7 @@ fn run(
         .into();
         h.detail = Some(format!("{status}"));
         h.pid = None;
+        h.channel = None;
         h.at_ms = now_ms();
         h.since_ms = h.at_ms;
         write_health(layout, &h);

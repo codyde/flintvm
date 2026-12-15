@@ -239,19 +239,8 @@ impl Running {
             }
         }
         if !all.is_empty() {
-            let known = secrets.lock().map(|s| s.clone()).unwrap_or_default();
-            let redacted = crate::launcher::redact(&all, &known);
-            if let Some(dir) = log.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-            {
-                let _ = f.write_all(&redacted);
-            }
+            let log = std::sync::Mutex::new(crate::logs::Log::open(log));
+            crate::logs::pump(&all[..], &log, &secrets);
         }
         status
     }

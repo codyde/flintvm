@@ -136,6 +136,14 @@ impl DaemonLink {
         }
     }
 
+    /// When the cached session expires (ms since the epoch), if there is one.
+    pub fn session_expires_ms(&self) -> Option<u64> {
+        let cached = self.cached.lock().unwrap();
+        let (_, until) = cached.as_ref()?;
+        let left = until.saturating_duration_since(Instant::now());
+        Some(crate::launcher::now_ms() + left.as_millis() as u64)
+    }
+
     /// The `daemon_ok` frame for this installation.
     pub fn ok_frame(&self) -> Value {
         let images: serde_json::Map<String, Value> = self

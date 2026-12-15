@@ -16,6 +16,28 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ### Added
 
+- **Plugins, milestone 4 (end-to-end Mac).** `flintvm plugin status` and
+  `flintvm doctor` report each job's last report and its age, the program's
+  channel, its flintvmd link and live sessions (`GET /v1/plugins/sessions`),
+  the last failed upgrade, pending revokes, and one actionable next step.
+  Plugin logs rotate at 1 MiB keeping 3 old files, with lines over 16 KiB
+  cut (redaction can't be split by the cut). An upgrade that fails anywhere
+  after the old release stops (config, image registration, readiness) rolls
+  back by itself without asking again. `plugin rm` with the publisher's hub
+  unreachable removes everything local and keeps a pending revoke (only the
+  login program's Keychain items and a verified copy of its revoke program),
+  retried by reconcile at login and every 15 minutes; `rm NAME
+  --abandon-revoke` gives up. A plugin's flintvmd client waits for flintvmd
+  instead of crash-looping, and carries on across flintvmd restarts. `rm`
+  also deletes the plugin's registered guest images. New `flintvm plugin
+  restart NAME`. `tests/plugin-acceptance-mac.sh` runs a real plugin
+  (hatchway) end to end on a Mac.
+- **Cross-store import.** `flintvm plugin adopt NAME --from-data-dir DIR
+  VM...` (`POST /v1/vms/import`) moves stopped VMs from another flint 0.1 or
+  flintvm 0.2 data directory, such as a `hatchway hosts connect` host's
+  private store, into flintvmd: disks, snapshots, image bases and kernels,
+  paths rewritten, owner-stamped, atomic per VM; the source rows are marked
+  moved.
 - **Plugins, milestone 3 (scoped daemon).** flintvmd serves a restricted,
   capability-gated listener (`flintvmd-plugins.sock`) and the plugin channel
   answers `{"op":"daemon"}` with a pre-authenticated connection to it

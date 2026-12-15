@@ -240,7 +240,7 @@ fn legacy_daemon_pid(paths: &Paths) -> Option<u32> {
 }
 
 /// Pids of VMM processes whose arguments point into `<old>/vms/`.
-fn legacy_vmm_pids(old: &Path) -> Vec<u32> {
+pub(crate) fn legacy_vmm_pids(old: &Path) -> Vec<u32> {
     let Ok(out) = std::process::Command::new("ps")
         .args(["-axo", "pid=,command="])
         .output()
@@ -463,7 +463,12 @@ fn count_dirs(dir: &Path) -> usize {
 
 /// Rewrite old paths in small JSON metadata files and in symlink targets.
 /// Returns (files, symlinks) changed. Best effort: errors are skipped.
-fn rewrite_tree(dir: &Path, old_prefix: &str, new_prefix: &str, depth: usize) -> (usize, usize) {
+pub(crate) fn rewrite_tree(
+    dir: &Path,
+    old_prefix: &str,
+    new_prefix: &str,
+    depth: usize,
+) -> (usize, usize) {
     let (mut files, mut links) = (0, 0);
     if depth > MAX_WALK_DEPTH {
         return (0, 0);

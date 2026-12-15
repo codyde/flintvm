@@ -242,6 +242,18 @@ What that gives:
   revoke the installation's sessions; open connections, upgraded streams and
   event subscriptions close. Sessions expire after at most an hour.
 
+Offline removal keeps exactly what the remote revoke needs, under
+`~/.flintvm/plugins/.revoke/<installation>/` (0700): the verified manifest,
+a copy of the revoke program (its SHA-256 is checked against the signed
+manifest before every retry) and the Keychain items the login program
+wrote. Everything else is deleted at once; those go when the revoke
+completes or with `flintvm plugin rm NAME --abandon-revoke`.
+
+Cross-store import (`flintvm plugin adopt NAME --from-data-dir DIR`) is a
+main-socket operation for the local user: it reads another of your flint
+stores and copies files out of it, never anything outside that store's VM,
+image and kernel paths, and refuses while that store's daemon or VMs run.
+
 What it does not give: **plugin programs run as you, with your UID, outside
 any sandbox.** A malicious plugin binary doesn't need the restricted listener:
 it can connect to `flintvmd.sock` (mode 0600, your UID), read

@@ -11,7 +11,7 @@ use crate::Ctx;
 use crate::error::CliError;
 
 struct Check {
-    name: &'static str,
+    name: String,
     ok: bool,
     /// True for things that degrade a feature rather than break flint.
     soft: bool,
@@ -20,27 +20,32 @@ struct Check {
 }
 
 impl Check {
-    fn ok(name: &'static str, detail: impl Into<String>) -> Self {
+    fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.into(),
             ok: true,
             soft: false,
             detail: detail.into(),
             fix: None,
         }
     }
-    fn fail(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn fail(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.into(),
             ok: false,
             soft: false,
             detail: detail.into(),
             fix: Some(fix.into()),
         }
     }
-    fn soft(name: &'static str, ok: bool, detail: impl Into<String>, fix: Option<String>) -> Self {
+    fn soft(
+        name: impl Into<String>,
+        ok: bool,
+        detail: impl Into<String>,
+        fix: Option<String>,
+    ) -> Self {
         Self {
-            name,
+            name: name.into(),
             ok,
             soft: true,
             detail: detail.into(),
@@ -183,6 +188,104 @@ fn find_agent() -> Option<PathBuf> {
     candidates.push(data_dir().join("assets/flint-agent"));
     candidates.push(PathBuf::from("crates/flint-agent/dist/flint-agent-aarch64"));
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Installed plugins: jobs, last reports, channel and daemon link, pending
+/// remote revokes, and whether reconcile runs at login. Soft: a plugin
+/// problem never makes flintvm itself unusable.
+fn plugin_checks() -> Vec<Check> {
+    use flintvm_plugin::text::escape;
+    let mut checks = Vec::new();
+    let Ok(mc) = crate::cmd_plugin::machine() else {
+        return checks;
+    };
+    let names: Vec<String> = flintvm_plugin::state::Store::new(&flint_api::data_dir())
+        .list()
+        .map(|l| l.into_iter().map(|r| r.name).collect())
+        .unwrap_or_default();
+    for name in &names {
+        let label = format!("plugin {name}");
+        match flintvm_plugin::lifecycle::status(&mc, name) {
+            Ok(st) => {
+                let ready = st
+                    .services
+                    .iter()
+                    .filter(|s| {
+                        s.loaded
+                            && s.health.as_ref().is_some_and(|h| {
+                                s.expect
+                                    .as_deref()
+                                    .is_none_or(|e| h.state == e || h.state == "heartbeat")
+                            })
+                    })
+                    .count();
+                let mut detail = format!(
+                    "{} {} · {} · {ready}/{} services ready",
+                    escape(&st.version),
+                    escape(&st.publisher_id),
+                    st.state.as_str(),
+                    st.services.len()
+                );
+                if let Some(d) = &st.daemon
+                    && d.running
+                {
+                    detail.push_str(&format!(
+                        " · {} flintvmd session{}",
+                        d.sessions.len(),
+                        if d.sessions.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                if let Some(p) = st.problems.first() {
+                    detail.push_str(&format!(" · {}", escape(p)));
+                }
+                checks.push(Check::soft(label, st.problems.is_empty(), detail, st.next));
+            }
+            Err(e) => checks.push(Check::soft(
+                label,
+                false,
+                e.message,
+                Some(format!("flintvm plugin status {name}")),
+            )),
+        }
+    }
+    let pending = flintvm_plugin::pending::list(&mc);
+    if !pending.is_empty() {
+        checks.push(Check::soft(
+            "plugin revokes",
+            false,
+            pending
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} (removed): remote revoke pending after {} attempt{} · {}",
+                        escape(&p.name),
+                        p.attempts,
+                        if p.attempts == 1 { "" } else { "s" },
+                        escape(&p.last_error)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Some("retried at login and every 15 minutes; now: flintvm plugin reconcile".into()),
+        ));
+    }
+    if !names.is_empty() {
+        let plist = flintvm_plugin::launchd::agents_dir().join(format!(
+            "{}.plist",
+            flintvm_plugin::launchd::RECONCILE_LABEL
+        ));
+        checks.push(Check::soft(
+            "plugins at login",
+            plist.exists(),
+            if plist.exists() {
+                "reconciled at login".to_string()
+            } else {
+                "the reconcile LaunchAgent is missing".to_string()
+            },
+            (!plist.exists()).then(|| "flintvm plugin reconcile".to_string()),
+        ));
+    }
+    checks
 }
 
 pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
@@ -454,6 +557,9 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         )),
     }
 
+    // Plugins -------------------------------------------------------------
+    checks.extend(plugin_checks());
+
     // Output --------------------------------------------------------------
     if ctx.json {
         let items: Vec<serde_json::Value> = checks
@@ -475,13 +581,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         let name_width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
         for c in &checks {
             let (mark, name) = if c.ok && c.soft {
-                (ui.dim("·"), ui.bold(c.name))
+                (ui.dim("·"), ui.bold(&c.name))
             } else if c.ok {
-                (ui.green("✓"), ui.bold(c.name))
+                (ui.green("✓"), ui.bold(&c.name))
             } else if c.soft {
-                (ui.yellow("!"), ui.bold(c.name))
+                (ui.yellow("!"), ui.bold(&c.name))
             } else {
-                (ui.red("✗"), ui.bold(c.name))
+                (ui.red("✗"), ui.bold(&c.name))
             };
             let pad = " ".repeat(name_width.saturating_sub(c.name.len()));
             println!("{mark} {name}{pad}  {}", c.detail);
