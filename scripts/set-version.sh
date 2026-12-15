@@ -78,7 +78,7 @@ for path in tracked():
     if not os.path.isfile(path):
         continue
     # Data snapshots that may contain unrelated crate/image version numbers.
-    if path.startswith(("third_party/", "bench/results/", "feed/", "site/")):
+    if path.startswith(("third_party/", "bench/results/", "feed/", "site/", "docs/design/")):
         continue
     try:
         text = open(path, encoding="utf-8").read()
