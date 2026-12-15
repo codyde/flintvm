@@ -82,6 +82,13 @@ pub enum PluginCmd {
         #[arg(long, value_name = "DIR", requires = "from_data_dir")]
         from_image_store: Option<PathBuf>,
     },
+    /// Publishers: sign a manifest. Creates your signing key in the login
+    /// Keychain the first time, reuses it after; writes the public key into
+    /// the manifest and MANIFEST.minisig, then verifies both.
+    Sign(SignArgs),
+    /// The signed short-name index (index owner).
+    #[command(subcommand)]
+    Index(IndexCmd),
     /// Run one plugin service (what each LaunchAgent runs).
     #[command(hide = true)]
     Launch {
@@ -91,6 +98,75 @@ pub enum PluginCmd {
         release: u64,
         #[arg(long)]
         service: String,
+    },
+}
+
+#[derive(Args, Debug)]
+#[command(after_help = "Examples:\n  \
+    flintvm plugin sign dist/plugin.toml\n  \
+    flintvm plugin sign --print-public-key --publisher run.example\n  \
+    FLINTVM_SIGNING_KEY=… flintvm plugin sign plugin.toml        # CI\n\n\
+    The secret key lives only in your login Keychain (service org.flintvm.plugin-signing).\n\
+    Losing it means rotating keys: back up the public key with --print-public-key, and the\n\
+    secret only deliberately, with --export-secret-key, to offline storage.")]
+pub struct SignArgs {
+    /// The manifest to sign (plugin.toml).
+    #[arg(
+        value_name = "MANIFEST",
+        required_unless_present_any = ["print_public_key", "export_secret_key"]
+    )]
+    pub manifest: Option<PathBuf>,
+    /// The publisher ID whose key signs (default: the manifest's publisher.id).
+    #[arg(long, value_name = "ID")]
+    pub publisher: Option<String>,
+    /// Use this unencrypted minisign secret key file (mode 0600) instead of
+    /// the Keychain or FLINTVM_SIGNING_KEY.
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// Print the publisher's public key (minisign .pub format) and exit.
+    #[arg(long, conflicts_with = "export_secret_key")]
+    pub print_public_key: bool,
+    /// Write the UNENCRYPTED secret key to FILE (mode 0600) for an offline
+    /// backup, and exit. Anyone with the file can publish as you.
+    #[arg(long, value_name = "FILE")]
+    pub export_secret_key: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IndexCmd {
+    /// Add or update NAME → URL: verifies the manifest at URL, takes its
+    /// release as min_release, bumps the version and expiry, and signs with
+    /// the index key (created in the Keychain on first use).
+    Add {
+        name: String,
+        url: String,
+        /// The index file (created if missing); FILE.minisig is written beside it.
+        #[arg(long, value_name = "FILE", default_value = "index.toml")]
+        index: PathBuf,
+        /// Pin a new entry to this publisher key (default: the manifest's own, shown for review).
+        #[arg(long, value_name = "KEY")]
+        publisher_key: Option<String>,
+        /// Sign with this unencrypted minisign secret key file (mode 0600).
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
+        /// Days until the signed index expires.
+        #[arg(long, value_name = "N", default_value_t = flintvm_plugin::signing::INDEX_DAYS)]
+        days: u64,
+    },
+    /// Show an index: version, expiry, entries, and whether its signature
+    /// checks out against the index key.
+    Show {
+        file: PathBuf,
+        /// The index public key (default: FLINTVM_PLUGIN_INDEX_KEY, else your Keychain's).
+        #[arg(long, value_name = "KEY")]
+        index_key: Option<String>,
+    },
+    /// Print the index public key, or export its secret for an offline backup.
+    Key {
+        #[arg(long, value_name = "FILE")]
+        export_secret_key: Option<PathBuf>,
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
     },
 }
 
@@ -325,6 +401,8 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Upgrade(a) => upgrade(ctx, a),
         PluginCmd::Rm(a) => remove(ctx, a),
         PluginCmd::Reconcile => reconcile(ctx),
+        PluginCmd::Sign(a) => sign(ctx, a),
+        PluginCmd::Index(c) => index(ctx, c),
         PluginCmd::Restart { name, service } => {
             let mc = machine()?;
             let started =
@@ -401,6 +479,203 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
             Ok(flintvm_plugin::launcher::launch(
                 &mc, &plugin, release, &service,
             ))
+        }
+    }
+}
+
+fn export_warning(what: &str, to: &std::path::Path) {
+    eprintln!(
+        "WARNING: writing the UNENCRYPTED secret signing key for {what} to {}.\n\
+         Anyone with this file can sign as {what}. Store it offline (an encrypted disk or a\n\
+         password manager), never in a repository or CI log, and delete it here once stored.",
+        to.display()
+    );
+}
+
+fn sign(ctx: &Ctx, a: SignArgs) -> Result<i32, CliError> {
+    use flintvm_plugin::signing;
+    let publisher = match (&a.publisher, &a.manifest) {
+        (Some(p), _) => p.clone(),
+        (None, Some(m)) => {
+            let text = std::fs::read_to_string(m)
+                .map_err(|e| CliError::new(format!("{}: {e}", m.display())).code("sign_failed"))?;
+            signing::manifest_publisher(&text).map_err(plugin_error)?
+        }
+        (None, None) => {
+            return Err(
+                CliError::new("which publisher? pass --publisher ID or a manifest").code("usage"),
+            );
+        }
+    };
+    if let Some(to) = &a.export_secret_key {
+        let key = signing::load(&publisher, a.key_file.as_deref(), false).map_err(plugin_error)?;
+        export_warning(&publisher, to);
+        signing::export_secret(&key, to).map_err(plugin_error)?;
+        eprintln!("wrote {} (mode 0600)", to.display());
+        return Ok(0);
+    }
+    let key = signing::load(&publisher, a.key_file.as_deref(), true).map_err(plugin_error)?;
+    if let Some(n) = key.notice(&publisher) {
+        let n = if a.print_public_key {
+            n.replace(" (also written into the manifest)", "")
+        } else {
+            n
+        };
+        eprintln!("{}", escape(&n));
+    }
+    if a.print_public_key {
+        print!("{}", key.public_file());
+        return Ok(0);
+    }
+    let manifest = a.manifest.expect("clap requires MANIFEST");
+    let s =
+        signing::sign_manifest(&manifest, a.publisher.as_deref(), &key).map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    println!(
+        "{} Signed {} {} (release {}) as {} · key ID {}{} · {} · verified",
+        ctx.ui.green("✓"),
+        escape(&s.name),
+        escape(&s.version),
+        s.release,
+        escape(&s.publisher),
+        s.key_id,
+        if s.key_updated {
+            " (written into the manifest)"
+        } else {
+            ""
+        },
+        escape(&s.signature)
+    );
+    Ok(0)
+}
+
+fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
+    use flintvm_plugin::signing::{self, INDEX_ACCOUNT};
+    match c {
+        IndexCmd::Add {
+            name,
+            url,
+            index,
+            publisher_key,
+            key_file,
+            days,
+        } => {
+            let pinned = publisher_key
+                .as_deref()
+                .map(flintvm_plugin::PublicKey::from_arg)
+                .transpose()
+                .map_err(plugin_error)?;
+            let fetcher = fetcher(ctx)?;
+            let key =
+                signing::load(INDEX_ACCOUNT, key_file.as_deref(), true).map_err(plugin_error)?;
+            if let Some(n) = key.notice("the plugin index") {
+                eprintln!(
+                    "{}",
+                    escape(&n.replace(" (also written into the manifest)", ""))
+                );
+            }
+            let u = signing::index_add(
+                &index,
+                &name,
+                &url,
+                pinned.as_ref(),
+                &fetcher,
+                &key,
+                flintvm_plugin::index::now_unix(),
+                days,
+            )
+            .map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&u);
+            }
+            println!(
+                "{} {} {} → {} (publisher key {}, min_release {}) · index version {} · expires {} · signed with index key {} · verified",
+                ctx.ui.green("✓"),
+                if u.added { "Added" } else { "Updated" },
+                escape(&u.entry.name),
+                escape(&u.entry.url),
+                u.publisher_key_id,
+                u.entry.min_release,
+                u.version,
+                u.expires,
+                u.index_key_id
+            );
+            Ok(0)
+        }
+        IndexCmd::Show { file, index_key } => {
+            let idx = signing::read_index(&file).map_err(plugin_error)?;
+            let key = match index_key.or_else(|| std::env::var("FLINTVM_PLUGIN_INDEX_KEY").ok()) {
+                Some(k) => Some(flintvm_plugin::PublicKey::from_arg(&k).map_err(plugin_error)?),
+                None => signing::load(INDEX_ACCOUNT, None, false)
+                    .ok()
+                    .map(|k| k.public),
+            };
+            let mut sig_path = file.as_os_str().to_owned();
+            sig_path.push(".minisig");
+            let signature = match (&key, std::fs::read(&sig_path)) {
+                (_, Err(_)) => "unsigned (no .minisig beside it)".to_string(),
+                (None, Ok(_)) => "not checked (no index key: --index-key KEY)".to_string(),
+                (Some(k), Ok(sig)) => {
+                    let bytes = std::fs::read(&file).unwrap_or_default();
+                    match k.verify(&bytes, &sig, "index") {
+                        Ok(()) => format!("valid (index key {})", k.key_id()),
+                        Err(e) => format!("INVALID: {}", e.message),
+                    }
+                }
+            };
+            let expires = flintvm_plugin::index::datetime_to_unix(&idx.expires);
+            let expired = expires.is_some_and(|t| t <= flintvm_plugin::index::now_unix());
+            if ctx.json {
+                return ctx.by_json(&serde_json::json!({
+                    "version": idx.version, "expires": idx.expires.to_string(), "expired": expired,
+                    "signature": signature, "plugins": idx.plugins,
+                }));
+            }
+            println!(
+                "index version {} · expires {}{} · signature {}",
+                idx.version,
+                idx.expires,
+                if expired { " (EXPIRED)" } else { "" },
+                signature
+            );
+            let mut table = crate::ui::Table::new(&["NAME", "URL", "PUBLISHER KEY", "MIN RELEASE"]);
+            for e in &idx.plugins {
+                table.row(vec![
+                    escape(&e.name),
+                    escape(&e.url),
+                    flintvm_plugin::PublicKey::parse(&e.publisher_key)
+                        .map(|k| k.key_id())
+                        .unwrap_or_else(|_| "invalid".into()),
+                    e.min_release.to_string(),
+                ]);
+            }
+            print!("{}", table.render());
+            Ok(0)
+        }
+        IndexCmd::Key {
+            export_secret_key,
+            key_file,
+        } => {
+            if let Some(to) = export_secret_key {
+                let key = signing::load(INDEX_ACCOUNT, key_file.as_deref(), false)
+                    .map_err(plugin_error)?;
+                export_warning("the plugin index", &to);
+                signing::export_secret(&key, &to).map_err(plugin_error)?;
+                eprintln!("wrote {} (mode 0600)", to.display());
+                return Ok(0);
+            }
+            let key =
+                signing::load(INDEX_ACCOUNT, key_file.as_deref(), true).map_err(plugin_error)?;
+            if let Some(n) = key.notice("the plugin index") {
+                eprintln!(
+                    "{}",
+                    escape(&n.replace(" (also written into the manifest)", ""))
+                );
+            }
+            print!("{}", key.public_file());
+            Ok(0)
         }
     }
 }

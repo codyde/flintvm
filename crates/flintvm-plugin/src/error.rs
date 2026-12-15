@@ -107,4 +107,9 @@ pub mod code {
     // Milestone 3: the scoped daemon.
     pub const DAEMON_UNAVAILABLE: &str = "daemon_unavailable";
     pub const DAEMON_FAILED: &str = "daemon_failed";
+
+    // Milestone 5: publishing.
+    pub const SIGNING_KEY_UNAVAILABLE: &str = "signing_key_unavailable";
+    pub const SIGNING_KEY_INVALID: &str = "signing_key_invalid";
+    pub const SIGN_FAILED: &str = "sign_failed";
 }

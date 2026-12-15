@@ -9,7 +9,7 @@ description = "flintvm plugin manifests: strict schema, minisign verification, s
 [features]
 # Test and publisher tooling: key generation, signing and a local HTTPS
 # fixture server. Never enabled in the shipped CLI.
-fixtures = ["dep:minisign", "dep:rustls", "dep:rcgen"]
+fixtures = ["dep:rustls", "dep:rcgen"]
 # Test seams for CI and fault injection: FLINTVM_PLUGIN_CRASH_AT, a fake
 # launchd, a directory-backed secret store and native (non-Mach-O) test
 # programs. Enabled only by dev-dependencies; never in a shipped binary.
@@ -31,7 +31,8 @@ tempfile = "3"
 toml = "1"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
-minisign = { version = "0.11", optional = true }
+# Signing (`flintvm plugin sign`, `index add`).
+minisign = "0.11"
 rustls = { version = "0.23", optional = true }
 rcgen = { version = "0.14", optional = true, default-features = false, features = ["aws_lc_rs", "pem"] }
 

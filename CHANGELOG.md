@@ -4,6 +4,24 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Plugin publishing without a key step.** `flintvm plugin sign MANIFEST`
+  creates an Ed25519 minisign key for the manifest's publisher ID the first
+  time (secret only in the login Keychain, service
+  `org.flintvm.plugin-signing`) and reuses it after; it writes the public
+  key (key ID as a comment) into `[publisher]`, signs the exact final bytes,
+  verifies them the way `install` does, and writes `MANIFEST.minisig`.
+  `--print-public-key` prints the public half; `--export-secret-key FILE`
+  (0600, loud) is the explicit offline backup. `flintvm plugin index add
+  NAME URL` verifies the manifest at URL and adds or updates its entry
+  (`min_release` from it), bumps version and expiry and signs with the index
+  key (made the same way); also `index show FILE` and `index key`. CI and
+  Linux use `FLINTVM_SIGNING_KEY` or `--key-file` (0600); no key file is
+  ever created implicitly. `scripts/plugin-sign.sh` keeps only test helpers.
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed

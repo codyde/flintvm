@@ -257,6 +257,31 @@ impl Resolved {
     }
 }
 
+/// Verify a manifest's detached signature with `key`, then parse and
+/// validate it and check that it names the same key. What `install` does
+/// with fetched bytes, and what `plugin sign` checks before writing.
+pub fn verify_signed(key: &PublicKey, bytes: &[u8], sig: &[u8]) -> Result<manifest::Manifest> {
+    key.verify(bytes, sig, "manifest")?;
+    let m = manifest::parse(bytes)?;
+    manifest::validate(&m)?;
+    let embedded = PublicKey::parse(&m.publisher.minisign_key)
+        .map_err(|e| Error::field("publisher.minisign_key", e.message))?;
+    if &embedded != key {
+        return Err(Error::new(
+            code::KEY_MISMATCH,
+            format!(
+                "the manifest names publisher key {}, but it was verified with key {}",
+                embedded.key_id(),
+                key.key_id()
+            ),
+        )
+        .hint(
+            "the manifest and the key you trusted belong to different publishers; check the key",
+        ));
+    }
+    Ok(m)
+}
+
 /// Steps 1-4: find, fetch, verify, parse and check a manifest.
 pub fn verify_manifest(
     req: &Request<'_>,
@@ -279,31 +304,13 @@ pub fn verify_manifest(
     let sig = fetcher
         .fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES)
         .map_err(|e| missing_sig(sig_url.as_str(), &e))?;
-    target.key.verify(&bytes, &sig, "manifest")?;
+    let m = verify_signed(&target.key, &bytes, &sig)?;
     let manifest_sha256 = trust::sha256_hex(&bytes);
     say(&format!(
         "Verified signature by key {} over manifest sha256:{}",
         target.key.key_id(),
         manifest_sha256
     ));
-
-    let m = manifest::parse(&bytes)?;
-    manifest::validate(&m)?;
-    let embedded = PublicKey::parse(&m.publisher.minisign_key)
-        .map_err(|e| Error::field("publisher.minisign_key", e.message))?;
-    if embedded != target.key {
-        return Err(Error::new(
-            code::KEY_MISMATCH,
-            format!(
-                "the manifest names publisher key {}, but it was verified with key {}",
-                embedded.key_id(),
-                target.key.key_id()
-            ),
-        )
-        .hint(
-            "the manifest and the key you trusted belong to different publishers; check the key",
-        ));
-    }
     if let Some((info, name)) = &target.index {
         if &m.name != name {
             return Err(Error::new(

@@ -33,6 +33,7 @@ pub mod pending;
 pub mod plan;
 pub mod render;
 pub mod resolve;
+pub mod signing;
 pub mod stage;
 pub mod state;
 pub mod text;

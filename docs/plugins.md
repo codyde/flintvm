@@ -270,19 +270,49 @@ Failures print `error[CODE]: message` and a `hint:` and exit 1; with
 
 ## For publishers
 
-### 1. Keys
-
-A plugin release is signed with an **Ed25519 minisign** key. Keep the secret
-key offline and encrypted, and publish the public key (`RW…`) where users can
-find it independently of your manifest URL. Use `minisign -G` (minisign 0.12,
-or a newer minisign with its Ed25519 option) for a real key, and never commit
-a secret key, test keys included. For trying things out, make a throwaway key
-in a temporary directory:
+Publishing is three commands once your artifacts are built and `plugin.toml`
+is written:
 
 ```sh
-tmp=$(mktemp -d)
-scripts/plugin-sign.sh keygen "$tmp/acme"     # $tmp/acme.pub, $tmp/acme.key (unencrypted, throwaway)
+flintvm plugin sign plugin.toml                         # 1. sign (creates your key the first time)
+flintvm plugin index add acme-agent https://acme.example/flintvm/plugin.toml   # 2. index owner only
+# 3. upload plugin.toml, plugin.toml.minisig and the artifacts (and index.toml + .minisig)
 ```
+
+### 1. Keys: there is no key step
+
+`flintvm plugin sign` makes your signing key the first time it signs for a
+publisher ID: an Ed25519 minisign key whose secret goes only into your login
+Keychain (service `org.flintvm.plugin-signing`, account = your publisher ID,
+usable by flintvm without asking; other apps must ask). It never touches
+disk. It prints one line, once:
+
+```text
+Created a signing key for com.acme in your Keychain. Public key: RW… (also written into the manifest).
+```
+
+Every later run reuses it silently. Publish the public key where users can
+find it independently of your manifest URL:
+
+```sh
+flintvm plugin sign --print-public-key --publisher com.acme   # minisign .pub format
+```
+
+**Losing the Keychain key means rotating keys**, and rotation needs every
+user to trust a new key (it is not automated yet). `--print-public-key` backs
+up only the *public* half. To keep the secret, export it deliberately, once,
+to offline storage (an encrypted disk or a password manager, never a
+repository):
+
+```sh
+flintvm plugin sign --export-secret-key acme.key --publisher com.acme   # 0600, warns loudly, never overwrites
+```
+
+**CI and Linux.** Set `FLINTVM_SIGNING_KEY` to the secret (the base64 line of
+an exported key, kept in your CI's secret store); flintvm uses it instead of
+the Keychain and says so in one line. Or pass `--key-file KEY` (mode 0600
+required). Without a Keychain flintvm never creates a key file for you; it
+stops with this hint instead.
 
 ### 2. Build the artifacts
 
@@ -314,7 +344,7 @@ description = "Keep this Mac in sync with Acme"   # display only, ≤280 chars
 [publisher]
 id = "com.acme"                     # reverse DNS
 website = "https://acme.example"
-minisign_key = "RW…"                # must equal the key that signs this file
+minisign_key = "RW…"                # written by `flintvm plugin sign`
 team_id = "ABCDE12345"              # Apple Developer Team ID
 
 [[artifacts]]
@@ -383,9 +413,24 @@ scripts/plugin-sign.sh check plugin.toml
 ### 4. Sign and publish
 
 ```sh
-minisign -S -s acme.key -m plugin.toml          # or, with a throwaway key: scripts/plugin-sign.sh sign "$tmp/acme.key" plugin.toml
-scripts/plugin-sign.sh verify acme.pub plugin.toml
+flintvm plugin sign plugin.toml
 ```
+
+It sets `[publisher].minisign_key` to your key (with the key ID as a comment
+on that line; nothing else in the file changes), signs the exact final
+bytes, checks them the way `flintvm plugin install` will, and writes
+`plugin.toml` and `plugin.toml.minisig`, which it reads back and verifies
+again. Sign again after every edit.
+
+**The index** (its owner only). `flintvm plugin index add NAME URL [--index
+index.toml]` fetches and verifies the manifest at `URL`, adds or updates the
+entry with that manifest's release as `min_release`, bumps the index version
+and expiry (`--days`, default 90) and signs with the index key, made in the
+Keychain the same way (account `index`; `flintvm plugin index key` prints it,
+`--export-secret-key` backs it up). A new entry is pinned to the manifest's
+own key (shown for review; `--publisher-key` to pin it explicitly); an
+existing entry refuses a different key. `flintvm plugin index show FILE`
+prints the entries and checks the signature.
 
 Serve `plugin.toml` and `plugin.toml.minisig` side by side at a stable HTTPS
 URL, and every artifact at its exact `url`. **Redirects are refused** (for
@@ -404,8 +449,8 @@ changing your manifest URLs. Everything goes in a temporary directory:
 
 ```sh
 tmp=$(mktemp -d)
-scripts/plugin-sign.sh keygen "$tmp/acme"                  # throwaway signing key
-scripts/plugin-sign.sh sign "$tmp/acme.key" plugin.toml   # (use your test copy of the manifest)
+flintvm plugin sign plugin.toml                            # your real key, or a throwaway publisher ID (--publisher test.example)
+flintvm plugin sign --print-public-key --publisher com.acme > "$tmp/acme.pub"
 scripts/plugin-sign.sh tls "$tmp/tls" acme.example        # throwaway CA + leaf for acme.example
 # serve plugin.toml, plugin.toml.minisig and the artifacts on 127.0.0.1:8443
 # with $tmp/tls/server.pem and $tmp/tls/server.key, then:

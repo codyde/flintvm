@@ -1506,6 +1506,218 @@ fn adopt_from_another_store() {
     stop_daemon(&lab);
 }
 
+/// M5 publishing: `plugin sign` creates the publisher key on first use (test
+/// Keychain store), refreshes the manifest's key, signs and verifies;
+/// `index add` does the same for the index; installs verify both.
+fn publishing_with_sign_and_index_add() {
+    let lab = Lab::new();
+    let dir = lab.home.path().join("publisher");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("plugin.toml");
+    // The published manifest, as a publisher would have it before signing:
+    // an old key line that `sign` must replace.
+    let original = lab.world.read(MANIFEST);
+    std::fs::write(&manifest, &original).unwrap();
+    let m = manifest.display().to_string();
+
+    let o = lab.run(&["plugin", "sign", &m]);
+    assert!(o.status.success(), "{}", text_of(&o));
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("Created a signing key for example.hello in your Keychain. Public key: RW")
+            && err.contains("(also written into the manifest)"),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "one line: {err}");
+    let out = text(&o.stdout);
+    assert!(
+        out.contains("Signed hello-agent") && out.contains("verified"),
+        "{out}"
+    );
+    let signed = std::fs::read_to_string(&manifest).unwrap();
+    let key = lab.ok(&[
+        "plugin",
+        "sign",
+        "--print-public-key",
+        "--publisher",
+        "example.hello",
+    ]);
+    let pubkey = key.lines().nth(1).unwrap().trim().to_string();
+    assert!(
+        signed.contains(&format!("minisign_key = \"{pubkey}\"  # key ID ")),
+        "{signed}"
+    );
+    assert_eq!(
+        signed.lines().count(),
+        original.lines().count(),
+        "only the key line changed"
+    );
+    // Reuse: silent, same key, same bytes.
+    let o = lab.run(&["plugin", "sign", &m]);
+    assert!(
+        o.status.success() && text(&o.stderr).is_empty(),
+        "{}",
+        text_of(&o)
+    );
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), signed);
+
+    // Serve it and install by URL against the auto-filled key.
+    let sig = std::fs::read(dir.join("plugin.toml.minisig")).unwrap();
+    lab.world
+        .server
+        .put("/pub/plugin.toml", signed.clone().into_bytes());
+    lab.world.server.put("/pub/plugin.toml.minisig", sig);
+    let url = "https://hello.example/pub/plugin.toml";
+    let plan = lab.ok(&[
+        "plugin",
+        "install",
+        url,
+        "--publisher-key",
+        &pubkey,
+        "--plan",
+    ]);
+    assert!(plan.contains("Dry run"), "{plan}");
+
+    // The index: created key on first use, entry from the verified manifest.
+    let index = dir.join("index.toml");
+    let ix = index.display().to_string();
+    let o = lab.run(&["plugin", "index", "add", "hello-agent", url, "--index", &ix]);
+    assert!(o.status.success(), "{}", text_of(&o));
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("Created a signing key for the plugin index in your Keychain")
+            && !err.contains("manifest"),
+        "{err}"
+    );
+    assert!(
+        text(&o.stdout).contains("Added hello-agent"),
+        "{}",
+        text_of(&o)
+    );
+    let ixkey = lab.ok(&["plugin", "index", "key"]);
+    let ixkey = ixkey.lines().nth(1).unwrap().trim().to_string();
+    assert_ne!(ixkey, pubkey, "the index has its own key");
+    let shown = lab.ok(&["plugin", "index", "show", &ix]);
+    assert!(
+        shown.contains("index version 1")
+            && shown.contains("signature valid")
+            && shown.contains("hello-agent"),
+        "{shown}"
+    );
+    // Update: version bumps; install by short name through the signed index.
+    lab.ok(&["plugin", "index", "add", "hello-agent", url, "--index", &ix]);
+    assert!(
+        lab.ok(&["plugin", "index", "show", &ix])
+            .contains("index version 2")
+    );
+    let plan = lab
+        .cmd(&["plugin", "install", "hello-agent", "--plan"])
+        .env("FLINTVM_PLUGIN_INDEX", &index)
+        .env("FLINTVM_PLUGIN_INDEX_KEY", &ixkey)
+        .output()
+        .unwrap();
+    assert!(plan.status.success(), "{}", text_of(&plan));
+    // The index refuses a manifest signed by a different key for that name.
+    lab.world
+        .server
+        .put("/pub/plugin.toml", original.clone().into_bytes());
+    lab.world.server.put(
+        "/pub/plugin.toml.minisig",
+        lab.world
+            .sign("hello-publisher", original.as_bytes())
+            .into_bytes(),
+    );
+    lab.fails(
+        &["plugin", "index", "add", "hello-agent", url, "--index", &ix],
+        "key_changed",
+    );
+
+    // Backup: export is opt-in, loud, 0600, and usable as --key-file.
+    let backup = dir.join("example.hello.key");
+    let b = backup.display().to_string();
+    let o = lab.run(&[
+        "plugin",
+        "sign",
+        "--export-secret-key",
+        &b,
+        "--publisher",
+        "example.hello",
+    ]);
+    assert!(o.status.success(), "{}", text_of(&o));
+    assert!(
+        text(&o.stderr).contains("WARNING: writing the UNENCRYPTED secret"),
+        "{}",
+        text_of(&o)
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    lab.fails(
+        &[
+            "plugin",
+            "sign",
+            "--export-secret-key",
+            &b,
+            "--publisher",
+            "example.hello",
+        ],
+        "sign_failed",
+    );
+
+    // CI / Linux: no Keychain. Env key, key file, or a clear error.
+    let no_keychain = |args: &[&str]| {
+        let mut c = lab.cmd(args);
+        c.env_remove("FLINTVM_PLUGIN_TEST_KEYCHAIN");
+        c
+    };
+    let o = no_keychain(&["plugin", "sign", &m]).output().unwrap();
+    if !cfg!(target_os = "macos") {
+        assert!(!o.status.success());
+        let e = text(&o.stderr);
+        assert!(
+            e.contains("error[signing_key_unavailable]") && e.contains("FLINTVM_SIGNING_KEY"),
+            "{e}"
+        );
+        assert!(!dir.join("plugin.toml.key").exists());
+    }
+    let ci = flintvm_plugin::fixtures::generate_keypair("ci").unwrap();
+    let ci_line = ci.secret_file.lines().nth(1).unwrap().to_string();
+    let o = no_keychain(&["plugin", "sign", &m])
+        .env("FLINTVM_SIGNING_KEY", &ci_line)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text_of(&o));
+    assert!(
+        text(&o.stderr).starts_with("note: signing with FLINTVM_SIGNING_KEY"),
+        "{}",
+        text_of(&o)
+    );
+    let refreshed = std::fs::read_to_string(&manifest).unwrap();
+    assert!(
+        refreshed.contains(&format!("minisign_key = \"{}\"", ci.public)),
+        "key refreshed"
+    );
+    lab.ok(&["plugin", "sign", "--key-file", &b, &m]);
+    assert!(
+        std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains(&pubkey),
+        "back to the Keychain key's twin"
+    );
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let e = lab.fails(
+        &["plugin", "sign", "--key-file", &b, &m],
+        "signing_key_invalid",
+    );
+    assert!(e.contains("chmod 600"), "{e}");
+}
+
+fn text_of(o: &Output) -> String {
+    format!("{}\n{}", text(&o.stdout), text(&o.stderr))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Running as the hello-agent fixture program?
@@ -1567,6 +1779,10 @@ fn main() {
             launcher_waits_for_flintvmd_and_survives_restarts,
         ),
         ("adopt_from_another_store", adopt_from_another_store),
+        (
+            "publishing_with_sign_and_index_add",
+            publishing_with_sign_and_index_add,
+        ),
         ("contract_transcripts", contract_transcripts),
         ("real_hatchway_host_helper", real_hatchway_host_helper),
     ];
