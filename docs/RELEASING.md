@@ -78,3 +78,17 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
 - [ ] Tarball signature/entitlement verified; checksums verify.
 - [ ] `tests/ftue-mac.sh <tarball>` and `tests/e2e-mac.sh` pass against the
       installed binaries; `flintvm licenses` prints the component list.
+
+## Publishing to the self-hosted distribution
+
+After `scripts/release.sh` and verification, copy the artifacts off the build
+Mac **before** syncing anything else there (`tools/m1-sync` wipes everything but
+`target/`), then:
+
+```sh
+scripts/publish-dist.sh 0.X.Y ~/projects/flint-dist/0.X.Y
+```
+
+It uploads every file with retries and switches `latest` and the top-level
+`install.sh` only after the server holds every file and
+`sha256sum -c --strict` passes. A failed upload leaves `latest` untouched.
