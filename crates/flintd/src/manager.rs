@@ -479,8 +479,20 @@ impl Daemon {
             reserved.insert(name.clone());
             return Ok(name);
         }
-        for _ in 0..64 {
-            let candidate = names::generate();
+        drop(reserved);
+        self.unique_generated_name("")
+    }
+
+    /// Reserve `PREFIX<generated name>`, retrying until it is unused.
+    fn unique_generated_name(&self, prefix: &str) -> DResult<String> {
+        let mut reserved = self.reserved_names.lock().unwrap();
+        for _ in 0..256 {
+            let candidate = format!("{prefix}{}", names::generate());
+            if !names::valid_name(&candidate) {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid --name-prefix {prefix:?}: the generated name {candidate:?} is not a valid VM name (max 63 chars)"
+                )));
+            }
             if self.store.get_vm_by_name(&candidate)?.is_none() && !reserved.contains(&candidate) {
                 reserved.insert(candidate.clone());
                 return Ok(candidate);
@@ -1263,6 +1275,7 @@ impl Daemon {
         let effective_on_fork = hook_override.or_else(|| snap.on_fork.clone());
         let mut effective_fork_env = snap.fork_env.clone();
         effective_fork_env.extend(env_override);
+        let explicit_name = requested_name.is_some();
         let requested_name = match (requested_name, name_prefix) {
             (Some(name), _) => Some(name),
             (None, Some(prefix)) => {
@@ -1275,11 +1288,16 @@ impl Daemon {
                         "invalid --name-prefix {prefix:?}: use lowercase letters, digits, '.', '_' or '-'"
                     )));
                 }
-                Some(format!("{prefix}{}", names::generate()))
+                Some(prefix)
             }
             (None, None) => None,
         };
-        let name = self.unique_name(requested_name)?;
+        // A prefix is not a chosen name: generate `PREFIX<name>` and retry on
+        // collision instead of failing like an explicit `--name` would.
+        let name = match (requested_name, explicit_name) {
+            (Some(prefix), false) => self.unique_generated_name(&prefix)?,
+            (requested, _) => self.unique_name(requested)?,
+        };
         let _name_guard = NameGuard {
             daemon: self,
             name: name.clone(),
@@ -5252,6 +5270,22 @@ mod tests {
             }
         }
         panic!("could not find {n} free consecutive ports");
+    }
+
+    #[test]
+    fn prefixed_generated_names_retry_on_collision() {
+        // 1000 draws from 2500 adjective-noun pairs collide many times over;
+        // every draw must still yield a fresh, prefixed, valid name.
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let name = d.unique_generated_name("rng-").unwrap();
+            assert!(name.starts_with("rng-") && names::valid_name(&name), "{name}");
+            assert!(seen.insert(name.clone()), "duplicate {name}");
+        }
+        let long = "x".repeat(60);
+        assert!(d.unique_generated_name(&long).is_err());
     }
 
     #[tokio::test]

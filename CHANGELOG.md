@@ -135,6 +135,7 @@ the same values under their `FLINT_*` names.
 
 ### Fixed
 
+- `fork --name-prefix` no longer fails with "a VM named … already exists" when a generated name collides; it retries like unprefixed names.
 - `flintvm connect` no longer discards bytes that arrive together with the HTTP
   upgrade response (`ShellSession` now retains the reader buffer), and
   sequential/concurrent connections no longer lose pipelined data or tear down
