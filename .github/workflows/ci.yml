@@ -57,16 +57,13 @@ jobs:
           cargo deny check
           (cd crates/flint-agent && cargo deny check)
 
-      # Clippy on the newest stable surfaces real lints in the CLI/daemon
-      # (e.g. clippy::never_loop is deny-by-default). Report them, don't gate
-      # on them yet; the tests below are the gate.
-      - name: Clippy, pure crates (advisory)
-        continue-on-error: true
+      # Clippy gates: the pure crates are kept warning-free.
+      - name: Clippy, pure crates
         run: |
           cargo clippy --locked --all-targets \
             -p flint-api -p flint-client -p flintd -p flint \
             -p flint-proto -p flint-agent-client -p flint-image \
-            -p flintvm-plugin \
+            -p flintvm-plugin -p flint-net \
             -- -D warnings
 
       - name: Test, pure crates
@@ -74,7 +71,7 @@ jobs:
           cargo test --locked \
             -p flint-api -p flint-client -p flintd -p flint \
             -p flint-proto -p flint-agent-client -p flint-image \
-            -p flintvm-plugin
+            -p flintvm-plugin -p flint-net
 
       - name: Test kernel config drift filter
         run: images/kernel/test-drift-filter.sh
