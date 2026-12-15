@@ -4,6 +4,19 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Guest processes no longer inherit the agent's file descriptors.**
+  Commands started by `exec` (pipes and PTY), `exec -d`, a `run -d`
+  service and `--on-fork` hooks saw extra fds (3 and 4, the agent's reaper
+  wake pipe), which pushed a later pipe high enough that dash could not
+  redirect it ("Bad fd number"). Every agent descriptor is now created
+  close-on-exec, and each child marks everything above stderr close-on-exec
+  before it execs (`close_range`, else /proc/self/fd), so a process gets
+  only 0, 1 and 2. Needs a new agent: `flintvm pull IMAGE --refresh`.
+
 ## [0.3.1] - 2026-12-15
 
 ### Added

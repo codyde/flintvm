@@ -333,10 +333,9 @@ fn reaper_wake_pipe() -> &'static (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
         std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
         let mut fds = [0i32; 2];
-        // O_CLOEXEC is irrelevant for the agent (children exec immediately and
-        // an inherited fd would just be one extra harmless descriptor); keep
-        // both blocking, and make the write side tolerant of a full pipe.
-        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        // Close-on-exec like every agent fd: user processes get only 0/1/2.
+        // Keep both blocking; the write side tolerates a full pipe.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
         assert_eq!(
             rc,
             0,
@@ -419,6 +418,10 @@ where
     let mut map = children().lock().unwrap_or_else(|e| e.into_inner());
     let pid = unsafe { libc::fork() };
     if pid == 0 {
+        // Backstop for fds another thread opened without O_CLOEXEC (or
+        // between a dup and its F_SETFD): nothing above stdio survives exec.
+        // The child still dup2s what it needs onto 0/1/2 (dup2 clears it).
+        cloexec_from(3);
         child();
         unsafe { libc::_exit(127) };
     }
@@ -433,6 +436,81 @@ where
     drop(map);
     wake_reaper();
     Ok((pid, rx))
+}
+
+/// Mark every descriptor >= `low` close-on-exec. Async-signal-safe (runs
+/// between fork and exec): `close_range(CLOSE_RANGE_CLOEXEC)` on Linux 5.11+,
+/// else `getdents64` over /proc/self/fd into a stack buffer.
+pub fn cloexec_from(low: libc::c_int) {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            low as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if rc == 0 {
+        return;
+    }
+    cloexec_from_proc(low);
+}
+
+fn cloexec_from_proc(low: libc::c_int) {
+    let dir = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir < 0 {
+        // No /proc: walk the descriptor table up to the limit.
+        let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as libc::c_int;
+        for fd in low..max {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        return;
+    }
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off + 19 < n as usize {
+            // linux_dirent64: ino u64, off i64, reclen u16, type u8, name.
+            let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen == 0 {
+                break;
+            }
+            match parse_fd(&buf[off + 19..off + reclen]) {
+                Some(fd) if fd >= low && fd != dir => unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                },
+                _ => {}
+            }
+            off += reclen;
+        }
+    }
+    unsafe { libc::close(dir) };
+}
+
+/// A NUL-terminated decimal directory entry name as an fd.
+fn parse_fd(name: &[u8]) -> Option<libc::c_int> {
+    let mut fd: libc::c_int = 0;
+    let mut any = false;
+    for &b in name {
+        match b {
+            0 => break,
+            b'0'..=b'9' => {
+                fd = fd.checked_mul(10)?.checked_add((b - b'0') as libc::c_int)?;
+                any = true;
+            }
+            _ => return None,
+        }
+    }
+    any.then_some(fd)
 }
 
 /// Reap every child. Exit waiters registered through `fork_registered` get one
@@ -580,6 +658,37 @@ pub fn poweroff(reboot: bool) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_cloexec(fd: libc::c_int) -> bool {
+        unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+    }
+
+    #[test]
+    fn leaked_descriptors_are_marked_close_on_exec() {
+        for proc_walk in [false, true] {
+            let mut p = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+            assert!(!is_cloexec(p[0]) && !is_cloexec(p[1]));
+            if proc_walk {
+                super::cloexec_from_proc(p[0].min(p[1]));
+            } else {
+                super::cloexec_from(p[0].min(p[1]));
+            }
+            assert!(
+                is_cloexec(p[0]) && is_cloexec(p[1]),
+                "proc_walk={proc_walk}"
+            );
+            assert!(!is_cloexec(0) && !is_cloexec(2), "stdio is left alone");
+            unsafe {
+                libc::close(p[0]);
+                libc::close(p[1]);
+            }
+        }
+        assert_eq!(super::parse_fd(b"17\0junk"), Some(17));
+        assert_eq!(super::parse_fd(b".\0"), None);
+        assert_eq!(super::parse_fd(b"\0"), None);
+        assert_eq!(super::parse_fd(b"99999999999\0"), None);
+    }
 
     #[test]
     fn parses_flint_cmdline_args() {

@@ -557,11 +557,10 @@ fn open_console_file(path: &str, write: bool) -> io::Result<OwnedFd> {
     opts.custom_flags(libc::O_CLOEXEC | libc::O_NOCTTY);
     let f = opts.open(path)?;
     let fd = f.as_raw_fd();
-    let dup = unsafe { libc::dup(fd) };
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
         return Err(io::Error::last_os_error());
     }
-    unsafe { libc::fcntl(dup, libc::F_SETFD, libc::FD_CLOEXEC) };
     // SAFETY: dup is a fresh descriptor we own.
     Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }

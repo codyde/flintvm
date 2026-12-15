@@ -614,11 +614,10 @@ fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn dup_owned(fd: libc::c_int) -> io::Result<OwnedFd> {
-    let dup = unsafe { libc::dup(fd) };
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
         return Err(io::Error::last_os_error());
     }
-    set_cloexec(dup);
     // SAFETY: `dup` is a fresh descriptor we own.
     Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
@@ -958,20 +957,18 @@ pub fn write_run_env(env: &std::collections::BTreeMap<String, String>) -> io::Re
 fn open_console_or_null() -> OwnedFd {
     for path in ["/dev/console", "/dev/kmsg", "/dev/null"] {
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
-            let fd = unsafe { libc::dup(f.as_raw_fd()) };
+            let fd = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
             if fd >= 0 {
-                set_cloexec(fd);
                 return unsafe { OwnedFd::from_raw_fd(fd) };
             }
         }
     }
     // Last resort: /dev/null, or dup stdout (should never happen).
-    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
     if fd >= 0 {
-        set_cloexec(fd);
         unsafe { OwnedFd::from_raw_fd(fd) }
     } else {
-        let d = unsafe { libc::dup(libc::STDOUT_FILENO) };
+        let d = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
         unsafe { OwnedFd::from_raw_fd(d.max(0)) }
     }
 }
@@ -981,7 +978,7 @@ fn open_null_read() -> OwnedFd {
     if fd >= 0 {
         unsafe { OwnedFd::from_raw_fd(fd) }
     } else {
-        let d = unsafe { libc::dup(libc::STDIN_FILENO) };
+        let d = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
         unsafe { OwnedFd::from_raw_fd(d.max(0)) }
     }
 }
@@ -1352,7 +1349,7 @@ fn spawn(cmd: SpawnCmd, exit_w: OwnedFd) -> io::Result<Spawned> {
     if tty {
         unsafe { libc::close(fds.tty_slave) };
         // A separate read fd lets one thread read while the main thread writes.
-        let read_fd = unsafe { libc::dup(fds.tty_master) };
+        let read_fd = unsafe { libc::fcntl(fds.tty_master, libc::F_DUPFD_CLOEXEC, 0) };
         if read_fd < 0 {
             let e = io::Error::last_os_error();
             unsafe {
@@ -1361,7 +1358,6 @@ fn spawn(cmd: SpawnCmd, exit_w: OwnedFd) -> io::Result<Spawned> {
             }
             return Err(e);
         }
-        set_cloexec(read_fd);
         Ok(Spawned {
             pid,
             stdin: owned(fds.tty_master),
@@ -1418,6 +1414,52 @@ fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Descriptors the child of `spawn` sees, via `ls /proc/self/fd`, with a
+    /// deliberately leaky (non-CLOEXEC) pipe open in the agent.
+    fn child_fds(tty: bool) -> Vec<String> {
+        let mut leak = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(leak.as_mut_ptr()) }, 0);
+        let (_exit_r, exit_w) = make_pipe().unwrap();
+        let cmd = SpawnCmd {
+            prog: CString::new("/bin/sh").unwrap(),
+            argv: cstrings(&["sh".into(), "-c".into(), "ls /proc/self/fd".into()]).unwrap(),
+            envp: cstrings(&["PATH=/usr/bin:/bin".into()]).unwrap(),
+            cwd: None,
+            cred: None,
+            tty,
+            rows: 24,
+            cols: 80,
+        };
+        let spawned = spawn(cmd, exit_w).unwrap();
+        let mut out = Vec::new();
+        let mut f = std::fs::File::from(spawned.stdout.unwrap());
+        // A PTY master reads EIO once the child is gone; that's the end.
+        let _ = std::io::Read::read_to_end(&mut f, &mut out);
+        let mut status = 0;
+        unsafe { libc::waitpid(spawned.pid, &mut status, 0) };
+        unsafe {
+            libc::close(leak[0]);
+            libc::close(leak[1]);
+        }
+        String::from_utf8_lossy(&out)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn spawned_processes_get_only_stdio() {
+        // `ls` opens one directory fd of its own (3); nothing else may show.
+        for tty in [false, true] {
+            let fds = child_fds(tty);
+            assert!(
+                fds.len() <= 4 && fds[..3] == ["0", "1", "2"],
+                "tty={tty}: {fds:?}"
+            );
+            assert!(fds.len() == 3 || fds[3] == "3", "tty={tty}: {fds:?}");
+        }
+    }
 
     #[test]
     fn resolves_programs_through_path() {
