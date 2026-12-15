@@ -162,12 +162,19 @@ never written into the image; they are runtime secrets.
 | `network create NAME` / `network ls` / `network rm NAME` | named userspace networks: private `10.89.N.0/24` overlay, DNS by VM name/alias, direct VMM-to-VMM TCP/UDP. `rm` refuses while VMs or snapshots reference it. Same-network peers are allowed even under `--net none --network NAME`/allowlists; other traffic and other networks stay isolated. See `docs/NETWORKING.md` |
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintvmd.plist` |
 | `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`), `strict_reseed` (true rejects old agents that cannot confirm RNG reseed) |
+| `plugin install NAME\|URL [--publisher-key KEY] [--set K=V] [--plan]` | resolve a publisher plugin, verify its minisign-signed manifest and pinned artifacts, and print the install plan (files, LaunchAgents, argv/env, network destinations, VM limits, Keychain items, what it can never do). `--plan` prints everything and exits 0; without it the consent summary is shown and the command stops with `error[install_unavailable]` (installation arrives in a later release). URLs need `--publisher-key` (an `RW…` minisign key or a `.pub` file); names resolve through a signed index. Nothing is executed or installed. See [plugins.md](plugins.md) |
+| `plugin ls` | installed plugins from local receipts (none yet); no network; `--json` |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |
 | `licenses` | bundled/linked third-party components with licenses and corresponding-source links; `--json` |
 | `completions bash\|zsh\|fish\|elvish\|powershell` | |
 
 Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color`,
 `-q/--quiet`.
+
+Errors that have a stable code print as `error[CODE]: message` plus a `hint:`
+line and exit 1 (today: `flintvm plugin …`, e.g. `error[signature_invalid]`).
+With `--json` such errors are one JSON object on stderr,
+`{"error": "...", "code": "...", "hint": "..."}`, and stdout stays empty.
 
 `--net none` without `--network` boots the VM with **no network device at all**
 (only loopback; no `eth0`) — a stronger boundary than a policy-blocked NIC.
@@ -212,6 +219,7 @@ use `--on-fork`/`--env` to restart or reconfigure them (see
   kernels/flint-kernel-6.18.67-arm64   pinned guest kernel (auto-fetched)
   assets/             optional legacy/dev flint-agent and vmlinux
   images/              OCI image store: blobs, rootfs.ext4 bases, meta.json
+  plugins/<name>/       plugin installs (milestone 2+; `plugin ls` reads receipt.json)
   vms/<id>/
     disk.img           APFS clone of the image base (writable copy)
     console.log        guest console
@@ -253,6 +261,9 @@ one-time note on stderr.
 | `FLINTVM_SHELL` | shell used by `run`/`shell` (default `/bin/sh`) |
 | `FLINTVM_BOOT_TIMEOUT_MS` | readiness timeout (default 15000) |
 | `FLINTVM_STRICT_RESEED` | `1`/`true` requires the guest agent to confirm `RNDADDENTROPY` + `RNDRESEEDCRNG` on restore/fork; old agents fail closed instead of falling back to VMGenID-only with a warning |
+| `FLINTVM_PLUGIN_INDEX` / `FLINTVM_PLUGIN_INDEX_KEY` | plugin short-name index (HTTPS URL or local file, with `.minisig` beside it) and the minisign key that signs it; no index ships yet. New in the plugin work: no `FLINT_*` alias |
+| `FLINTVM_PLUGIN_CA_FILE` | PEM CA certificates that **replace** the public TLS roots for plugin downloads (publisher testing against a local server); shown as a note on every use |
+| `FLINTVM_PLUGIN_RESOLVE` | `host:port=ip:port[,…]`: connect plugin downloads for `host:port` to `ip:port` (TLS still checks `host`); publisher testing; shown as a note on every use |
 | `FLINTVM_IDLE_PAUSE_SECS` | daemon-wide default for auto-pausing any idle VM (plain `run` VMs, forks, workspaces) after this many seconds (default off/0; 1800 = 30 min). Per-VM `--idle` overrides; `--idle 0` disables even when this is set. Plain VMs stay off by default because `run -d` services look idle while waiting for requests |
 
 ## API (v1, HTTP/1.1 + JSON over the unix socket)

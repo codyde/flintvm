@@ -1,0 +1,300 @@
+# Plugins
+
+**Status: preview, milestone 1 of 5 (contract and dry run).** `flintvm plugin
+install … --plan` resolves, verifies and shows the full plan for a plugin.
+It does **not** install or run anything yet. Installation, login, the scoped
+daemon API and upgrades follow in later milestones; the design is in
+[design/plugins.md](design/plugins.md).
+
+A flintvm plugin is native software from a publisher you trust, such as a
+connector that links this Mac to a hosted service. The publisher hosts one
+signed TOML manifest that pins every program by URL, SHA-256 and
+architecture and declares every job, file, network destination, VM grant
+and Keychain item. flintvm verifies it, compiles it into a plan you can
+read, and (from milestone 2) installs exactly that plan as per-user
+LaunchAgents. No `sudo`, no install scripts, no `curl | sh`.
+
+flintvm has no built-in knowledge of any plugin or publisher. A short name
+is only a lookup in a signed index.
+
+## Trust model, in one paragraph
+
+Plugins run **as you, at login**, like software installed with Homebrew.
+Signatures prove who published a release and that nobody changed it; they do
+not prove the software is benign. What flintvm controls is what it grants:
+the files it writes, the jobs it creates, which VMs a plugin may manage
+through flintvmd, which Keychain items each program may read. It does not
+sandbox the programs themselves. Install a plugin only if you would install
+that publisher's app.
+
+## For users
+
+### Review a plugin by URL
+
+Get the publisher's **minisign public key** from somewhere you trust (their
+website over HTTPS, their docs, a colleague) and the manifest URL:
+
+```sh
+flintvm plugin install https://example.com/flintvm/plugin.toml \
+  --publisher-key RWQp5j5aWdWERXNEEinVZ36Q5Zizlf36X/QbUsmQkfY/SUqk2sH9DeDo --plan
+```
+
+`--publisher-key` takes the `RW…` key or the path to a minisign `.pub` file.
+Without `--plan` you get the short consent screen, and in this release the
+command then stops with `error[install_unavailable]` (exit 1) because
+installing is not available yet.
+
+### Review a plugin by name
+
+```sh
+flintvm plugin install hatchway --plan
+```
+
+Names resolve through a signed, expiring plugin index that maps a name to the
+publisher's manifest URL and key. **No public index ships yet**, so today
+names only work with a local or private index:
+
+```sh
+export FLINTVM_PLUGIN_INDEX=/path/to/index.toml     # or an https:// URL
+export FLINTVM_PLUGIN_INDEX_KEY=RW…                  # the index's minisign key
+```
+
+### Reading the plan
+
+Everything in the plan is computed from the manifest's typed fields. The
+publisher's `description` is shown in quotes and labelled "publisher text;
+grants nothing".
+
+| Section | What it tells you |
+|---|---|
+| header | name, version, release counter, publisher ID, verified key ID and fingerprint |
+| `Signed` / `Source` | the manifest digest the signature covers; URL or index it came from |
+| `Files` | every path under `~/.flintvm/plugins/NAME/` with mode and SHA-256, plus generated config file contents |
+| `Agents` | each LaunchAgent: label, the exact argv and env (nothing else is inherited), restart policy, readiness check, credential grants, and the launchd definition |
+| `Login` / `Revoke` | the login helper's argv, the only origin the browser may open, scopes, outputs |
+| `Remote` | host network destinations the programs declare, where flintvm downloads from, loopback listeners. Declarations, not a firewall |
+| `Reports` / `Config` | what the plugin reports to its service and which config documents its service may push |
+| `VMs` | the flintvmd operations granted, VM/CPU/memory ceilings, images by digest, guest ports, egress presets |
+| `Keys` | each Keychain item, who writes it and who may read it |
+| `Settings` | each setting's value and where it came from (default, local hostname, `--set`) |
+| `Never` | what this plugin cannot do through flintvm |
+| `Digest` | `sha256:` of the plan; later releases can pin it for unattended installs |
+
+`--set KEY=VALUE` changes a declared setting (typed and range-checked).
+`--json` prints the plan, its digest and the verified artifacts as JSON.
+All publisher text is escaped: control characters, bidi overrides and
+zero-width characters show as `\u{…}`.
+
+### What gets checked, in order
+
+1. The manifest and `plugin.toml.minisig` are fetched over HTTPS (no
+   redirects, size-limited) and the signature is verified over the exact
+   bytes **before any field is read**.
+2. The manifest is parsed strictly: unknown fields, unknown enum values,
+   oversized lists and invalid references are refused, naming the field.
+3. The key embedded in the manifest must equal the key you trusted; an
+   index-resolved manifest must have the indexed name.
+4. Plugin API, `min_flintvm` and target architectures must match this flintvm.
+5. Downgrades and replays are refused: a lower `release` than an installed
+   one, the same `release` with different bytes, or a release below the
+   index's signed `min_release`.
+6. Every artifact is downloaded into a private temporary directory, checked
+   for size, SHA-256 and type (arm64 Mach-O executable or ext4 disk), and the
+   directory is deleted.
+
+### Errors
+
+Failures print `error[CODE]: message` and a `hint:` and exit 1; with
+`--json` they are `{"error","code","hint"}` on stderr. Codes are stable:
+
+| Code | Meaning |
+|---|---|
+| `publisher_key_required` | a URL install needs `--publisher-key` |
+| `key_invalid`, `key_unsupported` | the key is not an Ed25519 minisign public key |
+| `signature_missing` | no `FILE.minisig` next to the manifest or index |
+| `signature_invalid` | the file changed after signing, or the signature is malformed |
+| `signature_wrong_key` | signed by a different key than the one you trusted |
+| `key_mismatch` | the manifest names a different publisher key than the one that verified it |
+| `key_changed` | an installed plugin is pinned to a different key |
+| `manifest_invalid`, `manifest_too_large`, `schema_unsupported` | the manifest broke a schema rule (the message names the field or line) |
+| `path_unsafe` | a declared path escapes the plugin directory |
+| `socket_path_too_long` | a `${run}/…` socket path exceeds macOS's 104-byte limit |
+| `plugin_api_unsupported`, `flintvm_too_old`, `platform_unsupported` | this flintvm or Mac cannot run the release |
+| `downgrade_refused`, `release_replayed` | an older or replayed release was served |
+| `url_invalid`, `fetch_failed`, `fetch_too_large`, `redirect_refused` | download problems |
+| `artifact_hash_mismatch`, `artifact_size_mismatch`, `artifact_arch_mismatch` | a downloaded program is not what the manifest pins |
+| `index_unavailable`, `index_invalid`, `index_expired`, `index_rollback`, `index_mismatch`, `plugin_not_found` | short-name lookup problems |
+| `setting_invalid` | a `--set` key or value is not allowed |
+| `install_unavailable` | you asked to install; this release only plans |
+
+## For publishers
+
+### 1. Keys
+
+A plugin release is signed with an **Ed25519 minisign** key. Keep the secret
+key offline and encrypted, and publish the public key (`RW…`) where users can
+find it independently of your manifest URL. Use `minisign -G` (minisign 0.12,
+or a newer minisign with its Ed25519 option) for a real key, and never commit
+a secret key, test keys included. For trying things out, make a throwaway key
+in a temporary directory:
+
+```sh
+tmp=$(mktemp -d)
+scripts/plugin-sign.sh keygen "$tmp/acme"     # $tmp/acme.pub, $tmp/acme.key (unencrypted, throwaway)
+```
+
+### 2. Build the artifacts
+
+Host programs are final, signed arm64 macOS executables (`aarch64-apple-darwin`;
+universal binaries with an arm64 slice are accepted). Guest images are arm64
+Linux ext4 disks (`aarch64-unknown-linux`). No archives, installers, scripts
+or wrappers: each artifact is one file that flintvm downloads and checks.
+Developer ID and notarization checks arrive with installation (milestone 2);
+plan for them now.
+
+```sh
+scripts/plugin-sign.sh hash dist/acme-agent    # prints sha256 = "…" and size = …
+```
+
+### 3. Write `plugin.toml`
+
+A minimal plugin with one agent
+([full example](../tests/fixtures/plugins/hello-agent/plugin.toml)):
+
+```toml
+schema = 1
+name = "acme-agent"                 # [a-z][a-z0-9-]{0,31}
+version = "1.0.0"                   # semver, shown to users
+release = 1                         # increase on EVERY published change
+min_flintvm = "0.2.0"
+plugin_api = 1
+description = "Keep this Mac in sync with Acme"   # display only, ≤280 chars
+
+[publisher]
+id = "com.acme"                     # reverse DNS
+website = "https://acme.example"
+minisign_key = "RW…"                # must equal the key that signs this file
+team_id = "ABCDE12345"              # Apple Developer Team ID
+
+[[artifacts]]
+id = "agent"
+kind = "executable"                 # or "guest-ext4"
+target = "aarch64-apple-darwin"     # "aarch64-unknown-linux" for guest-ext4
+url = "https://acme.example/flintvm/1.0.0/acme-agent"
+sha256 = "…"
+size = 1234567                      # optional; enforced when present
+
+[[services]]
+id = "agent"
+artifact = "agent"
+args = ["run", "--state", "${state}"]
+env = { ACME_LOG = "info" }
+restart = "on-failure"              # or "always"
+throttle_seconds = 10
+health = { kind = "report", expect = "ready", timeout_seconds = 15 }
+```
+
+The hatchway-shaped fixture
+([tests/fixtures/plugins/hatchway/plugin.toml](../tests/fixtures/plugins/hatchway/plugin.toml))
+uses every table. The rules:
+
+| Table | Fields and rules |
+|---|---|
+| top level | `schema = 1`, `name`, `version`, `release` (≥1), `min_flintvm`, `plugin_api = 1`, `description` |
+| `[publisher]` | `id`, `website` (https), `minisign_key`, `team_id` |
+| `[[artifacts]]` | `id`, `kind`, `target`, `url` (https, no userinfo/fragment/`..`), `sha256` (64 lowercase hex), optional `size`. At most 16 |
+| `[config.KEY]` | KEY is `[a-z][a-z0-9_]{0,31}`. `type = "slug"` (`default` or `default_from = "local-hostname"`, `max_length` ≤63), `"integer"` (`min`, `max`, `default`) or `"enum"` (`values`, `default`). Users change them with `--set` |
+| `[auth]` | `kind = "delegated-device-v1"`, `artifact`, `login_args`, `revoke_args`, `origin` (bare https origin, also listed in `host_outbound`), `scopes`, `timeout_seconds` (30-1800), `outputs` (`slug` or `sha256-list`) |
+| `[[credentials]]` | `id`, `writer` (`"auth"` or a service), `readers` (services; `[]` means stored only) |
+| `[permissions]` | `host_outbound` (`host:port`), `inbound` (`127.0.0.1:PORT` only), `reports`, `remote_config`, `reload` (services) |
+| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (integer or `"${config.KEY}"`), `max_cpus_per_vm`, `max_total_mem_mib`, `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`) |
+| `[[files]]` | `path` under `config/` (no `..`, hidden or empty segments), `format` (`toml` or `json`), `mode` (`0600` default; no execute or group/other write), `data` (a table; flintvm serializes it) |
+| `[[services]]` | `id`, `artifact` (an executable), `after`, `args` (≤64), `env` (≤32 uppercase keys), `restart`, `throttle_seconds`, `health` |
+| `[upgrade]` | `strategy` (`drain-and-replace` or `stop-and-replace`), `drain_seconds`, `retain_previous` (0-3), `state_schema` |
+| `[uninstall]` | `revoke` (needs `auth.revoke_args`), `retain` (paths under `state/`, `config/` or `logs/`) |
+
+flintvmd operations: `health`, `vm.list`, `vm.inspect`, `vm.create`,
+`vm.start`, `vm.stop`, `vm.remove`, `vm.logs`, `vm.exec`, `vm.files.read`,
+`vm.files.write`, `snapshot.list`, `snapshot.create`, `snapshot.remove`,
+`vm.fork`, `guest.connect`, `guest.tcp`, `events.read`. Events: `vm.created`,
+`vm.ready`, `vm.stopped`, `vm.removed`, `vm.error`.
+
+**References.** Strings may use `${run}` (socket directory), `${state}`,
+`${config_dir}` and `${config.KEY}`. `${auth.OUTPUT}` is allowed only in
+`[[files]]` data, never in argv, env, paths or grants. A value that is
+exactly one reference keeps its type (`max_vms = "${config.max_boxes}"` is an
+integer); embedded references are text. There is no shell, no `$HOME`, no
+environment lookup and no nesting.
+
+**Never allowed:** unknown fields, IDs outside `[a-z][a-z0-9-]`, non-ASCII
+hostnames (use punycode), control or invisible characters in anything that
+reaches argv, env or files, env keys such as `PATH`, `HOME`, `DYLD_*`,
+`LD_*`, `FLINTVM_*` or `*_SOCKET`, files outside `config/`, non-loopback
+listeners or forwards, raw access to the guest agent port, `full` guest
+egress, install hooks.
+
+Check it locally before signing:
+
+```sh
+scripts/plugin-sign.sh check plugin.toml
+```
+
+### 4. Sign and publish
+
+```sh
+minisign -S -s acme.key -m plugin.toml          # or, with a throwaway key: scripts/plugin-sign.sh sign "$tmp/acme.key" plugin.toml
+scripts/plugin-sign.sh verify acme.pub plugin.toml
+```
+
+Serve `plugin.toml` and `plugin.toml.minisig` side by side at a stable HTTPS
+URL, and every artifact at its exact `url`. **Redirects are refused** (for
+example GitHub release download links, which redirect to another host); use
+URLs that answer 200 directly. Bodies are hashed as served, so do not
+compress them on the fly.
+
+Every change, even a typo fix, needs a higher `release`. flintvm refuses a
+lower release than the installed one and refuses a different manifest with
+the same release.
+
+### 5. Test against a local server
+
+Serve your release from loopback with a throwaway certificate, without
+changing your manifest URLs. Everything goes in a temporary directory:
+
+```sh
+tmp=$(mktemp -d)
+scripts/plugin-sign.sh keygen "$tmp/acme"                  # throwaway signing key
+scripts/plugin-sign.sh sign "$tmp/acme.key" plugin.toml   # (use your test copy of the manifest)
+scripts/plugin-sign.sh tls "$tmp/tls" acme.example        # throwaway CA + leaf for acme.example
+# serve plugin.toml, plugin.toml.minisig and the artifacts on 127.0.0.1:8443
+# with $tmp/tls/server.pem and $tmp/tls/server.key, then:
+export FLINTVM_PLUGIN_CA_FILE="$tmp/tls/ca.pem"                 # trust only this CA
+export FLINTVM_PLUGIN_RESOLVE=acme.example:443=127.0.0.1:8443   # connect here for acme.example
+flintvm plugin install https://acme.example/flintvm/plugin.toml --publisher-key "$tmp/acme.pub" --plan
+rm -rf "$tmp"
+```
+
+flintvm prints a note whenever these variables are set. The repository's
+fixture plugins run the same way, with keys and certificates generated for
+each run and deleted afterwards:
+
+```sh
+scripts/plugin-serve.sh --timeout 300     # prints the exports; stops by itself
+```
+
+### 6. Short names
+
+To be installable as `flintvm plugin install NAME`, a plugin needs an entry
+in the flintvm plugin index: name, manifest URL, publisher key and a
+`min_release` the index operator raises when a release must not be replayed.
+The index is signed, versioned and expires; the project owner operates it.
+The format is in [tests/fixtures/plugins/index.toml](../tests/fixtures/plugins/index.toml).
+
+## What is not here yet
+
+Milestone 2 adds installation: the per-install journal, generation switch,
+core launcher, login reconciliation, the Keychain broker and the delegated
+login protocol, Developer ID and notarization checks, and the receipts that
+`plugin ls` reads. Later milestones add the restricted flintvmd listener
+(milestone 3), health, logs, upgrade, revocation and removal (milestone 4),
+and the public index (milestone 5).

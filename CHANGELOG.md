@@ -4,6 +4,32 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Plugins, milestone 1 (contract and dry run).** `flintvm plugin install
+  NAME|URL --plan` fetches a publisher's minisign-signed TOML manifest over
+  HTTPS, verifies the signature before reading any field, validates it against
+  the strict manifest v1 schema (unknown fields, unsafe paths, reserved env
+  keys, invisible characters, `full` egress and raw agent ports are refused
+  with the offending field named), checks `min_flintvm`, plugin API, platform,
+  downgrade and replay, downloads and verifies every pinned artifact (size,
+  SHA-256, arm64 Mach-O / ext4) into a temporary directory, and prints the
+  computed plan: files, LaunchAgents, argv/env, network destinations, VM limits,
+  Keychain items and what the plugin can never do. `--json` prints the plan
+  and its digest. Short names resolve through a signed, expiring index
+  (`FLINTVM_PLUGIN_INDEX`; no public index yet). Nothing is executed or
+  installed; without `--plan` the consent summary is shown and the command
+  exits with `error[install_unavailable]`. `flintvm plugin ls` lists installed
+  plugins (none yet). See [docs/plugins.md](docs/plugins.md).
+- New crate `crates/flintvm-plugin`; publisher tooling `scripts/plugin-sign.sh`
+  (keygen, sign, verify, hash, check, throwaway TLS) and
+  `scripts/plugin-serve.sh` (serve the fixture plugins over loopback HTTPS with
+  keys and certificates generated per run; no private keys are committed).
+- CLI errors with a stable code print as `error[CODE]:`; with `--json` they are
+  `{"error","code","hint"}` on stderr.
+
 ## [0.2.0] - 2026-12-14
 
 ### Renamed to flintvm
