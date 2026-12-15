@@ -1,9 +1,9 @@
-flint
+flintvm (formerly flint)
 Copyright 2026 the flint authors
 
 Licensed under the Apache License, Version 2.0; see LICENSE.
 
-flint is a local microVM runtime and agent-workspace product. Its Hypervisor.framework
+flintvm (formerly flint) is a local microVM runtime and agent-workspace product. Its Hypervisor.framework
 VMM is substantially derived from ignition and libkrun; see the component notices below
 and THIRD_PARTY.md for the full component, license and source list.
 
@@ -17,7 +17,7 @@ Most of flint's VMM crate code derives from ignition
 licensed under the Apache License, Version 2.0.
 
 The crates crates/arch, crates/hvf, crates/devices, crates/vmm, crates/vmnet,
-crates/sandbox and the launcher in crates/flint-vmm originate from ignition and
+crates/sandbox and the launcher in crates/flint-vmm (the flintvm-vmm binary) originate from ignition and
 have been modified and extended by the flint authors (renamed crates, CLI-facing
 config/control changes, networking, virtio-fs, guest-agent integration, snapshot
 and restore fixes, and other changes). Most of the Rust code in those directories
@@ -127,13 +127,13 @@ e2fsprogs (GPL-2.0)
 The macOS release bundles separate mke2fs and debugfs programs from e2fsprogs
 1.47.3 (https://e2fsprogs.sourceforge.net/), Copyright Theodore Ts'o and
 contributors, distributed under GPL version 2 with library exceptions (see
-NOTICE inside the upstream source and share/flint/e2fsprogs-NOTICE). They are
+NOTICE inside the upstream source and share/flintvm/e2fsprogs-NOTICE). They are
 invoked as separate programs by the host image builder; they are not linked into
 flint's binaries.
 
 Corresponding source (e2fsprogs-1.47.3.tar.xz), the upstream NOTICE and the
 reproducible rebuild script build-e2fsprogs.sh are shipped both inside the
-release tarball under share/flint/ and as separate release assets
+release tarball under share/flintvm/ and as separate release assets
 (e2fsprogs-1.47.3.tar.xz, e2fsprogs-1.47.3.tar.xz.sha256, e2fsprogs-NOTICE).
 Keep these files together when redistributing.
 
@@ -141,5 +141,5 @@ Keep these files together when redistributing.
 Guest images
 ================================================================================
 
-OCI images pulled with `flint pull` are third-party works under their own
+OCI images pulled with `flintvm pull` are third-party works under their own
 licenses; flint does not redistribute them.

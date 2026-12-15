@@ -1,5 +1,5 @@
 #!/bin/bash
-# Real-HVF end-to-end test for flint on an Apple silicon Mac.
+# Real-HVF end-to-end test for flintvm on an Apple silicon Mac.
 #
 #   tests/e2e-mac.sh
 #
@@ -82,7 +82,7 @@ fail() {
 }
 begin() { LINE_MS=$(NOW_MS); printf '→ %s\n' "$1"; }
 
-echo "flint e2e: data=$FLINTVM_DATA_DIR"
+echo "flintvm e2e: data=$FLINTVM_DATA_DIR"
 echo "kernel: $FLINTVM_KERNEL"
 echo "agent:  $FLINTVM_AGENT"
 
@@ -791,7 +791,7 @@ def call(i, method, params=None):
     return json.loads(p.stdout.readline())
 r = call(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                            "clientInfo": {"name": "e2e", "version": "1"}})
-assert r["result"]["serverInfo"]["name"] == "flint", r
+assert r["result"]["serverInfo"]["name"] == "flintvm", r
 tools = [t["name"] for t in call(2, "tools/list")["result"]["tools"]]
 for want in ("workspace_create", "workspace_exec", "workspace_pull", "workspace_fork"):
     assert want in tools, tools

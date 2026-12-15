@@ -12,7 +12,7 @@
 #       libssl-dev libelf-dev cpio xz-utils curl
 #
 # The output is an uncompressed arm64 Image, all drivers built in (no modules),
-# ready for `flint-vmm <kernel> <disk>`.
+# ready for `flintvm-vmm <kernel> <disk>`.
 
 set -euo pipefail
 

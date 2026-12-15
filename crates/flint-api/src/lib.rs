@@ -282,7 +282,7 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 
 /// Directories holding the running executable: as invoked and with symlinks
-/// resolved (so `~/.flintvm/bin/flintd -> ~/.flintvm/bin/flintvmd` still finds
+/// resolved (so `~/.flint/bin/flintd -> ~/.flintvm/bin/flintvmd` still finds
 /// its siblings and `share/flintvm`).
 pub fn exe_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();

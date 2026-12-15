@@ -350,12 +350,12 @@ mod tests {
     #[test]
     fn plist_mentions_binary_socket_and_label() {
         let p = plist(
-            Path::new("/usr/local/bin/flintd"),
+            Path::new("/usr/local/bin/flintvmd"),
             Path::new("/tmp/f.sock"),
             Path::new("/tmp/log"),
         );
         assert!(p.contains("com.flintvm.flintvmd"));
-        assert!(p.contains("<string>/usr/local/bin/flintd</string>"));
+        assert!(p.contains("<string>/usr/local/bin/flintvmd</string>"));
         assert!(p.contains("<string>/tmp/f.sock</string>"));
         assert!(p.contains("RunAtLoad"));
     }

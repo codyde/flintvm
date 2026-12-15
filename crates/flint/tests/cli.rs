@@ -1,4 +1,4 @@
-//! CLI tests: run the real `flint` binary against a real flintvmd on a temp socket,
+//! CLI tests: run the real `flintvm` binary against a real flintvmd on a temp socket,
 //! with the fake backend, and assert on stdout/stderr/exit codes.
 
 use std::os::unix::process::ExitStatusExt;
@@ -46,7 +46,7 @@ impl Fixture {
         }
     }
 
-    fn flint(&self, args: &[&str]) -> Output {
+    fn flintvm(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_flintvm"))
             .args(args)
             .env("FLINTVM_DATA_DIR", self.dir.path())
@@ -57,7 +57,7 @@ impl Fixture {
             .env_remove("FLINTVM_KERNEL")
             .env_remove("FLINTVM_ROOTFS")
             .output()
-            .expect("run flint")
+            .expect("run flintvm")
     }
 
     fn client(&self) -> Client {
@@ -94,7 +94,7 @@ fn workspace_cli_lifecycle_and_secrets() {
     let host = f.dir.path().join("host");
     std::fs::create_dir_all(&host).unwrap();
     let mount = format!("{}:/work/h:ro", host.display());
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "workspace",
         "create",
         "--secret",
@@ -111,7 +111,7 @@ fn workspace_cli_lifecycle_and_secrets() {
     let all = format!("{}{}", stdout(&out), stderr(&out));
     assert!(all.contains("ws"), "{all}");
 
-    let json = f.flint(&["--json", "workspace", "ls"]);
+    let json = f.flintvm(&["--json", "workspace", "ls"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
     let arr = v.as_array().unwrap();
     assert_eq!(arr.len(), 1);
@@ -121,30 +121,30 @@ fn workspace_cli_lifecycle_and_secrets() {
     assert_eq!(arr[0]["net"], "full");
     assert!(!stdout(&json).contains("s3cret"));
 
-    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
+    let out = f.flintvm(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "s3cret\n");
-    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "FOO"]);
+    let out = f.flintvm(&["workspace", "exec", "ws", "--", "printenv", "FOO"]);
     assert_eq!(stdout(&out), "bar\n");
 
     // Warm stop, inspect shows stopped+warm, start resumes and secrets return.
-    let out = f.flint(&["workspace", "stop", "ws"]);
+    let out = f.flintvm(&["workspace", "stop", "ws"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let insp = f.flint(&["--json", "workspace", "inspect", "ws"]);
+    let insp = f.flintvm(&["--json", "workspace", "inspect", "ws"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&insp)).unwrap();
     assert_eq!(v["state"], "stopped");
     assert_eq!(v["warm"], true);
-    let out = f.flint(&["workspace", "start", "ws"]);
+    let out = f.flintvm(&["workspace", "start", "ws"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
+    let out = f.flintvm(&["workspace", "exec", "ws", "--", "printenv", "API_KEY"]);
     assert_eq!(stdout(&out), "s3cret\n");
 
     // Live secrets set/unset/ls: values never printed; agent updated.
-    let out = f.flint(&["workspace", "secrets", "set", "ws", "NEW=live-value"]);
+    let out = f.flintvm(&["workspace", "secrets", "set", "ws", "NEW=live-value"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "NEW"]);
+    let out = f.flintvm(&["workspace", "exec", "ws", "--", "printenv", "NEW"]);
     assert_eq!(stdout(&out), "live-value\n");
-    let out = f.flint(&["workspace", "secrets", "ls", "ws"]);
+    let out = f.flintvm(&["workspace", "secrets", "ls", "ws"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("NEW"), "{}", stdout(&out));
     assert!(stdout(&out).contains("API_KEY"), "{}", stdout(&out));
@@ -153,15 +153,15 @@ fn workspace_cli_lifecycle_and_secrets() {
         "values leaked: {}",
         stdout(&out)
     );
-    let out = f.flint(&["workspace", "secrets", "unset", "ws", "NEW"]);
+    let out = f.flintvm(&["workspace", "secrets", "unset", "ws", "NEW"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&["workspace", "exec", "ws", "--", "printenv", "NEW"]);
+    let out = f.flintvm(&["workspace", "exec", "ws", "--", "printenv", "NEW"]);
     assert_ne!(code(&out), 0, "secret should be gone");
-    let out = f.flint(&["workspace", "secrets", "ls", "ws"]);
+    let out = f.flintvm(&["workspace", "secrets", "ls", "ws"]);
     assert!(!stdout(&out).contains("NEW"), "{}", stdout(&out));
 
     // Fork default clears secrets; --keep-secrets keeps them.
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "workspace",
         "fork",
         "ws",
@@ -171,7 +171,7 @@ fn workspace_cli_lifecycle_and_secrets() {
         "task-",
     ]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "workspace",
         "fork",
         "ws",
@@ -180,15 +180,15 @@ fn workspace_cli_lifecycle_and_secrets() {
         "--keep-secrets",
     ]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&["exec", "kept", "--", "printenv", "API_KEY"]);
+    let out = f.flintvm(&["exec", "kept", "--", "printenv", "API_KEY"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "s3cret\n");
 
-    let out = f.flint(&["workspace", "rm", "ws"]);
+    let out = f.flintvm(&["workspace", "rm", "ws"]);
     assert_ne!(code(&out), 0, "forks exist, rm needs --force");
-    let out = f.flint(&["workspace", "rm", "ws", "--force"]);
+    let out = f.flintvm(&["workspace", "rm", "ws", "--force"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let insp = f.flint(&["workspace", "inspect", "ws"]);
+    let insp = f.flintvm(&["workspace", "inspect", "ws"]);
     assert_ne!(code(&insp), 0);
 }
 
@@ -324,7 +324,7 @@ fn mcp_stdio_server_exposes_workspace_tools() {
 #[test]
 fn run_executes_and_removes_the_vm() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "--timings", "--", "echo", "hello"]);
+    let out = f.flintvm(&["run", "--timings", "--", "echo", "hello"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "hello\n");
     assert!(stderr(&out).contains("create timings"), "{}", stderr(&out));
@@ -337,7 +337,7 @@ fn run_executes_and_removes_the_vm() {
     // exec stream ends so the CLI can return the exit code first.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        let ls = f.flint(&["ls"]);
+        let ls = f.flintvm(&["ls"]);
         if stdout(&ls).contains("no VMs") {
             break;
         }
@@ -353,9 +353,9 @@ fn run_executes_and_removes_the_vm() {
 #[test]
 fn run_propagates_the_command_exit_code() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "--", "sh", "-c", "exit 7"]);
+    let out = f.flintvm(&["run", "--", "sh", "-c", "exit 7"]);
     assert_eq!(code(&out), 7);
-    let out = f.flint(&["run", "alpine", "--", "uname", "-a"]);
+    let out = f.flintvm(&["run", "alpine", "--", "uname", "-a"]);
     assert_eq!(code(&out), 0);
     assert!(stdout(&out).contains("Linux"), "{}", stdout(&out));
     assert!(stdout(&out).contains("aarch64"));
@@ -364,13 +364,13 @@ fn run_propagates_the_command_exit_code() {
 #[test]
 fn run_keep_ls_table_and_json() {
     let f = Fixture::new();
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "run", "--name", "kept", "--keep", "-m", "256m", "--", "true",
     ]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(stderr(&out).contains("kept"));
 
-    let ls = f.flint(&["ls"]);
+    let ls = f.flintvm(&["ls"]);
     let text = stdout(&ls);
     assert!(text.contains("NAME"), "{text}");
     assert!(text.contains("STATE"), "{text}");
@@ -378,7 +378,7 @@ fn run_keep_ls_table_and_json() {
     assert!(text.contains("running"), "{text}");
     assert!(text.contains("256 MiB"), "{text}");
 
-    let json = f.flint(&["--json", "ls"]);
+    let json = f.flintvm(&["--json", "ls"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
     let vms = v.as_array().unwrap();
     assert_eq!(vms.len(), 1);
@@ -390,8 +390,8 @@ fn run_keep_ls_table_and_json() {
 #[test]
 fn exec_streams_stdout_stderr_and_exit_code() {
     let f = Fixture::new();
-    f.flint(&["run", "--name", "work", "--keep", "--", "true"]);
-    let out = f.flint(&["exec", "work", "--", "flint-fake-stream"]);
+    f.flintvm(&["run", "--name", "work", "--keep", "--", "true"]);
+    let out = f.flintvm(&["exec", "work", "--", "flint-fake-stream"]);
     assert_eq!(code(&out), 3);
     let so = stdout(&out);
     assert!(so.contains("one") && so.contains("two"), "{so}");
@@ -427,8 +427,8 @@ fn exec_streams_stdout_stderr_and_exit_code() {
 #[test]
 fn snapshot_snapshots_fork_and_rm() {
     let f = Fixture::new();
-    f.flint(&["run", "--name", "src", "--keep", "--", "true"]);
-    let snap = f.flint(&["snapshot", "src", "--name", "base"]);
+    f.flintvm(&["run", "--name", "src", "--keep", "--", "true"]);
+    let snap = f.flintvm(&["snapshot", "src", "--name", "base"]);
     assert_eq!(code(&snap), 0, "{}", stderr(&snap));
     assert!(
         stdout(&snap).contains("snapshot base saved in"),
@@ -436,49 +436,49 @@ fn snapshot_snapshots_fork_and_rm() {
         stdout(&snap)
     );
 
-    let list = f.flint(&["snapshots", "ls"]);
+    let list = f.flintvm(&["snapshots", "ls"]);
     assert!(stdout(&list).contains("base"), "{}", stdout(&list));
     assert!(stdout(&list).contains("src"));
 
-    let fork = f.flint(&["fork", "base", "-n", "2", "--json"]);
+    let fork = f.flintvm(&["fork", "base", "-n", "2", "--json"]);
     assert_eq!(code(&fork), 0, "{}", stderr(&fork));
     let v: serde_json::Value = serde_json::from_str(&stdout(&fork)).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 2);
 
-    let human = f.flint(&["fork", "base", "-n", "1"]);
+    let human = f.flintvm(&["fork", "base", "-n", "1"]);
     assert!(stdout(&human).contains("running"), "{}", stdout(&human));
 
-    let ls = f.flint(&["ls"]);
+    let ls = f.flintvm(&["ls"]);
     assert_eq!(stdout(&ls).lines().count(), 5, "{}", stdout(&ls)); // header + 1 + 2 + 1
 
     // The snapshot has forks; removing it needs --force, then it is gone.
-    let refused = f.flint(&["snapshots", "rm", "base"]);
+    let refused = f.flintvm(&["snapshots", "rm", "base"]);
     assert_eq!(code(&refused), 1);
     assert!(stderr(&refused).contains("--force"), "{}", stderr(&refused));
-    let forced = f.flint(&["snapshots", "rm", "base", "--force"]);
+    let forced = f.flintvm(&["snapshots", "rm", "base", "--force"]);
     assert_eq!(code(&forced), 0, "{}", stderr(&forced));
-    assert_eq!(code(&f.flint(&["snapshots", "rm", "base"])), 1);
+    assert_eq!(code(&f.flintvm(&["snapshots", "rm", "base"])), 1);
 }
 
 #[test]
 fn cp_uploads_and_downloads() {
     let f = Fixture::new();
-    f.flint(&["run", "--name", "files", "--keep", "--", "true"]);
+    f.flintvm(&["run", "--name", "files", "--keep", "--", "true"]);
     let host = f.dir.path().join("host.txt");
     std::fs::write(&host, b"hello from host").unwrap();
 
-    let up = f.flint(&["cp", host.to_str().unwrap(), "files:/tmp/host.txt"]);
+    let up = f.flintvm(&["cp", host.to_str().unwrap(), "files:/tmp/host.txt"]);
     assert_eq!(code(&up), 0, "{}", stderr(&up));
-    let exec = f.flint(&["exec", "files", "--", "cat", "/tmp/host.txt"]);
+    let exec = f.flintvm(&["exec", "files", "--", "cat", "/tmp/host.txt"]);
     assert_eq!(stdout(&exec), "hello from host");
 
     let down_path = f.dir.path().join("down.txt");
-    let down = f.flint(&["cp", "files:/etc/os-release", down_path.to_str().unwrap()]);
+    let down = f.flintvm(&["cp", "files:/etc/os-release", down_path.to_str().unwrap()]);
     assert_eq!(code(&down), 0, "{}", stderr(&down));
     let text = std::fs::read_to_string(&down_path).unwrap();
     assert!(text.contains("Alpine Linux"), "{text}");
 
-    let bad = f.flint(&["cp", "files:/elsewhere", "files:/tmp/x"]);
+    let bad = f.flintvm(&["cp", "files:/elsewhere", "files:/tmp/x"]);
     assert_eq!(code(&bad), 1);
     assert!(stderr(&bad).contains("two VMs"), "{}", stderr(&bad));
 }
@@ -486,7 +486,7 @@ fn cp_uploads_and_downloads() {
 #[test]
 fn errors_are_one_line_with_a_hint() {
     let f = Fixture::new();
-    let out = f.flint(&["stop", "ghost"]);
+    let out = f.flintvm(&["stop", "ghost"]);
     assert_eq!(code(&out), 1);
     let err = stderr(&out);
     assert!(err.contains("error:"), "{err}");
@@ -499,7 +499,7 @@ fn errors_are_one_line_with_a_hint() {
         "error output should be two lines: {err}"
     );
 
-    let out = f.flint(&["run", "debian", "--", "true"]);
+    let out = f.flintvm(&["run", "debian", "--", "true"]);
     assert_eq!(code(&out), 1);
     let err = stderr(&out);
     assert!(err.contains("error:") && err.contains("hint:"), "{err}");
@@ -512,35 +512,35 @@ fn errors_are_one_line_with_a_hint() {
 #[test]
 fn lifecycle_commands_update_state() {
     let f = Fixture::new();
-    f.flint(&["run", "--name", "life", "--keep", "--", "true"]);
-    let out = f.flint(&["stop", "life"]);
+    f.flintvm(&["run", "--name", "life", "--keep", "--", "true"]);
+    let out = f.flintvm(&["stop", "life"]);
     assert_eq!(code(&out), 0);
     assert!(stdout(&out).contains("stopped"), "{}", stdout(&out));
-    let ls = f.flint(&["ls"]);
+    let ls = f.flintvm(&["ls"]);
     assert!(stdout(&ls).contains("stopped"));
 
-    let start = f.flint(&["start", "life"]);
+    let start = f.flintvm(&["start", "life"]);
     assert!(stdout(&start).contains("booted in"), "{}", stdout(&start));
 
     // Running VMs need --force to remove.
-    let rm = f.flint(&["rm", "life"]);
+    let rm = f.flintvm(&["rm", "life"]);
     assert_eq!(code(&rm), 1);
     assert!(
         stderr(&rm).contains("--force") || stderr(&rm).contains("-f"),
         "{}",
         stderr(&rm)
     );
-    let force = f.flint(&["rm", "-f", "life"]);
+    let force = f.flintvm(&["rm", "-f", "life"]);
     assert_eq!(code(&force), 0, "{}", stderr(&force));
-    assert!(stdout(&f.flint(&["ls"])).contains("no VMs"));
+    assert!(stdout(&f.flintvm(&["ls"])).contains("no VMs"));
 }
 
 #[test]
 fn info_logs_and_inspect() {
     let f = Fixture::new();
-    f.flint(&["run", "--name", "inspectme", "--keep", "--", "true"]);
+    f.flintvm(&["run", "--name", "inspectme", "--keep", "--", "true"]);
 
-    let info = f.flint(&["--json", "info"]);
+    let info = f.flintvm(&["--json", "info"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&info)).unwrap();
     assert_eq!(v["vmm"]["backend"], "fake");
     assert!(
@@ -551,35 +551,35 @@ fn info_logs_and_inspect() {
     );
     assert_eq!(v["default_image"], "alpine");
 
-    let human = f.flint(&["info"]);
+    let human = f.flintvm(&["info"]);
     assert!(
         stdout(&human).contains("capabilities"),
         "{}",
         stdout(&human)
     );
 
-    let logs = f.flint(&["logs", "inspectme"]);
+    let logs = f.flintvm(&["logs", "inspectme"]);
     assert!(
         stdout(&logs).contains("FLINT_AGENT_READY"),
         "{}",
         stdout(&logs)
     );
-    let tail = f.flint(&["logs", "inspectme", "--tail", "1"]);
+    let tail = f.flintvm(&["logs", "inspectme", "--tail", "1"]);
     assert_eq!(stdout(&tail).lines().count(), 1);
 
-    let inspect = f.flint(&["--json", "inspect", "inspectme"]);
+    let inspect = f.flintvm(&["--json", "inspect", "inspectme"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&inspect)).unwrap();
     assert_eq!(v["name"], "inspectme");
     assert_eq!(v["agent"], true);
 
-    let human = f.flint(&["inspect", "inspectme"]);
+    let human = f.flintvm(&["inspect", "inspectme"]);
     assert!(stdout(&human).contains("console"), "{}", stdout(&human));
 }
 
 #[test]
 fn doctor_json_and_completions() {
     let f = Fixture::new();
-    let out = f.flint(&["--json", "doctor"]);
+    let out = f.flintvm(&["--json", "doctor"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("doctor json");
     let checks = v.as_array().unwrap();
     assert!(checks.len() >= 8, "{}", stdout(&out));
@@ -589,21 +589,21 @@ fn doctor_json_and_completions() {
             .any(|c| c["check"] == "flintvmd" && c["ok"] == true)
     );
 
-    let zsh = f.flint(&["completions", "zsh"]);
+    let zsh = f.flintvm(&["completions", "zsh"]);
     assert_eq!(code(&zsh), 0);
     assert!(stdout(&zsh).contains("compdef") || stdout(&zsh).contains("#compdef"));
-    let fish = f.flint(&["completions", "fish"]);
-    assert!(stdout(&fish).contains("complete -c flint"));
+    let fish = f.flintvm(&["completions", "fish"]);
+    assert!(stdout(&fish).contains("complete -c flintvm"));
 }
 
 #[test]
 fn help_subcommand_and_fork_count_validation() {
     let f = Fixture::new();
-    let help = f.flint(&["help", "run"]);
+    let help = f.flintvm(&["help", "run"]);
     assert_eq!(code(&help), 0, "{}", stderr(&help));
     assert!(stdout(&help).contains("flintvm run"), "{}", stdout(&help));
 
-    let bad = f.flint(&["fork", "base", "-n", "0"]);
+    let bad = f.flintvm(&["fork", "base", "-n", "0"]);
     assert_eq!(code(&bad), 2, "{}", stderr(&bad));
     assert!(stderr(&bad).contains("0"), "{}", stderr(&bad));
 }
@@ -611,7 +611,7 @@ fn help_subcommand_and_fork_count_validation() {
 #[test]
 fn run_auto_pulls_a_missing_image() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "debian", "--", "true"]);
+    let out = f.flintvm(&["run", "debian", "--", "true"]);
     let err = stderr(&out);
     assert_eq!(code(&out), 1);
     assert!(err.contains("First use: downloading debian"), "{err}");
@@ -638,11 +638,11 @@ fn daemon_status_does_not_start_the_daemon() {
 #[test]
 fn daemon_lifecycle_without_launchd() {
     let f = Fixture::new();
-    let status = f.flint(&["daemon", "status"]);
+    let status = f.flintvm(&["daemon", "status"]);
     assert_eq!(code(&status), 0, "{}", stderr(&status));
     assert!(stdout(&status).contains("pid"), "{}", stdout(&status));
     // Stop via the CLI; a subsequent ls auto-starts a fresh daemon.
-    let stop = f.flint(&["daemon", "stop"]);
+    let stop = f.flintvm(&["daemon", "stop"]);
     assert_eq!(code(&stop), 0, "{}", stderr(&stop));
     assert!(stdout(&stop).contains("stopped"));
     assert!(Client::new(&f.socket).info().is_err());
@@ -655,7 +655,7 @@ fn exec_streams_stdin_and_returns_despite_open_stdin_and_background_stdio() {
     use std::sync::mpsc;
 
     let f = Fixture::new();
-    let out = f.flint(&["run", "-d", "--name", "vm", "alpine"]);
+    let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     // Streaming stdin: the first line must be echoed before stdin closes.
@@ -726,9 +726,9 @@ fn exec_streams_stdin_and_returns_despite_open_stdin_and_background_stdio() {
 #[test]
 fn exec_detach_prints_pid() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "-d", "--name", "vm", "alpine"]);
+    let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let out = f.flint(&["exec", "-d", "vm", "--", "sleep", "30"]);
+    let out = f.flintvm(&["exec", "-d", "vm", "--", "sleep", "30"]);
     assert_eq!(
         code(&out),
         0,
@@ -745,7 +745,7 @@ fn connect_sequential_and_concurrent_echo_is_byte_exact() {
     use std::process::Stdio;
 
     let f = Fixture::new();
-    let out = f.flint(&["run", "-d", "--name", "vm", "alpine"]);
+    let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     let echo_once = |payload: Vec<u8>| -> Vec<u8> {
@@ -810,9 +810,9 @@ fn connect_sequential_and_concurrent_echo_is_byte_exact() {
 #[test]
 fn fork_on_fork_hook_and_env_overrides() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "-d", "--name", "base", "alpine"]);
+    let out = f.flintvm(&["run", "-d", "--name", "base", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "snapshot",
         "base",
         "--name",
@@ -825,9 +825,9 @@ fn fork_on_fork_hook_and_env_overrides() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     // Fork uses the snapshot default and writes the env override.
-    let out = f.flint(&["fork", "snap", "-n", "2", "--name-prefix", "c-"]);
+    let out = f.flintvm(&["fork", "snap", "-n", "2", "--name-prefix", "c-"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let ls = f.flint(&["--json", "ls"]);
+    let ls = f.flintvm(&["--json", "ls"]);
     let vms: serde_json::Value = serde_json::from_str(&stdout(&ls)).unwrap();
     let clones: Vec<&serde_json::Value> = vms
         .as_array()
@@ -847,14 +847,14 @@ fn fork_on_fork_hook_and_env_overrides() {
         assert_eq!(rec["vm_name"], name);
         assert_eq!(rec["env"]["DB_HOST"], "snapshot-db");
         indices.push(rec["index"].as_u64().unwrap());
-        let out = f.flint(&["exec", name, "--", "printenv", "DB_HOST"]);
+        let out = f.flintvm(&["exec", name, "--", "printenv", "DB_HOST"]);
         assert_eq!(stdout(&out), "snapshot-db\n");
     }
     indices.sort();
     assert_eq!(indices, vec![0, 1]);
 
     // Per-fork override wins over the snapshot default.
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "fork",
         "snap",
         "--name",
@@ -865,7 +865,7 @@ fn fork_on_fork_hook_and_env_overrides() {
         "DB_HOST=fork-db",
     ]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let insp = f.flint(&["--json", "inspect", "override"]);
+    let insp = f.flintvm(&["--json", "inspect", "override"]);
     let info: serde_json::Value = serde_json::from_str(&stdout(&insp)).unwrap();
     let dir = PathBuf::from(info["vm_dir"].as_str().unwrap());
     let log = std::fs::read_to_string(dir.join("fork-hook.log")).unwrap();
@@ -873,7 +873,7 @@ fn fork_on_fork_hook_and_env_overrides() {
     assert_eq!(rec["command"], "echo custom");
     assert_eq!(rec["env"]["DB_HOST"], "fork-db");
     assert_eq!(rec["index"], 0);
-    let out = f.flint(&["exec", "override", "--", "printenv", "DB_HOST"]);
+    let out = f.flintvm(&["exec", "override", "--", "printenv", "DB_HOST"]);
     assert_eq!(stdout(&out), "fork-db\n");
 }
 
@@ -905,27 +905,27 @@ fn free_port_block(n: u16) -> u16 {
 #[test]
 fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     let f = Fixture::new();
-    let out = f.flint(&["run", "-d", "--name", "pvm"]);
+    let out = f.flintvm(&["run", "-d", "--name", "pvm"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
 
     // Live port add/ls/rm, including bind address + warning.
     let p1 = free_port();
-    let out = f.flint(&["port", "add", "pvm", &format!("127.0.0.1:{p1}:80")]);
+    let out = f.flintvm(&["port", "add", "pvm", &format!("127.0.0.1:{p1}:80")]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains(&format!("127.0.0.1:{p1}:80")));
     let p2 = free_port();
-    let out = f.flint(&["port", "add", "pvm", &format!("0.0.0.0:{p2}:81")]);
+    let out = f.flintvm(&["port", "add", "pvm", &format!("0.0.0.0:{p2}:81")]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("warning:"), "{}", stderr(&out));
     assert!(stderr(&out).contains("non-loopback"), "{}", stderr(&out));
-    let out = f.flint(&["--json", "port", "ls", "pvm"]);
+    let out = f.flintvm(&["--json", "port", "ls", "pvm"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     let ports: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(ports.as_array().unwrap().len(), 2);
     assert_eq!(ports[1]["bind"], "0.0.0.0");
-    let out = f.flint(&["port", "rm", "pvm", &p1.to_string()]);
+    let out = f.flintvm(&["port", "rm", "pvm", &p1.to_string()]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&["port", "rm", "pvm", &p1.to_string()]);
+    let out = f.flintvm(&["port", "rm", "pvm", &p1.to_string()]);
     assert_ne!(code(&out), 0);
     assert!(
         stderr(&out).contains("flintvm port ls pvm"),
@@ -934,10 +934,10 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     );
 
     // Fork --publish per-clone increment and lineage/FROM.
-    let out = f.flint(&["snapshot", "pvm", "--name", "base"]);
+    let out = f.flintvm(&["snapshot", "pvm", "--name", "base"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     let base = free_port_block(2);
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "fork",
         "base",
         "-n",
@@ -951,7 +951,7 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     let text = format!("{}{}", stdout(&out), stderr(&out));
     assert!(text.contains(&format!("{base}:3000")), "{text}");
     assert!(text.contains(&format!("{}:3000", base + 1)), "{text}");
-    let out = f.flint(&["--json", "ls"]);
+    let out = f.flintvm(&["--json", "ls"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     let vms: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     let forked = vms
@@ -961,16 +961,16 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
         .find(|v| v["name"].as_str().is_some_and(|n| n.starts_with("c-")))
         .unwrap();
     assert_eq!(forked["lineage"], "snap:base");
-    let out = f.flint(&["ls"]);
+    let out = f.flintvm(&["ls"]);
     assert!(stdout(&out).contains("snap:base"), "{}", stdout(&out));
-    let out = f.flint(&["ls", "--tree"]);
+    let out = f.flintvm(&["ls", "--tree"]);
     assert!(stdout(&out).contains("snap:base"), "{}", stdout(&out));
 
     // Workspace fork --publish and ws: lineage.
-    let out = f.flint(&["workspace", "create", "blog"]);
+    let out = f.flintvm(&["workspace", "create", "blog"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     let p3 = free_port();
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "workspace",
         "fork",
         "blog",
@@ -985,19 +985,19 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
         "{}",
         stdout(&out)
     );
-    let out = f.flint(&["--json", "inspect", "wsfork"]);
+    let out = f.flintvm(&["--json", "inspect", "wsfork"]);
     let ws: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(ws["lineage"], "ws:blog");
 
     // rm reports removed snapshots; snapshots rm missing hints at VM ownership.
-    let out = f.flint(&["rm", "-f", "pvm"]);
+    let out = f.flintvm(&["rm", "-f", "pvm"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert!(
         stdout(&out).contains("removed 1 snapshot: base"),
         "{}",
         stdout(&out)
     );
-    let out = f.flint(&["snapshots", "rm", "no-such-snapshot"]);
+    let out = f.flintvm(&["snapshots", "rm", "no-such-snapshot"]);
     assert_ne!(code(&out), 0);
     assert!(
         stderr(&out).contains("snapshots go with their VM"),
@@ -1006,9 +1006,9 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     );
 
     // rm on a running VM prints the exact force command.
-    let out = f.flint(&["run", "-d", "--name", "web-test"]);
+    let out = f.flintvm(&["run", "-d", "--name", "web-test"]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
-    let out = f.flint(&["rm", "web-test"]);
+    let out = f.flintvm(&["rm", "web-test"]);
     assert_ne!(code(&out), 0);
     assert!(
         stderr(&out).contains("flintvm rm -f web-test"),
@@ -1018,7 +1018,7 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
 
     // Non-loopback warning on run and bind stored in JSON.
     let p4 = free_port();
-    let out = f.flint(&[
+    let out = f.flintvm(&[
         "run",
         "-d",
         "--name",
@@ -1028,7 +1028,7 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     ]);
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("warning:"), "{}", stderr(&out));
-    let out = f.flint(&["--json", "inspect", "bindvm"]);
+    let out = f.flintvm(&["--json", "inspect", "bindvm"]);
     let vm: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(vm["ports"][0]["bind"], "0.0.0.0");
 }

@@ -76,7 +76,6 @@ fn main() {
         .init();
 
     let default_store = data_dir.is_none() && !flint_api::env::is_set("DATA_DIR");
-    let mut socket = socket;
     if default_store {
         let paths = flintd::migrate::Paths::default_for_user();
         match flintd::migrate::migrate(&paths) {
