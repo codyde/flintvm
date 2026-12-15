@@ -5810,10 +5810,7 @@ mod tests {
     async fn port_conflicts_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path());
-        // Reserve a free host port, then let go of it for the first VM.
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        let port = free_port_block(1);
         let ports = vec![PortMapping {
             host: port,
             guest: 80,

@@ -1107,10 +1107,7 @@ fn api_accepts_fork_hook_env_ports_and_detach_request_fields() {
     assert_eq!(snap.fork_env["DB_HOST"], "base-db");
 
     // Fork combines lane/agent's on_fork/env with lane/cli's ports + stride.
-    let p = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let p = test_port_block(1);
     let (status, body) = raw_http(
         &socket,
         "POST",
@@ -1262,9 +1259,7 @@ fn unknown_request_fields_return_400_with_the_field_name() {
     assert!(body.contains("fork_future"), "{body}");
 
     // The hatchway driver's create body is accepted verbatim.
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    let port = test_port_block(1);
     let hatchway = format!(
         r#"{{"image":"alpine","name":"hatch","cpus":2,"mem_mib":256,"labels":{{"hatchway.owner":"u"}},"ports":[{{"host":{port},"guest":22}}],"net":"user","start":true}}"#
     );
@@ -1286,12 +1281,7 @@ fn unknown_request_fields_return_400_with_the_field_name() {
         .add_vm_port(
             "hatch",
             &PortMapping {
-                host: {
-                    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                    let p = probe.local_addr().unwrap().port();
-                    drop(probe);
-                    p
-                },
+                host: test_port_block(1),
                 guest: 80,
                 protocol: None,
                 bind: None,
@@ -1325,9 +1315,7 @@ fn client_deserializes_unknown_nested_response_fields() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    let port = test_port_block(1);
     let vm = c
         .create_vm(&CreateVmRequest {
             name: Some("future".into()),
@@ -1414,4 +1402,35 @@ fn http_shape_and_health() {
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
     assert!(response.contains("no such endpoint"));
     stop_daemon(&socket, handle);
+}
+
+fn test_port_block(n: u16) -> u16 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 20000..32000 is below both macOS (49152+) and Linux (32768+) ephemeral
+    // ranges, so outgoing connections never take a port a test is about to
+    // bind. Parallel tests get disjoint blocks from one counter (offset per
+    // process) and each block is still probed.
+    const LO: usize = 20_000;
+    const SPAN: usize = 12_000;
+    static NEXT: AtomicUsize = AtomicUsize::new(usize::MAX);
+    let _ = NEXT.compare_exchange(
+        usize::MAX,
+        (std::process::id() as usize * 997) % SPAN,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    for _ in 0..SPAN {
+        let off = NEXT.fetch_add(n as usize + 1, Ordering::SeqCst) % SPAN;
+        if off + n as usize >= SPAN {
+            continue;
+        }
+        let base = LO + off;
+        let probes: Vec<_> = (0..n)
+            .map(|i| std::net::TcpListener::bind(("127.0.0.1", (base + i as usize) as u16)))
+            .collect();
+        if probes.iter().all(Result::is_ok) {
+            return base as u16;
+        }
+    }
+    panic!("no free test port block of {n}");
 }
