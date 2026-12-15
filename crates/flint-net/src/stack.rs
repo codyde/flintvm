@@ -1493,7 +1493,7 @@ impl NetStack {
             if c.peer {
                 continue; // same-network peers are not governed by egress policy
             }
-            if !pol.check_ip_port(*c.virt.ip(), c.virt.port(), now).allow {
+            if !pol.check_tcp(*c.virt.ip(), c.virt.port(), now).allow {
                 let domain = pol.grant_for(*c.virt.ip(), now);
                 revoke.push((i, *c.virt.ip(), c.virt.port(), domain));
             }
@@ -1821,7 +1821,7 @@ impl NetStack {
         }
 
         let now = self.now_ms();
-        let decision = self.policy.check_ip_port(*virt.ip(), virt.port(), now);
+        let decision = self.policy.check_tcp(*virt.ip(), virt.port(), now);
         if !decision.allow {
             self.stats.tcp_denied.fetch_add(1, Ordering::Relaxed);
             let domain = self.policy.grant_for(*virt.ip(), now);

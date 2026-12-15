@@ -1032,3 +1032,73 @@ fn policy_denies_udp_with_icmp_unreachable_and_logs_it() {
     assert_eq!(e["port"], 4000);
     assert_eq!(e["reason"], "egress disabled (mode=none)");
 }
+
+#[test]
+fn declared_host_ports_are_reachable_and_nothing_else_on_the_host() {
+    // `dev` blocks the gateway; `host:N` opens exactly N (host loopback).
+    let open = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    open.set_nonblocking(true).unwrap();
+    closed.set_nonblocking(true).unwrap();
+    let (op, cp) = (
+        open.local_addr().unwrap().port(),
+        closed.local_addr().unwrap().port(),
+    );
+    let mut net = policy_net(&format!("dev,host:{op}"), None);
+    let mut guest = Guest::new();
+    let a = guest.add_tcp();
+    let b = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(a)
+            .connect(cx, (smol(GATEWAY_IP), op), 40_200)
+            .unwrap();
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(b)
+            .connect(cx, (smol(GATEWAY_IP), cp), 40_201)
+            .unwrap();
+    }
+    let mut accepted = None;
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            if accepted.is_none() {
+                accepted = open.accept().ok();
+            }
+            accepted.is_some()
+                && guest.sockets.get_mut::<tcp::Socket>(a).state() == tcp::State::Established
+                && guest.sockets.get_mut::<tcp::Socket>(b).state() == tcp::State::Closed
+        },
+        Duration::from_secs(3),
+    );
+    assert!(ok, "the declared port connects; the other is reset");
+    assert!(
+        closed.accept().is_err(),
+        "the undeclared port is never dialed"
+    );
+    let log = net.policy().log_json(None, 20);
+    let entries: Vec<(String, u64, String)> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["action"].as_str().unwrap().to_string(),
+                e["port"].as_u64().unwrap(),
+                e["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        entries.contains(&("allow".into(), op as u64, "host port".into())),
+        "{entries:?}"
+    );
+    assert!(
+        entries.contains(&("deny".into(), cp as u64, "not in allowlist".into())),
+        "{entries:?}"
+    );
+}

@@ -588,7 +588,17 @@ impl Daemon {
         let m = mode.trim();
         // `{...}` is a policy object (e.g. to set allow_lan); `@path` reads one.
         let json = m.starts_with('{') && serde_json::from_str::<serde_json::Value>(m).is_ok();
+        // `MODE,host:PORT...`: a mode plus host-loopback TCP ports.
+        let with_host_ports = m.split_once(',').is_some_and(|(mode, rest)| {
+            matches!(mode, "full" | "none" | "dev" | "llm")
+                && rest.split(',').all(|i| {
+                    i.strip_prefix("host:")
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .is_some_and(|p| p != 0)
+                })
+        });
         let ok = matches!(m, "user" | "full" | "socket_vmnet" | "none" | "dev" | "llm")
+            || with_host_ports
             || (m.starts_with("allow:") && m.len() > "allow:".len())
             || json
             || (m.starts_with('@') && m.len() > 1);
@@ -4998,6 +5008,8 @@ mod tests {
             "llm",
             "allow:github.com",
             "allow:10.0.2.2/32,port:443",
+            "dev,host:11435",
+            "none,host:11435,host:8080",
             r#"{"mode":"full","allow_lan":true}"#,
             "@/tmp/p.json",
         ] {

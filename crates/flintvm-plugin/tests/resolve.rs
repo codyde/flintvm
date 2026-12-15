@@ -247,9 +247,14 @@ fn hatchway_shaped_plugin_plans_by_url() {
         (Some(32), Some(16))
     );
     assert!(flintvm_plugin::plan::grants(p).contains("up to 32 GiB of disk per VM"));
+    assert_eq!(vms.host_ports, [11435]);
     let consent = flintvm_plugin::render::summary(p, &flintvm_plugin::render::Style { home: None });
     assert!(
         consent.contains("disks up to 32 GiB each (default 16 GiB)"),
+        "{consent}"
+    );
+    assert!(
+        consent.contains("boxes can reach host port 11435 on this Mac"),
         "{consent}"
     );
     assert_eq!(vms.images[0].id, "runner");
@@ -934,4 +939,36 @@ fn a_larger_disk_cap_needs_consent_again() {
     );
     let smaller = plan(&text.replace("max_disk_gib = 32", "max_disk_gib = 20"));
     assert!(flintvm_plugin::plan::new_grants(&old, &smaller).is_empty());
+}
+
+/// A new or changed host port is a new grant on upgrade; dropping one is not.
+#[test]
+fn a_new_host_port_needs_consent_again() {
+    let env = Env::new();
+    let sets = vec![("host_name".to_string(), "studio".to_string())];
+    let key = env.public("hatchway-publisher");
+    let plan = |text: &str| {
+        env.publish_signed(
+            "/hatchway/plugin.toml",
+            text,
+            &env.world.sign("hatchway-publisher", text.as_bytes()),
+        );
+        env.resolve(&env.request(HATCHWAY_URL, Some(&key), &sets))
+            .unwrap()
+            .plan
+    };
+    let text = env.read("hatchway/plugin.toml");
+    let old = plan(&text);
+    let changed = plan(&text.replace("host_ports = [11435]", "host_ports = [11436]"));
+    assert_eq!(
+        flintvm_plugin::plan::new_grants(&old, &changed),
+        ["boxes can reach host port 11436 on this Mac"]
+    );
+    let more = plan(&text.replace("host_ports = [11435]", "host_ports = [11435, 8080]"));
+    assert_eq!(
+        flintvm_plugin::plan::new_grants(&old, &more),
+        ["boxes can reach host port 8080 on this Mac"]
+    );
+    let fewer = plan(&text.replace("host_ports = [11435]\n", ""));
+    assert!(flintvm_plugin::plan::new_grants(&old, &fewer).is_empty());
 }

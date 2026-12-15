@@ -240,6 +240,9 @@ pub struct Flintvmd {
     /// Largest disk (GiB) a create may ask for; VM disks grow to it at boot.
     #[serde(default)]
     pub max_disk_gib: Option<u64>,
+    /// Host-loopback TCP ports the plugin's boxes may reach at `10.0.2.2`.
+    #[serde(default)]
+    pub host_ports: Vec<u16>,
     pub defaults: Option<FlintvmdDefaults>,
 }
 
@@ -1313,6 +1316,23 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
             "must be 128-1048576",
         ));
     }
+    if d.host_ports.len() > 16 {
+        return Err(Error::field("flintvmd.host_ports", "at most 16 ports"));
+    }
+    for (i, p) in d.host_ports.iter().enumerate() {
+        if *p == 0 {
+            return Err(Error::field(
+                &format!("flintvmd.host_ports[{i}]"),
+                "must be 1-65535",
+            ));
+        }
+        if d.host_ports[..i].contains(p) {
+            return Err(Error::field(
+                &format!("flintvmd.host_ports[{i}]"),
+                format!("port {p} is listed twice"),
+            ));
+        }
+    }
     if let Some(g) = d.max_disk_gib
         && !(1..=MAX_DISK_GIB).contains(&g)
     {
@@ -1520,6 +1540,19 @@ mod tests {
             check_compat(&m, "0.1.9").unwrap_err().code,
             code::FLINTVM_TOO_OLD
         );
+    }
+
+    #[test]
+    fn host_port_grants() {
+        let m = check(HATCHWAY).unwrap();
+        assert_eq!(m.flintvmd.as_ref().unwrap().host_ports, [11435]);
+        let e = err(&HATCHWAY.replace("host_ports = [11435]", "host_ports = [0]"));
+        assert!(e.message.contains("flintvmd.host_ports[0]"), "{e}");
+        let e = err(&HATCHWAY.replace("host_ports = [11435]", "host_ports = [11435, 11435]"));
+        assert!(e.message.contains("listed twice"), "{e}");
+        let e = err(&HATCHWAY.replace("host_ports = [11435]", "host_ports = [70000]"));
+        assert!(e.message.contains("expected u16"), "{e}");
+        check(&HATCHWAY.replace("host_ports = [11435]\n", "")).unwrap();
     }
 
     #[test]

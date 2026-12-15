@@ -149,6 +149,14 @@ fn vm_summary(p: &Plan) -> Vec<String> {
             None => format!("disks up to {d} GiB each"),
         });
     }
+    if !v.host_ports.is_empty() {
+        let ports: Vec<String> = v.host_ports.iter().map(u16::to_string).collect();
+        lines.push(format!(
+            "boxes can reach host port{} {} on this Mac",
+            if ports.len() == 1 { "" } else { "s" },
+            ports.join(", ")
+        ));
+    }
     lines.push(format!("operations: {}", list(&v.operations)));
     let mut extra = Vec::new();
     if !v.egress.is_empty() {

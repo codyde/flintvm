@@ -367,6 +367,13 @@ hold memory. Other installations' and local usage don't count. Disks: a create w
 default) is 409 `quota_exceeded`, and a plugin with neither may not ask for
 a size (403). Grants carry them as `max_disk_gib` / `default_disk_gib`.
 
+**Host ports** (`host_ports: [u16]` in the grants, at most 16): a create's
+policy becomes its egress plus `,host:PORT` per declared port
+(`dev,host:11435`), visible as `VmInfo.net`; the gateway then allows TCP to
+`10.0.2.2:PORT` and nothing else on the host. A request can't name host ports
+itself (`net` must be a granted preset). Start and fork refuse (403) a VM or
+snapshot whose policy names a port the current grants don't.
+
 **Events** are `ScopedEvent{seq, at_ms, kind, vm_id, vm_name?, state?}`:
 owned VMs only, kinds limited to the grant (`vm.created`, `vm.ready`,
 `vm.stopped`, `vm.removed`, `vm.error`), `seq` counted per subscription,

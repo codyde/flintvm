@@ -1814,6 +1814,10 @@ pub struct PluginGrants {
     /// `disk_gib` for creates that don't say (`[flintvmd.defaults] disk_gib`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_disk_gib: Option<u64>,
+    /// Host-loopback TCP ports boxes may reach at `10.0.2.2`, on top of their
+    /// egress (`[flintvmd] host_ports`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_ports: Vec<u16>,
 }
 
 /// `POST /v1/plugins/sessions` (main socket only): mint a capability for one

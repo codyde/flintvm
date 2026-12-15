@@ -251,7 +251,11 @@ An item is one of:
   accepted for clarity);
 * `port:443` — restrict *all* allowlist entries to these destination ports
   (empty list = any port);
-* `dev` / `llm` — expand a preset inline, e.g. `allow:dev,internal.corp`.
+* `dev` / `llm` — expand a preset inline, e.g. `allow:dev,internal.corp`;
+* `host:11435` — TCP to that port on the host's loopback via `10.0.2.2`, and
+  nothing else on the host. A mode may also be followed by host ports alone:
+  `dev,host:11435`, `none,host:11435` (this is how a plugin's declared
+  `host_ports` reach its boxes).
 
 ```
 flintvm run --net allow:github.com,pypi.org -- pip install -r requirements.txt

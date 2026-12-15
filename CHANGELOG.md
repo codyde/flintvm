@@ -6,6 +6,18 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Added
+
+- **Plugin host ports.** A plugin manifest may declare `[flintvmd] host_ports
+  = [11435]`: its boxes can open TCP connections to the Mac's
+  `127.0.0.1:11435` as `10.0.2.2:11435`, on top of their egress preset, and
+  nothing else on the host. Enforced in the userspace gateway (new policy
+  item `host:PORT`, e.g. `dev,host:11435`); local VMs are unchanged. The plan
+  shows "boxes can reach host port N on this Mac" and a new or changed port
+  asks for consent again; boxes and snapshots carrying a port an upgrade
+  dropped are refused at start and fork. Additive: schema stays 1 (set
+  `min_flintvm = "0.3.2"` when using it).
+
 ### Fixed
 
 - **Guest processes no longer inherit the agent's file descriptors.**

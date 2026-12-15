@@ -182,6 +182,11 @@ pub fn validate_grants(g: &PluginGrants) -> DResult<()> {
     for f in &g.forward {
         parse_forward(f).map_err(DaemonError::bad_request)?;
     }
+    if g.host_ports.len() > 16 || g.host_ports.contains(&0) {
+        return Err(DaemonError::bad_request(
+            "host_ports must be 1-65535 (at most 16)",
+        ));
+    }
     let max_disk = crate::manager::MAX_DISK_GIB;
     if g.max_disk_gib.is_some_and(|d| d == 0 || d > max_disk)
         || g.default_disk_gib.is_some_and(|d| d == 0 || d > max_disk)
@@ -742,6 +747,33 @@ impl Scope {
         Ok(())
     }
 
+    /// The VM's policy spec: the granted egress plus the declared host ports
+    /// (`dev,host:11435`). The gateway enforces both.
+    fn net(&self, asked: Option<String>) -> DResult<String> {
+        let mut net = self.egress(asked)?;
+        for p in &self.s.grants.host_ports {
+            net.push_str(&format!(",host:{p}"));
+        }
+        Ok(net)
+    }
+
+    /// A box or snapshot from before an upgrade may carry host ports the
+    /// plugin no longer declares: refuse to run it rather than keep them open.
+    fn check_host_ports(&self, net: Option<&str>, what: &str) -> DResult<()> {
+        let stale: Vec<String> = host_ports_of(net.unwrap_or(""))
+            .into_iter()
+            .filter(|p| !self.s.grants.host_ports.contains(p))
+            .map(|p| p.to_string())
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        Err(forbidden(format!(
+            "{what} can reach host port {}, which this plugin no longer declares; create a new one",
+            stale.join(",")
+        )))
+    }
+
     fn egress(&self, net: Option<String>) -> DResult<String> {
         let net = net
             .or_else(|| self.s.grants.default_egress.clone())
@@ -854,7 +886,7 @@ async fn create_vm(
     }
     req.cpus = Some(cpus);
     req.mem_mib = Some(mem);
-    req.net = Some(sc.egress(req.net.take())?);
+    req.net = Some(sc.net(req.net.take())?);
     for (k, v) in &sc.s.grants.default_env {
         req.env.entry(k.clone()).or_insert_with(|| v.clone());
     }
@@ -900,6 +932,7 @@ async fn delete_vm(
 async fn start_vm(State(sc): State<Scope>, Path(key): Path<String>) -> DResult<Json<VmInfo>> {
     sc.require("vm.start")?;
     let row = sc.resolve_vm(&key)?;
+    sc.check_host_ports(row.info.net.as_deref(), "this box")?;
     let lock = sc.d.plugins.admission(&sc.s.installation);
     let _held = lock.lock().await;
     // Starting anything that doesn't hold memory now must fit the budget.
@@ -1170,6 +1203,7 @@ async fn fork_vm(
         }
         Err(e) => return Err(e),
     };
+    sc.check_host_ports(snap.net.as_deref(), "this snapshot")?;
     let count = req.count.unwrap_or(1).clamp(1, 32);
     if count > 1 && !req.ports.is_empty() {
         return Err(DaemonError::bad_request(
@@ -1382,6 +1416,13 @@ pub fn adopt(
         adopted.push(row.info.name.clone());
     }
     Ok(PluginAdoptResponse { adopted, snapshots })
+}
+
+/// The `host:PORT` items of a policy spec (`dev,host:11435`).
+fn host_ports_of(net: &str) -> Vec<u16> {
+    net.split(',')
+        .filter_map(|i| i.trim().strip_prefix("host:")?.parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
