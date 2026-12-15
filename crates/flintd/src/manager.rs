@@ -5250,17 +5250,26 @@ mod tests {
 
     fn free_port_block(n: u16) -> u16 {
         use std::net::TcpListener;
-        let seed = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let p = l.local_addr().unwrap().port() as usize;
-            drop(l);
-            p
-        };
-        for off in 0..4000usize {
-            let base = 20_000 + ((seed + off * 17) % 44_000);
-            if base as u32 + n as u32 >= 65_000 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // 20000..32000 is below both macOS (49152+) and Linux (32768+)
+        // ephemeral ranges, so outgoing connections never land on a test port.
+        // Tests run in parallel: hand out disjoint blocks from one counter
+        // (offset per process) and still probe, so no two tests share a port.
+        const LO: usize = 20_000;
+        const SPAN: usize = 12_000;
+        static NEXT: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let _ = NEXT.compare_exchange(
+            usize::MAX,
+            (std::process::id() as usize * 997) % SPAN,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        for _ in 0..SPAN {
+            let off = NEXT.fetch_add(n as usize + 1, Ordering::SeqCst) % SPAN;
+            if off + n as usize >= SPAN {
                 continue;
             }
+            let base = LO + off;
             let probes: Vec<_> = (0..n)
                 .map(|i| TcpListener::bind(("127.0.0.1", (base + i as usize) as u16)))
                 .collect();
