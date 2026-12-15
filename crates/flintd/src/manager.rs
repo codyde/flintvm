@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use flint_agent_client::{AgentClient, Forwarder};
 use flint_api::*;
+use flint_proto::{Event as AgentEvent, Request as AgentRequest};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 
 use crate::backend::{StartSpec, VmmBackend};
@@ -75,6 +76,181 @@ struct VmActivity {
 
 /// Guest CPU above this percentage of one core counts as activity.
 const IDLE_CPU_BUSY_PERCENT: u64 = 5;
+
+/// Interactive shells used as an image's sole CMD (`alpine` -> `/bin/sh`,
+/// `ubuntu` -> `bash`) are a "no service" signal for `flint run -d`: boot the
+/// VM idle and let `exec`/`shell` drive it, like before.
+fn is_interactive_shell(argv: &[String]) -> bool {
+    if argv.len() != 1 {
+        return false;
+    }
+    let base = argv[0].rsplit('/').next().unwrap_or("");
+    matches!(base, "sh" | "bash" | "ash" | "dash" | "zsh" | "fish")
+}
+
+/// Compute the effective command and, for `flint run -d`, the supervised
+/// service configuration. Trailing args replace the image CMD (keeping
+/// ENTRYPOINT); `--entrypoint` replaces ENTRYPOINT. Explicit overrides always
+/// run as a service (even if they are a shell); the shell rule only skips an
+/// image's own single-shell CMD.
+fn resolve_command_service(
+    image_entrypoint: &[String],
+    image_cmd: &[String],
+    req: &CreateVmRequest,
+    env: &BTreeMap<String, String>,
+    workdir: Option<&str>,
+    user: Option<&str>,
+    stop_signal: Option<&str>,
+) -> (Vec<String>, Option<ServiceSpec>) {
+    let entry = match &req.entrypoint {
+        Some(e) => e.clone(),
+        None => image_entrypoint.to_vec(),
+    };
+    let tail = if req.cmd.is_empty() {
+        image_cmd.to_vec()
+    } else {
+        req.cmd.clone()
+    };
+    let explicit = req.entrypoint.is_some() || !req.cmd.is_empty();
+    let mut argv = entry;
+    argv.extend(tail);
+    let service = if req.no_cmd || argv.is_empty() {
+        None
+    } else if !explicit && is_interactive_shell(&argv) {
+        None
+    } else {
+        Some(ServiceSpec {
+            argv: argv.clone(),
+            env: env.clone(),
+            cwd: workdir.map(str::to_string),
+            user: user.map(str::to_string),
+            restart: req.restart,
+            stop_signal: stop_signal.map(str::to_string),
+        })
+    };
+    (argv, service)
+}
+
+#[derive(Debug)]
+enum ServiceCallError {
+    Io(std::io::Error),
+    Unsupported,
+}
+
+impl From<std::io::Error> for ServiceCallError {
+    fn from(e: std::io::Error) -> Self {
+        ServiceCallError::Io(e)
+    }
+}
+
+fn map_agent_service_event(ev: AgentEvent) -> Option<ServiceStatus> {
+    match ev {
+        AgentEvent::ServiceStatus {
+            state,
+            pid,
+            exit_code,
+            signal,
+            restarts,
+            error,
+        } => match state.as_str() {
+            "running" => Some(ServiceStatus {
+                state: ServiceState::Running,
+                pid,
+                exit_code,
+                signal,
+                restarts,
+                error,
+            }),
+            "exited" => Some(ServiceStatus {
+                state: ServiceState::Exited,
+                pid,
+                exit_code,
+                signal,
+                restarts,
+                error,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn connect_agent_for_service(
+    uds: &Path,
+    image: &str,
+) -> Result<AgentClient, ServiceCallError> {
+    let mut client = AgentClient::connect_timeout(uds, Duration::from_secs(5))?;
+    client.set_timeout(Some(Duration::from_secs(5)))?;
+    let pong = client.ping()?;
+    if !pong.features.iter().any(|f| f == "service") {
+        return Err(ServiceCallError::Unsupported);
+    }
+    let _ = image;
+    Ok(client)
+}
+
+/// Blocking service ops (called from `spawn_blocking`).
+fn blocking_start_service(
+    uds: &Path,
+    image: &str,
+    spec: &ServiceSpec,
+) -> Result<ServiceStatus, ServiceCallError> {
+    let mut client = connect_agent_for_service(uds, image)?;
+    client.send(&AgentRequest::ServiceStart {
+        argv: spec.argv.clone(),
+        env: spec.env.clone(),
+        cwd: spec.cwd.clone(),
+        user: spec.user.clone(),
+        restart: spec.restart.to_string(),
+        stop_signal: spec.stop_signal.clone(),
+    })?;
+    let pid = match client.recv()? {
+        AgentEvent::ServiceStarted { pid } => pid,
+        other => {
+            return Err(ServiceCallError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected service_started, got {other:?}"),
+            )));
+        }
+    };
+    drop(client);
+    // Query status on a fresh connection (one operation per connection).
+    match blocking_service_status(uds, image) {
+        Ok(Some(status)) => Ok(status),
+        Ok(None) => Ok(ServiceStatus {
+            state: if pid.is_some() {
+                ServiceState::Running
+            } else {
+                ServiceState::Exited
+            },
+            pid,
+            exit_code: None,
+            signal: None,
+            restarts: 0,
+            error: None,
+        }),
+        Err(ServiceCallError::Io(_)) => Ok(ServiceStatus {
+            state: if pid.is_some() {
+                ServiceState::Running
+            } else {
+                ServiceState::Exited
+            },
+            pid,
+            exit_code: None,
+            signal: None,
+            restarts: 0,
+            error: None,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+fn blocking_service_status(uds: &Path, image: &str) -> Result<Option<ServiceStatus>, ServiceCallError> {
+    let mut client = connect_agent_for_service(uds, image)?;
+    client.send(&AgentRequest::ServiceStatus)?;
+    let ev = client.recv()?;
+    Ok(map_agent_service_event(ev))
+}
 
 /// RAII in-flight activity marker for synchronous/async daemon operations.
 pub(crate) struct ActivityGuard {
@@ -462,15 +638,20 @@ impl Daemon {
         let net = self.normalize_net(req.net.clone())?;
         let volumes = self.normalize_volumes(&req.volumes)?;
 
-        // Docker semantics: with no CMD, run the image's default command. The CLI
-        // falls back to a shell only when the image has none.
-        let cmd = if req.cmd.is_empty() {
-            image.command.clone()
-        } else {
-            req.cmd.clone()
-        };
+        // Docker semantics: ENTRYPOINT + CMD; trailing args replace CMD and
+        // `--entrypoint` replaces ENTRYPOINT. The CLI falls back to a shell for
+        // foreground runs only when the image has no command.
         let mut env = image.env.clone();
         env.extend(req.env.clone());
+        let (cmd, service_spec) = resolve_command_service(
+            &image.entrypoint,
+            &image.cmd,
+            &req,
+            &env,
+            image.workdir.as_deref(),
+            image.user.as_deref(),
+            image.stop_signal.as_deref(),
+        );
 
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
@@ -529,6 +710,9 @@ impl Daemon {
             env,
             ports: req.ports.clone(),
             cmd,
+            exposed_ports: image.exposed_ports.clone(),
+            service_spec,
+            service: None,
             workdir: image.workdir.clone(),
             user: image.user.clone(),
             net,
@@ -733,6 +917,9 @@ impl Daemon {
             env: snap.env.clone(),
             ports,
             cmd: snap.cmd.clone(),
+            exposed_ports: snap.exposed_ports.clone(),
+            service_spec: snap.service_spec.clone(),
+            service: snap.service.clone(),
             workdir: snap.workdir.clone(),
             user: snap.user.clone(),
             net,
@@ -937,6 +1124,31 @@ impl Daemon {
                     );
                     return Err(e);
                 }
+                if row.info.agent && row.info.service_spec.is_some() {
+                    if spec.restore.is_none() {
+                        match self.service_start_on_agent(&row, &spec).await {
+                            Ok(status) => row.info.service = Some(status),
+                            Err(e) => {
+                                let _ = self.backend.stop(&spec, pid).await;
+                                row.info.state = VmState::Error;
+                                row.info.pid = None;
+                                row.info.last_error = Some(e.body.error.clone());
+                                let _ = self.store.update_vm(&row);
+                                self.emit(
+                                    "vm.error",
+                                    Some(&row.info),
+                                    Some(VmState::Error),
+                                    Some(e.body.error.clone()),
+                                );
+                                return Err(e);
+                            }
+                        }
+                    } else if let Ok(Some(status)) =
+                        self.service_status_on_agent(&row, &spec).await
+                    {
+                        row.info.service = Some(status);
+                    }
+                }
                 let finalize_start = Instant::now();
                 row.info.state = VmState::Running;
                 row.info.paused_reason = None;
@@ -1085,6 +1297,13 @@ impl Daemon {
         let pid = row.info.pid.unwrap_or(0);
         self.backend.stop(&spec, pid).await?;
         self.stop_forwarders(&id).await;
+        if let Some(svc) = row.info.service.as_mut()
+            && svc.state == ServiceState::Running
+        {
+            svc.state = ServiceState::Exited;
+            svc.pid = None;
+            svc.exit_code = Some(0);
+        }
         row.info.state = VmState::Stopped;
         row.info.stopped_at_ms = Some(now_ms());
         row.info.paused_reason = None;
@@ -1256,6 +1475,85 @@ impl Daemon {
         self.emit("vm.removed", Some(&row.info), None, None);
         self.gc_orphan_fork_snapshot(row.info.parent.as_deref())?;
         Ok(())
+    }
+
+    async fn service_start_on_agent(
+        &self,
+        row: &VmRow,
+        start: &StartSpec,
+    ) -> DResult<ServiceStatus> {
+        let Some(service) = row.info.service_spec.clone() else {
+            return Err(DaemonError::internal("VM has no service configuration"));
+        };
+        let uds = start.vsock_uds.clone();
+        let image = row.info.image.clone();
+        let res = tokio::task::spawn_blocking(move || blocking_start_service(&uds, &image, &service))
+            .await
+            .map_err(|e| DaemonError::internal(format!("service task: {e}")))?;
+        match res {
+            Ok(status) => Ok(status),
+            Err(ServiceCallError::Unsupported) => Err(DaemonError::unavailable(
+                format!(
+                    "the guest agent in image {} does not support running the image command as a service",
+                    row.info.image
+                ),
+                format!(
+                    "image built by an older flint; rebuild it: `flint pull {} --refresh`",
+                    row.info.image
+                ),
+            )),
+            Err(ServiceCallError::Io(e)) => Err(DaemonError::unavailable(
+                format!(
+                    "could not start the main service in VM {}: {e}",
+                    row.info.name
+                ),
+                format!(
+                    "check `flint logs {}`; the guest agent may be unresponsive",
+                    row.info.name
+                ),
+            )),
+        }
+    }
+
+    async fn service_status_on_agent(
+        &self,
+        row: &VmRow,
+        start: &StartSpec,
+    ) -> DResult<Option<ServiceStatus>> {
+        let uds = start.vsock_uds.clone();
+        let image = row.info.image.clone();
+        let res = tokio::task::spawn_blocking(move || blocking_service_status(&uds, &image))
+            .await
+            .map_err(|e| DaemonError::internal(format!("service status task: {e}")))?;
+        match res {
+            Ok(status) => Ok(status),
+            Err(ServiceCallError::Unsupported) => Ok(None),
+            Err(ServiceCallError::Io(e)) => Err(DaemonError::unavailable(
+                format!(
+                    "could not query the main service in VM {}: {e}",
+                    row.info.name
+                ),
+                format!("check `flint logs {}`", row.info.name),
+            )),
+        }
+    }
+
+    /// Refresh and cache the main service status for `flint inspect`. Best
+    /// effort: a stopped or unreachable VM keeps its last cached status.
+    pub async fn inspect_vm(&self, key: &str) -> DResult<VmInfo> {
+        let mut row = self.resolve_vm(key)?;
+        if row.info.state == VmState::Running
+            && row.info.agent
+            && row.info.service_spec.is_some()
+            && let Ok(spec) = self.spec_for(&row)
+            && let Ok(Some(status)) = self.service_status_on_agent(&row, &spec).await
+        {
+            if row.info.service.as_ref() != Some(&status) {
+                row.info.service = Some(status);
+                let _ = self.store.update_vm(&row);
+            }
+        }
+        Ok(row.info)
     }
 
     // -- snapshots / forks -------------------------------------------------
@@ -1440,6 +1738,9 @@ impl Daemon {
             workdir: row.info.workdir.clone(),
             user: row.info.user.clone(),
             cmd: row.info.cmd.clone(),
+            exposed_ports: row.info.exposed_ports.clone(),
+            service_spec: row.info.service_spec.clone(),
+            service: row.info.service.clone(),
             idle_secs: self.configured_idle_secs(&row.info),
         };
         self.store.insert_snapshot(&snap)?;
@@ -2666,6 +2967,7 @@ impl Daemon {
             labels,
             net: Some(vm_net),
             start: Some(false),
+            no_cmd: true,
             idle_secs: req.idle_secs,
             ..Default::default()
         };
@@ -4452,5 +4754,140 @@ mod tests {
         d.store.update_vm(&row).unwrap();
         d.reconcile().await.unwrap();
         assert_eq!(d.resolve_vm(&vm.id).unwrap().info.state, VmState::Stopped);
+    }
+
+    fn run_resolve(
+        entry: &[&str],
+        cmd: &[&str],
+        req: CreateVmRequest,
+    ) -> (Vec<String>, Option<ServiceSpec>) {
+        let env = BTreeMap::from([("PATH".to_string(), "/bin".to_string())]);
+        resolve_command_service(
+            &entry.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &cmd.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &req,
+            &env,
+            Some("/work"),
+            Some("nginx"),
+            Some("SIGQUIT"),
+        )
+    }
+
+    #[test]
+    fn service_command_docker_semantics() {
+        // Entrypoint + CMD run as the service, carrying env/cwd/user/stop signal.
+        let (argv, svc) = run_resolve(
+            &["docker-entrypoint.sh"],
+            &["postgres"],
+            CreateVmRequest::default(),
+        );
+        assert_eq!(argv, vec!["docker-entrypoint.sh", "postgres"]);
+        let svc = svc.expect("service");
+        assert_eq!(svc.argv, argv);
+        assert_eq!(svc.cwd.as_deref(), Some("/work"));
+        assert_eq!(svc.user.as_deref(), Some("nginx"));
+        assert_eq!(svc.restart, RestartPolicy::No);
+        assert_eq!(svc.stop_signal.as_deref(), Some("SIGQUIT"));
+        assert_eq!(svc.env.get("PATH").map(String::as_str), Some("/bin"));
+
+        // Trailing args replace CMD and keep ENTRYPOINT.
+        let (argv, svc) = run_resolve(
+            &["docker-entrypoint.sh"],
+            &["postgres"],
+            CreateVmRequest {
+                cmd: vec!["postgres".into(), "-c".into(), "fsync=off".into()],
+                restart: RestartPolicy::OnFailure,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            argv,
+            vec!["docker-entrypoint.sh", "postgres", "-c", "fsync=off"]
+        );
+        let svc = svc.expect("service");
+        assert_eq!(svc.argv, argv);
+        assert_eq!(svc.restart, RestartPolicy::OnFailure);
+
+        // --entrypoint replaces ENTRYPOINT.
+        let (argv, svc) = run_resolve(
+            &["docker-entrypoint.sh"],
+            &["postgres"],
+            CreateVmRequest {
+                entrypoint: Some(vec!["/bin/sh".into()]),
+                cmd: vec!["-c".into(), "echo hi".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(argv, vec!["/bin/sh", "-c", "echo hi"]);
+        assert!(svc.is_some());
+
+        // Clearing ENTRYPOINT with an empty vec keeps the image CMD.
+        let (argv, _) = run_resolve(
+            &["docker-entrypoint.sh"],
+            &["postgres"],
+            CreateVmRequest {
+                entrypoint: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(argv, vec!["postgres"]);
+    }
+
+    #[test]
+    fn shell_cmd_is_not_a_service_and_no_cmd_disables_it() {
+        // alpine's /bin/sh and ubuntu's bash are "no service" for -d.
+        for shell in ["/bin/sh", "sh", "/bin/bash", "bash", "ash", "/usr/bin/zsh"] {
+            let (_, svc) = run_resolve(&[], &[shell], CreateVmRequest::default());
+            assert!(svc.is_none(), "{shell} should not be a service");
+        }
+        // Shell seen via ENTRYPOINT with no CMD also counts.
+        let (_, svc) = run_resolve(&["/bin/sh"], &[], CreateVmRequest::default());
+        assert!(svc.is_none());
+        // Shell with arguments is a real command.
+        let (_, svc) = run_resolve(
+            &[],
+            &["/bin/sh", "-c", "echo hi; sleep 10"],
+            CreateVmRequest::default(),
+        );
+        assert!(svc.is_some());
+        // Explicit overrides always run, even a shell.
+        let (_, svc) = run_resolve(
+            &[],
+            &["/bin/sh"],
+            CreateVmRequest {
+                cmd: vec!["/bin/sh".into()],
+                ..Default::default()
+            },
+        );
+        assert!(svc.is_some());
+        let (argv, svc) = run_resolve(
+            &["docker-entrypoint.sh"],
+            &["postgres"],
+            CreateVmRequest {
+                no_cmd: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(argv, vec!["docker-entrypoint.sh", "postgres"]);
+        assert!(svc.is_none());
+        // An image with no command gets no service.
+        let (argv, svc) = run_resolve(&[], &[], CreateVmRequest::default());
+        assert!(argv.is_empty());
+        assert!(svc.is_none());
+    }
+
+    #[test]
+    fn restart_policy_strings() {
+        assert_eq!("no".parse::<RestartPolicy>().unwrap(), RestartPolicy::No);
+        assert_eq!(
+            "on-failure".parse::<RestartPolicy>().unwrap(),
+            RestartPolicy::OnFailure
+        );
+        assert_eq!(
+            "always".parse::<RestartPolicy>().unwrap(),
+            RestartPolicy::Always
+        );
+        assert!("sometimes".parse::<RestartPolicy>().is_err());
+        assert_eq!(RestartPolicy::OnFailure.to_string(), "on-failure");
     }
 }

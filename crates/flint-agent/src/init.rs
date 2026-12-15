@@ -545,6 +545,8 @@ pub fn poweroff(reboot: bool) -> ! {
     } else {
         "poweroff requested"
     });
+    // Give the supervised main service its StopSignal before powering off.
+    crate::service::stop_for_shutdown(Duration::from_secs(2));
     unsafe { libc::sync() };
     let cmd = if reboot {
         libc::LINUX_REBOOT_CMD_RESTART

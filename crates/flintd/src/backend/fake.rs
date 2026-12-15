@@ -102,12 +102,21 @@ impl FakeBackend {
 }
 
 #[derive(Clone)]
+struct FakeService {
+    state: String,
+    pid: Option<u32>,
+    exit_code: Option<i32>,
+    restarts: u32,
+}
+
+#[derive(Clone)]
 struct GuestCtx {
     vm_id: String,
     hostname: String,
     image: String,
     env: BTreeMap<String, String>,
     secrets: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
+    service: std::sync::Arc<Mutex<Option<FakeService>>>,
     fs: PathBuf,
 }
 
@@ -182,6 +191,7 @@ impl VmmBackend for FakeBackend {
             image: spec.image.clone(),
             env: spec.env.clone(),
             secrets,
+            service: std::sync::Arc::new(Mutex::new(None)),
             fs: spec.vm_dir.join("fs"),
         };
         std::fs::create_dir_all(&ctx.fs)?;
@@ -597,6 +607,45 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
             Request::SecretsStatus => {
                 let count = ctx.secrets.lock().unwrap().len();
                 let _ = write_message(&mut wr, &Event::SecretsStatus { count, files: 0 });
+            }
+            Request::ServiceStart { .. } => {
+                let mut svc = ctx.service.lock().unwrap();
+                if svc.is_some() {
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::error("the VM already has a main service", "EINVAL"),
+                    );
+                    return;
+                }
+                *svc = Some(FakeService {
+                    state: "running".into(),
+                    pid: Some(1),
+                    exit_code: None,
+                    restarts: 0,
+                });
+                let _ = write_message(&mut wr, &Event::ServiceStarted { pid: Some(1) });
+            }
+            Request::ServiceStatus => {
+                let svc = ctx.service.lock().unwrap().clone();
+                let ev = match svc {
+                    Some(s) => Event::ServiceStatus {
+                        state: s.state,
+                        pid: s.pid,
+                        exit_code: s.exit_code,
+                        signal: None,
+                        restarts: s.restarts,
+                        error: None,
+                    },
+                    None => Event::ServiceStatus {
+                        state: "none".into(),
+                        pid: None,
+                        exit_code: None,
+                        signal: None,
+                        restarts: 0,
+                        error: None,
+                    },
+                };
+                let _ = write_message(&mut wr, &ev);
             }
             Request::Configure { .. } => {
                 let _ = write_message(&mut wr, &Event::Configured);

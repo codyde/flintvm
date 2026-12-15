@@ -11,6 +11,7 @@ mod init;
 mod net;
 mod ready;
 mod secrets;
+mod service;
 mod tcp;
 
 use std::io::BufReader;
@@ -322,6 +323,39 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
                     user,
                 },
             )
+        }
+        Request::ServiceStart {
+            argv,
+            env,
+            cwd,
+            user,
+            restart,
+            stop_signal,
+        } => {
+            let status = service::start(service::ServiceConfig {
+                argv,
+                env,
+                cwd,
+                user,
+                restart,
+                stop_signal,
+            })?;
+            out.send(&Event::ServiceStarted {
+                pid: status.pid,
+            });
+            Ok(())
+        }
+        Request::ServiceStatus => {
+            let s = service::status();
+            out.send(&Event::ServiceStatus {
+                state: s.state.to_string(),
+                pid: s.pid,
+                exit_code: s.exit_code,
+                signal: s.signal,
+                restarts: s.restarts,
+                error: s.error,
+            });
+            Ok(())
         }
         Request::ReadFile { path } => fsops::read_file(out, &path),
         Request::WriteFile { path, mode, mkdirs } => {

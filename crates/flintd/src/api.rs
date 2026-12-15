@@ -135,7 +135,7 @@ async fn create_vm(
 }
 
 async fn get_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<Json<VmInfo>> {
-    Ok(Json(d.resolve_vm(&key)?.info))
+    Ok(Json(d.inspect_vm(&key).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
