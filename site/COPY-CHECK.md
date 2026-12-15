@@ -284,3 +284,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - Hero lead (user copy): "Run Firecracker-style microVMs on Apple silicon. Give each agent an entire fleet of computers. Create, fork and snapshot them. Build workspaces and run Docker images." 'Firecracker-style' not 'Firecracker-based': NOTICE says modeled on Firecracker, shares no Firecracker source. Docker images = OCI images pulled from registries incl. Docker Hub (README, docs/CLI.md pull).
 - og.png regenerated with the flintvm wordmark and lid label; Docker FAQ postgres example adds -e POSTGRES_PASSWORD (the image exits without it; docs/CLI.md example).
 - v0.3.0: version badge and FAQ download size (28,685,061 bytes ≈ 27 MiB, dist/v0.3.0) updated.
+- v0.3.1 version labels.
