@@ -40,10 +40,8 @@ pub fn run(
     argv: Vec<String>,
     opts: ExecOptions,
 ) -> io::Result<()> {
-    /// How long to keep draining pipes after the main child exits.
-    const EXIT_GRACE: Duration = Duration::from_millis(100);
-    /// How long to wait for the pump to notice the stop signal.
-    const PUMP_STOP_WAIT: Duration = Duration::from_millis(200);
+    /// How long to wait for the pump to drain buffered output and stop.
+    const PUMP_STOP_WAIT: Duration = Duration::from_millis(500);
 
     if argv.is_empty() {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -373,20 +371,11 @@ pub fn run(
         }
     }
 
+    // The main child is gone. Tell the output pump to drain whatever is
+    // already buffered in the pipes and stop -- do not wait for inherited
+    // descriptors (a background daemon holding stdout must not hold us open).
     let mut pumps_done = 0usize;
-    let deadline = Instant::now() + EXIT_GRACE;
-    while pumps_done < pumps {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match done_rx.recv_timeout(deadline - now) {
-            Ok(()) => pumps_done += 1,
-            Err(_) => break,
-        }
-    }
-    if pumps_done < pumps {
-        // A grandchild still holds a pipe: stop reading and move on.
+    if pumps > 0 {
         signal_stop(pump_stop_w.as_raw_fd());
         let stop_deadline = Instant::now() + PUMP_STOP_WAIT;
         while pumps_done < pumps {
@@ -547,18 +536,23 @@ fn pump_combined(
                 if n == 0 {
                     continue;
                 }
-                if pfds[0].revents != 0 {
-                    break;
-                }
+                let stopping = pfds[0].revents != 0;
                 let mut keep: Vec<(OwnedFd, bool)> = Vec::with_capacity(fds.len());
-                for (i, (f, is_stderr)) in fds.into_iter().enumerate() {
+                for (i, (f, is_stderr)) in std::mem::take(&mut fds).into_iter().enumerate() {
                     let re = pfds[i + 1].revents;
-                    if re == 0 {
+                    if re == 0 && !stopping {
                         keep.push((f, is_stderr));
                         continue;
                     }
                     let mut eof = false;
+                    // On a stop request, drain only data already buffered: cap
+                    // the loop so a writer that inherited the fd and keeps
+                    // producing cannot pin us here forever.
+                    let mut drained = 0usize;
                     loop {
+                        if stopping && drained >= 1024 * 1024 {
+                            break;
+                        }
                         let r = unsafe {
                             libc::read(
                                 f.as_raw_fd(),
@@ -567,6 +561,7 @@ fn pump_combined(
                             )
                         };
                         if r > 0 {
+                            drained += r as usize;
                             let chunk = &buf[..r as usize];
                             let ev = if is_stderr {
                                 Event::stderr(chunk)
@@ -591,9 +586,13 @@ fn pump_combined(
                             }
                         }
                     }
-                    if !eof && re & (libc::POLLHUP | libc::POLLERR) == 0 {
+                    if !stopping && !eof && re & (libc::POLLHUP | libc::POLLERR) == 0 {
                         keep.push((f, is_stderr));
                     }
+                }
+                if stopping {
+                    fds.clear();
+                    break;
                 }
                 fds = keep;
             }
@@ -850,7 +849,13 @@ struct ImageDefaults {
 }
 
 fn read_image_defaults() -> ImageDefaults {
-    read_image_defaults_at(std::path::Path::new("/etc/flint"))
+    let mut d = read_image_defaults_at(std::path::Path::new("/etc/flint"));
+    // Runtime overrides written by a fork restore (`--env`) sit above the
+    // image's /etc/flint/env and below request env.
+    for (k, v) in read_run_env() {
+        d.env.insert(k, v);
+    }
+    d
 }
 
 fn read_image_defaults_at(dir: &std::path::Path) -> ImageDefaults {
@@ -913,6 +918,273 @@ fn resolve_program(prog: &str, path: Option<&str>) -> io::Result<CString> {
         }
     }
     Err(io::Error::from_raw_os_error(libc::ENOENT))
+}
+
+// ---------------------------------------------------------------------------
+// /run/flint/env and post-restore hooks
+// ---------------------------------------------------------------------------
+
+fn run_env_path() -> std::path::PathBuf {
+    std::env::var_os("FLINT_RUN_ENV")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/run/flint/env"))
+}
+
+pub fn read_run_env() -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(run_env_path())
+        .map(|text| parse_env_file(&text))
+        .unwrap_or_default()
+}
+
+/// Replace `/run/flint/env` with `env` (one `KEY=VALUE` per line, sorted).
+/// An empty map leaves an empty file so stale overrides do not survive a fork.
+pub fn write_run_env(env: &std::collections::BTreeMap<String, String>) -> io::Result<()> {
+    let path = run_env_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = String::new();
+    for (k, v) in env {
+        let clean = |s: &str| s.replace(['\n', '\r'], " ");
+        text.push_str(&format!("{}={}\n", clean(k), clean(v)));
+    }
+    std::fs::write(&path, text)?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+    Ok(())
+}
+
+/// Open a stdio destination for detached/hook processes: the guest console
+/// (captured in the VM's console log by the VMM) or /dev/null as fallback.
+fn open_console_or_null() -> OwnedFd {
+    for path in ["/dev/console", "/dev/kmsg", "/dev/null"] {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let fd = unsafe { libc::dup(f.as_raw_fd()) };
+            if fd >= 0 {
+                set_cloexec(fd);
+                return unsafe { OwnedFd::from_raw_fd(fd) };
+            }
+        }
+    }
+    // Last resort: /dev/null, or dup stdout (should never happen).
+    let fd = unsafe {
+        libc::open(
+            b"/dev/null\0".as_ptr() as *const libc::c_char,
+            libc::O_WRONLY,
+        )
+    };
+    if fd >= 0 {
+        set_cloexec(fd);
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    } else {
+        let d = unsafe { libc::dup(libc::STDOUT_FILENO) };
+        unsafe { OwnedFd::from_raw_fd(d.max(0)) }
+    }
+}
+
+fn open_null_read() -> OwnedFd {
+    let fd = unsafe {
+        libc::open(
+            b"/dev/null\0".as_ptr() as *const libc::c_char,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    } else {
+        let d = unsafe { libc::dup(libc::STDIN_FILENO) };
+        unsafe { OwnedFd::from_raw_fd(d.max(0)) }
+    }
+}
+
+/// Run the post-restore hook as `/bin/sh -c cmd` with the clone's defaults,
+/// `/run/flint/env`, secrets and FLINT_* variables, logging to the console.
+/// Non-zero exit / exec failure is an error so the Sync reply fails closed.
+pub fn run_post_fork_hook(
+    cmd: &str,
+    extra_env: &std::collections::BTreeMap<String, String>,
+) -> io::Result<()> {
+    let defaults = read_image_defaults();
+    let requested_user = defaults.user.clone();
+    let (user_info, cred) = match requested_user.as_deref() {
+        Some(user) => {
+            let info = resolve_user(user)?;
+            let cred = (info.uid, info.gid);
+            (Some(info), Some(cred))
+        }
+        None => (resolve_uid(0).ok(), None),
+    };
+    let mut opts = ExecOptions::default();
+    opts.env = crate::secrets::env();
+    opts.env.extend(extra_env.clone());
+    let env = build_env(&opts, &defaults, user_info.as_ref());
+    let cwd = defaults
+        .workdir
+        .as_deref()
+        .filter(|d| std::path::Path::new(d).is_dir())
+        .map(|d| CString::new(d).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL)))
+        .transpose()?;
+    let prog = resolve_program("/bin/sh", env.get("PATH").map(String::as_str))?;
+    let argv = cstrings(&["/bin/sh".to_string(), "-c".to_string(), cmd.to_string()])?;
+    let envp = env_strings(&env)?;
+    let (exit_r, exit_w) = make_pipe()?;
+    fork_console_process(prog, argv, envp, cwd, cred, Some(exit_w), true)?;
+    let status = wait_status(&exit_r)?;
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        return Ok(());
+    }
+    let detail = if libc::WIFSIGNALED(status) {
+        format!("killed by signal {}", libc::WTERMSIG(status))
+    } else {
+        format!("exited with status {}", libc::WEXITSTATUS(status))
+    };
+    Err(io::Error::other(format!("post-restore hook {detail}")))
+}
+
+fn wait_status(exit_r: &OwnedFd) -> io::Result<i32> {
+    let mut buf = [0u8; 4];
+    let mut have = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while have < 4 {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for hook to exit",
+            ));
+        }
+        let mut pfd = libc::pollfd {
+            fd: exit_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if n > 0 {
+            let r = unsafe {
+                libc::read(
+                    exit_r.as_raw_fd(),
+                    buf[have..].as_mut_ptr() as *mut libc::c_void,
+                    4 - have,
+                )
+            };
+            if r > 0 {
+                have += r as usize;
+            } else if r == 0 {
+                break;
+            } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    if have != 4 {
+        return Err(io::Error::other("lost hook exit status"));
+    }
+    Ok(i32::from_le_bytes(buf))
+}
+
+/// Start argv detached: new session, stdin /dev/null, stdout+stderr to the
+/// VM's console log (or /dev/null). Returns the pid immediately.
+pub fn spawn_detached(argv: Vec<String>, opts: ExecOptions) -> io::Result<u32> {
+    if argv.is_empty() {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let defaults = read_image_defaults();
+    let requested_user = opts.user.clone().or_else(|| defaults.user.clone());
+    let (user_info, cred) = match requested_user.as_deref() {
+        Some(user) => {
+            let info = resolve_user(user)?;
+            let cred = (info.uid, info.gid);
+            (Some(info), Some(cred))
+        }
+        None => (resolve_uid(0).ok(), None),
+    };
+    let env = build_env(&opts, &defaults, user_info.as_ref());
+    let cwd_value = opts.cwd.clone().or_else(|| defaults.workdir.clone());
+    let cwd = match cwd_value.as_deref() {
+        Some(dir) => {
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            Some(CString::new(dir).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?)
+        }
+        None => None,
+    };
+    let prog = resolve_program(&argv[0], env.get("PATH").map(String::as_str))?;
+    let cargv = cstrings(&argv)?;
+    let cenv = env_strings(&env)?;
+    let pid = fork_console_process(prog, cargv, cenv, cwd, cred, None, false)?;
+    Ok(pid as u32)
+}
+
+/// Fork a process with setsid and stdio on /dev/null + the guest console.
+/// `wait = true` registers a status pipe (hook); `wait = false` detaches
+/// (spawn) and leaves reaping to PID 1. Child closure only performs syscalls.
+#[allow(clippy::too_many_arguments)]
+fn fork_console_process(
+    prog: CString,
+    argv: Vec<CString>,
+    envp: Vec<CString>,
+    cwd: Option<CString>,
+    cred: Option<(u32, u32)>,
+    exit_w: Option<OwnedFd>,
+    wait: bool,
+) -> io::Result<libc::pid_t> {
+    let devnull = open_null_read();
+    let console = open_console_or_null();
+    let flog = dup_owned(console.as_raw_fd())?;
+    let in_fd = devnull.as_raw_fd();
+    let out_fd = console.as_raw_fd();
+    let err_fd = flog.as_raw_fd();
+    let argv_ptrs: Vec<*const libc::c_char> = argv
+        .iter()
+        .map(|c| c.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let envp_ptrs: Vec<*const libc::c_char> = envp
+        .iter()
+        .map(|c| c.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let child = move || {
+        let _keepalive = (&argv, &envp);
+        unsafe {
+            libc::setsid();
+            libc::dup2(in_fd, libc::STDIN_FILENO);
+            libc::dup2(out_fd, libc::STDOUT_FILENO);
+            libc::dup2(err_fd, libc::STDERR_FILENO);
+            if in_fd > 2 {
+                libc::close(in_fd);
+            }
+            if out_fd > 2 && out_fd != in_fd {
+                libc::close(out_fd);
+            }
+            if err_fd > 2 && err_fd != out_fd {
+                libc::close(err_fd);
+            }
+            if let Some(cwd) = cwd.as_ref() {
+                if libc::chdir(cwd.as_ptr()) != 0 {
+                    child_fail(b"flint-agent: chdir failed\n");
+                }
+            }
+            if let Some((uid, gid)) = cred {
+                libc::setgroups(0, std::ptr::null());
+                if libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                    child_fail(b"flint-agent: setuid/setgid failed\n");
+                }
+            }
+            libc::execve(prog.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            child_fail(b"flint-agent: execve failed\n");
+        }
+    };
+    let pid = if wait {
+        init::fork_registered_with_status(child, exit_w.expect("wait needs status pipe"))
+    } else {
+        init::fork_registered_without_status(child)
+    }?;
+    // Parent drops its copies of the stdio fds here (the child has duped them).
+    drop(devnull);
+    drop(console);
+    drop(flog);
+    Ok(pid)
 }
 
 // ---------------------------------------------------------------------------

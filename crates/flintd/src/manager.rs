@@ -416,6 +416,9 @@ impl Daemon {
                     req.net.clone(),
                     false,
                     req.idle_secs,
+                    Some(0),
+                    None,
+                    BTreeMap::new(),
                 )
                 .await
                 .map(|(vm, _)| vm);
@@ -547,6 +550,9 @@ impl Daemon {
         let row = VmRow {
             info,
             cmdline_extra,
+            on_fork: None,
+            fork_env: BTreeMap::new(),
+            fork_index: None,
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
@@ -608,8 +614,14 @@ impl Daemon {
         net_override: Option<String>,
         keep_secrets: bool,
         idle_override: Option<u64>,
+        fork_index: Option<u32>,
+        hook_override: Option<String>,
+        env_override: BTreeMap<String, String>,
     ) -> DResult<(VmInfo, CloneTiming)> {
         let total_start = Instant::now();
+        let effective_on_fork = hook_override.or_else(|| snap.on_fork.clone());
+        let mut effective_fork_env = snap.fork_env.clone();
+        effective_fork_env.extend(env_override);
         let requested_name = match (requested_name, name_prefix) {
             (Some(name), _) => Some(name),
             (None, Some(prefix)) => {
@@ -752,6 +764,9 @@ impl Daemon {
         let row = VmRow {
             info,
             cmdline_extra: String::new(),
+            on_fork: effective_on_fork,
+            fork_env: effective_fork_env,
+            fork_index,
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
@@ -1279,6 +1294,29 @@ impl Daemon {
         labels: BTreeMap<String, String>,
         allow_secrets_in_snapshot: bool,
     ) -> DResult<SnapshotInfo> {
+        self.snapshot_vm_with_fork_options(
+            key,
+            name,
+            labels,
+            allow_secrets_in_snapshot,
+            None,
+            BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Snapshot with fork defaults (`--on-fork`, `--env`) recorded on the
+    /// snapshot for all later forks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn snapshot_vm_with_fork_options(
+        self: &Arc<Self>,
+        key: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+        allow_secrets_in_snapshot: bool,
+        on_fork: Option<String>,
+        fork_env: BTreeMap<String, String>,
+    ) -> DResult<SnapshotInfo> {
         let request_labels = labels;
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
@@ -1441,6 +1479,8 @@ impl Daemon {
             user: row.info.user.clone(),
             cmd: row.info.cmd.clone(),
             idle_secs: self.configured_idle_secs(&row.info),
+            on_fork,
+            fork_env,
         };
         self.store.insert_snapshot(&snap)?;
         self.emit(
@@ -1551,6 +1591,8 @@ impl Daemon {
             let labels = req.labels.clone();
             let start = req.start;
             let idle_secs = req.idle_secs;
+            let hook_override = req.on_fork.clone();
+            let env_override = req.env.clone();
             futures.push(async move {
                 // Stagger starts by a few ms: restoring and syncing eight
                 // guests at once oversubscribes a laptop and inflates every
@@ -1569,6 +1611,9 @@ impl Daemon {
                     None,
                     keep_secrets,
                     idle_secs,
+                    Some(i as u32),
+                    hook_override,
+                    env_override,
                 )
                 .await
             });
@@ -1952,11 +1997,13 @@ impl Daemon {
         // need the paths and pid, so keep the spec usable either way.
         let mut restore_agent = None;
         let mut restore = None;
+        let mut fork_parent = None;
         if let Some(snap_id) = &info.parent
             && let Some(snap) = self.store.get_snapshot(snap_id)?
         {
             restore_agent = Some(snap.agent);
-            restore = Some(snap.name);
+            restore = Some(snap.name.clone());
+            fork_parent = Some(format!("{}/{}", snap.vm_name, snap.name));
         }
         Ok(StartSpec {
             vm_id: info.id.clone(),
@@ -1982,6 +2029,10 @@ impl Daemon {
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
             expect_agent: restore_agent.unwrap_or(true),
             secrets: self.secret_plan_for(info),
+            on_fork: row.on_fork.clone(),
+            fork_env: row.fork_env.clone(),
+            fork_index: row.fork_index,
+            fork_parent,
         })
     }
 
@@ -3046,6 +3097,8 @@ impl Daemon {
                 None
             },
             idle_secs: req.idle_secs,
+            on_fork: req.on_fork,
+            env: req.env,
         };
         let result = self
             .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)

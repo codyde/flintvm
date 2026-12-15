@@ -409,6 +409,12 @@ pub struct WorkspaceForkRequest {
     pub idle_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
+    /// Post-restore hook for the clones (overrides the snapshot's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// KEY=VALUE overrides written to /run/flint/env in each clone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -560,6 +566,13 @@ pub struct ForkRequest {
     /// (`Some(0)` disables; `None` inherits).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// Post-restore hook for these clones (overrides the snapshot default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// KEY=VALUE overrides written to /run/flint/env in each clone (merged over
+    /// the snapshot's recorded overrides).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,6 +615,12 @@ pub struct SnapshotInfo {
     /// Per-VM idle auto-pause timeout of the source VM (inherited by forks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// Default post-restore hook run in forks of this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// Default KEY=VALUE overrides written to /run/flint/env in forks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fork_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -614,6 +633,12 @@ pub struct CreateSnapshotRequest {
     /// The snapshot may then contain secrets still held in guest memory.
     #[serde(default)]
     pub allow_secrets_in_snapshot: bool,
+    /// Default post-restore hook recorded for forks of this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// Default KEY=VALUE overrides recorded for forks of this snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +671,16 @@ pub struct ExecRequest {
     /// Remove the VM in the background once this exec exits (ephemeral `run`).
     #[serde(default)]
     pub cleanup: bool,
+    /// Start the command detached and return `{"pid": N}` (JSON) instead of
+    /// streaming its output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach: bool,
+}
+
+/// Response to a detached exec request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedExec {
+    pub pid: u32,
 }
 
 /// One line of the streaming exec response (`application/x-ndjson`):

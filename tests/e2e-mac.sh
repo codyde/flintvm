@@ -213,6 +213,41 @@ else
   fail "snapshot labels + inspect"
 fi
 
+# 9b. fork RNG divergence: 8 clones x 20 repetitions ------------------------
+begin "fork 8 clones x20: /dev/urandom + getrandom all differ"
+if python3 - "$FLINT" <<'PY'
+import json, subprocess, sys
+flint = sys.argv[1]
+def run(args, timeout=30):
+    return subprocess.run([flint] + args, capture_output=True, text=True, timeout=timeout)
+def outputs(name):
+    r = run(["exec", name, "--", "sh", "-c",
+             "/sbin/flint-agent --getrandom 32; dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64"])
+    if r.returncode != 0:
+        raise AssertionError(f"exec {name} rc={r.returncode} {r.stderr[:200]}")
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    if len(lines) != 2:
+        raise AssertionError(f"expected 2 RNG outputs from {name}, got {lines!r}")
+    return lines
+for rep in range(20):
+    r = run(["fork", "warm", "-n", "8", "--name-prefix", "rng-", "--json"], timeout=60)
+    if r.returncode != 0:
+        raise AssertionError(f"rep {rep}: fork failed {r.stderr[:300]} {r.stdout[:200]}")
+    vms = json.loads(r.stdout)
+    names = [v["name"] for v in vms]
+    try:
+        all_out = []
+        for name in names:
+            all_out.extend(outputs(name))
+        if len(all_out) != 16 or len(set(all_out)) != 16:
+            raise AssertionError(f"rep {rep}: duplicate RNG output: {all_out}")
+    finally:
+        run(["rm", "-f"] + names, timeout=30)
+print("20 reps x 8 clones: 16/16 unique outputs every rep")
+PY
+then pass "fork 8 clones x20: urandom + getrandom diverge"
+else fail "fork RNG divergence"; fi
+
 # 10. import a prebuilt disk (round-trip through the store) ----------------
 begin "images import"
 MKE2FS="$(dirname "$FLINT")/../share/flint/mke2fs"
@@ -274,7 +309,7 @@ fi
 # the workspace repo steps work in the isolated image store.
 begin "workspace git image"
 if "$FLINT" run -d --name e2e-git alpine >/dev/null 2>&1 &&
-   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git busybox-extras >/dev/null 2>&1' >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git busybox-extras socat >/dev/null 2>&1' >/dev/null 2>&1 &&
    "$FLINT" exec e2e-git -- git --version >/dev/null 2>&1 &&
    "$FLINT" stop e2e-git >/dev/null 2>&1; then
   disk=$("$FLINT" inspect e2e-git --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["vm_dir"]+"/disk.img")')
@@ -664,6 +699,139 @@ if [ "$gc_ok" = "1" ] && [ "$left" = "0" ] && [ "$sized" -gt 0 ] 2>/dev/null; th
   pass "workspace gc (no live checkout pruned), fork snapshot GC, ls --size"
 else
   fail "workspace gc" "gc=$gc_ok ws-fork-left=$left disk=$sized"
+fi
+
+# 11d. exec streams stdin before EOF, returns despite background stdio; -d ---
+begin "exec stdin streaming + EOF"
+if python3 - "$FLINT" <<'PY'
+import os, select, subprocess, sys, time
+flint = sys.argv[1]
+p = subprocess.Popen([flint, "exec", "e2e-net", "--", "sh", "-c", "cat; echo EOF"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def read_until(marker, deadline):
+    buf = b""
+    while marker not in buf:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            sys.exit(f"timeout waiting for {marker!r}; got {buf!r}")
+        r, _, _ = select.select([p.stdout], [], [], remaining)
+        if not r:
+            sys.exit("timeout reading exec stdout")
+        chunk = os.read(p.stdout.fileno(), 1024)
+        if not chunk:
+            sys.exit(f"exec closed early; got {buf!r}, stderr={p.stderr.read()!r}")
+        buf += chunk
+    return buf
+t0 = time.time()
+p.stdin.write(b"alpha\n"); p.stdin.flush()
+out = read_until(b"alpha", time.time() + 3)
+if time.time() - t0 > 2.0:
+    sys.exit(f"first stdin line was delayed: {time.time()-t0:.2f}s")
+p.stdin.write(b"beta\n"); p.stdin.flush()
+p.stdin.close()
+out += read_until(b"EOF", time.time() + 3)
+if b"alpha" not in out or b"beta" not in out or b"EOF" not in out:
+    sys.exit(f"unexpected output: {out!r}")
+rc = p.wait(timeout=5)
+if rc != 0:
+    sys.exit(f"exec exit {rc}")
+PY
+then pass "exec streams stdin before EOF (low latency, EOF semantics)"
+else fail "exec stdin streaming"; fi
+
+begin "exec returns with background child; -d prints pid"
+if python3 - "$FLINT" <<'PY'
+import subprocess, sys, time
+flint = sys.argv[1]
+t0 = time.time()
+r = subprocess.run([flint, "exec", "e2e-net", "--", "sh", "-c",
+                    "echo bg-ready; (sleep 30) &"], capture_output=True, text=True, timeout=6)
+elapsed = time.time() - t0
+if r.returncode != 0 or "bg-ready" not in r.stdout or elapsed > 3.0:
+    sys.exit(f"background exec hung/failed: rc={r.returncode} {elapsed:.2f}s out={r.stdout!r} err={r.stderr!r}")
+d = subprocess.run([flint, "exec", "-d", "e2e-net", "--", "sleep", "30"],
+                   capture_output=True, text=True, timeout=10)
+pid = d.stdout.strip()
+if d.returncode != 0 or not pid.isdigit():
+    sys.exit(f"detach failed: rc={d.returncode} out={d.stdout!r} err={d.stderr!r}")
+alive = subprocess.run([flint, "exec", "e2e-net", "--", "sh", "-c", f"kill -0 {pid} && echo alive"],
+                       capture_output=True, text=True, timeout=10)
+if "alive" not in alive.stdout:
+    sys.exit(f"detached pid {pid} not running: {alive.stdout!r} {alive.stderr!r}")
+subprocess.run([flint, "exec", "e2e-net", "--", "sh", "-c", f"kill -9 {pid} 2>/dev/null || true"],
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+PY
+then pass "exec returns without waiting for inherited stdio; -d prints live PID"
+else fail "exec background + detach"; fi
+
+# 11e. connect reliability: 50 sequential + 10 concurrent TCP echo sessions --
+begin "connect 50 sequential + 10 concurrent echo"
+"$FLINT" run -d --name e2e-conn e2e-gitimg >/dev/null 2>&1
+conn_ready=0
+if "$FLINT" exec e2e-conn -- sh -c 'socat TCP-LISTEN:7001,reuseaddr,fork EXEC:/bin/cat >/dev/null 2>&1 & socat VSOCK-LISTEN:7000,reuseaddr,fork TCP:127.0.0.1:7001 >/dev/null 2>&1 & sleep 0.4; true' >/dev/null 2>&1; then
+  conn_ready=1
+fi
+if [ "$conn_ready" = "1" ] && python3 - "$FLINT" <<'PY'
+import concurrent.futures, subprocess, sys
+flint = sys.argv[1]
+def echo_once(payload):
+    r = subprocess.run([flint, "connect", "e2e-conn", "7000"],
+                       input=payload, capture_output=True, timeout=12)
+    if r.returncode != 0:
+        raise AssertionError(f"connect rc={r.returncode} err={r.stderr[:300]!r}")
+    if r.stdout != payload:
+        raise AssertionError(f"byte mismatch: sent {len(payload)} got {len(r.stdout)} {r.stdout[:80]!r}")
+    return True
+for i in range(50):
+    echo_once(f"seq-{i}-".encode() + b"a" * 128)
+def one(i):
+    return echo_once(f"conc-{i}-".encode() + bytes([i]) * 2048)
+with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    list(ex.map(one, range(10)))
+PY
+then pass "connect 50 sequential + 10 concurrent sessions byte-exact"
+else fail "connect sequential/concurrent echo" "guest socat setup failed or session mismatch"
+fi
+
+# 11g. post-restore --on-fork hook + --env overrides ------------------------
+begin "snapshot/fork --on-fork + --env"
+"$FLINT" run -d --name e2e-hook e2e-gitimg >/dev/null 2>&1
+hook_ok=0
+if "$FLINT" snapshot e2e-hook --name hooksnap \
+      --on-fork 'printf "%s|%s|%s|%s\n" "$FLINT_FORK_INDEX" "$FLINT_VM_NAME" "$FLINT_PARENT" "$DB_HOST" > /tmp/hook.txt; cat /run/flint/env >> /tmp/hook.txt' \
+      --env DB_HOST=snap-db >/dev/null 2>&1 &&
+   "$FLINT" fork hooksnap -n 2 --name-prefix hook- >/dev/null 2>&1; then
+  names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin) if v["name"].startswith("hook-") and v["name"] != "hook-over"))')
+  ok=1
+  for c in $names; do
+    out=$("$FLINT" exec "$c" -- cat /tmp/hook.txt 2>/dev/null)
+    first=$(printf '%s\n' "$out" | head -1)
+    [ "$(printf '%s\n' "$first" | cut -d'|' -f2)" = "$c" ] || ok=0
+    [ "$(printf '%s\n' "$first" | cut -d'|' -f3)" = "e2e-hook/hooksnap" ] || ok=0
+    [ "$(printf '%s\n' "$first" | cut -d'|' -f4)" = "snap-db" ] || ok=0
+    printf '%s\n' "$out" | grep -qx "DB_HOST=snap-db" || ok=0
+    [ "$("$FLINT" exec "$c" -- printenv DB_HOST 2>/dev/null)" = "snap-db" ] || ok=0
+  done
+  got_idxs=$(for c in $names; do "$FLINT" exec "$c" -- sh -c 'head -1 /tmp/hook.txt | cut -d"|" -f1' 2>/dev/null; done | sort | tr '\n' ' ')
+  [ "$got_idxs" = "0 1 " ] || ok=0
+  if [ "$ok" = "1" ] &&
+     "$FLINT" fork hooksnap --name hook-over --on-fork 'printf "override:%s|%s\n" "$FLINT_FORK_INDEX" "$DB_HOST" > /tmp/hook.txt' --env DB_HOST=fork-db >/dev/null 2>&1 &&
+     [ "$("$FLINT" exec hook-over -- cat /tmp/hook.txt 2>/dev/null)" = "override:0|fork-db" ] &&
+     [ "$("$FLINT" exec hook-over -- printenv DB_HOST 2>/dev/null)" = "fork-db" ]; then
+    hook_ok=1
+  fi
+fi
+if [ "$hook_ok" = "1" ]; then pass "snapshot default + per-fork --on-fork hook and --env overrides"; else fail "on-fork hook + env"; fi
+
+begin "workspace fork --on-fork + --env"
+if "$FLINT" workspace fork e2ews --clone-name wshook \
+      --on-fork 'printf "%s|%s|%s\n" "$FLINT_FORK_INDEX" "$FLINT_VM_NAME" "$DB_HOST" > /work/wshook.txt' \
+      --env DB_HOST=ws-db >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec wshook -- cat /work/wshook.txt 2>/dev/null)" = "0|wshook|ws-db" ] &&
+   [ "$("$FLINT" workspace exec wshook -- printenv DB_HOST 2>/dev/null)" = "ws-db" ]; then
+  pass "workspace fork --on-fork + --env"
+else
+  fail "workspace fork --on-fork + --env"
 fi
 
 # 12. clean up -------------------------------------------------------------

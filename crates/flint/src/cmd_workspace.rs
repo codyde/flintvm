@@ -188,6 +188,12 @@ pub struct WorkspaceForkArgs {
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
+    /// Post-restore hook to run in each clone after RNG reseed, before ready.
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Env override for clones, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -589,6 +595,7 @@ fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
 
 fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
+    let env = crate::parse_kv(&args.env)?;
     let req = WorkspaceForkRequest {
         count: Some(args.count),
         name: args.clone_name.clone(),
@@ -598,6 +605,8 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         allow_secrets_in_snapshot: args.allow_secrets_in_snapshot,
         idle_secs: args.idle,
         start: Some(!args.no_start),
+        on_fork: args.on_fork.clone(),
+        env,
     };
     let resp = ctx
         .client

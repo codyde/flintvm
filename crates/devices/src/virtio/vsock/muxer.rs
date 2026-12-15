@@ -71,6 +71,16 @@ impl Muxer {
     }
 
     fn ctrl_hdr(op: u16, guest_port: u32, host_port: u32, fwd_cnt: u32) -> VsockHeader {
+        Self::ctrl_hdr_flags(op, guest_port, host_port, fwd_cnt, 0)
+    }
+
+    fn ctrl_hdr_flags(
+        op: u16,
+        guest_port: u32,
+        host_port: u32,
+        fwd_cnt: u32,
+        flags: u32,
+    ) -> VsockHeader {
         VsockHeader {
             src_cid: VSOCK_CID_HOST,
             dst_cid: VSOCK_GUEST_CID,
@@ -79,7 +89,7 @@ impl Muxer {
             len: 0,
             type_: VSOCK_TYPE_STREAM,
             op,
-            flags: 0,
+            flags,
             buf_alloc: BUF_ALLOC,
             fwd_cnt,
         }
@@ -144,10 +154,10 @@ impl Muxer {
         let fds: Vec<RawFd> = self.ctrl_streams.keys().copied().collect();
         for fd in fds {
             let mut done = false; // remove this client after the loop?
-            let mut promote_port: Option<u32> = None; // guest_port from a parsed CONNECT
+            let mut promote: Option<(u32, Vec<u8>)> = None; // guest_port + pipelined bytes
             {
                 let cs = self.ctrl_streams.get_mut(&fd).unwrap();
-                let mut tmp = [0u8; 256];
+                let mut tmp = [0u8; 4096];
                 loop {
                     match cs.stream.read(&mut tmp) {
                         Ok(0) => {
@@ -162,18 +172,22 @@ impl Muxer {
                             break;
                         }
                     }
-                    if cs.buf.len() > 512 {
+                    if cs.buf.len() > 4096 {
                         done = true;
                         break;
                     } // runaway line guard
                 }
-                if let Some(pos) = cs.buf.iter().position(|&b| b == b'\n') {
+                if !done && let Some(pos) = cs.buf.iter().position(|&b| b == b'\n') {
                     let line = String::from_utf8_lossy(&cs.buf[..pos]).trim().to_string();
                     done = true; // the stream moves into a conn or is dropped
                     if let Some(port_str) = line.strip_prefix("CONNECT ")
                         && let Ok(guest_port) = port_str.trim().parse::<u32>()
                     {
-                        promote_port = Some(guest_port);
+                        // Preserve anything already pipelined after the CONNECT
+                        // line: dropping it made short-lived clients lose the
+                        // first request bytes (and broke Postgres-style handshakes).
+                        let rest = cs.buf[pos + 1..].to_vec();
+                        promote = Some((guest_port, rest));
                     }
                 }
             }
@@ -181,11 +195,16 @@ impl Muxer {
                 // Take the client out of the map; on a parsed CONNECT, move its
                 // stream straight into the new conn (no dup), else drop it.
                 let removed = self.ctrl_streams.remove(&fd);
-                if let (Some(guest_port), Some(cs)) = (promote_port, removed) {
+                if let (Some((guest_port, pending)), Some(cs)) = (promote, removed) {
                     let host_port = self.alloc_host_port();
                     cs.stream.set_nonblocking(true).ok();
-                    let conn = Connection::new_local_init(guest_port, host_port, cs.stream);
-                    self.conns.insert((guest_port, host_port), conn);
+                    let conn =
+                        Connection::new_local_init(guest_port, host_port, cs.stream, &pending);
+                    // A stale connection with the same key must not swallow the
+                    // new one (or leak its host fd).
+                    if let Some(mut old) = self.conns.insert((guest_port, host_port), conn) {
+                        old.close();
+                    }
                     // ctrl_hdr already sets src_cid=HOST, dst_cid=GUEST for the REQUEST.
                     let hdr = Self::ctrl_hdr(OP_REQUEST, guest_port, host_port, 0);
                     self.rxq.push_back(RxPacket {
@@ -218,7 +237,9 @@ impl Muxer {
                             hdr.fwd_cnt,
                         );
                         let fwd = conn.fwd_cnt();
-                        self.conns.insert(key, conn);
+                        if let Some(mut old) = self.conns.insert(key, conn) {
+                            old.close();
+                        }
                         self.queue(OP_RESPONSE, guest_port, host_port, fwd);
                     }
                     Err(_) => self.queue(OP_RST, guest_port, host_port, 0),
@@ -247,10 +268,11 @@ impl Muxer {
                 }
             }
             OP_SHUTDOWN => {
-                // Graceful close: flush buffered guest->host bytes before the
-                // connection is removed; abrupt truncation is a protocol bug.
+                // Graceful close (possibly half-close): flush buffered
+                // guest->host bytes before the connection is removed; abrupt
+                // truncation is a protocol bug.
                 if let Some(conn) = self.conns.get_mut(&key) {
-                    conn.shutdown_from_guest();
+                    conn.shutdown_from_guest(hdr.flags);
                 }
             }
             OP_RST => {
@@ -288,14 +310,21 @@ impl Muxer {
         let mut new_rx: Vec<RxPacket> = Vec::new();
         let mut closed: Vec<(u32, u32)> = Vec::new();
         let mut credit_due: Vec<(u32, u32, u32)> = Vec::new();
+        let mut shutdowns: Vec<(u32, u32, u32)> = Vec::new();
         for (key, conn) in self.conns.iter_mut() {
             conn.flush_tx();
-            while let Some(data) = conn.read_host() {
+            while let Some(data) = conn.poll_host() {
                 let fwd = conn.fwd_cnt();
                 conn.mark_fwd_sent(fwd);
                 let mut hdr = Self::ctrl_hdr(OP_RW, conn.guest_port, conn.host_port, fwd);
                 hdr.len = data.len() as u32;
                 new_rx.push(RxPacket { hdr, data });
+            }
+            if conn.take_host_shutdown() {
+                // Host closed its write side: tell the guest (SEND shutdown)
+                // instead of resetting the whole stream; the guest can still
+                // send its response until it closes its own side.
+                shutdowns.push((conn.guest_port, conn.host_port, conn.fwd_cnt()));
             }
             // A flush that made progress after the guest ran out of credit must be
             // advertised, or the guest sleeps in vsock_stream_sendmsg forever
@@ -311,6 +340,23 @@ impl Muxer {
         }
         for pkt in new_rx {
             self.rxq.push_back(pkt);
+        }
+        for (guest_port, host_port, fwd) in shutdowns {
+            let n = self.rxq.len();
+            self.rxq.push_back(RxPacket {
+                hdr: Self::ctrl_hdr_flags(
+                    OP_SHUTDOWN,
+                    guest_port,
+                    host_port,
+                    fwd,
+                    VSOCK_SHUTDOWN_SEND,
+                ),
+                data: Vec::new(),
+            });
+            if let Some(conn) = self.conns.get_mut(&(guest_port, host_port)) {
+                conn.mark_fwd_sent(fwd);
+            }
+            let _ = n;
         }
         for (guest_port, host_port, fwd) in credit_due {
             self.queue(OP_CREDIT_UPDATE, guest_port, host_port, fwd);
@@ -667,6 +713,68 @@ mod tests {
         let n = client.read(&mut buf).unwrap();
         let line = std::str::from_utf8(&buf[..n]).unwrap();
         assert_eq!(line, format!("OK {host_port}\n"));
+    }
+
+    #[test]
+    fn pipelined_bytes_after_connect_are_not_dropped() {
+        use std::io::{Read, Write};
+        let base = std::env::temp_dir().join("ign-vsock-pipeline/vsock");
+        let mut mux = Muxer::new(base);
+        let (host, mut client) = UnixStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        mux.accept_control(host);
+        client.write_all(b"CONNECT 4321\nPIPE-DATA").unwrap();
+        mux.poll_controls();
+        let req = mux.pop_rx().expect("REQUEST");
+        let host_port = req.hdr.src_port;
+        // Confirm from the guest, which writes OK and then releases pipelined data.
+        mux.handle_tx(&resp(4321, host_port), &[]);
+        let mut ok = [0u8; 16];
+        client.set_nonblocking(true).unwrap();
+        // service()/read_host delivers the buffered bytes as an OP_RW packet.
+        mux.service();
+        let pkt = mux.pop_rx().expect("OP_RW for pipelined bytes");
+        assert_eq!(pkt.hdr.op, OP_RW);
+        assert_eq!(pkt.data, b"PIPE-DATA");
+        let _ = client.read(&mut ok);
+    }
+
+    #[test]
+    fn host_eof_sends_shutdown_not_rst_and_keeps_reply_direction() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join("ign-vsock-halfclose/vsock");
+        let mut mux = Muxer::new(base);
+        let (host, mut client) = UnixStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        mux.accept_control(host);
+        client.write_all(b"CONNECT 4321\n").unwrap();
+        mux.poll_controls();
+        let req = mux.pop_rx().unwrap();
+        let host_port = req.hdr.src_port;
+        mux.handle_tx(&resp(4321, host_port), &[]);
+        // Host closes its write side (stdin EOF), guest has not replied yet.
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        for _ in 0..50 {
+            mux.service();
+            if let Some(pkt) = mux.pop_rx() {
+                assert_eq!(pkt.hdr.op, OP_SHUTDOWN);
+                assert_eq!(pkt.hdr.flags, VSOCK_SHUTDOWN_SEND);
+                assert!(mux.conns.contains_key(&(4321, host_port)));
+                // Guest can still send its response bytes, then closes both sides.
+                let mut rw = resp(4321, host_port);
+                rw.op = OP_RW;
+                mux.handle_tx(&rw, b"reply");
+                let mut sd = resp(4321, host_port);
+                sd.op = OP_SHUTDOWN;
+                sd.flags = 3;
+                mux.handle_tx(&sd, &[]);
+                mux.service();
+                assert!(!mux.conns.contains_key(&(4321, host_port)));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("no OP_SHUTDOWN queued for host EOF");
     }
 
     #[test]

@@ -97,6 +97,53 @@ images are plaintext at rest; protect the flint data directory. A fork with
 `flint.secrets=keep` is treated as secret-bearing for scrub checks even if the
 source secret file is later removed.
 
+## Snapshot restore and fork RNG guarantees
+
+Restoring a VM from a memory snapshot resumes the kernel's CRNG state verbatim;
+without help, sibling clones would produce identical `getrandom(2)` /
+`/dev/urandom` output (identical keys, nonces and session tokens). flint uses
+three overlapping mechanisms:
+
+1. **VMGenID (first, before guest code executes).** The VMM maps a 16-byte
+   generation ID page and exposes it as `microsoft,vmgenid` with an edge SPI.
+   On every restore the VMM writes 16 fresh bytes from host `getentropy(2)` and
+   pulses the SPI in the pre-resume post-restore hook (before any vCPU runs).
+   Linux's `vmgenid` driver handles the interrupt as the vCPU resumes, adds the
+   ID via `add_vmfork_randomness()` and forces `crng_reseed()` before returning
+   to userspace.
+2. **VMM raw push (port 9000).** The VMM sends a fresh 32-byte host seed to the
+   agent's reseed listener (`VMID` frame) and logs a confirmed push only after
+   the agent acks `OK`; the agent applies `RNDADDENTROPY` and `RNDRESEEDCRNG`.
+3. **Daemon `sync` (authoritative, fail-closed).** After restore, flintd sends
+   `sync` with 64 fresh host bytes (plus hostname/secrets/hook/env). The agent
+   credits the bytes and forces `RNDRESEEDCRNG`; it replies `synced` only after
+   both ioctls and any post-restore hook succeed. flintd also requires the
+   agent's `rng-reseed` feature (and `on-fork`/`fork-env` when requested);
+   images with an older `/sbin/flint-agent` are rejected with a
+   `flint pull IMAGE --refresh` hint. A fork is all-or-nothing: any clone that
+   cannot confirm reseed is removed and the whole fork returns an error rather
+   than leaving a clone that shares CRNG state. `--no-reseed` on `flint-vmm`
+   only disables mechanism 2 for debugging/benchmarks; VMGenID and flintd's
+   feature-gated `sync` remain active.
+
+Why `RNDADDENTROPY` alone was insufficient: once the CRNG is ready,
+`credit_init_bits()` is a no-op, so newly mixed bytes do not change CRNG output
+until a later periodic reseed (up to minutes). The explicit `RNDRESEEDCRNG`
+ioctl is what makes the new entropy take effect immediately.
+
+Residual risk: a restored process that was already inside a kernel path when
+the snapshot was taken could observe RNG output between vCPU resume and
+flintd's userspace `sync`; VMGenID's in-kernel reseed is the first line of
+defense and runs at interrupt delivery on resume, and the VMM's agent push
+races to add secret host entropy as soon as the agent thread is scheduled.
+Workloads requiring strict handoff should still avoid restoring mid-key-
+generation processes or restart RNG-dependent services via `--on-fork` after
+the clone is ready.
+
+Post-restore hooks and overrides: `--on-fork` and `--env` are daemon inputs
+from the local user (like `--secret`); `/run/flint/env` is mode 0644 tmpfs and
+must not contain secrets. Hook failure fails the restore/fork closed.
+
 ## Reporting
 
 See the repository `LICENSE`/`NOTICE` for provenance. Security issues should go

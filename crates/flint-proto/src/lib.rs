@@ -39,7 +39,21 @@ pub const AGENT_FEATURES: &[&str] = &[
     "image_exec",
     "files",
     "tcp_connect",
+    // sync credits host entropy and forces RNDRESEEDCRNG; the reply is only
+    // sent after the kernel accepts both ioctls.
+    "rng-reseed",
+    // sync can write /run/flint/env and run the post-restore hook before
+    // replying `synced`.
+    "fork-env",
+    "on-fork",
+    // `spawn` starts a detached process and returns its pid.
+    "exec-detach",
 ];
+
+/// Reserved guest vsock port for the VMM's raw post-restore entropy push
+/// (PROTOCOL.md §1). Newer agents listen on it with a best-effort raw frame;
+/// flintd's authoritative reseed still goes through `sync` on 5252.
+pub const RESEED_PORT: u32 = 9000;
 
 /// Largest allowed frame body, in bytes (1 MiB).
 pub const MAX_FRAME: usize = 1 << 20;
@@ -274,6 +288,24 @@ pub enum Request {
         /// `Some(empty)` clears them (default for forks).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secrets: Option<BTreeMap<String, String>>,
+        /// Optional: post-restore hook command for forks. Runs after the
+        /// entropy reseed and env write, before the `synced` reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_fork: Option<String>,
+        /// Optional: KEY=VALUE overrides written to `/run/flint/env` (replacing
+        /// the file) before the hook runs. `Some(empty)` clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
+        /// Per-clone index (0-based) exported to the hook as FLINT_FORK_INDEX.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_index: Option<u32>,
+        /// Parent snapshot/VM label exported to the hook as FLINT_PARENT.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        /// Clone name exported to the hook as FLINT_VM_NAME (falls back to
+        /// `hostname`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_name: Option<String>,
     },
     /// Replace the agent-managed secrets (env defaults + /run/secrets files).
     Secrets {
@@ -295,6 +327,17 @@ pub enum Request {
     /// Turn the connection into a raw pipe to 127.0.0.1:<port> in the guest.
     TcpConnect {
         port: u16,
+    },
+    /// Start argv detached (setsid, stdio to the VM console/log or /dev/null),
+    /// reply `{"kind":"spawned","pid":N}` and close. No output stream follows.
+    Spawn {
+        argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
     },
     /// Write data to a running exec's stdin.
     Stdin {
@@ -369,6 +412,11 @@ impl Request {
             entropy: b64_encode(entropy),
             hostname: None,
             secrets: None,
+            on_fork: None,
+            env: None,
+            fork_index: None,
+            parent: None,
+            fork_name: None,
         }
     }
 
@@ -379,6 +427,11 @@ impl Request {
             entropy: b64_encode(entropy),
             hostname,
             secrets: None,
+            on_fork: None,
+            env: None,
+            fork_index: None,
+            parent: None,
+            fork_name: None,
         }
     }
 
@@ -394,6 +447,38 @@ impl Request {
             entropy: b64_encode(entropy),
             hostname,
             secrets,
+            on_fork: None,
+            env: None,
+            fork_index: None,
+            parent: None,
+            fork_name: None,
+        }
+    }
+
+    /// `sync` for a fork restore: hostname, secrets, RNG reseed, optional
+    /// post-restore hook and `/run/flint/env` overrides in one op.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_for_fork(
+        unix_time_ns: i64,
+        entropy: &[u8],
+        hostname: Option<String>,
+        secrets: Option<BTreeMap<String, String>>,
+        on_fork: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        fork_index: Option<u32>,
+        parent: Option<String>,
+        fork_name: Option<String>,
+    ) -> Self {
+        Request::Sync {
+            unix_time_ns,
+            entropy: b64_encode(entropy),
+            hostname,
+            secrets,
+            on_fork,
+            env,
+            fork_index,
+            parent,
+            fork_name,
         }
     }
 
@@ -431,6 +516,8 @@ pub enum Event {
     },
     /// Reply to `exec` once the child exists.
     Started { pid: u32 },
+    /// Reply to `spawn` (detached exec) with the new session leader's pid.
+    Spawned { pid: u32 },
     /// Child stdout (or the PTY master in tty mode).
     Stdout { data: String },
     /// Child stderr; never sent in tty mode.
@@ -698,6 +785,32 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         match roundtrip_request(
+            r#"{"op":"sync","unix_time_ns":1,"entropy":"AAAA","on_fork":"echo hi","env":{"A":"b"},"fork_index":3,"parent":"base/snap","fork_name":"clone-3"}"#,
+        ) {
+            Request::Sync {
+                on_fork,
+                env,
+                fork_index,
+                parent,
+                fork_name,
+                ..
+            } => {
+                assert_eq!(on_fork.as_deref(), Some("echo hi"));
+                assert_eq!(env.unwrap()["A"], "b");
+                assert_eq!(fork_index, Some(3));
+                assert_eq!(parent.as_deref(), Some("base/snap"));
+                assert_eq!(fork_name.as_deref(), Some("clone-3"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match roundtrip_request(r#"{"op":"spawn","argv":["sleep","9"],"cwd":"/tmp"}"#) {
+            Request::Spawn { argv, cwd, .. } => {
+                assert_eq!(argv, ["sleep", "9"]);
+                assert_eq!(cwd.as_deref(), Some("/tmp"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match roundtrip_request(
             r#"{"op":"configure","hostname":"demo","net":{"ip":"10.0.0.2/24","gateway":"10.0.0.1","dns":["1.1.1.1"]}}"#,
         ) {
             Request::Configure { hostname, net } => {
@@ -807,6 +920,10 @@ mod tests {
         assert_eq!(
             json(&serde_json::to_string(&Event::Connected).unwrap()),
             json(r#"{"kind":"connected"}"#)
+        );
+        assert_eq!(
+            json(&serde_json::to_string(&Event::Spawned { pid: 99 }).unwrap()),
+            json(r#"{"kind":"spawned","pid":99}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::Written { size: 9 }).unwrap()),

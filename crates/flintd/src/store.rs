@@ -55,6 +55,10 @@ pub struct VmRow {
     pub info: VmInfo,
     /// Extra kernel cmdline appended to the VMM default (init=..., hostname).
     pub cmdline_extra: String,
+    /// Recorded post-restore hook / env overrides / fork index for a fork.
+    pub on_fork: Option<String>,
+    pub fork_env: BTreeMap<String, String>,
+    pub fork_index: Option<u32>,
 }
 
 pub struct StateStore {
@@ -93,7 +97,10 @@ CREATE TABLE IF NOT EXISTS vms (
     cmdline_extra TEXT NOT NULL DEFAULT '',
     volumes TEXT NOT NULL DEFAULT '[]',
     idle_secs INTEGER,
-    paused_reason TEXT
+    paused_reason TEXT,
+    on_fork TEXT,
+    fork_env TEXT NOT NULL DEFAULT '{}',
+    fork_index INTEGER
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -117,6 +124,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
     agent INTEGER NOT NULL DEFAULT 0,
     volumes TEXT NOT NULL DEFAULT '[]',
     idle_secs INTEGER,
+    on_fork TEXT,
+    fork_env TEXT NOT NULL DEFAULT '{}',
     UNIQUE(vm_id, name)
 );
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -178,6 +187,11 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN idle_secs INTEGER",
             "ALTER TABLE vms ADD COLUMN paused_reason TEXT",
             "ALTER TABLE snapshots ADD COLUMN idle_secs INTEGER",
+            "ALTER TABLE snapshots ADD COLUMN on_fork TEXT",
+            "ALTER TABLE snapshots ADD COLUMN fork_env TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE vms ADD COLUMN on_fork TEXT",
+            "ALTER TABLE vms ADD COLUMN fork_env TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE vms ADD COLUMN fork_index INTEGER",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -200,8 +214,8 @@ impl StateStore {
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+                idle_secs,paused_reason,on_fork,fork_env,fork_index)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
                 i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -214,6 +228,9 @@ impl StateStore {
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
+                row.on_fork,
+                serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
+                row.fork_index.map(|v| v as i64),
             ],
         )?;
         Ok(())
@@ -226,7 +243,8 @@ impl StateStore {
                 stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
                 ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
                 workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27,
-                volumes=?28,idle_secs=?29,paused_reason=?30 WHERE id=?1",
+                volumes=?28,idle_secs=?29,paused_reason=?30,on_fork=?31,fork_env=?32,
+                fork_index=?33 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -258,6 +276,9 @@ impl StateStore {
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
+                row.on_fork,
+                serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
+                row.fork_index.map(|v| v as i64),
             ],
         )?;
         Ok(())
@@ -436,8 +457,9 @@ impl StateStore {
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent,volumes,idle_secs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent,volumes,idle_secs,
+                on_fork,fork_env)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
                 s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
@@ -447,7 +469,9 @@ impl StateStore {
                 serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
                 s.agent as i64,
                 serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
-                s.idle_secs.map(|v| v as i64)
+                s.idle_secs.map(|v| v as i64),
+                s.on_fork,
+                serde_json::to_string(&s.fork_env).unwrap_or_else(|_| "{}".into()),
             ],
         )?;
         Ok(())
@@ -597,6 +621,12 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
+        on_fork: r.get("on_fork").unwrap_or(None),
+        fork_env: json_map(r.get::<_, String>("fork_env").unwrap_or_default()),
+        fork_index: r
+            .get::<_, Option<i64>>("fork_index")
+            .unwrap_or(None)
+            .map(|v| v.max(0) as u32),
     })
 }
 
@@ -628,6 +658,8 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
             .get::<_, Option<i64>>("idle_secs")
             .unwrap_or(None)
             .map(|v| v.max(0) as u64),
+        on_fork: r.get("on_fork").unwrap_or(None),
+        fork_env: json_map(r.get::<_, String>("fork_env").unwrap_or_default()),
     })
 }
 
@@ -675,6 +707,9 @@ mod tests {
                 timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),
+            on_fork: None,
+            fork_env: BTreeMap::new(),
+            fork_index: None,
         }
     }
 
@@ -722,6 +757,8 @@ mod tests {
             cmd: vec!["/bin/sh".into()],
             labels: [("suite".into(), "test".into())].into(),
             idle_secs: None,
+            on_fork: None,
+            fork_env: BTreeMap::new(),
         };
         s.insert_snapshot(&snap).unwrap();
         assert!(

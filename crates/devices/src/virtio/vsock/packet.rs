@@ -19,6 +19,10 @@ pub const OP_RW: u16 = 5;
 pub const OP_CREDIT_UPDATE: u16 = 6;
 pub const OP_CREDIT_REQUEST: u16 = 7;
 
+// VIRTIO_VSOCK_OP_SHUTDOWN flags (uapi/linux/virtio_vsock.h)
+pub const VSOCK_SHUTDOWN_RCV: u32 = 1;
+pub const VSOCK_SHUTDOWN_SEND: u32 = 2;
+
 /// A 44-byte vsock header. Field offsets per the virtio spec.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VsockHeader {

@@ -105,6 +105,38 @@ Measured on the M1 Pro testbed:
 Numbers vary with host load, disk state and image size. The CLI banner includes
 daemon and APFS clone work; VMM-level numbers are lower.
 
+## Restored processes keep their old connections (important)
+
+A snapshot resumes **running processes exactly as they were**, including open
+TCP connections, database pools, listening sockets, timers and in-memory
+configuration. A forked web app therefore stays connected to the *parent's*
+database, queue or upstream service unless you make it reconnect. Likewise,
+processes that read config only at startup keep the old values even when you
+pass new overrides.
+
+Use `--on-fork CMD` to run a post-restore hook in every clone after the RNG
+reseed and before the clone reports ready, and `--env KEY=VALUE` (repeatable)
+to write overrides to `/run/flint/env` so apps/hooks can re-read them:
+
+```sh
+flint snapshot base --name clean \
+  --on-fork 'killall -HUP myapp || start-myapp' \
+  --env DB_HOST=postgres-db.internal
+flint fork clean -n 4
+# or override per fork:
+flint fork clean --name clone-1 \
+  --on-fork 'exec /usr/local/bin/myapp --reconnect' --env DB_HOST=other-db
+```
+
+The hook runs as `/bin/sh -c CMD` with the image defaults, secrets and
+`/run/flint/env` in its environment plus `FLINT_FORK_INDEX` (0-based clone
+index), `FLINT_VM_NAME` (clone name) and `FLINT_PARENT` (`VM/SNAPSHOT`). Its
+stdout/stderr go to the VM console log; a non-zero exit fails the restore and
+removes the clone. `flint fork` and `flint workspace fork` accept the same
+flags; `snapshot` records them as defaults for later forks. The hook needs a
+current guest agent (feature `on-fork`); rebuild old images with
+`flint pull IMAGE --refresh`.
+
 ## Using it
 
 ```sh
@@ -146,9 +178,16 @@ was restored from (as long as that parent is immutable).
   a ~1 s first reply (under investigation; medians unaffected).
   The older 0.2–1.2 s soak-warmup/first-restore figure has not been re-measured
   with prefetch.
-- **Entropy and time.** The agent reseeds the kernel RNG and sets the clock on
-  restore. If the guest cannot be reached, the VMM logs a warning and continues;
-  the clone shares the restored CRNG state until the kernel reseeds on its own.
+- **Entropy and time.** Every restore gets fresh host entropy through three
+  paths: the VMGenID interrupt (a new 16-byte generation ID injected before
+  vCPUs resume; Linux reseeds its CRNG in the interrupt handler), the VMM's
+  acknowledged raw seed push to the agent (vsock 9000), and flintd's `sync`
+  op (64 host bytes with `RNDADDENTROPY` + `RNDRESEEDCRNG`). `sync` replies
+  only after the kernel accepts both ioctls; flintd requires the agent's
+  `rng-reseed` feature and **fails the fork closed** (removing all clones) if
+  reseed cannot be confirmed. Images with an older agent are refused with a
+  `flint pull IMAGE --refresh` hint. `--no-reseed` disables only the VMM push.
+  See [SECURITY.md](SECURITY.md).
 - **Identity.** Each clone gets its own hostname and a distinct MAC address, but
   inherits the image's machine-id and SSH host keys. Rotate those in the image
   (or on first boot) if clones must not share them.

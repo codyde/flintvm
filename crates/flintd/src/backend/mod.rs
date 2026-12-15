@@ -105,6 +105,14 @@ pub struct StartSpec {
     /// Managed secrets to install at start/restore. `None` leaves the guest's
     /// current set alone; `Some(map)` replaces it (empty clears, used for forks).
     pub secrets: Option<BTreeMap<String, String>>,
+    /// Post-restore hook command for a fork (runs after reseed, before ready).
+    pub on_fork: Option<String>,
+    /// `/run/flint/env` overrides for a fork (cleared when empty on forks).
+    pub fork_env: BTreeMap<String, String>,
+    /// 0-based fork index exported as FLINT_FORK_INDEX.
+    pub fork_index: Option<u32>,
+    /// Parent identifier (`vm/snapshot`) exported as FLINT_PARENT.
+    pub fork_parent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

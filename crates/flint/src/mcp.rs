@@ -320,6 +320,16 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .unwrap_or(false),
                 idle_secs: args.get("idle_secs").and_then(|v| v.as_u64()),
                 start: args.get("start").and_then(|v| v.as_bool()),
+                on_fork: s("on_fork"),
+                env: args
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let resp = ctx
                 .client
