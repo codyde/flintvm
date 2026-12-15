@@ -50,6 +50,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         kernel: None,
         rootfs: None,
         volumes,
+        idle_secs: args.idle,
     };
 
     if let Some(image) = args.image.as_deref() {

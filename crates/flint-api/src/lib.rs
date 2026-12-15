@@ -207,6 +207,15 @@ pub struct VmInfo {
     /// Last failure message, for `ls --wide` / `inspect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Per-VM idle auto-pause timeout in seconds. `None` uses the daemon
+    /// default (`FLINT_IDLE_PAUSE_SECS` / config `idle_pause_secs`); `Some(0)`
+    /// disables auto-pause for this VM. Inherited by forks from snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    /// Why the VM is paused, e.g. `"idle"` for idle auto-pause (manual pause
+    /// leaves this unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
     /// Phase breakdown from the create call (not persisted; present on the
     /// response to `POST /v1/vms` and `flint run --timings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +325,9 @@ pub struct WorkspaceInfo {
     #[serde(default)]
     pub secrets: Vec<String>,
     pub idle_secs: Option<u64>,
+    /// Why the workspace VM is paused (`"idle"` for idle auto-pause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
     pub created_at_ms: i64,
     pub last_used_at_ms: i64,
     /// Internal snapshot backing a warm stop (`state` is Stopped).
@@ -391,6 +403,10 @@ pub struct WorkspaceForkRequest {
     /// cleared (secrets may remain in the snapshot).
     #[serde(default)]
     pub allow_secrets_in_snapshot: bool,
+    /// Per-clone idle auto-pause seconds (overrides the source workspace's
+    /// value inherited through the snapshot; 0 disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
 }
@@ -511,6 +527,10 @@ pub struct CreateVmRequest {
     /// Host directories shared over virtio-fs (read-write unless marked).
     #[serde(default)]
     pub volumes: Vec<Volume>,
+    /// Per-VM idle auto-pause seconds (`None` uses the daemon default;
+    /// `Some(0)` disables; forks inherit the snapshot's value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -536,6 +556,10 @@ pub struct ForkRequest {
     /// the same host directory).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_shared_writes: Option<bool>,
+    /// Override the idle auto-pause timeout inherited from the snapshot
+    /// (`Some(0)` disables; `None` inherits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,6 +599,9 @@ pub struct SnapshotInfo {
     /// The source VM's effective command (image default or explicit).
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Per-VM idle auto-pause timeout of the source VM (inherited by forks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

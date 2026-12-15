@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use flint_proto::{Event, Request, read_message, write_message};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend};
+use super::{NetActivity, Ready, SnapshotOutcome, StartSpec, VmmBackend};
 use crate::error::{DResult, DaemonError};
 
 type SecretMap = std::sync::Arc<Mutex<BTreeMap<String, String>>>;
@@ -46,6 +46,47 @@ pub fn set_secret_scrub_failure(vm_id: &str, fail: bool) {
     } else {
         g.remove(vm_id);
     }
+}
+
+/// Simulated CPU-busy VMs for idle-detection tests: when marked busy, the
+/// fake backend reports CPU time advancing with wall time.
+fn fake_cpu_busy() -> &'static Mutex<HashSet<String>> {
+    static BUSY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    BUSY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+type FakeNetTuple = (u64, u64, u64, u64);
+
+/// Simulated network counters `(rx_bytes, tx_bytes, open_conns, open_flows)`.
+fn fake_net() -> &'static Mutex<HashMap<String, FakeNetTuple>> {
+    static NET: OnceLock<Mutex<HashMap<String, FakeNetTuple>>> = OnceLock::new();
+    NET.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fake_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+pub fn set_fake_cpu_busy(vm_id: &str, busy: bool) {
+    let mut g = fake_cpu_busy().lock().unwrap();
+    if busy {
+        g.insert(vm_id.to_string());
+    } else {
+        g.remove(vm_id);
+    }
+}
+
+pub fn set_fake_net_activity(vm_id: &str, rx_bytes: u64, tx_bytes: u64, open_conns: u64) {
+    fake_net()
+        .lock()
+        .unwrap()
+        .insert(vm_id.to_string(), (rx_bytes, tx_bytes, open_conns, 0));
+}
+
+pub fn clear_fake_activity(vm_id: &str) {
+    fake_cpu_busy().lock().unwrap().remove(vm_id);
+    fake_net().lock().unwrap().remove(vm_id);
 }
 
 impl FakeBackend {
@@ -260,6 +301,24 @@ impl VmmBackend for FakeBackend {
             kind: "full".into(),
             parent: None,
             ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn cpu_time_ms(&self, spec: &StartSpec, _pid: u32) -> Option<u64> {
+        let busy = fake_cpu_busy().lock().unwrap().contains(&spec.vm_id);
+        let now = fake_epoch().elapsed().as_millis() as u64;
+        Some(if busy { now } else { 0 })
+    }
+
+    async fn net_activity(&self, spec: &StartSpec) -> Option<NetActivity> {
+        let g = fake_net().lock().unwrap();
+        let (rx_bytes, tx_bytes, open_conns, open_flows) =
+            g.get(&spec.vm_id).copied().unwrap_or_default();
+        Some(NetActivity {
+            rx_bytes,
+            tx_bytes,
+            open_conns,
+            open_flows,
         })
     }
 
