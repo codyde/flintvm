@@ -109,12 +109,12 @@ instrumentation) and flintd (49–59 ms end to end).
 
 One edge effect remains, documented below: roughly one restore in 500 shows a
 ~1.015 s first reply (suspiciously exactly 1 s: looks like a timeout in the
-guest/vsock path, still open). The old cold-cache caveat — **0.2–1.2 s** for the
-first restore after the snapshot memory file was evicted — is fixed by the
-parallel extent prefetch described in the next section; with a reproducible
-eviction the same 512 MiB / 1–4 vCPU restores now take **25–28 ms p50 cold**
-versus **18–19 ms warm** (the pre-prefetch baseline was 49–50 ms p50 cold in a
-quiet window).
+guest/vsock path, still open). Separately, with the **snapshot files evicted**
+from the page cache by the rootless method below, parallel extent prefetch cuts
+restore p50 from **49–53 ms to 25–34 ms** (warm 17.5–19.0 ms). An older, broader
+**0.2–1.2 s** first-restore figure came from soak warmups / first restores after
+idle, not from this reproducible snapshot-file-eviction method, and has **not
+been re-measured with prefetch**; it is kept only as a historical caveat.
 
 ## Cold-cache restore: method, profile and prefetch fix
 
@@ -130,9 +130,22 @@ cold sample (and before every cold fork fan-out) and checks the first eviction
 with `mincore`: resident pages of `memory.bin` go to **0** (warm state is
 ~2,370 resident 16 KiB pages for a 512 MiB guest, ~4,324 for a 2 GiB guest).
 No sudo, no unrelated 10 GiB read, and no reliance on host memory pressure.
-This is the "snapshot memory file is not in the page cache" condition the old
-caveat referred to. A system-wide `purge` would additionally evict the VMM
-executable and shared libraries, so treat that as a separate, larger condition.
+This is the reproducible **snapshot-files-evicted** condition used for every
+before/after number below; it is narrower than the historical soak-warmup
+observation described next. A system-wide `purge` would additionally evict the
+VMM executable and shared libraries, so treat that as a separate, larger
+condition.
+
+**Provenance of the old 0.2–1.2 s figure (not re-measured with prefetch).**
+Git history shows it was not produced by a `purge`/system-wide experiment.
+`b93434e` described a rarer ~0.5–1.1 s stall, 1 in 20 restores, always the
+first clone after an idle period (it disappeared with `--no-reseed`); `c25e06b`
+recorded the soak's untimed first-restore warmup as **200–1174 ms** depending on
+how much of the 512 MiB snapshot memory file was still in the page cache (the
+committed 2026-12-14 soak JSON records `warmup_ms: 289.8`). That range was never
+reproduced under the controlled `msync` snapshot-file eviction above, and we
+have **not re-measured it with prefetch**; it is therefore kept only as a
+historical caveat, not used as a before measurement.
 
 ### Where cold time went
 
@@ -186,13 +199,19 @@ VMM setup is not the cold cost:
 ### Before/after measurements
 
 M1 Pro (8-core, 16 GiB), macOS 27.2.1, kernel `vmlinux-flint`, 256 MiB Alpine
-rootfs with `flint-agent`, raw `flint-vmm` start→first vCPU pong. Each row is
-n=20 warm + n=20 cold sequential restores of a fresh snapshot (one untimed
-warmup); fork-8 cold is 10 reps of 8 concurrent restores evicted before each
-rep. Baseline VMM sha `9722d1ea141f8089`; prefetch VMM sha `ba955c3aa339995e`.
-Load is the 1-minute average at section start; 6 idle foreign `flint-vmm`
-processes were present throughout (one persistent host VM + five leftovers from
-another lane's e2e, all ~0 % CPU), so this is not a zero-foreign gate run.
+rootfs with `flint-agent`, raw `flint-vmm` start→first vCPU pong. **Condition:
+snapshot files evicted** by the rootless `msync(MS_INVALIDATE)` method above
+(not a system-wide purge). Each row is n=20 warm + n=20 cold sequential
+restores of a fresh snapshot (one untimed warmup); fork-8 cold is 10 reps of 8
+concurrent restores evicted before each rep. Baseline VMM sha
+`9722d1ea141f8089`; prefetch VMM sha `ba955c3aa339995e`. Load is the 1-minute
+average at section start; **measured with idle foreign VMMs present; not
+gate-quality**: 6 idle foreign `flint-vmm` processes were present throughout
+(one persistent host VM + five orphaned leftovers from another lane's e2e, all
+~0 % CPU; load 2.7–5.8). We did not kill other lanes' processes; repeated
+checks during the session never found a zero-foreign window, so the raw JSON
+is not committed to `bench/results/` (the results contract there requires zero
+foreign VMMs).
 
 | Config | load base/new | warm p50 / p95 base (ms) | warm p50 / p95 after (ms) | cold p50 / p95 base (ms) | cold p50 / p95 after (ms) |
 |---|---|---|---|---|---|
@@ -212,9 +231,10 @@ stable. Warm medians are within noise of baseline (overall mean change ~+0.4 ms
 across the six rows).
 
 Cold restore medians fell **44–48 %** at 512 MiB and **31–41 %** at 2 GiB;
-p95 fell **35–60 %** on the rows without large host stalls. Total cold restore is now 25–34 ms p50
-(warm 17.5–19.0 ms), so the old 0.2–1.2 s caveat is no longer the behaviour
-with a cold snapshot memory file.
+p95 fell **35–60 %** on the rows without large host stalls. Total cold restore
+with snapshot files evicted is now 25–34 ms p50 (warm 17.5–19.0 ms). The
+historical 0.2–1.2 s soak-warmup caveat has not been re-measured with prefetch
+and is not claimed as fixed by these numbers.
 
 ### Fork-8 cold (512 MiB snapshot, 8 concurrent restores, 10 reps)
 
@@ -337,9 +357,10 @@ same run); SIGTERM also takes the clean path on this VMM.
 
 The first restore in a soak is preceded by a **warmup** (recorded, not counted):
 200–1174 ms depending on how much of the 512 MiB snapshot memory file is still
-in the page cache. That was a host cache effect, not per-restore cost; since the
-cold-restore prefetch fix above the cold first restore measures 25–34 ms p50
-(see "Cold-cache restore").
+in the page cache. That was a host cache effect, not per-restore cost; this is
+the historical observation behind the old 0.2–1.2 s caveat and has **not been
+re-measured with prefetch**. Under the reproducible snapshot-files-evicted
+condition the cold restore now measures 25–34 ms p50 (see "Cold-cache restore").
 
 ### 4-vCPU soak — 200 sequential + 4 × 16 concurrent restores
 
@@ -354,11 +375,14 @@ load at start 5.47.
 
 ## Known outliers
 
-* **First restore after eviction**: the old 0.2–1.2 s penalty was guest page
-  faults on the sparse snapshot memory file; parallel `MADV_WILLNEED` extent
-  prefetch now brings reproducible cold restores to 25–34 ms p50 (see
-  "Cold-cache restore" above). Single host-scheduling outliers (137–152 ms)
-  still appear in p95 on this shared M1.
+* **First restore after eviction**: with snapshot files evicted by the
+  rootless `msync` method, parallel `MADV_WILLNEED` extent prefetch brings cold
+  restores from 49–53 ms to 25–34 ms p50 (see "Cold-cache restore" above). The
+  older 0.2–1.2 s figure came from soak warmups / first restores after idle
+  (200–1174 ms in `c25e06b`, 0.5–1.1 s in `b93434e`, committed warmup 289.8 ms)
+  and has **not been re-measured with prefetch**; it is retained only as a
+  historical caveat. Single host-scheduling outliers (137–152 ms) still appear
+  in p95 on this shared M1.
 * **One ~1.015 s restore in 500** (twice, in two different soaks): rare, looks
   like a 1-second timeout in the guest/vsock path; medians unaffected.
 * **Cold boot tail**: 1-vCPU p99 231 ms against p90 132 ms (a few host

@@ -35,9 +35,12 @@ guest reply 18.9 ms p50 (n=50), fork fan-out 8/16/32 clones in 37/72/115 ms
 at the VMM (`flint fork -n 8` ~110–130 ms via the CLI), snapshots 37–100 ms,
 `flint run alpine -- echo hi` p50 ~200 ms end to end with a warm image, exec
 0.66 ms p50, ping 0.24 ms p50, 64 idle 512 MiB clones in 395.5 MiB, 556–714
-MiB/s network, and 0 failures across ~1,800 VM lifecycles. Known outliers: the
-first restore after page-cache eviction takes 0.2–1.2 s, and about 1 restore in
-500 shows a ~1 s reply. [README](../README.md) has the full table and
+MiB/s network, and 0 failures across ~1,800 VM lifecycles. With snapshot files
+evicted from the page cache, cold restore is 25–34 ms p50 (was 49–53 ms before
+prefetch; measured with idle foreign VMMs present; not gate-quality; see
+[docs/benchmarks.md](benchmarks.md)); about 1 restore in 500 shows a ~1 s reply,
+and the older 0.2–1.2 s soak-warmup caveat has not been re-measured with
+prefetch. [README](../README.md) has the full table and
 [docs/benchmarks.md](benchmarks.md) the distributions.
 
 ### Does it work with the screen locked?
