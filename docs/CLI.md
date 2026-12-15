@@ -162,8 +162,9 @@ never written into the image; they are runtime secrets.
 | `network create NAME` / `network ls` / `network rm NAME` | named userspace networks: private `10.89.N.0/24` overlay, DNS by VM name/alias, direct VMM-to-VMM TCP/UDP. `rm` refuses while VMs or snapshots reference it. Same-network peers are allowed even under `--net none --network NAME`/allowlists; other traffic and other networks stay isolated. See `docs/NETWORKING.md` |
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintvmd.plist` |
 | `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`), `strict_reseed` (true rejects old agents that cannot confirm RNG reseed) |
-| `plugin install NAME\|URL [--publisher-key KEY] [--set K=V] [--plan]` | resolve a publisher plugin, verify its minisign-signed manifest and pinned artifacts, and print the install plan (files, LaunchAgents, argv/env, network destinations, VM limits, Keychain items, what it can never do). `--plan` prints everything and exits 0; without it the consent summary is shown and the command stops with `error[install_unavailable]` (installation arrives in a later release). URLs need `--publisher-key` (an `RW…` minisign key or a `.pub` file); names resolve through a signed index. Nothing is executed or installed. See [plugins.md](plugins.md) |
-| `plugin ls` | installed plugins from local receipts (none yet); no network; `--json` |
+| `plugin install NAME\|URL [--publisher-key KEY] [--set K=V] [--plan] [--accept-plan-digest D]` | verify a publisher plugin's minisign-signed manifest and pinned programs, show the plan (files, LaunchAgents, argv/env, network destinations, VM limits, Keychain items, what it can never do), ask, then install: stage the release, run its login once (browser approval), store secrets in the login Keychain, write `~/Library/LaunchAgents/org.flintvm.plugin.NAME.SERVICE.plist` and start the services until they report ready. Interrupted installs resume; installed ones are verified/repaired. `--plan` changes nothing; `--accept-plan-digest` installs without a prompt if the consent digest (signed manifest bytes + key + `--set` values) matches. See [plugins.md](plugins.md) |
+| `plugin ls` / `status NAME` / `logs NAME [--service ID] [--tail N] [-f]` | installed plugins (`--json`); jobs, health, identity, Keychain items (names only) and next step; redacted service logs |
+| `plugin auth NAME [login\|status\|logout]` / `upgrade NAME [--plan] [--accept-plan-digest D]` / `rm NAME [--purge [--yes]]` / `reconcile` | log in again or log out (revoke + forget keys); upgrade to the publisher's newer release (asks only for new grants; restores the old release if the new one fails); remove everything except declared retained data (`--purge` too); make LaunchAgents match installed plugins (runs at login) |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |
 | `licenses` | bundled/linked third-party components with licenses and corresponding-source links; `--json` |
 | `completions bash\|zsh\|fish\|elvish\|powershell` | |
@@ -219,7 +220,7 @@ use `--on-fork`/`--env` to restart or reconfigure them (see
   kernels/flint-kernel-6.18.67-arm64   pinned guest kernel (auto-fetched)
   assets/             optional legacy/dev flint-agent and vmlinux
   images/              OCI image store: blobs, rootfs.ext4 bases, meta.json
-  plugins/<name>/       plugin installs (milestone 2+; `plugin ls` reads receipt.json)
+  plugins/<name>/       plugin installs: receipt.json, journal.json, releases/, config/, state/, logs/, health/, r/
   vms/<id>/
     disk.img           APFS clone of the image base (writable copy)
     console.log        guest console
