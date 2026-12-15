@@ -207,6 +207,55 @@ impl Drop for PrefetchHandle {
     }
 }
 
+/// Return true if every sampled page of every extent is already resident in
+/// the page cache, according to `mincore` on `mapping_addr`. Samples only the
+/// first, middle and last page of each extent (a handful of syscalls, ~0.1 ms):
+/// enough to distinguish a warm snapshot from an evicted one without the
+/// ~1–2 ms cost of mincore over every allocated page. On any mincore error we
+/// return false so the caller prefetches conservatively.
+fn sampled_pages_resident(mapping_addr: usize, file_len: usize, extents: &[Extent]) -> bool {
+    let mut vec: u8 = 0;
+    for e in extents {
+        let start = (e.offset as usize) & !(PAGE - 1);
+        let end = (e.end() as usize).saturating_add(PAGE - 1).min(file_len) & !(PAGE - 1);
+        if end <= start {
+            continue;
+        }
+        let last = end - PAGE;
+        let mid = start + (((end - start) / PAGE) / 2) * PAGE;
+        let mut checked = [usize::MAX; 3];
+        for pos in [start, mid, last] {
+            if checked.contains(&pos) {
+                continue;
+            }
+            checked[checked.iter().position(|&p| p == usize::MAX).unwrap_or(2)] = pos;
+            vec = 0;
+            // SAFETY: `mapping_addr + pos` is page-aligned and within the live
+            // mapping; `vec` is one byte for the single page queried.
+            #[cfg(target_os = "macos")]
+            let rc = unsafe {
+                libc::mincore(
+                    (mapping_addr + pos) as *const libc::c_void,
+                    PAGE,
+                    &mut vec as *mut u8 as *mut libc::c_char,
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
+            let rc = unsafe {
+                libc::mincore(
+                    (mapping_addr + pos) as *mut libc::c_void,
+                    PAGE,
+                    &mut vec as *mut u8 as *mut libc::c_uchar,
+                )
+            };
+            if rc != 0 || vec & 1 == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Start prefetching the allocated `extents` of `path` into the page cache with
 /// `MADV_WILLNEED` over a temporary read-only mapping, on up to `threads`
 /// background threads. Returns immediately; `PrefetchHandle::wait` joins the
@@ -214,6 +263,8 @@ impl Drop for PrefetchHandle {
 ///
 /// Any open/mmap failure yields an empty handle: prefetch is an optimization,
 /// never required for correctness, and `madvise` failures are likewise ignored.
+/// If a cheap `mincore` sample shows the extents are already cached (the warm
+/// path), no worker threads are spawned at all.
 pub fn prefetch_async(
     path: &Path,
     file_len: usize,
@@ -251,6 +302,15 @@ pub fn prefetch_async(
     }
     drop(file); // the mapping keeps the underlying vnode alive
     let host_addr = addr as usize;
+    if sampled_pages_resident(host_addr, file_len, &extents) {
+        // Warm page cache: nothing to read. Drop the temporary mapping now so
+        // the warm path spawns no threads and pins no extra PTEs.
+        // SAFETY: same mapping created above, unmapped exactly once.
+        unsafe {
+            libc::munmap(addr, file_len);
+        }
+        return empty;
+    }
     let mut handles = Vec::with_capacity(workers.len());
     for work in workers {
         handles.push(std::thread::spawn(move || {
@@ -481,9 +541,18 @@ mod tests {
         drop(f);
         let before = std::fs::read(&p).unwrap(); // sanity: sparse content
         assert_eq!(before.len(), len as usize);
-        prefetch_async(&p, len as usize, ex, 4).wait();
+        prefetch_async(&p, len as usize, ex.clone(), 4).wait();
         // Prefetch is a cache hint only: contents are byte-identical.
         let after = std::fs::read(&p).unwrap();
         assert_eq!(before, after);
+        // Second call runs on a warm page cache: the mincore sample should
+        // see the allocated pages resident and skip spawning any workers.
+        let warm = prefetch_async(&p, len as usize, ex, 4);
+        assert!(
+            warm.handles.is_empty(),
+            "warm path should skip prefetch workers"
+        );
+        assert!(warm.mapping.is_none(), "warm path should unmap immediately");
+        warm.wait();
     }
 }

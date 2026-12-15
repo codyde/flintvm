@@ -842,7 +842,7 @@ def bench_coldrestore(b, cpus_list, n_warm, n_cold, fork_n, fork_reps):
         fork_cold = None
         if fork_n:
             snap_dir = b.store / "snapshots" / snap
-            walls, individuals, failures = [], [], 0
+            walls, individuals, failures, footprints = [], [], 0, []
             for rep in range(fork_reps):
                 failed = evict_snapshot(snap_dir)
                 if failed:
@@ -869,6 +869,8 @@ def bench_coldrestore(b, cpus_list, n_warm, n_cold, fork_n, fork_reps):
                     th.join(timeout=max(0.1, deadline - time.monotonic()))
                 failures += len(procs) - len(replied)
                 individuals += list(replied.values())
+                rep_fp = [phys_footprint_mib(p.pid) for p in procs if p.pid in replied]
+                footprints += [f for f in rep_fp if f]
                 wall = max(replied.values()) if replied else None
                 for p in procs:
                     b.stop(p)
@@ -880,6 +882,10 @@ def bench_coldrestore(b, cpus_list, n_warm, n_cold, fork_n, fork_reps):
                 "wall_ms": [round(x, 2) for x in walls],
                 "wall_stats": percentiles(walls),
                 "clone_stats": percentiles(individuals),
+                "footprint_mib": {
+                    "p50": percentiles(footprints).get("p50"),
+                    "max": max(footprints) if footprints else None,
+                },
             }
             print(f"    fork-{fork_n} cold wall p50={fork_cold['wall_stats'].get('p50')} ms "
                   f"p95={fork_cold['wall_stats'].get('p95')} ms")
