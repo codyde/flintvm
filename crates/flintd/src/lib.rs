@@ -12,6 +12,7 @@ pub mod error;
 pub mod fsutil;
 pub mod host;
 pub mod images;
+pub mod import;
 pub mod manager;
 pub mod migrate;
 pub mod names;

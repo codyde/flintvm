@@ -259,12 +259,31 @@ flintvmd service with `SCM_RIGHTS`.
 |---|---|
 | `POST /v1/plugins/sessions` | `PluginSessionRequest{installation, plugin, release, service, grants: PluginGrants, ttl_secs?}` → `PluginSession{token, socket, expires_in}`. TTL default 600 s, max 3600 s. Grants are validated (closed operation and event lists, no vsock 5252, loopback forwards, presets `none`/`dev`/`llm`, images as `alias → sha256`) |
 | `DELETE /v1/plugins/{installation}/sessions` | `{"revoked": n}`: ends every session of the installation and closes its open connections and streams |
+| `GET /v1/plugins/sessions[?installation=]` | `PluginSessionList{sessions: [PluginSessionInfo{installation, plugin, service, release, expires_in, connections_open, connections_total}]}`: live sessions, for `plugin status` and `doctor` |
+| `POST /v1/vms/import` | `VmImportRequest{data_dir, image_store?, vms, owner?}` → `VmImportResponse{imported: [ImportedVm{source_id, id, name, snapshots, image, image_copied, kernel}], notes}`. Moves stopped VMs from another flint 0.1/flintvm 0.2 data directory (see below) |
 | `POST /v1/plugins/images` | `PluginImageRequest{installation, alias, path, sha256}` → `ImageInfo`. Verifies the SHA-256, imports as `plugin.<tag>.<alias>.<sha12>` with labels `flint.owner`, `flint.plugin_image`, `flint.digest` |
 | `POST /v1/plugins/{installation}/adopt` | `PluginAdoptRequest{vms}` → `PluginAdoptResponse{adopted, snapshots}`. Stamps unowned, non-workspace VMs and their snapshots; never moves a VM between installations |
 
 `<tag>` is `flint_api::plugin_tag(installation)` (8 hex). Images are only
 registered by `flintvm plugin install`/`upgrade` from the verified release;
 a plugin can't import anything.
+
+### Cross-store import
+
+`POST /v1/vms/import` refuses (409) while the source store's daemon answers
+on any `*.sock` in it or its pid file names a live process, while a VMM runs
+from its `vms/`, and for VMs that aren't `stopped`/`error`, workspace VMs,
+VMs whose source row already has `flint.moved_to`, and IDs or names that
+exist here. Each VM is atomic: its directory is cloned into a staging
+directory, paths are rewritten (VM directory, data directory, 0.1
+`share/flint/` → `share/flintvm/`) in its rows, JSON metadata and
+symlinks, the image base is copied if missing (OCI image store only), the
+kernel is reused if byte-identical to one here or else copied to
+`kernels/imported-<sha12>`, and the VM and snapshot rows are inserted in one
+transaction, with `owner` stamped as `flint.owner` if given. Then the source
+rows get `flint.moved_to=<data dir>` (and `last_error` says so); if that
+fails, the import of that VM is undone. The source `state.db` is only read
+from a private copy until then. VMs before a failed one stay imported.
 
 ### Handshake
 

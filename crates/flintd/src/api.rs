@@ -248,12 +248,16 @@ pub fn router(d: Arc<Daemon>) -> Router {
             get(get_network).delete(delete_network),
         )
         .route("/v1/events", get(events))
-        .route("/v1/plugins/sessions", post(plugin_session))
+        .route(
+            "/v1/plugins/sessions",
+            get(plugin_sessions).post(plugin_session),
+        )
         .route(
             "/v1/plugins/{installation}/sessions",
             axum::routing::delete(plugin_revoke),
         )
         .route("/v1/plugins/images", post(plugin_image))
+        .route("/v1/vms/import", post(import_vms))
         .route("/v1/plugins/{installation}/adopt", post(plugin_adopt))
         .route("/v1/shutdown", post(shutdown))
         .fallback(not_found)
@@ -1636,7 +1640,12 @@ async fn events(
 // plugins (main socket only; see scoped.rs for the restricted listener)
 // ---------------------------------------------------------------------------
 
-no_nested_request_fields!(PluginSessionRequest, PluginImageRequest, PluginAdoptRequest);
+no_nested_request_fields!(
+    PluginSessionRequest,
+    PluginImageRequest,
+    PluginAdoptRequest,
+    flint_api::VmImportRequest
+);
 
 async fn plugin_session(
     State(d): State<Arc<Daemon>>,
@@ -1645,6 +1654,27 @@ async fn plugin_session(
     let socket = crate::scoped::socket_path(&d.cfg.socket);
     let s = d.plugins.mint(req, &socket)?;
     Ok((StatusCode::CREATED, Json(s)).into_response())
+}
+
+async fn import_vms(
+    State(d): State<Arc<Daemon>>,
+    ApiJson(req): ApiJson<flint_api::VmImportRequest>,
+) -> DResult<Json<flint_api::VmImportResponse>> {
+    Ok(Json(crate::import::import(&d, req).await?))
+}
+
+#[derive(Deserialize)]
+struct SessionsQuery {
+    installation: Option<String>,
+}
+
+async fn plugin_sessions(
+    State(d): State<Arc<Daemon>>,
+    Query(q): Query<SessionsQuery>,
+) -> Json<flint_api::PluginSessionList> {
+    Json(flint_api::PluginSessionList {
+        sessions: d.plugins.list(q.installation.as_deref()),
+    })
 }
 
 async fn plugin_revoke(

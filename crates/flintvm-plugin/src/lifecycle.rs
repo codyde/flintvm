@@ -73,7 +73,7 @@ impl Machine {
         })
     }
 
-    fn store(&self) -> Store {
+    pub(crate) fn store(&self) -> Store {
         Store::new(&self.data_dir)
     }
 }
@@ -458,7 +458,12 @@ fn reconcile_plist(mc: &Machine) -> PathBuf {
 }
 
 /// The login-time backstop: `flintvm plugin reconcile` at login.
-fn ensure_reconcile_agent(mc: &Machine) -> Result<()> {
+/// Retry pending revokes this often while any exist.
+const REVOKE_RETRY_SECS: i64 = 900;
+
+/// The reconcile LaunchAgent's plist (runs at login; every 15 minutes too
+/// while a remote revoke is pending). Returns whether it changed.
+fn ensure_reconcile_agent(mc: &Machine) -> Result<bool> {
     use plist::{Dictionary, Value as P};
     let mut d = Dictionary::new();
     d.insert("Label".into(), P::String(launchd::RECONCILE_LABEL.into()));
@@ -477,23 +482,47 @@ fn ensure_reconcile_agent(mc: &Machine) -> Result<()> {
         ),
     );
     d.insert("RunAtLoad".into(), P::Boolean(true));
+    if !crate::pending::list(mc).is_empty() {
+        d.insert("StartInterval".into(), P::Integer(REVOKE_RETRY_SECS.into()));
+    }
     d.insert("ProcessType".into(), P::String("Background".into()));
     let mut buf = Vec::new();
     P::Dictionary(d)
         .to_writer_xml(&mut buf)
         .map_err(|e| Error::new(code::LAUNCHD_FAILED, e.to_string()))?;
-    fsx::write_atomic(&reconcile_plist(mc), &buf, 0o644)
+    let path = reconcile_plist(mc);
+    if std::fs::read(&path).is_ok_and(|b| b == buf) {
+        return Ok(false);
+    }
+    fsx::write_atomic(&path, &buf, 0o644)?;
+    Ok(true)
 }
 
-fn drop_reconcile_agent_if_unused(mc: &Machine) -> Result<()> {
+/// Keep the reconcile agent while plugins are installed or revokes are
+/// pending; drop it otherwise. With `load`, a pending revoke also loads it
+/// now (so retries don't wait for the next login). Reconcile itself never
+/// reloads its own job.
+fn sync_reconcile_agent(mc: &Machine, load: bool) -> Result<()> {
     let store = mc.store();
-    if store.list()?.is_empty() {
-        mc.launchd.bootout(launchd::RECONCILE_LABEL)?;
+    let pending = !crate::pending::list(mc).is_empty();
+    if store.list()?.is_empty() && !pending {
         fsx::remove_file(&reconcile_plist(mc))?;
         // Leave no empty plugins/ behind. remove_dir fails (and we keep it)
         // if anything remains, such as the index high-water mark, which must
         // outlive installs to keep refusing rolled-back indexes.
+        let _ = std::fs::remove_dir(crate::pending::root(mc));
         let _ = std::fs::remove_dir(store.root());
+        // Last: when reconcile itself is the job, this ends it.
+        mc.launchd.bootout(launchd::RECONCILE_LABEL)?;
+        return Ok(());
+    }
+    let changed = ensure_reconcile_agent(mc)?;
+    if pending && load {
+        let loaded = mc.launchd.state(launchd::RECONCILE_LABEL)? != JobState::NotLoaded;
+        if changed || !loaded {
+            mc.launchd
+                .bootstrap(launchd::RECONCILE_LABEL, &reconcile_plist(mc))?;
+        }
     }
     Ok(())
 }
@@ -768,6 +797,7 @@ fn install_locked(
         installed_at: receipt.as_ref().map(|r| r.installed_at).unwrap_or(now),
         updated_at: now,
         previous_release: None,
+        last_failure: None,
     };
     store.write_receipt(&rc)?;
     advance(&mut j, Step::Started)?;
@@ -1028,47 +1058,86 @@ pub fn upgrade(
         )?;
     }
     ui.say(&format!("Stopping {} {}", name, old_receipt.version));
-    stop_all(mc, &old.plan)?;
-    revoke_daemon(mc, &old.plan, &old_receipt.installation);
-    configure(mc, &layout, &p)?;
-    register_images(mc, &layout, &p, &old_receipt.installation)?;
-    let mut rc = old_receipt.clone();
-    rc.version = m.version.clone();
-    rc.release = m.release;
-    rc.manifest_sha256 = r.manifest_sha256.clone();
-    rc.consent_digest = digest.clone();
-    rc.values = values_of(&p);
-    rc.outputs = outputs;
-    rc.state = InstallState::Starting;
-    rc.previous_release = Some(old_receipt.release);
-    rc.updated_at = fsx::now();
-    store.write_receipt(&rc)?;
-    crash_at("upgrade-switched");
-    if let Err(e) = activate(mc, &layout, &p) {
-        ui.say(&format!("Rolling back to {} {}", name, old_receipt.version));
-        let _ = stop_all(mc, &p);
-        configure(mc, &layout, &old.plan)?;
-        store.write_receipt(&old_receipt)?;
-        let restored = activate(mc, &layout, &old.plan);
-        store.clear_journal(name)?;
-        return Err(Error::new(
-            code::UPGRADE_FAILED,
-            format!(
-                "{} {} failed to start ({}); {}",
-                name,
-                m.version,
-                e.message,
-                match restored {
-                    Ok(()) => format!("kept {} running", old_receipt.version),
-                    Err(e2) => format!(
-                        "and restoring {} failed too: {}",
-                        old_receipt.version, e2.message
-                    ),
-                }
-            ),
-        )
-        .hint(format!("flintvm plugin logs {name}")));
-    }
+    let inst = old_receipt.installation.clone();
+    // Everything from here to a healthy new generation is one apply: any
+    // failure rolls back to the previous generation, which was approved
+    // already, so it never asks again.
+    let applied = (|| -> Result<Receipt> {
+        stop_all(mc, &old.plan)?;
+        revoke_daemon(mc, &old.plan, &inst);
+        crate::hooks::fail_at("upgrade-configure")?;
+        configure(mc, &layout, &p)?;
+        crate::hooks::fail_at("upgrade-images")?;
+        register_images(mc, &layout, &p, &inst)?;
+        let mut rc = old_receipt.clone();
+        rc.version = m.version.clone();
+        rc.release = m.release;
+        rc.manifest_sha256 = r.manifest_sha256.clone();
+        rc.consent_digest = digest.clone();
+        rc.values = values_of(&p);
+        rc.outputs = outputs.clone();
+        rc.state = InstallState::Starting;
+        rc.previous_release = Some(old_receipt.release);
+        rc.last_failure = None;
+        rc.updated_at = fsx::now();
+        store.write_receipt(&rc)?;
+        crash_at("upgrade-switched");
+        activate(mc, &layout, &p)?;
+        Ok(rc)
+    })();
+    let mut rc = match applied {
+        Ok(rc) => rc,
+        Err(e) => {
+            ui.say(&format!(
+                "{} {} failed ({}); rolling back to {}",
+                name, m.version, e.message, old_receipt.version
+            ));
+            let _ = stop_all(mc, &p);
+            revoke_daemon(mc, &p, &inst);
+            let mut back = old_receipt.clone();
+            let restored = (|| -> Result<()> {
+                configure(mc, &layout, &old.plan)?;
+                register_images(mc, &layout, &old.plan, &inst)?;
+                store.write_receipt(&back)?;
+                activate(mc, &layout, &old.plan)
+            })();
+            back.last_failure = Some(crate::state::Failure {
+                version: m.version.clone(),
+                release: m.release,
+                error: e.message.clone(),
+                at: fsx::now(),
+                restored: restored.is_ok(),
+            });
+            back.updated_at = fsx::now();
+            if restored.is_err() {
+                back.state = InstallState::Failed;
+            }
+            store.write_receipt(&back)?;
+            store.clear_journal(name)?;
+            if back.release != m.release {
+                crate::state::discard_release(&layout, m.release);
+            }
+            return Err(Error::new(
+                code::UPGRADE_FAILED,
+                format!(
+                    "{} {} failed ({}); {}",
+                    name,
+                    m.version,
+                    e.message,
+                    match restored {
+                        Ok(()) => format!("rolled back: {} is running again", old_receipt.version),
+                        Err(e2) => format!(
+                            "and restoring {} failed too: {}",
+                            old_receipt.version, e2.message
+                        ),
+                    }
+                ),
+            )
+            .hint(format!(
+                "flintvm plugin logs {name}; flintvm plugin status {name}"
+            )));
+        }
+    };
     rc.state = InstallState::Active;
     store.write_receipt(&rc)?;
     store.clear_journal(name)?;
@@ -1103,9 +1172,13 @@ pub struct RemoveSummary {
     /// `revoked`, `already-gone`, `not-needed`, or `failed: …`.
     pub remote: String,
     pub keychain_items_deleted: usize,
+    /// Keychain items kept until a pending revoke completes.
+    pub keychain_items_kept: usize,
     pub retained: Vec<String>,
     /// VMs the plugin created, left running or stopped under local control.
     pub vms_left: Vec<String>,
+    /// Guest images registered for it, deleted from flintvmd.
+    pub images_removed: Vec<String>,
 }
 
 /// Remove a plugin: stop and unload its jobs, revoke its remote identity if
@@ -1177,8 +1250,28 @@ pub fn remove(mc: &Machine, name: &str, purge: bool, ui: &mut dyn Ui) -> Result<
         .into_iter()
         .map(|v| v.name)
         .collect();
+    // Its registered guest images go; one a remaining VM still uses stays.
+    let images_removed: Vec<String> = installation
+        .as_ref()
+        .filter(|_| uses_daemon)
+        .map(|inst| {
+            daemon(mc)
+                .list_images()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| {
+                    i.labels.get(flint_api::OWNER_LABEL) == Some(inst)
+                        && i.labels.contains_key("flint.plugin_image")
+                })
+                .filter(|i| daemon(mc).delete_image(&i.reference).is_ok())
+                .map(|i| i.reference)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut remote = "not-needed".to_string();
+    // Kept for a pending revoke (the login program's own credentials).
+    let mut keep: Vec<String> = Vec::new();
     if let (Some(m), Some(inst)) = (&manifest, &installation)
         && m.auth.as_ref().is_some_and(|a| !a.revoke_args.is_empty())
         && m.uninstall.as_ref().is_some_and(|u| u.revoke)
@@ -1206,13 +1299,30 @@ pub fn remove(mc: &Machine, name: &str, purge: bool, ui: &mut dyn Ui) -> Result<
         remote = match crate::auth::revoke(&mut session, &outputs) {
             Ok(false) => "revoked".into(),
             Ok(true) => "already-gone".into(),
-            Err(e) => format!("failed: {}", e.message),
+            // The hub is unreachable (or refused): remove everything local
+            // now and keep only what the revoke needs to retry later.
+            Err(e) => {
+                let bytes = std::fs::read(layout.release(release).join("manifest.toml"))
+                    .unwrap_or_default();
+                match crate::pending::record(
+                    mc, m, &bytes, &program, inst, release, &outputs, &e.message,
+                ) {
+                    Ok(p) => {
+                        keep = p.credentials;
+                        format!("pending: {}", e.message)
+                    }
+                    Err(e2) => format!(
+                        "failed: {} (and it can't be retried: {})",
+                        e.message, e2.message
+                    ),
+                }
+            }
         };
     }
 
     let mut deleted = 0;
     if let (Some(m), Some(inst)) = (&manifest, &installation) {
-        for c in &m.credentials {
+        for c in m.credentials.iter().filter(|c| !keep.contains(&c.id)) {
             let account = keychain::account(name, inst, &c.id);
             if mc.keychain.get(&account).ok().flatten().is_some() {
                 deleted += 1;
@@ -1266,18 +1376,51 @@ pub fn remove(mc: &Machine, name: &str, purge: bool, ui: &mut dyn Ui) -> Result<
     } else {
         fsx::remove_file(&layout.lock_file())?;
     }
-    drop_reconcile_agent_if_unused(mc)?;
+    sync_reconcile_agent(mc, true)?;
     Ok(RemoveSummary {
         name: name.to_string(),
         stopped,
         remote,
         keychain_items_deleted: deleted,
+        keychain_items_kept: keep.len(),
         retained: retain
             .iter()
             .map(|r| layout.root.join(r).to_string_lossy().into_owned())
             .collect(),
         vms_left,
+        images_removed,
     })
+}
+
+/// `plugin adopt NAME --from-data-dir DIR VM…`: move stopped VMs from another
+/// flint/flintvm data directory (a `hosts connect` host's private store, a
+/// 0.1 `~/.flint`) into flintvmd, owned by this installation, each in one
+/// transaction (flintd's `import`).
+pub fn adopt_from(
+    mc: &Machine,
+    name: &str,
+    data_dir: &Path,
+    image_store: Option<&Path>,
+    vms: &[String],
+) -> Result<flint_api::VmImportResponse> {
+    let rc = require_receipt(&mc.store(), name)?;
+    let abs = |p: &Path| {
+        std::fs::canonicalize(p)
+            .map(|p| p.display().to_string())
+            .map_err(|e| Error::new(code::DAEMON_FAILED, format!("{}: {e}", p.display())))
+    };
+    daemon(mc)
+        .import_vms(&flint_api::VmImportRequest {
+            data_dir: abs(data_dir)?,
+            image_store: image_store.map(abs).transpose()?,
+            vms: vms.to_vec(),
+            owner: Some(rc.installation.clone()),
+        })
+        .map_err(|e| match e.status() {
+            Some(_) => Error::new(code::DAEMON_FAILED, e.to_string()),
+            None => Error::new(code::DAEMON_UNAVAILABLE, "flintvmd is not running")
+                .hint("flintvm daemon start"),
+        })
 }
 
 /// `plugin adopt NAME VM…`: explicitly move unowned VMs (and their
@@ -1419,7 +1562,21 @@ pub struct Status {
     pub grants: Vec<String>,
     pub retained: Vec<String>,
     pub interrupted: Option<String>,
+    /// flintvmd as this plugin sees it (only for plugins with `[flintvmd]`).
+    pub daemon: Option<DaemonStatus>,
+    /// The last upgrade that failed and was rolled back.
+    pub last_failure: Option<crate::state::Failure>,
+    /// Remote revokes of earlier installations of this name, still pending.
+    pub pending_revokes: Vec<crate::pending::Pending>,
+    /// Everything that needs attention, most important first.
+    pub problems: Vec<String>,
     pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub sessions: Vec<flint_api::PluginSessionInfo>,
 }
 
 pub fn status(mc: &Machine, name: &str) -> Result<Status> {
@@ -1457,23 +1614,24 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
             readers: c.readers.clone(),
         })
         .collect();
-    let unhealthy = services.iter().any(|s| {
-        !s.loaded
-            || s.health.as_ref().is_none_or(|h| {
-                s.expect
-                    .as_deref()
-                    .is_some_and(|e| h.state != e && h.state != "heartbeat")
-            })
-    });
-    let next = match rc.state {
-        InstallState::NeedsAuth => Some(format!("flintvm plugin auth {name} login")),
-        InstallState::Failed | InstallState::Starting => Some(format!(
-            "flintvm plugin install {} --publisher-key {}   # resumes",
-            rc.manifest_url, rc.publisher_key
-        )),
-        InstallState::Active if unhealthy => Some(format!("flintvm plugin logs {name}")),
-        InstallState::Active => None,
-    };
+    let daemon =
+        inst.plan.vms.as_ref().map(
+            |_| match daemon(mc).plugin_sessions(Some(&rc.installation)) {
+                Ok(sessions) => DaemonStatus {
+                    running: true,
+                    sessions,
+                },
+                Err(_) => DaemonStatus {
+                    running: false,
+                    sessions: Vec::new(),
+                },
+            },
+        );
+    let pending_revokes: Vec<_> = crate::pending::list(mc)
+        .into_iter()
+        .filter(|p| p.name == name)
+        .collect();
+    let (problems, next) = diagnose(name, &rc, &services, daemon.as_ref(), &pending_revokes);
     let retained = inst
         .manifest
         .uninstall
@@ -1498,8 +1656,205 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
         interrupted: store
             .journal(name)?
             .map(|j| format!("{} at {}", j.op, j.step.as_str())),
+        daemon,
+        last_failure: rc.last_failure.clone(),
+        pending_revokes,
+        problems,
         next,
     })
+}
+
+/// What needs attention and the one command to run next.
+fn diagnose(
+    name: &str,
+    rc: &Receipt,
+    services: &[ServiceStatus],
+    daemon: Option<&DaemonStatus>,
+    pending: &[crate::pending::Pending],
+) -> (Vec<String>, Option<String>) {
+    let mut problems: Vec<(String, String)> = Vec::new();
+    let mut add = |p: String, n: String| problems.push((p, n));
+    match rc.state {
+        InstallState::NeedsAuth => add(
+            "logged out".into(),
+            format!("flintvm plugin auth {name} login"),
+        ),
+        InstallState::Failed | InstallState::Starting => add(
+            format!("the install is {}", rc.state.as_str()),
+            format!(
+                "flintvm plugin install {} --publisher-key {}   # resumes",
+                rc.manifest_url, rc.publisher_key
+            ),
+        ),
+        InstallState::Active => {}
+    }
+    if rc.state == InstallState::Active {
+        if daemon.is_some_and(|d| !d.running) {
+            add(
+                "flintvmd is not running".into(),
+                "flintvm daemon start".into(),
+            );
+        }
+        for s in services {
+            let h = s.health.as_ref();
+            let state = h.map(|h| h.state.as_str()).unwrap_or("");
+            let svc = &s.service;
+            if !s.loaded {
+                add(
+                    format!("{svc} is not loaded"),
+                    "flintvm plugin reconcile".into(),
+                );
+                continue;
+            }
+            match state {
+                "crash-loop" | "exited" | "error" | "stopped" => add(
+                    format!(
+                        "{svc} is {state}{}",
+                        h.and_then(|h| h.detail.as_deref())
+                            .map(|d| format!(": {d}"))
+                            .unwrap_or_default()
+                    ),
+                    format!(
+                        "flintvm plugin logs {name} --service {svc}; then flintvm plugin restart {name}"
+                    ),
+                ),
+                "refused" => add(
+                    format!(
+                        "{svc} was refused: {}",
+                        h.and_then(|h| h.detail.as_deref()).unwrap_or("")
+                    ),
+                    format!(
+                        "flintvm plugin install {} --publisher-key {}   # verifies and repairs",
+                        rc.manifest_url, rc.publisher_key
+                    ),
+                ),
+                "needs-auth" => add(
+                    format!("{svc} needs its login credentials"),
+                    format!("flintvm plugin auth {name} login"),
+                ),
+                "waiting" => add(
+                    format!("{svc} is waiting for flintvmd"),
+                    "flintvm daemon start".into(),
+                ),
+                _ => {
+                    if h.and_then(|h| h.daemon.as_ref())
+                        .is_some_and(|d| d.state == "unavailable" || d.state == "refused")
+                    {
+                        add(
+                            format!("{svc} cannot reach flintvmd"),
+                            "flintvm daemon status".into(),
+                        );
+                    } else if let Some(e) = &s.expect
+                        && state != e
+                        && state != "heartbeat"
+                    {
+                        add(
+                            format!(
+                                "{svc} reports {:?}, not {e:?}{}",
+                                if state.is_empty() { "nothing" } else { state },
+                                h.and_then(|h| h.detail.as_deref())
+                                    .map(|d| format!(" ({d})"))
+                                    .unwrap_or_default()
+                            ),
+                            format!("flintvm plugin logs {name} --service {svc}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for p in pending {
+        add(
+            format!(
+                "an earlier installation's remote revoke is pending ({} attempt{}: {})",
+                p.attempts,
+                if p.attempts == 1 { "" } else { "s" },
+                p.last_error
+            ),
+            "flintvm plugin reconcile   # retries now; it also retries every 15 minutes".into(),
+        );
+    }
+    let next = problems.first().map(|(_, n)| n.clone());
+    (problems.into_iter().map(|(p, _)| p).collect(), next)
+}
+
+/// `plugin restart NAME [--service S]`: clear the crash-loop history and
+/// start the jobs again, in order, waiting for each to be ready.
+pub fn restart(mc: &Machine, name: &str, service: Option<&str>) -> Result<Vec<String>> {
+    let store = mc.store();
+    let layout = store.layout(name);
+    let rc = require_receipt(&store, name)?;
+    if rc.state != InstallState::Active {
+        return Err(Error::new(
+            code::NOT_INSTALLED,
+            format!("{name} is {}, not active", rc.state.as_str()),
+        )
+        .hint(format!("flintvm plugin status {name}")));
+    }
+    let _lock = fsx::lock(&layout.lock_file(), name)?;
+    let inst = load_installed(mc, &rc)?;
+    let agents: Vec<_> = inst
+        .plan
+        .agents
+        .iter()
+        .filter(|a| service.is_none_or(|s| a.service == s))
+        .collect();
+    if agents.is_empty() {
+        return Err(Error::new(
+            code::SERVICE_UNKNOWN,
+            format!("{name} has no service {}", service.unwrap_or("")),
+        ));
+    }
+    let mut out = Vec::new();
+    for a in agents {
+        if let Some(mut h) = launcher::read_health(&layout, &a.service) {
+            h.starts.clear();
+            let _ = fsx::write_atomic(
+                &layout.health_file(&a.service),
+                &serde_json::to_vec_pretty(&h).unwrap_or_default(),
+                0o600,
+            );
+        }
+        mc.launchd.bootout(&a.label)?;
+        let since = launcher::now_ms();
+        mc.launchd.bootstrap(&a.label, Path::new(&a.plist_path))?;
+        wait_ready(&layout, a, since)?;
+        out.push(a.service.clone());
+    }
+    Ok(out)
+}
+
+/// `plugin rm NAME` when only pending remote revokes remain: retry them now,
+/// or with `abandon` give up on them (delete what they kept).
+pub fn remove_pending(
+    mc: &Machine,
+    name: &str,
+    abandon: bool,
+) -> Result<Vec<crate::pending::Outcome>> {
+    let mine: Vec<_> = crate::pending::list(mc)
+        .into_iter()
+        .filter(|p| p.name == name)
+        .collect();
+    if mine.is_empty() {
+        return Err(Error::new(
+            code::NOT_INSTALLED,
+            format!("{} is not installed", text::escape(name)),
+        ));
+    }
+    let out = if abandon {
+        crate::pending::abandon(mc, name)?
+            .into_iter()
+            .map(|p| crate::pending::Outcome {
+                name: p.name,
+                installation: p.installation,
+                result: "abandoned".into(),
+            })
+            .collect()
+    } else {
+        mine.iter().map(|p| crate::pending::retry(mc, p)).collect()
+    };
+    sync_reconcile_agent(mc, true)?;
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1509,6 +1864,10 @@ pub struct ReconcileSummary {
     pub stopped: Vec<String>,
     pub removed_orphans: Vec<String>,
     pub skipped: Vec<String>,
+    /// Pending remote revokes that completed now.
+    pub revoked: Vec<String>,
+    /// Pending remote revokes that are still pending.
+    pub revokes_pending: Vec<String>,
 }
 
 /// Make the jobs on this Mac match the receipts: active plugins have their
@@ -1578,6 +1937,16 @@ pub fn reconcile(mc: &Machine) -> Result<ReconcileSummary> {
             }
         }
     }
-    drop_reconcile_agent_if_unused(mc)?;
+    // Remote revokes left by an offline removal. Never reload our own job.
+    for p in crate::pending::list(mc) {
+        let o = crate::pending::retry(mc, &p);
+        if o.result.starts_with("pending") || o.result == "busy" {
+            out.revokes_pending
+                .push(format!("{} ({})", p.name, o.result));
+        } else {
+            out.revoked.push(format!("{} ({})", p.name, o.result));
+        }
+    }
+    sync_reconcile_agent(mc, false)?;
     Ok(out)
 }

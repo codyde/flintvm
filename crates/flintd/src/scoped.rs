@@ -89,6 +89,33 @@ pub struct Session {
     pub tag: String,
     pub expires_at: Instant,
     cancel: watch::Sender<bool>,
+    open: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+}
+
+/// Counts one capability connection while it lives.
+struct Open(Arc<Session>);
+
+impl Open {
+    /// A new capability connection.
+    fn new(s: &Arc<Session>) -> Self {
+        s.total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::stream(s)
+    }
+
+    /// An upgraded stream that outlives its HTTP connection.
+    fn stream(s: &Arc<Session>) -> Self {
+        s.open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::clone(s))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0
+            .open
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Session {
@@ -244,6 +271,8 @@ impl Sessions {
             grants: req.grants,
             expires_at: Instant::now() + Duration::from_secs(ttl),
             cancel,
+            open: Default::default(),
+            total: Default::default(),
         });
         let mut map = self.by_token.lock().unwrap();
         map.retain(|_, s| s.alive());
@@ -258,6 +287,36 @@ impl Sessions {
     fn redeem(&self, token: &str) -> Option<Arc<Session>> {
         let map = self.by_token.lock().unwrap();
         map.get(token).filter(|s| s.alive()).cloned()
+    }
+
+    /// Live sessions (all, or one installation's), soonest expiry last.
+    pub fn list(&self, installation: Option<&str>) -> Vec<flint_api::PluginSessionInfo> {
+        use std::sync::atomic::Ordering;
+        let map = self.by_token.lock().unwrap();
+        let mut out: Vec<_> = map
+            .values()
+            .filter(|s| s.alive() && installation.is_none_or(|i| s.installation == i))
+            .map(|s| flint_api::PluginSessionInfo {
+                installation: s.installation.clone(),
+                plugin: s.plugin.clone(),
+                service: s.service.clone(),
+                release: s.release,
+                expires_in: s
+                    .expires_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs(),
+                connections_open: s.open.load(Ordering::Relaxed),
+                connections_total: s.total.load(Ordering::Relaxed),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (&a.installation, &a.service, std::cmp::Reverse(a.expires_in)).cmp(&(
+                &b.installation,
+                &b.service,
+                std::cmp::Reverse(b.expires_in),
+            ))
+        });
+        out
     }
 
     /// End every session of an installation, closing its connections and
@@ -356,6 +415,7 @@ async fn connection(d: Arc<Daemon>, mut stream: tokio::net::UnixStream) {
         let _ = stream.write_all(b"DENIED\n").await;
         return;
     };
+    let _open = Open::new(&session);
     let left = session.expires_at.saturating_duration_since(Instant::now());
     if stream
         .write_all(format!("OK {}\n", left.as_secs()).as_bytes())
@@ -935,7 +995,9 @@ fn splice<G>(
     G: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     sc.d.vm_activity_begin(&vm_id);
+    let open = Open::stream(&sc.s);
     tokio::spawn(async move {
+        let _open = open;
         let mut cancel = sc.s.cancelled();
         if let Ok(upgraded) = upgrade.await {
             let mut io = hyper_util::rt::TokioIo::new(upgraded);

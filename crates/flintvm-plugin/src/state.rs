@@ -85,6 +85,20 @@ pub struct Receipt {
     pub updated_at: i64,
     #[serde(default)]
     pub previous_release: Option<u64>,
+    /// The last upgrade that failed and was rolled back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<Failure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failure {
+    pub version: String,
+    pub release: u64,
+    pub error: String,
+    pub at: i64,
+    /// Whether the previous generation came back healthy.
+    pub restored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -332,6 +346,11 @@ pub enum Installed {
 
 /// Refuse a manifest that would roll back or replay an installed release, or
 /// that is signed by a different key than the one pinned at install.
+/// Remove a failed release's files (it may be retried; staging redoes them).
+pub fn discard_release(layout: &Layout, release: u64) {
+    let _ = fsx::remove_tree(&layout.release(release));
+}
+
 pub fn check_receipt(
     m: &Manifest,
     key: &PublicKey,

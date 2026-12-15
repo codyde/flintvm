@@ -655,7 +655,7 @@ fn upgrade_rollback_and_new_grants() {
             )
     });
     let err = lab.fails(&["plugin", "upgrade", "hello-agent"], "upgrade_failed");
-    assert!(err.contains("kept 0.1.0 running"), "{err}");
+    assert!(err.contains("rolled back: 0.1.0 is running again"), "{err}");
     let st = lab.status();
     assert_eq!(
         (st["release"].as_u64(), st["state"].as_str()),
@@ -1183,6 +1183,329 @@ fn scoped_daemon_through_the_launcher() {
     let _ = main.shutdown();
 }
 
+fn keychain_items(lab: &Lab) -> usize {
+    std::fs::read_dir(lab.keychain())
+        .map(|rd| rd.count())
+        .unwrap_or(0)
+}
+
+fn failed_apply_rolls_back_without_asking() {
+    let lab = Lab::new();
+    lab.install();
+    // Release 4: grants unchanged, so neither the upgrade nor the rollback asks.
+    lab.publish(|t| {
+        t.replace("release = 3", "release = 4")
+            .replace("HELLO_LOG = \"info\"", "HELLO_LOG = \"debug\"")
+    });
+    for step in ["upgrade-configure", "upgrade-images"] {
+        let o = lab
+            .cmd(&["plugin", "upgrade", "hello-agent"])
+            .env("FLINTVM_PLUGIN_TEST_FAIL_AT", step)
+            .output()
+            .unwrap();
+        let err = text(&o.stderr);
+        assert!(!o.status.success(), "{step}: {err}");
+        assert!(err.contains("error[upgrade_failed]"), "{step}: {err}");
+        assert!(
+            err.contains("rolled back: 0.1.0 is running again"),
+            "{step}: {err}"
+        );
+        let st = lab.status();
+        assert_eq!(
+            (st["release"].as_u64(), st["state"].as_str()),
+            (Some(3), Some("active")),
+            "{step}"
+        );
+        assert_eq!(st["last_failure"]["release"], 4, "{step}: {st}");
+        assert_eq!(st["last_failure"]["restored"], true, "{step}");
+        assert!(lab.page().is_some(), "{step}: release 3 serves again");
+        assert_eq!(lab.live_jobs(), 1, "{step}");
+        assert!(
+            !lab.root().join("releases/4").exists(),
+            "{step}: failed release discarded"
+        );
+        assert!(!lab.root().join("journal.json").exists(), "{step}");
+        let human = lab.ok(&["plugin", "status", "hello-agent"]);
+        assert!(
+            human.contains("failed") && human.contains("rolled back"),
+            "{human}"
+        );
+    }
+    // The publisher fixes it (or the glitch passes): the same release applies.
+    let out = lab.ok(&["plugin", "upgrade", "hello-agent"]);
+    assert!(out.contains("Upgraded hello-agent"), "{out}");
+    let st = lab.status();
+    assert_eq!(st["release"], 4);
+    assert!(st["last_failure"].is_null(), "{st}");
+    assert_eq!(lab.world.device.state().approvals, 1, "no new login");
+    // Restart clears a crash loop and waits for readiness.
+    let out = lab.ok(&["plugin", "restart", "hello-agent"]);
+    assert!(out.contains("Restarted hello-agent · web ready"), "{out}");
+    assert!(lab.page().is_some());
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+}
+
+fn offline_removal_revokes_later() {
+    let lab = Lab::new();
+    lab.install();
+    assert_eq!(keychain_items(&lab), 1);
+    lab.world.device.state().offline = true;
+    let out = lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    assert!(out.contains("remote identity pending"), "{out}");
+    assert!(out.contains("1 Keychain item the revoke needs"), "{out}");
+    // Everything local is gone except what the revoke needs.
+    assert!(!lab.root().exists());
+    assert!(
+        !lab.launchd()
+            .join("org.flintvm.plugin.hello-agent.web.pid")
+            .exists(),
+        "the service job is gone (only the reconcile agent remains, to retry)"
+    );
+    assert!(
+        !lab.agents()
+            .join("org.flintvm.plugin.hello-agent.web.plist")
+            .exists()
+    );
+    assert!(http_get(lab.port, Duration::from_millis(300)).is_none());
+    assert_eq!(
+        keychain_items(&lab),
+        1,
+        "the identity is kept for the revoke"
+    );
+    assert_eq!(
+        lab.world.device.state().records.len(),
+        1,
+        "still enrolled remotely"
+    );
+    let pending = lab.data().join("plugins/.revoke");
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 1);
+    // It retries at login and every 15 minutes: the reconcile agent says so.
+    let plist =
+        std::fs::read_to_string(lab.agents().join("org.flintvm.plugins.reconcile.plist")).unwrap();
+    assert!(plist.contains("StartInterval"), "{plist}");
+    assert!(lab.ok(&["plugin", "ls"]).contains("remote revoke pending"));
+    let doctor = lab.run(&["doctor", "--json"]);
+    assert!(
+        text(&doctor.stdout).contains("plugin revokes"),
+        "{}",
+        text(&doctor.stdout)
+    );
+
+    // Still offline: still pending, attempts counted.
+    let out = lab.ok(&["plugin", "reconcile"]);
+    assert!(
+        out.contains("remote revoke still pending: hello-agent"),
+        "{out}"
+    );
+    // Back online: the next reconcile (login, timer, or by hand) finishes it.
+    lab.world.device.state().offline = false;
+    let out = lab.ok(&["plugin", "reconcile"]);
+    assert!(
+        out.contains("remote revoke completed: hello-agent (revoked)"),
+        "{out}"
+    );
+    {
+        let d = lab.world.device.state();
+        assert!(d.records.is_empty() && d.revocations == 1);
+    }
+    assert_eq!(keychain_items(&lab), 0);
+    assert!(!lab.data().join("plugins").exists(), "nothing left behind");
+    assert!(
+        !lab.agents()
+            .join("org.flintvm.plugins.reconcile.plist")
+            .exists()
+    );
+
+    // Abandoning a pending revoke deletes what it kept.
+    lab.install();
+    lab.world.device.state().offline = true;
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    let out = lab.ok(&["plugin", "rm", "hello-agent"]);
+    assert!(out.contains("remote identity pending"), "rm retries: {out}");
+    let out = lab.ok(&["plugin", "rm", "hello-agent", "--abandon-revoke"]);
+    assert!(out.contains("abandoned"), "{out}");
+    assert_eq!(keychain_items(&lab), 0);
+    assert!(!lab.data().join("plugins").exists());
+}
+
+fn stop_daemon(lab: &Lab) {
+    let socket = lab.daemon.clone().unwrap();
+    let _ = flint_client::Client::new(&socket).shutdown();
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && flint_client::Client::new(&socket).info().is_ok() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+fn wait_page(lab: &Lab, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(p) = lab.page()
+            && f(&p)
+        {
+            return p;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for {what}: {:?}",
+            lab.page()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn launcher_waits_for_flintvmd_and_survives_restarts() {
+    let mut lab = Lab::new();
+    start_daemon(&mut lab);
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    let st = lab.status();
+    assert_eq!(
+        st["services"][0]["health"]["daemon"]["state"], "connected",
+        "{st}"
+    );
+    assert_eq!(st["daemon"]["running"], true);
+    assert_eq!(st["daemon"]["sessions"][0]["service"], "web", "{st}");
+
+    // flintvmd restarts: requests fail while it is down, then re-mint.
+    stop_daemon(&lab);
+    wait_page(&lab, "the daemon to be gone", |p| {
+        p["daemon"].get("error").is_some()
+    });
+    let st = lab.status();
+    assert_eq!(st["daemon"]["running"], false);
+    assert_eq!(st["next"], "flintvm daemon start", "{st}");
+    start_daemon(&mut lab);
+    wait_page(&lab, "a session after the restart", |p| {
+        p["daemon"]["status"] == "200"
+    });
+
+    // A login that starts the job before flintvmd: it waits, then runs.
+    stop_daemon(&lab);
+    let pid_file = lab.launchd().join("org.flintvm.plugin.hello-agent.web.pid");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    std::fs::remove_file(&pid_file).unwrap();
+    lab.ok(&["plugin", "reconcile"]);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = lab.status();
+        if st["services"][0]["health"]["state"] == "waiting" {
+            assert_eq!(st["next"], "flintvm daemon start", "{st}");
+            break;
+        }
+        assert!(Instant::now() < until, "never waited: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        lab.page().is_none(),
+        "the program isn't started without flintvmd"
+    );
+    start_daemon(&mut lab);
+    wait_page(&lab, "the service after flintvmd came up", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    let st = lab.status();
+    assert_eq!(st["services"][0]["health"]["state"], "ready", "{st}");
+    assert!(st["problems"].as_array().unwrap().is_empty(), "{st}");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
+#[path = "../../flintd/tests/support/v01.rs"]
+mod v01;
+
+/// `hatchway hosts migrate` calls this: boxes from a `hosts connect` host's
+/// private flintd store (0.1 layout) move into the plugin's namespace.
+fn adopt_from_another_store() {
+    let mut lab = Lab::new();
+    let main = start_daemon(&mut lab);
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 2\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 1024\n\n[[files]]",
+        )
+    });
+    lab.install();
+    let src = lab.home.path().join("hosts-connect-store");
+    std::fs::create_dir_all(&src).unwrap();
+    let f = |n: &str, b: &[u8]| {
+        let p = lab.home.path().join(n);
+        std::fs::write(&p, b).unwrap();
+        p
+    };
+    let store = v01::build(
+        &src,
+        &f("disk", b"box disk"),
+        &f("kernel", b"kernel-0.1"),
+        &f("image", b"image"),
+        "hb-box",
+    );
+    let out = lab.ok(&[
+        "plugin",
+        "adopt",
+        "hello-agent",
+        "hb-box",
+        "--from-data-dir",
+        &src.display().to_string(),
+    ]);
+    assert!(
+        out.contains("imported hb-box into hello-agent (1 snapshot)"),
+        "{out}"
+    );
+    assert!(out.contains("marked moved"), "{out}");
+    let vm = main.get_vm("hb-box").unwrap();
+    let inst = lab.status()["installation"].as_str().unwrap().to_string();
+    assert_eq!(vm.labels.get(flint_api::OWNER_LABEL), Some(&inst));
+    let page = wait_page(&lab, "the imported box in the plugin's namespace", |p| {
+        p["daemon"]["vms"] == serde_json::json!(["hb-box"])
+    });
+    assert_eq!(page["daemon"]["status"], "200");
+    // Again: refused, the source says it moved.
+    let err = lab.fails(
+        &[
+            "plugin",
+            "adopt",
+            "hello-agent",
+            "hb-box",
+            "--from-data-dir",
+            &src.display().to_string(),
+        ],
+        "daemon_failed",
+    );
+    assert!(err.contains("already moved"), "{err}");
+    assert!(
+        src.join("vms")
+            .join(&store.vm_id)
+            .join("disk.img")
+            .is_file(),
+        "source files kept"
+    );
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Running as the hello-agent fixture program?
@@ -1231,6 +1554,19 @@ fn main() {
             "scoped_daemon_through_the_launcher",
             scoped_daemon_through_the_launcher,
         ),
+        (
+            "failed_apply_rolls_back_without_asking",
+            failed_apply_rolls_back_without_asking,
+        ),
+        (
+            "offline_removal_revokes_later",
+            offline_removal_revokes_later,
+        ),
+        (
+            "launcher_waits_for_flintvmd_and_survives_restarts",
+            launcher_waits_for_flintvmd_and_survives_restarts,
+        ),
+        ("adopt_from_another_store", adopt_from_another_store),
         ("contract_transcripts", contract_transcripts),
         ("real_hatchway_host_helper", real_hatchway_host_helper),
     ];

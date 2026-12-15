@@ -82,6 +82,8 @@ pub enum Reply {
 pub struct FixtureServer {
     addr: SocketAddr,
     routes: Arc<Mutex<BTreeMap<String, Reply>>>,
+    /// Files under this directory are served live (read per request).
+    root: Arc<Mutex<Option<PathBuf>>>,
     hits: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -359,19 +361,23 @@ impl FixtureServer {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let routes: Arc<Mutex<BTreeMap<String, Reply>>> = Default::default();
+        let root: Arc<Mutex<Option<PathBuf>>> = Default::default();
         let hits: Arc<Mutex<Vec<String>>> = Default::default();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (routes, hits, stop) = (routes.clone(), hits.clone(), stop.clone());
+            let (routes, root, hits, stop) =
+                (routes.clone(), root.clone(), hits.clone(), stop.clone());
             std::thread::spawn(move || {
                 for conn in listener.incoming() {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     let Ok(sock) = conn else { continue };
-                    let (config, routes, hits) = (config.clone(), routes.clone(), hits.clone());
+                    let (config, routes, root, hits) =
+                        (config.clone(), routes.clone(), root.clone(), hits.clone());
                     std::thread::spawn(move || {
-                        let _ = serve_one(sock, config, &routes, &hits);
+                        let root = root.lock().unwrap().clone();
+                        let _ = serve_one(sock, config, &routes, root.as_deref(), &hits);
                     });
                 }
             })
@@ -379,6 +385,7 @@ impl FixtureServer {
         Ok(Self {
             addr,
             routes,
+            root,
             hits,
             stop,
             thread: Some(thread),
@@ -398,6 +405,12 @@ impl FixtureServer {
 
     pub fn reply(&self, path: &str, reply: Reply) {
         self.routes.lock().unwrap().insert(path.to_string(), reply);
+    }
+
+    /// Serve files under `dir` at `/<relative path>`, read when requested
+    /// (files added later are served too). Routes take precedence.
+    pub fn serve_root(&self, dir: &Path) {
+        *self.root.lock().unwrap() = Some(dir.to_path_buf());
     }
 
     /// Serve every file under `dir` at `/<relative path>`.
@@ -448,6 +461,7 @@ fn serve_one(
     sock: TcpStream,
     config: Arc<rustls::ServerConfig>,
     routes: &Mutex<BTreeMap<String, Reply>>,
+    root: Option<&Path>,
     hits: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
     sock.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -490,7 +504,16 @@ fn serve_one(
         body.extend_from_slice(&buf[..n]);
     }
     hits.lock().unwrap().push(path.clone());
-    let reply = routes.lock().unwrap().get(&path).cloned();
+    let reply = routes.lock().unwrap().get(&path).cloned().or_else(|| {
+        let rel = Path::new(path.split('?').next()?.trim_start_matches('/'));
+        let safe = rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let file = root?.join(rel);
+        (safe && file.is_file())
+            .then(|| std::fs::read(file).ok().map(Reply::Body))
+            .flatten()
+    });
     let (status, extra, body) = match reply {
         Some(Reply::Body(b)) => ("200 OK".to_string(), String::new(), b),
         Some(Reply::Redirect(to)) => (

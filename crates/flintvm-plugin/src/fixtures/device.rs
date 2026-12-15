@@ -39,6 +39,8 @@ pub struct State {
     next: u32,
     /// Deny the next device approval (tests of a refused login).
     pub deny_next: bool,
+    /// Answer revocations with 503 (a hub that is down).
+    pub offline: bool,
 }
 
 #[derive(Clone, Default)]
@@ -168,6 +170,9 @@ impl Device {
             Reply::Handler(Arc::new(move |_, b| {
                 let v = body(b);
                 let mut s = me.state();
+                if s.offline {
+                    return (503, br#"{"error":"hub offline"}"#.to_vec());
+                }
                 let label = v["label"].as_str().unwrap_or("");
                 let token = crate::trust::sha256_hex(v["token"].as_str().unwrap_or("").as_bytes());
                 let found = s

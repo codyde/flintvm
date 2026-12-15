@@ -46,6 +46,21 @@ pub fn crash_at(step: &str) {
     let _ = step;
 }
 
+/// `FLINTVM_PLUGIN_TEST_FAIL_AT=<step>` makes a step fail (an ordinary
+/// error, unlike a crash): `upgrade-configure`, `upgrade-images`.
+#[inline]
+pub fn fail_at(step: &str) -> crate::error::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("FLINTVM_PLUGIN_TEST_FAIL_AT").is_ok_and(|s| s == step) {
+        return Err(crate::error::Error::new(
+            "injected_failure",
+            format!("injected failure at {step}"),
+        ));
+    }
+    let _ = step;
+    Ok(())
+}
+
 /// Whether a login may verify on plain `http://127.0.0.1:<declared port>`
 /// (tests against hatchway's mock hub only:
 /// `FLINTVM_PLUGIN_TEST_LOOPBACK_HTTP=1`).

@@ -56,14 +56,31 @@ pub enum PluginCmd {
     /// Stop and remove a plugin: jobs, programs, config, Keychain items.
     #[command(visible_alias = "remove")]
     Rm(RmArgs),
-    /// Make LaunchAgents match installed plugins (runs at login).
+    /// Make LaunchAgents match installed plugins and retry pending remote
+    /// revokes (runs at login).
     Reconcile,
+    /// Start a plugin's jobs again (clears a crash loop), waiting until ready.
+    Restart {
+        name: String,
+        /// Only this service.
+        #[arg(long, value_name = "ID")]
+        service: Option<String>,
+    },
     /// Explicitly move existing VMs (and their snapshots) into a plugin's
     /// namespace, e.g. boxes of a host connected before the plugin existed.
+    /// With --from-data-dir, import stopped VMs from another flint/flintvm
+    /// store (disks, snapshots, image bases) in the same step.
     Adopt {
         name: String,
         #[arg(value_name = "VM", required = true)]
         vms: Vec<String>,
+        /// Another flint/flintvm data directory holding the VMs (its daemon
+        /// stopped), e.g. a `hosts connect` host's private flintd store.
+        #[arg(long, value_name = "DIR")]
+        from_data_dir: Option<PathBuf>,
+        /// That store's image directory, if not DIR/images.
+        #[arg(long, value_name = "DIR", requires = "from_data_dir")]
+        from_image_store: Option<PathBuf>,
     },
     /// Run one plugin service (what each LaunchAgent runs).
     #[command(hide = true)]
@@ -140,6 +157,10 @@ pub struct RmArgs {
     /// Don't ask before --purge.
     #[arg(short, long)]
     pub yes: bool,
+    /// Give up on a pending remote revoke (the publisher's hub was
+    /// unreachable at removal): delete the identity kept for it.
+    #[arg(long)]
+    pub abandon_revoke: bool,
 }
 
 fn plugin_error(e: flintvm_plugin::Error) -> CliError {
@@ -165,7 +186,7 @@ fn launcher_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flintvm"))
 }
 
-fn machine() -> Result<Machine, CliError> {
+pub(crate) fn machine() -> Result<Machine, CliError> {
     // LaunchAgents start at login without this shell's environment, so a
     // custom data directory would not follow them. v1 refuses it rather than
     // persisting an override (docs/design/plugins.md).
@@ -304,7 +325,58 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Upgrade(a) => upgrade(ctx, a),
         PluginCmd::Rm(a) => remove(ctx, a),
         PluginCmd::Reconcile => reconcile(ctx),
-        PluginCmd::Adopt { name, vms } => {
+        PluginCmd::Restart { name, service } => {
+            let mc = machine()?;
+            let started =
+                lifecycle::restart(&mc, &name, service.as_deref()).map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&serde_json::json!({ "restarted": started }));
+            }
+            println!(
+                "{} Restarted {} · {} ready",
+                ctx.ui.green("✓"),
+                escape(&name),
+                started.join(", ")
+            );
+            Ok(0)
+        }
+        PluginCmd::Adopt {
+            name,
+            vms,
+            from_data_dir: Some(dir),
+            from_image_store,
+        } => {
+            let mc = machine()?;
+            let r = lifecycle::adopt_from(&mc, &name, &dir, from_image_store.as_deref(), &vms)
+                .map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&r);
+            }
+            for v in &r.imported {
+                println!(
+                    "{} imported {} into {} ({} snapshot{}{})",
+                    ctx.ui.green("✓"),
+                    escape(&v.name),
+                    escape(&name),
+                    v.snapshots,
+                    if v.snapshots == 1 { "" } else { "s" },
+                    if v.image_copied {
+                        format!(", image {} copied", escape(&v.image))
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            for n in &r.notes {
+                println!("  {} {}", ctx.ui.yellow("note:"), escape(n));
+            }
+            println!(
+                "  the source rows are marked moved; delete {} when you no longer need it",
+                escape(&dir.display().to_string())
+            );
+            Ok(0)
+        }
+        PluginCmd::Adopt { name, vms, .. } => {
             let mc = machine()?;
             let r = lifecycle::adopt(&mc, &name, &vms).map_err(plugin_error)?;
             if ctx.json {
@@ -429,8 +501,21 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
 fn ls(ctx: &Ctx) -> Result<i32, CliError> {
     let store = flintvm_plugin::state::Store::new(&flint_api::data_dir());
     let receipts = store.list().map_err(plugin_error)?;
+    let pending = machine()
+        .map(|mc| flintvm_plugin::pending::list(&mc))
+        .unwrap_or_default();
     if ctx.json {
         return ctx.by_json(&receipts);
+    }
+    for p in &pending {
+        println!(
+            "{} {} (removed) · remote revoke pending · {} attempt{} · {}",
+            ctx.ui.yellow("!"),
+            escape(&p.name),
+            p.attempts,
+            if p.attempts == 1 { "" } else { "s" },
+            escape(&p.last_error)
+        );
     }
     if receipts.is_empty() {
         println!("No plugins installed.");
@@ -523,6 +608,46 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
             })
             .unwrap_or_else(|| "no report".into());
         println!("  {:<10} {run} · {health}", escape(&s.service));
+        if let Some(h) = &s.health {
+            let mut extra = Vec::new();
+            if let Some(c) = &h.channel {
+                extra.push(format!("channel {c}"));
+            }
+            if let Some(d) = &h.daemon {
+                extra.push(format!(
+                    "flintvmd {}{} · {} connection{}{}",
+                    escape(&d.state),
+                    d.detail
+                        .as_deref()
+                        .map(|x| format!(" ({})", escape(x)))
+                        .unwrap_or_default(),
+                    d.connections,
+                    if d.connections == 1 { "" } else { "s" },
+                    d.session_expires_ms
+                        .map(|t| format!(
+                            " · session renews in {}s",
+                            t.saturating_sub(flintvm_plugin::launcher::now_ms()) / 1000
+                        ))
+                        .unwrap_or_default()
+                ));
+            }
+            if !extra.is_empty() {
+                println!("  {:<10} {}", "", extra.join(" · "));
+            }
+        }
+    }
+    if let Some(d) = &st.daemon {
+        if d.running {
+            let open: u64 = d.sessions.iter().map(|x| x.connections_open).sum();
+            println!(
+                "  flintvmd   running · {} session{} · {open} open connection{}",
+                d.sessions.len(),
+                if d.sessions.len() == 1 { "" } else { "s" },
+                if open == 1 { "" } else { "s" }
+            );
+        } else {
+            println!("  flintvmd   {}", ctx.ui.yellow("not running"));
+        }
     }
     for c in &st.credentials {
         let readers = if c.readers.is_empty() {
@@ -543,22 +668,48 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
     if let Some(i) = &st.interrupted {
         println!("  {} an {i} was interrupted", ctx.ui.yellow("note:"));
     }
+    if let Some(f) = &st.last_failure {
+        println!(
+            "  {} {} (release {}) failed {} and was {}: {}",
+            ctx.ui.yellow("note:"),
+            escape(&f.version),
+            f.release,
+            ago(f.at.max(0) as u64 * 1000),
+            if f.restored {
+                "rolled back"
+            } else {
+                "rolled back, but the previous release did not come back"
+            },
+            escape(&f.error)
+        );
+    }
+    for p in &st.problems {
+        println!("  {} {}", ctx.ui.yellow("!"), escape(p));
+    }
     if let Some(n) = &st.next {
         println!("  next: {n}");
     }
     Ok(0)
 }
 
+/// The last `n` lines, reading back through rotated files as needed.
 fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for p in [path.with_extension("log.1"), path.to_path_buf()] {
+    use flintvm_plugin::logs;
+    let mut lines: Vec<String> = Vec::new();
+    let files =
+        std::iter::once(path.to_path_buf()).chain((1..=logs::KEEP).map(|i| logs::rotated(path, i)));
+    for p in files {
+        if lines.len() >= n {
+            break;
+        }
         if let Ok(f) = std::fs::File::open(&p) {
-            lines.extend(
-                std::io::BufReader::new(f)
-                    .lines()
-                    .map_while(Result::ok)
-                    .map(|l| escape(&l)),
-            );
+            let mut older: Vec<String> = std::io::BufReader::new(f)
+                .lines()
+                .map_while(Result::ok)
+                .map(|l| escape(&l))
+                .collect();
+            older.append(&mut lines);
+            lines = older;
         }
     }
     let skip = lines.len().saturating_sub(n);
@@ -782,7 +933,32 @@ fn remove(ctx: &Ctx, a: RmArgs) -> Result<i32, CliError> {
     }
     let mc = machine()?;
     let mut ui = CliUi { ctx };
-    let s = lifecycle::remove(&mc, &a.name, a.purge, &mut ui).map_err(plugin_error)?;
+    let s = match lifecycle::remove(&mc, &a.name, a.purge, &mut ui) {
+        Ok(s) => s,
+        // Already removed, but a remote revoke is pending: retry or abandon.
+        Err(e) if e.code == flintvm_plugin::error::code::NOT_INSTALLED => {
+            let out = lifecycle::remove_pending(&mc, &a.name, a.abandon_revoke)
+                .map_err(|_| plugin_error(e))?;
+            if ctx.json {
+                return ctx.by_json(&out);
+            }
+            for o in &out {
+                println!(
+                    "{} {} ({}): remote identity {}",
+                    if o.result.starts_with("pending") || o.result == "busy" {
+                        ctx.ui.yellow("!")
+                    } else {
+                        ctx.ui.green("✓")
+                    },
+                    escape(&o.name),
+                    o.installation,
+                    escape(&o.result)
+                );
+            }
+            return Ok(0);
+        }
+        Err(e) => return Err(plugin_error(e)),
+    };
     if ctx.json {
         return ctx.by_json(&s);
     }
@@ -804,6 +980,15 @@ fn remove(ctx: &Ctx, a: RmArgs) -> Result<i32, CliError> {
         println!(
             "  {} the publisher may still list this Mac; remove it there",
             ctx.ui.yellow("note:")
+        );
+    }
+    if s.remote.starts_with("pending") {
+        println!(
+            "  {} the publisher's hub was unreachable: everything local is gone except {} Keychain item{} the revoke needs; flintvm retries at login and every 15 minutes (now: flintvm plugin reconcile; give up: flintvm plugin rm {} --abandon-revoke)",
+            ctx.ui.yellow("note:"),
+            s.keychain_items_kept,
+            if s.keychain_items_kept == 1 { "" } else { "s" },
+            escape(&s.name)
         );
     }
     if !s.vms_left.is_empty() {
@@ -851,6 +1036,12 @@ fn reconcile(ctx: &Ctx) -> Result<i32, CliError> {
                 format!(" · skipped {}", s.skipped.join(", "))
             }
         );
+        for r in &s.revoked {
+            println!("remote revoke completed: {}", escape(r));
+        }
+        for r in &s.revokes_pending {
+            println!("remote revoke still pending: {}", escape(r));
+        }
     }
     Ok(0)
 }

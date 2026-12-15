@@ -394,6 +394,21 @@ impl Client {
         self.request("DELETE", &format!("/v1/plugins/{installation}/sessions"))
     }
 
+    /// Move stopped VMs from another data directory into this daemon's store.
+    pub fn import_vms(&self, req: &VmImportRequest) -> Result<VmImportResponse> {
+        self.request_body("POST", "/v1/vms/import", req)
+    }
+
+    /// Live restricted-listener sessions, optionally of one installation.
+    pub fn plugin_sessions(&self, installation: Option<&str>) -> Result<Vec<PluginSessionInfo>> {
+        let path = match installation {
+            Some(i) => format!("/v1/plugins/sessions?installation={}", percent(i)),
+            None => "/v1/plugins/sessions".to_string(),
+        };
+        let l: PluginSessionList = self.request("GET", &path)?;
+        Ok(l.sessions)
+    }
+
     pub fn plugin_image(&self, req: &PluginImageRequest) -> Result<ImageInfo> {
         self.request_body("POST", "/v1/plugins/images", req)
     }

@@ -11,6 +11,11 @@
 //!
 //! Prints the environment `flintvm plugin install` needs to trust the
 //! throwaway CA and resolve the fixture hostnames to this server.
+//!
+//! `--dir DIR` serves a publisher's own directory instead (rendered and
+//! signed manifests, artifacts), read per request so new releases written
+//! there later are served too, at `https://hatchway.example/…` and the other
+//! fixture hostnames. The plugin acceptance test uses this.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,6 +32,7 @@ fn main() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/plugins"
     ));
+    let mut serve_dir: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -38,12 +44,16 @@ fn main() {
                     .unwrap_or_else(|| die("--timeout takes 1-3600 seconds"));
             }
             "--hello-agent" => hello = args.next().map(PathBuf::from),
+            "--dir" => serve_dir = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!("usage: serve [--timeout SECS] [--hello-agent BIN] [FIXTURE_DIR]");
                 return;
             }
             other => dir = PathBuf::from(other),
         }
+    }
+    if let Some(d) = serve_dir {
+        return serve_static(&d, timeout);
     }
     let world = World::prepare_with(&dir, hello.as_deref())
         .unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
@@ -86,6 +96,34 @@ fn main() {
     drop(d);
     drop(world);
     eprintln!("# fixture server stopped after {timeout}s");
+}
+
+/// Serve `dir` over HTTPS with a throwaway CA until `timeout` (or killed).
+fn serve_static(dir: &std::path::Path, timeout: u64) {
+    if !dir.is_dir() {
+        die(&format!("{} is not a directory", dir.display()));
+    }
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| die(&e.to_string()));
+    let ca = tmp.path().join("ca.pem");
+    let tls = flintvm_plugin::fixtures::Tls::generate(&ca).unwrap_or_else(|e| die(&e));
+    let server = flintvm_plugin::fixtures::FixtureServer::start(&tls)
+        .unwrap_or_else(|e| die(&e.to_string()));
+    server.serve_root(dir);
+    let resolve = flintvm_plugin::fixtures::FIXTURE_HOSTS
+        .iter()
+        .map(|h| format!("{h}:443={}", server.addr()))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!("export FLINTVM_PLUGIN_CA_FILE={}", ca.display());
+    println!("export FLINTVM_PLUGIN_RESOLVE={resolve}");
+    println!(
+        "# serving {} as https://hatchway.example/ for {timeout}s",
+        dir.display()
+    );
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(timeout));
+    drop(server);
 }
 
 fn die(msg: &str) -> ! {
