@@ -234,6 +234,17 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 mounts,
                 ports,
                 net: s("net"),
+                network: s("network"),
+                aliases: args
+                    .get("aliases")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 env,
                 secrets,
                 host_repo: s("host_repo"),
@@ -320,6 +331,17 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .unwrap_or(false),
                 idle_secs: args.get("idle_secs").and_then(|v| v.as_u64()),
                 start: args.get("start").and_then(|v| v.as_bool()),
+                network: s("network"),
+                aliases: args
+                    .get("aliases")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let resp = ctx
                 .client

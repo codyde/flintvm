@@ -21,8 +21,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -38,11 +40,12 @@ use smoltcp::wire::{
 };
 
 use crate::dns;
+use crate::overlay::{self, NetMember, OverlayConfig, PeerTcpHello, UdpHeader};
 use crate::policy::{Mode, Policy, PolicyHandle};
 use crate::{dhcp, wire};
 
 /// Per-direction TCP buffer per connection (window is capped at 64 KiB by TCP).
-const TCP_BUF: usize = 64 * 1024;
+const TCP_BUF: usize = 128 * 1024;
 /// Stop pulling from a guest socket when this much is waiting for the host.
 const MAX_BACKLOG: usize = 512 * 1024;
 /// Concurrent guest TCP connections (SYNs beyond this are dropped).
@@ -138,6 +141,8 @@ pub struct NetConfig {
     /// Emit one JSON `{"event":"net.denied",...}` line to stderr per denial, so
     /// flintd can forward it on its event stream.
     pub emit_denial_events: bool,
+    /// Named-network overlay membership (None for an isolated VM).
+    pub overlay: Option<OverlayConfig>,
 }
 
 impl NetConfig {
@@ -155,6 +160,7 @@ impl NetConfig {
             dhcp: true,
             policy: Policy::full(),
             emit_denial_events: false,
+            overlay: None,
         }
     }
 }
@@ -304,7 +310,7 @@ struct Conn {
     /// Where we actually connect on the host.
     real: SocketAddrV4,
     phase: Phase,
-    host: Option<TcpStream>,
+    host: Option<HostStream>,
     /// Guest bytes not yet accepted by the host socket.
     out: Vec<u8>,
     /// Host bytes read but not yet queued in the guest socket.
@@ -316,6 +322,8 @@ struct Conn {
     audit_seq: Option<u64>,
     bytes_tx: u64,
     bytes_rx: u64,
+    /// Same-network peer connection: exempt from the egress policy.
+    peer: bool,
 }
 
 struct DnsRetry {
@@ -338,7 +346,89 @@ struct UdpFlow {
     bytes_rx: u64,
 }
 
-type ConnectDone = (u64, io::Result<TcpStream>);
+/// Host side of a guest TCP connection: a real host socket (NAT / port
+/// forward) or a direct unix-socket pipe to a peer VMM on the same network.
+enum HostStream {
+    Tcp(TcpStream),
+    Uds(UnixStream),
+}
+
+impl HostStream {
+    fn raw_fd(&self) -> RawFd {
+        match self {
+            HostStream::Tcp(s) => s.as_raw_fd(),
+            HostStream::Uds(s) => s.as_raw_fd(),
+        }
+    }
+
+    fn shutdown_write(&self) {
+        match self {
+            HostStream::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            HostStream::Uds(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
+}
+
+impl Read for &HostStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            HostStream::Tcp(s) => {
+                let mut s = s;
+                s.read(buf)
+            }
+            HostStream::Uds(s) => {
+                let mut s = s;
+                s.read(buf)
+            }
+        }
+    }
+}
+
+impl Write for &HostStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            HostStream::Tcp(s) => {
+                let mut s = s;
+                s.write(buf)
+            }
+            HostStream::Uds(s) => {
+                let mut s = s;
+                s.write(buf)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            HostStream::Tcp(s) => {
+                let mut s = s;
+                s.flush()
+            }
+            HostStream::Uds(s) => {
+                let mut s = s;
+                s.flush()
+            }
+        }
+    }
+}
+
+type ConnectDone = (u64, io::Result<HostStream>);
+
+struct PendingPeer {
+    stream: UnixStream,
+    buf: Vec<u8>,
+}
+
+struct OverlayRuntime {
+    cfg: OverlayConfig,
+    peer_listener: UnixListener,
+    udp_sock: UnixDatagram,
+    pending: Vec<PendingPeer>,
+}
 
 /// The stack. One instance per VM; driven by [`crate::runner`] (or directly in tests).
 pub struct NetStack {
@@ -374,6 +464,8 @@ pub struct NetStack {
     /// may hold a stale gateway MAC from before the snapshot; a few announcements
     /// after startup (spanning the link bounce) repair it.
     announce_at: Vec<Instant>,
+    /// Named-network overlay runtime (None for an isolated VM).
+    overlay: Option<OverlayRuntime>,
 }
 
 impl NetStack {
@@ -431,6 +523,33 @@ impl NetStack {
                 .collect(),
         };
 
+        let overlay = match &cfg.overlay {
+            Some(ov) => {
+                for p in [&ov.peer_sock, &ov.udp_sock] {
+                    if let Some(parent) = p.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let _ = std::fs::remove_file(p);
+                }
+                let peer_listener = UnixListener::bind(&ov.peer_sock).map_err(|e| {
+                    io::Error::other(format!("peer socket {}: {e}", ov.peer_sock.display()))
+                })?;
+                peer_listener.set_nonblocking(true)?;
+                let udp_sock = UnixDatagram::bind(&ov.udp_sock).map_err(|e| {
+                    io::Error::other(format!("peer udp socket {}: {e}", ov.udp_sock.display()))
+                })?;
+                widen_sock_buf(udp_sock.as_raw_fd(), 256 * 1024);
+                udp_sock.set_nonblocking(true)?;
+                Some(OverlayRuntime {
+                    cfg: ov.clone(),
+                    peer_listener,
+                    udp_sock,
+                    pending: Vec::new(),
+                })
+            }
+            None => None,
+        };
+
         let (connect_tx, connect_rx) = mpsc::channel();
         let policy = PolicyHandle::new(cfg.policy.clone(), cfg.gateway_ip, cfg.prefix_len);
         let policy_gen = policy.generation();
@@ -462,7 +581,24 @@ impl NetStack {
                 .into_iter()
                 .map(|ms| Instant::now() + Duration::from_millis(ms))
                 .collect(),
+            overlay,
         })
+    }
+
+    /// Shared named-network overlay directory (clone into the VMM control
+    /// handler so flintd can push membership updates).
+    pub fn overlay_directory(&self) -> Option<overlay::PeerDirectoryHandle> {
+        self.cfg.overlay.as_ref().map(|ov| ov.directory.clone())
+    }
+
+    fn lookup_peer(&self, ip: Ipv4Addr) -> Option<NetMember> {
+        let ov = self.cfg.overlay.as_ref()?;
+        let dir = ov.directory.lock().unwrap_or_else(|e| e.into_inner());
+        dir.lookup_ip(ip).cloned()
+    }
+
+    fn is_peer_ip(&self, ip: Ipv4Addr) -> bool {
+        self.lookup_peer(ip).is_some()
     }
 
     pub fn cfg(&self) -> &NetConfig {
@@ -583,10 +719,37 @@ impl NetStack {
             }
             IpProtocol::Udp => self.on_udp(&ip, l4, guest_mac),
             IpProtocol::Icmp => {
+                let dst = std4(ip.dst_addr);
+                if overlay::is_overlay_ip(dst) {
+                    // Same-network peers may be pinged (synthetic, like the
+                    // rest of the gateway); any other overlay address is
+                    // isolated even if the egress policy would allow it.
+                    if !self.is_peer_ip(dst) {
+                        self.stats.icmp_denied.fetch_add(1, Ordering::Relaxed);
+                        self.deny(
+                            "icmp",
+                            ip.dst_addr,
+                            0,
+                            None,
+                            "isolated: address is not a peer on this VM's network",
+                        );
+                        return;
+                    }
+                    if let Some(reply) = wire::icmp_echo_reply_frame(
+                        self.cfg.host_mac,
+                        guest_mac,
+                        ip.src_addr,
+                        ip.dst_addr,
+                        l4,
+                    ) {
+                        self.tx_frame(reply);
+                    }
+                    return;
+                }
                 let now = self.now_ms();
-                if !self.policy.check_ip_port(std4(ip.dst_addr), 0, now).allow {
+                if !self.policy.check_ip_port(dst, 0, now).allow {
                     self.stats.icmp_denied.fetch_add(1, Ordering::Relaxed);
-                    let reason = self.policy.check_ip_port(std4(ip.dst_addr), 0, now).reason;
+                    let reason = self.policy.check_ip_port(dst, 0, now).reason;
                     self.deny("icmp", ip.dst_addr, 0, None, reason);
                     return;
                 }
@@ -655,6 +818,32 @@ impl NetStack {
         // DNS to the gateway's DNS alias is filtered by name, not by IP.
         if virt.ip() == &self.cfg.dns_ip && virt.port() == 53 {
             self.on_dns_query(&body, ip, src_port, guest_mac);
+            return;
+        }
+
+        // Named-network peers: same-network UDP is allowed regardless of the
+        // egress policy; other 10.89/16 addresses stay isolated.
+        if overlay::is_overlay_ip(*virt.ip()) {
+            match self.send_peer_udp(*virt.ip(), virt.port(), src_port, &body) {
+                Ok(n) => {
+                    self.stats
+                        .udp_rx_bytes
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(reason) => {
+                    self.stats.udp_denied.fetch_add(1, Ordering::Relaxed);
+                    self.deny("udp", ip.dst_addr, dst_port, None, reason);
+                    let frame = wire::icmp_prohibited_frame(
+                        self.cfg.host_mac,
+                        guest_mac,
+                        ip.dst_addr,
+                        std4(ip.src_addr),
+                        ip,
+                        l4,
+                    );
+                    self.tx_frame(frame);
+                }
+            }
             return;
         }
 
@@ -754,6 +943,34 @@ impl NetStack {
     fn on_dns_query(&mut self, body: &[u8], ip: &Ipv4Repr, src_port: u16, guest_mac: [u8; 6]) {
         let parsed = dns::parse_query(body);
         let name = parsed.as_ref().map(|q| q.name.clone()).unwrap_or_default();
+        // Named-network names answer locally and win over host DNS. The VM's
+        // own name resolves to 127.0.0.1 so it talks to itself locally.
+        if let (Some(q), Some(ov)) = (&parsed, &self.cfg.overlay) {
+            let answer = if ov.is_self_name(&q.name) {
+                Some(Ipv4Addr::LOCALHOST)
+            } else {
+                ov.directory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lookup_name(&q.name)
+            };
+            if let Some(answer_ip) = answer {
+                if let Some(resp) = dns::peer_response(body, q, answer_ip, 5) {
+                    self.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
+                    let frame = wire::udp_frame(
+                        self.cfg.host_mac,
+                        guest_mac,
+                        v4(self.cfg.dns_ip),
+                        53,
+                        ip.src_addr,
+                        src_port,
+                        &resp,
+                    );
+                    self.tx_frame(frame);
+                }
+                return;
+            }
+        }
         let decision = match &parsed {
             Some(q) => self.policy.check_dns(&q.name),
             None => crate::policy::Decision {
@@ -866,6 +1083,283 @@ impl NetStack {
         self.learned_guest_mac.unwrap_or(self.cfg.guest_mac)
     }
 
+    /// Send one UDP datagram from the guest to a same-network peer over the
+    /// host's unix-datagram socket. Returns the payload bytes sent.
+    fn send_peer_udp(
+        &self,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        src_port: u16,
+        payload: &[u8],
+    ) -> Result<usize, &'static str> {
+        let Some(rt) = self.overlay.as_ref() else {
+            return Err("isolated: no named network");
+        };
+        let peer = {
+            let dir = rt.cfg.directory.lock().unwrap_or_else(|e| e.into_inner());
+            dir.lookup_ip(dst_ip).cloned()
+        }
+        .ok_or("isolated: address is not a peer on this VM's network")?;
+        // macOS AF_UNIX datagrams default to a 2048-byte maximum and the guest
+        // MTU is 1500 (no IP fragmentation), so a payload must fit in one
+        // unfragmented IPv4 UDP packet.
+        if payload.len() > 1472 {
+            return Err("udp datagram too large for a peer (max 1472 bytes, no fragmentation)");
+        }
+        let header = UdpHeader {
+            src_ip: rt.cfg.self_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+        };
+        let mut packet = Vec::with_capacity(overlay::UDP_HEADER_LEN + payload.len());
+        packet.extend_from_slice(&header.encode());
+        packet.extend_from_slice(payload);
+        match rt.udp_sock.send_to(&packet, &peer.udp_sock) {
+            Ok(n) if n >= overlay::UDP_HEADER_LEN => Ok(n - overlay::UDP_HEADER_LEN),
+            Ok(_) => Err("peer udp send truncated"),
+            Err(e) => {
+                log::debug!("peer udp send to {} failed: {e}", peer.udp_sock);
+                Err("peer udp send failed")
+            }
+        }
+    }
+
+    /// Drain peer UDP datagrams delivered to this VMM's unix-datagram socket and
+    /// inject the valid same-network ones into the guest.
+    fn drain_peer_udp(&mut self) {
+        let mut incoming: Vec<Vec<u8>> = Vec::new();
+        if let Some(rt) = self.overlay.as_ref() {
+            let mut buf = vec![0u8; 65_535];
+            for _ in 0..256 {
+                match rt.udp_sock.recv_from(&mut buf) {
+                    Ok((n, _)) => incoming.push(buf[..n].to_vec()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        log::debug!("peer udp recv failed: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        if incoming.is_empty() {
+            return;
+        }
+        let guest_mac = self.guest_mac();
+        let (self_ip, dir, host_mac, guest_ip) = match &self.cfg.overlay {
+            Some(ov) => (
+                ov.self_ip,
+                ov.directory.clone(),
+                self.cfg.host_mac,
+                self.cfg.guest_ip,
+            ),
+            None => return,
+        };
+        for pkt in incoming {
+            let Some(h) = UdpHeader::decode(&pkt) else {
+                self.stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            if h.dst_ip != self_ip {
+                continue;
+            }
+            let valid = {
+                let dir = dir.lock().unwrap_or_else(|e| e.into_inner());
+                dir.lookup_ip(h.src_ip).is_some()
+            };
+            if !valid {
+                continue;
+            }
+            let payload = &pkt[overlay::UDP_HEADER_LEN..];
+            let frame = wire::udp_frame(
+                host_mac,
+                guest_mac,
+                v4(h.src_ip),
+                h.src_port,
+                v4(guest_ip),
+                h.dst_port,
+                payload,
+            );
+            self.stats
+                .udp_tx_bytes
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            self.tx_frame(frame);
+        }
+    }
+
+    fn accept_peers(&mut self) {
+        let Some(rt) = self.overlay.as_mut() else {
+            return;
+        };
+        loop {
+            match rt.peer_listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    if rt.pending.len() < 256 {
+                        rt.pending.push(PendingPeer {
+                            stream,
+                            buf: Vec::new(),
+                        });
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    log::debug!("peer accept failed: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn poll_pending_peers(&mut self) {
+        let mut pending = match self.overlay.as_mut() {
+            Some(rt) => std::mem::take(&mut rt.pending),
+            None => return,
+        };
+        let mut done: Vec<(UnixStream, PeerTcpHello)> = Vec::new();
+        let mut keep = Vec::new();
+        for mut p in pending.drain(..) {
+            let mut finished = false;
+            let mut parsed: Option<PeerTcpHello> = None;
+            let mut buf = [0u8; 1024];
+            loop {
+                match p.stream.read(&mut buf) {
+                    Ok(0) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        p.buf.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = p.buf.iter().position(|b| *b == b'\n') {
+                            let line = String::from_utf8_lossy(&p.buf[..pos]);
+                            match serde_json::from_str::<PeerTcpHello>(&line) {
+                                Ok(h) => parsed = Some(h),
+                                Err(e) => log::debug!("peer handshake: {e}"),
+                            }
+                            break;
+                        }
+                        if p.buf.len() > 2048 {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(h) = parsed {
+                done.push((p.stream, h));
+            } else if !finished {
+                keep.push(p);
+            }
+        }
+        if let Some(rt) = self.overlay.as_mut() {
+            rt.pending = keep;
+        }
+        for (stream, hello) in done {
+            self.start_peer_conn(stream, hello);
+        }
+    }
+
+    fn reject_peer(stream: &mut UnixStream, reason: &str) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let msg = serde_json::json!({"ok": false, "error": reason});
+        let _ = stream.write_all(format!("{msg}\n").as_bytes());
+        let _ = stream.set_nonblocking(true);
+    }
+
+    /// Accept a peer VMM's TCP handshake and open a smoltcp connection into this
+    /// guest from the peer's overlay IP/port.
+    fn start_peer_conn(&mut self, mut stream: UnixStream, hello: PeerTcpHello) {
+        widen_sock_buf(stream.as_raw_fd(), 1024 * 1024);
+        let Some(ov) = self.cfg.overlay.clone() else {
+            Self::reject_peer(&mut stream, "no named network");
+            return;
+        };
+        let Ok(dst_ip) = hello.dst_ip.parse::<Ipv4Addr>() else {
+            Self::reject_peer(&mut stream, "bad destination ip");
+            return;
+        };
+        if dst_ip != ov.self_ip {
+            Self::reject_peer(&mut stream, "wrong destination");
+            return;
+        }
+        let Ok(src_ip) = hello.src_ip.parse::<Ipv4Addr>() else {
+            Self::reject_peer(&mut stream, "bad source ip");
+            return;
+        };
+        if hello.src_port == 0 || hello.dst_port == 0 {
+            Self::reject_peer(&mut stream, "bad port");
+            return;
+        }
+        let valid_peer = {
+            let dir = ov.directory.lock().unwrap_or_else(|e| e.into_inner());
+            dir.lookup_ip(src_ip).is_some()
+        };
+        if !valid_peer {
+            Self::reject_peer(&mut stream, "source is not a peer on this network");
+            return;
+        }
+        let remote = IpEndpoint::new(IpAddress::Ipv4(v4(self.cfg.guest_ip)), hello.dst_port);
+        let sport = if self
+            .conns
+            .iter()
+            .any(|c| c.virt.ip() == &src_ip && c.virt.port() == hello.src_port)
+        {
+            self.alloc_sport_for(src_ip)
+        } else {
+            hello.src_port
+        };
+        let local = IpEndpoint::new(IpAddress::Ipv4(v4(src_ip)), sport);
+        let handle = self.add_socket();
+        {
+            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+            sock.set_nagle_enabled(false);
+            sock.set_timeout(Some(Duration::from_secs(300).into()));
+            if let Err(e) = sock.connect(self.iface.context(), remote, local) {
+                log::debug!("peer connect to own guest failed: {e}");
+                self.sockets.remove(handle);
+                Self::reject_peer(&mut stream, "guest connect failed");
+                return;
+            }
+        }
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let acked = stream.write_all(b"{\"ok\":true}\n").is_ok();
+        let _ = stream.set_write_timeout(None);
+        let _ = stream.set_nonblocking(true);
+        if !acked {
+            self.sockets.get_mut::<tcp::Socket>(handle).abort();
+            self.retired.push(handle);
+            return;
+        }
+        let id = self.next_conn_id;
+        self.next_conn_id += 1;
+        self.conns.push(Conn {
+            id,
+            handle,
+            guest: SocketAddrV4::new(self.cfg.guest_ip, hello.dst_port),
+            virt: SocketAddrV4::new(src_ip, sport),
+            real: SocketAddrV4::new(src_ip, sport),
+            phase: Phase::Open,
+            host: Some(HostStream::Uds(stream)),
+            out: Vec::new(),
+            back: Vec::new(),
+            host_write_shutdown: false,
+            guest_fin_sent: false,
+            last: Instant::now(),
+            audit_seq: None,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            peer: true,
+        });
+        self.stats.tcp_conns_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Where a guest-visible destination maps on the host.
     fn map_virt(&self, virt: SocketAddrV4) -> SocketAddrV4 {
         if virt.ip() == &self.cfg.gateway_ip {
@@ -959,6 +1453,9 @@ impl NetStack {
         self.apply_policy_if_changed();
         self.apply_connect_results();
         self.accept_forwards();
+        self.accept_peers();
+        self.poll_pending_peers();
+        self.drain_peer_udp();
         self.poll_iface();
         self.promote_listeners();
         self.pump_conns();
@@ -993,6 +1490,9 @@ impl NetStack {
         let pol = self.policy.clone();
         let mut revoke: Vec<(usize, Ipv4Addr, u16, Option<String>)> = Vec::new();
         for (i, c) in self.conns.iter().enumerate() {
+            if c.peer {
+                continue; // same-network peers are not governed by egress policy
+            }
             if !pol.check_ip_port(*c.virt.ip(), c.virt.port(), now).allow {
                 let domain = pol.grant_for(*c.virt.ip(), now);
                 revoke.push((i, *c.virt.ip(), c.virt.port(), domain));
@@ -1150,7 +1650,7 @@ impl NetStack {
             virt,
             real: guest,
             phase: Phase::Open,
-            host: Some(stream),
+            host: Some(HostStream::Tcp(stream)),
             out: Vec::new(),
             back: Vec::new(),
             host_write_shutdown: false,
@@ -1159,12 +1659,17 @@ impl NetStack {
             audit_seq: None,
             bytes_tx: 0,
             bytes_rx: 0,
+            peer: false,
         });
         self.next_conn_id += 1;
         self.stats.tcp_conns_total.fetch_add(1, Ordering::Relaxed);
     }
 
     fn alloc_sport(&mut self) -> u16 {
+        self.alloc_sport_for(self.cfg.gateway_ip)
+    }
+
+    fn alloc_sport_for(&mut self, ip: Ipv4Addr) -> u16 {
         for _ in 0..4096 {
             let p = self.next_sport;
             self.next_sport = if self.next_sport >= 65_000 {
@@ -1175,7 +1680,7 @@ impl NetStack {
             let used = self
                 .conns
                 .iter()
-                .any(|c| c.virt.ip() == &self.cfg.gateway_ip && c.virt.port() == p);
+                .any(|c| c.virt.ip() == &ip && c.virt.port() == p);
             if !used {
                 return p;
             }
@@ -1236,6 +1741,67 @@ impl NetStack {
         let virt = SocketAddrV4::new(std4(lip), local.port);
         let guest = SocketAddrV4::new(std4(rip), remote.port);
 
+        // Same-network peers bypass the egress policy and go straight to the
+        // peer VMM's peer.sock; any other overlay address stays isolated.
+        if overlay::is_overlay_ip(*virt.ip()) {
+            let Some(peer) = self.lookup_peer(*virt.ip()) else {
+                self.stats.tcp_denied.fetch_add(1, Ordering::Relaxed);
+                self.deny(
+                    "tcp",
+                    lip,
+                    virt.port(),
+                    None,
+                    "isolated: address is not a peer on this VM's network",
+                );
+                self.sockets.get_mut::<tcp::Socket>(slot.handle).abort();
+                self.retired.push(slot.handle);
+                return;
+            };
+            let Some(ov) = self.cfg.overlay.as_ref() else {
+                self.sockets.get_mut::<tcp::Socket>(slot.handle).abort();
+                self.retired.push(slot.handle);
+                return;
+            };
+            let hello = PeerTcpHello {
+                src_ip: ov.self_ip.to_string(),
+                src_port: guest.port(),
+                dst_ip: virt.ip().to_string(),
+                dst_port: virt.port(),
+            };
+            let seq = self.audit(
+                "allow",
+                "tcp",
+                *virt.ip(),
+                virt.port(),
+                None,
+                "network peer",
+            );
+            let id = self.next_conn_id;
+            self.next_conn_id += 1;
+            self.conns.push(Conn {
+                id,
+                handle: slot.handle,
+                guest,
+                virt,
+                real: virt,
+                phase: Phase::Connecting,
+                host: None,
+                out: Vec::new(),
+                back: Vec::new(),
+                host_write_shutdown: false,
+                guest_fin_sent: false,
+                last: Instant::now(),
+                audit_seq: Some(seq),
+                bytes_tx: 0,
+                bytes_rx: 0,
+                peer: true,
+            });
+            self.stats.tcp_conns_total.fetch_add(1, Ordering::Relaxed);
+            log::debug!("peer tcp {guest} -> {virt} via {}", peer.peer_sock);
+            self.spawn_peer_connect(id, Path::new(&peer.peer_sock).to_path_buf(), hello);
+            return;
+        }
+
         // DNS over TCP would bypass name filtering; only `full` may use it.
         if virt.port() == 53
             && *virt.ip() == self.cfg.dns_ip
@@ -1292,6 +1858,7 @@ impl NetStack {
             audit_seq: Some(seq),
             bytes_tx: 0,
             bytes_rx: 0,
+            peer: false,
         });
         self.stats.tcp_conns_total.fetch_add(1, Ordering::Relaxed);
         log::debug!("tcp {guest} -> {virt} (host {real})");
@@ -1306,8 +1873,19 @@ impl NetStack {
                 .and_then(|s| {
                     s.set_nonblocking(true)?;
                     s.set_nodelay(true)?;
-                    Ok(s)
+                    Ok(HostStream::Tcp(s))
                 });
+            let _ = tx.send((id, result));
+            write_wake(wake);
+        });
+    }
+
+    /// Connect to a peer VMM's peer.sock and perform the TCP handshake.
+    fn spawn_peer_connect(&self, id: u64, sock: std::path::PathBuf, hello: PeerTcpHello) {
+        let tx = self.connect_tx.clone();
+        let wake = self.wake_wr;
+        std::thread::spawn(move || {
+            let result = peer_connect(&sock, &hello);
             let _ = tx.send((id, result));
             write_wake(wake);
         });
@@ -1371,7 +1949,7 @@ impl NetStack {
             );
             if guest_closed && c.out.is_empty() && !c.host_write_shutdown {
                 if let Some(h) = &c.host {
-                    let _ = h.shutdown(Shutdown::Write);
+                    h.shutdown_write();
                 }
                 c.host_write_shutdown = true;
             }
@@ -1690,7 +2268,7 @@ impl NetStack {
                 events |= libc::POLLOUT;
             }
             fds.push(libc::pollfd {
-                fd: h.as_raw_fd(),
+                fd: h.raw_fd(),
                 events,
                 revents: 0,
             });
@@ -1701,6 +2279,25 @@ impl NetStack {
                 events: libc::POLLIN,
                 revents: 0,
             });
+        }
+        if let Some(rt) = &self.overlay {
+            fds.push(libc::pollfd {
+                fd: rt.peer_listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.push(libc::pollfd {
+                fd: rt.udp_sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for p in &rt.pending {
+                fds.push(libc::pollfd {
+                    fd: p.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
         }
         fds
     }
@@ -1726,6 +2323,73 @@ impl NetStack {
         }
         timeout
     }
+}
+
+/// Best-effort larger socket buffers for the host's unix-domain peer sockets.
+/// macOS defaults AF_UNIX stream buffers to 8 KiB, which caps a pipelined
+/// VMM-to-VMM TCP stream at roughly one buffer per round trip.
+fn widen_sock_buf(fd: RawFd, size: libc::c_int) {
+    for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                &size as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+/// Source side of a peer TCP connection: connect to the target VMM's peer.sock,
+/// send the hello line and wait for the `{"ok":true}` acknowledgement.
+fn peer_connect(sock: &Path, hello: &PeerTcpHello) -> io::Result<HostStream> {
+    let mut stream = UnixStream::connect(sock)?;
+    widen_sock_buf(stream.as_raw_fd(), 1024 * 1024);
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let mut line =
+        serde_json::to_string(hello).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut resp = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "peer closed during handshake",
+                ));
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                resp.push(byte[0]);
+                if resp.len() > 512 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "peer handshake response too long",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let text = String::from_utf8_lossy(&resp);
+    if !text.contains("\"ok\":true") {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("peer refused: {}", text.trim()),
+        ));
+    }
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    stream.set_nonblocking(true)?;
+    Ok(HostStream::Uds(stream))
 }
 
 fn pipe() -> io::Result<(RawFd, RawFd)> {

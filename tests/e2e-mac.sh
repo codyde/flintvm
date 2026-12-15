@@ -202,6 +202,26 @@ if event.get("kind") != "pong":
 PY
 then pass "raw vsock connect + agent ping"; else fail "raw vsock connect + ping"; fi
 
+# 8b. named network: DNS by name/alias + direct VM-to-VM TCP ----------------
+begin "named network DNS + TCP"
+if "$FLINT" network create e2eapp >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-db --network e2eapp --alias dbalias alpine >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-client --network e2eapp alpine >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-db -- sh -c '(while true; do printf "HTTP/1.0 200 OK\r\n\r\nnet-ok\n" | nc -l -p 7070; done) >/dev/null 2>&1 & echo up' >/dev/null 2>&1; then
+  sleep 1
+  dns_out=$("$FLINT" exec e2e-client -- nslookup dbalias 2>&1)
+  http_out=$("$FLINT" exec e2e-client -- sh -c 'wget -qO- -T 5 http://e2e-db:7070' 2>&1)
+  if echo "$dns_out" | grep -q "10.89." && echo "$http_out" | grep -q "net-ok"; then
+    pass "named network: alias DNS + direct TCP"
+  else
+    fail "named network DNS + TCP" "dns=$dns_out http=$http_out"
+  fi
+  "$FLINT" rm -f e2e-db e2e-client >/dev/null 2>&1
+  "$FLINT" network rm e2eapp >/dev/null 2>&1
+else
+  fail "named network DNS + TCP" "setup failed"
+fi
+
 # 9. snapshot list/inspect, prune no-op -----------------------------------
 begin "snapshot metadata"
 if "$FLINT" snapshots ls --json 2>/dev/null | python3 -c '

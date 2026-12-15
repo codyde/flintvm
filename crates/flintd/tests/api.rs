@@ -93,6 +93,175 @@ fn api_create_defaults_to_net_user_like_the_cli() {
 }
 
 #[test]
+fn named_networks_attach_alias_fork_and_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+
+    let app = c.create_network("app").unwrap();
+    assert_eq!(app.name, "app");
+    assert!(app.subnet.ends_with(".0/24"));
+    assert!(c.create_network("app").is_err(), "duplicate network");
+    let other = c.create_network("other").unwrap();
+    assert_ne!(app.subnet, other.subnet);
+
+    // --alias without --network is rejected.
+    let err = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("lonely".into()),
+            aliases: vec!["x".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(400), "{err}");
+
+    // Unknown network is actionable.
+    let err = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("badnet".into()),
+            network: Some("nope".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(400));
+    assert!(
+        err.hint()
+            .unwrap_or("")
+            .contains("flint network create nope")
+    );
+
+    let db = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("db".into()),
+            network: Some("app".into()),
+            aliases: vec!["database".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(db.network.as_deref(), Some("app"));
+    assert_eq!(db.aliases, vec!["database"]);
+    let db_ip = db.network_ip.clone().unwrap();
+    assert!(db_ip.starts_with("10.89."), "{db_ip}");
+
+    let client = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("client".into()),
+            network: Some("app".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(client.network_ip, db.network_ip);
+    assert_eq!(client.aliases, Vec::<String>::new());
+
+    // Alias collisions within a network are refused (also against VM names).
+    let dup = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("other-app".into()),
+            network: Some("app".into()),
+            aliases: vec!["database".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(dup.status(), Some(409), "{dup}");
+
+    // A VM on another network gets that network's subnet; no network = no IP.
+    let out = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("outsider".into()),
+            network: Some("other".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(out.network_ip.as_deref().unwrap().starts_with("10.89."));
+    let o_ip: std::net::Ipv4Addr = out.network_ip.as_deref().unwrap().parse().unwrap();
+    let d_ip: std::net::Ipv4Addr = db_ip.parse().unwrap();
+    assert_ne!(o_ip.octets()[2], d_ip.octets()[2], "different subnets");
+
+    // Network ls reports members.
+    let nets = c.list_networks().unwrap();
+    let app_listed = nets.iter().find(|n| n.name == "app").unwrap();
+    assert_eq!(app_listed.vms, vec!["client", "db"]);
+
+    // rm refuses while VMs/snapshots reference it.
+    assert_eq!(c.remove_network("app").unwrap_err().status(), Some(409));
+
+    // A fork of a network VM joins the network with a fresh IP; an alias can be
+    // attached to a single fork.
+    let snap = c
+        .snapshot_vm("db", Some("net-snap"), Default::default())
+        .unwrap();
+    assert_eq!(snap.network.as_deref(), Some("app"));
+    let fork = c
+        .fork_vm(
+            &snap.id,
+            &ForkRequest {
+                name: Some("db-fork".into()),
+                aliases: vec!["db-ro".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let f = &fork.vms[0];
+    assert_eq!(f.network.as_deref(), Some("app"));
+    assert_ne!(f.network_ip.as_deref(), Some(db_ip.as_str()));
+    assert_eq!(f.aliases, vec!["db-ro"]);
+    // A multi-fork cannot share one alias.
+    let multi = c.fork_vm(
+        &snap.id,
+        &ForkRequest {
+            count: Some(2),
+            aliases: vec!["dup".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(multi.unwrap_err().status(), Some(400));
+
+    // Workspace create/fork attach to the network too.
+    let ws = c
+        .create_workspace(&WorkspaceCreateRequest {
+            name: "wsnet".into(),
+            image: Some("alpine".into()),
+            network: Some("app".into()),
+            aliases: vec!["ws-alias".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ws.network.as_deref(), Some("app"));
+    let vm = c.get_vm("wsnet").unwrap();
+    assert_eq!(vm.network.as_deref(), Some("app"));
+    assert_eq!(vm.aliases, vec!["ws-alias"]);
+    let wf = c
+        .fork_workspace(
+            "wsnet",
+            &WorkspaceForkRequest {
+                count: Some(1),
+                name: Some("wsnet-fork".into()),
+                network: Some("app".into()),
+                aliases: vec!["ws-alias-2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(wf.vms[0].network.as_deref(), Some("app"));
+    assert_eq!(wf.vms[0].aliases, vec!["ws-alias-2"]);
+
+    // Remove everything, then the network can be removed.
+    for name in ["db-fork", "wsnet", "wsnet-fork", "db", "client", "outsider"] {
+        let _ = c.remove_vm(name, true);
+    }
+    c.remove_network("app").unwrap();
+    c.remove_network("other").unwrap();
+    assert!(c.list_networks().unwrap().is_empty());
+    stop_daemon(&socket, handle);
+}
+
+#[test]
 fn workspaces_lifecycle_secrets_fork_remove() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);

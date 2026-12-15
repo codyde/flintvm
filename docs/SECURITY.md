@@ -55,13 +55,68 @@ the guest to every host interface — anyone who can reach the host port reaches
 the guest service. There is no authentication or IP filtering; the guest service
 is the security boundary.
 
+Host-mediated VM-to-VM access uses this same path: a VM connects to its gateway
+alias `10.0.2.2:<published HOST port>`, which is the host's loopback, and the
+flintd forwarder connects to the target guest's `127.0.0.1:<GUEST port>` over the
+agent vsock. Any VM can reach any published port on the host (subject to that
+VM's egress policy for `10.0.2.2`); an unpublished guest service has no inbound
+path. Forked VMs start without forwards. See `docs/NETWORKING.md`.
+
+## Named networks (`--network`)
+
+Named networks are explicit trust groups of VMs on the same Mac user:
+
+* `flintd` owns the network records, `10.89.N.0/24` subnets, per-VM overlay IPs
+  (`10.89.N.x`), alias uniqueness and the live running-member directory. It
+  writes `vm_dir/net.json` (`--net-config`) before start/restore and pushes
+  `{"op":"net_directory","members":[...]}` over the VMM control socket (0600-ish
+  per-user sockets under `FLINT_RUN_DIR`, mode 0700) as members join/leave.
+* Each VMM's `flint-net` gateway keeps the guest NIC on its private
+  `10.0.2.15/24` and maps `10.89.0.0/16` destinations itself. Only names/aliases
+  and IPs of live members of **its own** network resolve/connect; any other
+  `10.89.0.0/16` destination is refused before egress policy (TCP RST, UDP ICMP
+  prohibited, audit `isolated: ...`). VMs with no network are isolated the same
+  way. Two VMs on different networks cannot reach each other by name or raw
+  overlay IP. Names on other networks are not in the directory and never resolve
+  locally (in `full` mode an unknown name may still go to host DNS as a normal
+  external lookup, which will not produce another network's overlay IP unless
+  host DNS itself has an entry).
+* **Egress policy boundary:** same-network peers are allowed even if the VM's
+  egress policy is `none` or an `allow:<...>` allowlist. All non-peer traffic
+  (internet, host loopback, LAN, other overlay addresses) still obeys the
+  policy. This is documented and intentional: joining a network grants access
+  to that network's members; keep untrusted workloads off a shared network.
+* **Data path and trust:** TCP is a direct host AF_UNIX stream from the source
+  VMM to the target VMM's `peer.sock` (JSON handshake carrying source/destination
+  overlay IP:port; target checks source is a live member of its network and
+  destination is itself); UDP is a framed AF_UNIX datagram to the target's
+  `udp.sock` (source validated against the target's directory; max 1472-byte
+  payload due to guest MTU/no fragmentation and macOS's 2048-byte unix-dgram
+  default). No `flintd` data-plane relay, no host IP sockets, no root, no extra
+  Seatbelt network permission (the `--net user` allow-network path already
+  covers AF_UNIX in the 0700 run directory). There is no TLS/auth/encryption
+  within a network; local same-user processes can spoof a peer's overlay source
+  IP in the handshake, which is inside the existing same-user threat boundary
+  (same user can already use the API socket or snapshots).
+* **DNS:** peer names/aliases are answered locally with `A` records (TTL 5s) and
+  win over host DNS; the VM's own name resolves to `127.0.0.1`. This bypasses
+  host-resolver filtering for those local names by design; unknown names still
+  go through the egress policy/allowlist.
+* **Forks/restores:** the guest keeps its private `10.0.2.15` local address; the
+  overlay identity lives in flintd + per-VM `net.json`, so a restored clone gets
+  its own overlay IP/name and a fresh gateway stack (old connections reset; no
+  guest IP reconfiguration needed). Existing `sync` updates the hostname/clock
+  and reseeds the CRNG.
+
 ## Guest networking details
 
 * The guest's subnet (`10.0.2.0/24`) is private to its VMM; nothing is bridged.
-* DNS from the guest is forwarded in plaintext UDP/TCP to the host resolver. A
-  host that only offers DNS-over-HTTPS will not resolve for the guest.
+* DNS from the guest is forwarded in plaintext UDP/TCP to the host resolver
+  (except named-network peer names answered locally). A host that only offers
+  DNS-over-HTTPS will not resolve external names for the guest.
 * mDNS/SSDP and other multicast/broadcast traffic is not forwarded.
 * ICMP echo is answered by the gateway, not the real destination (synthetic).
+  For named-network peers this means ping does not test the peer's stack.
 
 ## Workspace secrets and snapshots
 

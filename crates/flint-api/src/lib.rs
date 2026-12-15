@@ -190,6 +190,15 @@ pub struct VmInfo {
     /// Network mode: "user", "socket_vmnet" or None for no NIC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Named network this VM is attached to (None = isolated private network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// This VM's overlay IP on its named network (10.89.N.x).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_ip: Option<String>,
+    /// Extra DNS aliases for this VM on its named network.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Host directories shared into this VM over virtio-fs.
     #[serde(default)]
     pub volumes: Vec<Volume>,
@@ -317,8 +326,11 @@ pub struct WorkspaceInfo {
     pub workdir: String,
     #[serde(default)]
     pub mounts: Vec<WorkspaceMount>,
-    /// Policy: `full`, `allow:...` or `none` (enforcement lands with the net lane).
+    /// Policy: `full`, `allow:...` or `none`.
     pub net: String,
+    /// Named network the workspace VM is attached to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Secret names only; values live in a 0600 file outside the VM disk.
@@ -363,6 +375,12 @@ pub struct WorkspaceCreateRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Named network to attach the workspace VM to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases on that named network.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Secret values resolved by the client; stored 0600 by the daemon.
@@ -409,6 +427,12 @@ pub struct WorkspaceForkRequest {
     pub idle_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
+    /// Join a named network (default: inherit the source workspace's network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases for each fork (single-fork only).
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -524,6 +548,12 @@ pub struct CreateVmRequest {
     /// Network mode ("user" is the default; "none" disables the NIC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Attach to a named network (created with `flint network create`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases on that network.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Host directories shared over virtio-fs (read-write unless marked).
     #[serde(default)]
     pub volumes: Vec<Volume>,
@@ -560,6 +590,12 @@ pub struct ForkRequest {
     /// (`Some(0)` disables; `None` inherits).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// Join a named network (default: inherit the snapshot's network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases for the clones (single-clone forks only).
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +617,9 @@ pub struct SnapshotInfo {
     /// Network mode of the source VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Named network of the source VM (forks inherit it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     /// Host shares the VM had at snapshot time (restore/fork need the same).
     #[serde(default)]
     pub volumes: Vec<Volume>,
@@ -935,6 +974,33 @@ pub struct Event {
     /// Snapshot name for snapshot/fork events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Networks
+// ---------------------------------------------------------------------------
+
+/// A named userspace network: a private 10.89.N.0/24 overlay with a per-VM DNS
+/// directory and direct VMM-to-VMM TCP/UDP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub name: String,
+    /// Overlay subnet, e.g. `10.89.1.0/24`.
+    pub subnet: String,
+    pub created_at_ms: i64,
+    /// Names of VMs currently referencing this network.
+    #[serde(default)]
+    pub vms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkList {
+    pub networks: Vec<NetworkInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateNetworkRequest {
+    pub name: String,
 }
 
 // ---------------------------------------------------------------------------

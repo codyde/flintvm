@@ -3,6 +3,7 @@
 mod cmd_build;
 mod cmd_exec;
 mod cmd_net;
+mod cmd_network;
 mod cmd_run;
 mod cmd_snapshot;
 mod cmd_system;
@@ -116,6 +117,8 @@ pub enum Cmd {
     Events,
     /// Inspect or change a VM's network egress policy and audit log.
     Net(NetArgs),
+    /// Manage named userspace networks (VM-to-VM by name).
+    Network(NetworkArgs),
     /// Manage the flintd daemon.
     Daemon(DaemonArgs),
     /// Print shell completions.
@@ -162,6 +165,12 @@ pub struct RunArgs {
     /// allow:<domains|cidrs|port:N> — e.g. allow:github.com,pypi.org.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
+    /// Attach to a named network: peers resolve each other by VM name.
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias on the named network (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
     /// Share a host directory into the guest: HOST:GUEST[:ro] (repeatable).
     #[arg(short = 'v', long = "volume", value_name = "HOST:GUEST[:ro]")]
     pub volumes: Vec<String>,
@@ -175,6 +184,31 @@ pub struct RunArgs {
     /// Print a phase breakdown (image, disk, boot, exec, cleanup).
     #[arg(long)]
     pub timings: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NetworkArgs {
+    #[command(subcommand)]
+    pub cmd: NetworkCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetworkCmd {
+    /// Create a named network (private 10.89.N.0/24 overlay).
+    Create {
+        /// Network name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// List named networks.
+    #[command(visible_alias = "list")]
+    Ls,
+    /// Remove a named network (must have no VMs or snapshots).
+    Rm {
+        /// Network name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -391,6 +425,12 @@ pub struct ForkArgs {
     /// write the same host directory).
     #[arg(long)]
     pub allow_shared_writes: bool,
+    /// Join a named network (default: inherit the snapshot's network).
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias for a single clone (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -618,6 +658,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),
         Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
+        Cmd::Network(args) => cmd_network::network(&ctx(true)?, args),
         Cmd::Licenses => cmd_system::licenses(&ctx(false)?),
         Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
         Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),

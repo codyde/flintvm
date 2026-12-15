@@ -82,6 +82,11 @@ pub fn router(d: Arc<Daemon>) -> Router {
             "/v1/images/{reference}",
             axum::routing::delete(delete_image),
         )
+        .route("/v1/networks", get(list_networks).post(create_network))
+        .route(
+            "/v1/networks/{name}",
+            get(get_network).delete(delete_network),
+        )
         .route("/v1/events", get(events))
         .route("/v1/shutdown", post(shutdown))
         .fallback(not_found)
@@ -112,6 +117,46 @@ fn label_filters(q: &[(String, String)]) -> Vec<(String, String)> {
         .filter_map(|(_, v)| v.split_once('='))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+async fn list_networks(State(d): State<Arc<Daemon>>) -> DResult<Json<NetworkList>> {
+    Ok(Json(NetworkList {
+        networks: d.list_networks()?,
+    }))
+}
+
+async fn create_network(
+    State(d): State<Arc<Daemon>>,
+    Json(req): Json<CreateNetworkRequest>,
+) -> DResult<Response> {
+    let info = d.create_network(&req.name)?;
+    Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+async fn get_network(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<Json<NetworkInfo>> {
+    let mut info = d
+        .list_networks()?
+        .into_iter()
+        .find(|n| n.name == name)
+        .ok_or_else(|| {
+            DaemonError::not_found(
+                format!("no network named {name:?}"),
+                "run `flint network ls`",
+            )
+        })?;
+    info.vms.sort();
+    Ok(Json(info))
+}
+
+async fn delete_network(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<StatusCode> {
+    d.remove_network(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_vms(

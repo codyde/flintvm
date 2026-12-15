@@ -259,7 +259,14 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     let mode = spec.net.as_deref().unwrap_or("none").trim();
     match mode {
         "user" | "full" => Ok(vec!["--net".into(), "user".into()]),
-        "none" => Ok(vec!["--net".into(), "none".into()]),
+        // CLI `--net none` keeps the userspace NIC and blocks all egress (the
+        // gateway policy enforces it); same-network peers still work.
+        "none" => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            "none".into(),
+        ]),
         // Egress policies run in the userspace gateway.
         "dev" | "llm" => Ok(vec![
             "--net".into(),
@@ -281,6 +288,12 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
             m.into(),
         ]),
         "socket_vmnet" => {
+            if spec.network_config.is_some() {
+                return Err(DaemonError::conflict(
+                    "named networks need the userspace network backend; socket_vmnet has no switch/directory",
+                )
+                .with_hint("use --net full (or none/dev/llm/allow:...) on a networked VM"));
+            }
             let Some(sock) = std::env::var("FLINT_NET_SOCKET")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -335,6 +348,10 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
     a.push(spec.console_log.clone().into_os_string());
     for arg in net_args(spec)? {
         a.push(OsString::from(arg));
+    }
+    if let Some(cfg) = &spec.network_config {
+        a.push("--net-config".into());
+        a.push(cfg.clone().into_os_string());
     }
     for (i, v) in spec.volumes.iter().enumerate() {
         let mut arg = format!("{}={}", flint_api::volume_tag(i), v.host);
@@ -879,7 +896,7 @@ mod tests {
         };
         assert_eq!(args("full"), vec!["--net", "user"]);
         assert_eq!(args("user"), vec!["--net", "user"]);
-        assert_eq!(args("none"), vec!["--net", "none"]);
+        assert_eq!(args("none"), vec!["--net", "user", "--net-policy", "none"]);
         assert_eq!(args("dev"), vec!["--net", "user", "--net-policy", "dev"]);
         assert_eq!(args("llm"), vec!["--net", "user", "--net-policy", "llm"]);
         assert_eq!(
@@ -975,6 +992,27 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(got.windows(2).any(|w| w == ["--net", "none"]));
+        assert!(got.windows(2).any(|w| w == ["--net", "user"]));
+        assert!(got.windows(2).any(|w| w == ["--net-policy", "none"]));
+    }
+
+    #[test]
+    fn network_config_is_passed_with_userspace_nic() {
+        let spec = StartSpec {
+            net: Some("none".into()),
+            network_config: Some(PathBuf::from("/tmp/vm/net.json")),
+            ..Default::default()
+        };
+        let got: Vec<String> = vmm_args(&spec)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(got.windows(2).any(|w| w == ["--net", "user"]));
+        assert!(got.windows(2).any(|w| w == ["--net-policy", "none"]));
+        assert!(
+            got.windows(2)
+                .any(|w| w == ["--net-config", "/tmp/vm/net.json"])
+        );
     }
 }

@@ -120,6 +120,8 @@ pub struct Daemon {
     shutdown_tx: watch::Sender<bool>,
     /// Serialises first-use builds of the bundled `agent` image.
     pub(crate) builtin_agent_lock: tokio::sync::Mutex<()>,
+    /// Serialises named-network IP allocation + insert (parallel forks).
+    network_alloc: AsyncMutex<()>,
 }
 
 impl Daemon {
@@ -171,6 +173,7 @@ impl Daemon {
             shutdown: Notify::new(),
             shutdown_tx,
             builtin_agent_lock: tokio::sync::Mutex::new(()),
+            network_alloc: AsyncMutex::new(()),
         }))
     }
 
@@ -404,6 +407,308 @@ impl Daemon {
         )
     }
 
+    // -- named networks -----------------------------------------------------
+
+    pub fn create_network(&self, name: &str) -> DResult<NetworkInfo> {
+        if !names::valid_name(name) {
+            return Err(DaemonError::bad_request(format!(
+                "invalid network name {name:?}: use lowercase letters, digits, '.', '_' or '-' (max 63 chars)"
+            ))
+            .with_hint("for example `flint network create app`"));
+        }
+        if self.store.get_network(name)?.is_some() {
+            return Err(
+                DaemonError::conflict(format!("network {name:?} already exists"))
+                    .with_hint("run `flint network ls` to see existing networks"),
+            );
+        }
+        let Some(octet) = self.store.next_network_octet()? else {
+            return Err(DaemonError::conflict(
+                "no free named-network subnet left (limit 254 networks)",
+            ));
+        };
+        let created_at_ms = now_ms();
+        self.store.insert_network(name, octet, created_at_ms)?;
+        self.emit_network("network.created", name, None);
+        Ok(NetworkInfo {
+            name: name.to_string(),
+            subnet: format!("10.89.{octet}.0/24"),
+            created_at_ms,
+            vms: Vec::new(),
+        })
+    }
+
+    pub fn list_networks(&self) -> DResult<Vec<NetworkInfo>> {
+        let mut members: HashMap<String, Vec<String>> = HashMap::new();
+        for row in self.store.list_vms()? {
+            if let Some(net) = &row.info.network {
+                members
+                    .entry(net.clone())
+                    .or_default()
+                    .push(row.info.name.clone());
+            }
+        }
+        let mut nets = self.store.list_networks()?;
+        for n in &mut nets {
+            let mut vms = members.remove(&n.name).unwrap_or_default();
+            vms.sort();
+            n.vms = vms;
+        }
+        Ok(nets)
+    }
+
+    pub async fn remove_network(&self, name: &str) -> DResult<()> {
+        if self.store.get_network(name)?.is_none() {
+            return Err(DaemonError::not_found(
+                format!("no network named {name:?}"),
+                "run `flint network ls` to see networks",
+            ));
+        }
+        let vms: Vec<String> = self
+            .store
+            .list_vms()?
+            .into_iter()
+            .filter(|r| r.info.network.as_deref() == Some(name))
+            .map(|r| r.info.name)
+            .collect();
+        if !vms.is_empty() {
+            return Err(DaemonError::conflict(format!(
+                "network {name:?} is still used by {} VM{} ({})",
+                vms.len(),
+                if vms.len() == 1 { "" } else { "s" },
+                vms.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            ))
+            .with_hint("remove those VMs (or fork them onto another network) first"));
+        }
+        let snaps: Vec<String> = self
+            .store
+            .list_snapshots(None)?
+            .into_iter()
+            .filter(|s| s.network.as_deref() == Some(name))
+            .map(|s| format!("{}/{}", s.vm_name, s.name))
+            .collect();
+        if !snaps.is_empty() {
+            return Err(DaemonError::conflict(format!(
+                "network {name:?} is still referenced by {} snapshot{} ({})",
+                snaps.len(),
+                if snaps.len() == 1 { "" } else { "s" },
+                snaps.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            ))
+            .with_hint("remove those snapshots first (`flint snapshots rm`)"));
+        }
+        self.store.delete_network(name)?;
+        self.emit_network("network.removed", name, None);
+        Ok(())
+    }
+
+    fn emit_network(&self, kind: &str, name: &str, message: Option<String>) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let ev = Event {
+            seq,
+            at_ms: now_ms(),
+            kind: kind.to_string(),
+            vm_id: None,
+            vm_name: None,
+            state: None,
+            message: message.or_else(|| Some(format!("network {name}"))),
+            labels: BTreeMap::new(),
+            snapshot: None,
+        };
+        let _ = self.events.send(ev);
+    }
+
+    /// Validate network membership + aliases, allocate the next overlay IP and
+    /// return `(network, network_ip, aliases)`. Caller must hold `network_alloc`
+    /// until the VM row is inserted.
+    fn prepare_network_attach(
+        &self,
+        requested: Option<String>,
+        aliases: &[String],
+        vm_name: &str,
+    ) -> DResult<(Option<String>, Option<String>, Vec<String>)> {
+        let Some(network) = requested.filter(|n| !n.trim().is_empty()) else {
+            if !aliases.is_empty() {
+                return Err(DaemonError::bad_request(
+                    "--alias needs a named network (--network NAME)",
+                )
+                .with_hint("create one with `flint network create app`, then pass `--network app --alias NAME`"));
+            }
+            return Ok((None, None, Vec::new()));
+        };
+        let network = network.trim().to_string();
+        let Some(octet) = self.store.network_octet(&network)? else {
+            return Err(
+                DaemonError::bad_request(format!("no network named {network:?}")).with_hint(
+                    format!(
+                        "create it first: `flint network create {network}` (or `flint network ls`)"
+                    ),
+                ),
+            );
+        };
+        let mut clean_aliases: Vec<String> = Vec::new();
+        for raw in aliases {
+            let alias = raw.trim().to_string();
+            if !names::valid_name(&alias) {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid alias {raw:?}: use lowercase letters, digits, '.', '_' or '-' (max 63 chars)"
+                )));
+            }
+            if alias == vm_name {
+                continue; // the VM's own name already resolves
+            }
+            if clean_aliases.contains(&alias) {
+                return Err(DaemonError::bad_request(format!(
+                    "duplicate alias {alias:?}"
+                )));
+            }
+            clean_aliases.push(alias);
+        }
+        // Names and aliases are unique within a network (across stopped VMs too,
+        // so a restart cannot collide).
+        let rows = self.store.list_vms()?;
+        for row in &rows {
+            if row.info.network.as_deref() != Some(network.as_str()) {
+                continue;
+            }
+            for alias in &clean_aliases {
+                if alias == &row.info.name || row.info.aliases.contains(alias) {
+                    return Err(DaemonError::conflict(format!(
+                        "alias {alias:?} is already used on network {network:?} by {}",
+                        row.info.name
+                    ))
+                    .with_hint("pick another --alias"));
+                }
+            }
+        }
+        let mut used: HashSet<u8> = HashSet::new();
+        for row in &rows {
+            if row.info.network.as_deref() != Some(network.as_str()) {
+                continue;
+            }
+            if let Some(ip) = &row.info.network_ip
+                && let Ok(addr) = ip.parse::<std::net::Ipv4Addr>()
+            {
+                used.insert(addr.octets()[3]);
+            }
+        }
+        let host = (2..=254u8).find(|h| !used.contains(h)).ok_or_else(|| {
+            DaemonError::conflict(format!("network {network:?} is full (253 VMs)"))
+        })?;
+        let ip = format!("10.89.{octet}.{host}");
+        Ok((Some(network), Some(ip), clean_aliases))
+    }
+
+    fn peer_sock_path(&self, vm_id: &str) -> PathBuf {
+        self.cfg.run_dir.join(vm_id).join("peer.sock")
+    }
+
+    fn peer_udp_path(&self, vm_id: &str) -> PathBuf {
+        self.cfg.run_dir.join(vm_id).join("udp.sock")
+    }
+
+    fn network_member_json(&self, info: &VmInfo) -> Option<serde_json::Value> {
+        let ip = info.network_ip.clone()?;
+        Some(serde_json::json!({
+            "name": info.name,
+            "aliases": info.aliases,
+            "ip": ip,
+            "peer_sock": self.peer_sock_path(&info.id).display().to_string(),
+            "udp_sock": self.peer_udp_path(&info.id).display().to_string(),
+        }))
+    }
+
+    /// Current running members of `network` (unknown for a VM's net.json write).
+    fn running_network_members(&self, network: &str) -> DResult<Vec<serde_json::Value>> {
+        let mut out = Vec::new();
+        for row in self.store.list_vms()? {
+            if row.info.network.as_deref() == Some(network)
+                && row.info.state == VmState::Running
+                && let Some(m) = self.network_member_json(&row.info)
+            {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Write `vm_dir/net.json` for one VM about to start/restore.
+    fn write_net_config(&self, row: &VmRow) -> DResult<PathBuf> {
+        let Some(network) = row.info.network.clone() else {
+            return Err(DaemonError::internal("write_net_config without network"));
+        };
+        let Some(ip) = row.info.network_ip.clone() else {
+            return Err(DaemonError::internal(format!(
+                "VM {} has a network but no overlay IP",
+                row.info.name
+            )));
+        };
+        let members = self.running_network_members(&network)?;
+        let cfg = serde_json::json!({
+            "network": network,
+            "name": row.info.name,
+            "aliases": row.info.aliases,
+            "ip": ip,
+            "prefix_len": 24,
+            "peer_sock": self.peer_sock_path(&row.info.id).display().to_string(),
+            "udp_sock": self.peer_udp_path(&row.info.id).display().to_string(),
+            "members": members,
+        });
+        let dir = PathBuf::from(&row.info.vm_dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("net.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&cfg)
+                .map_err(|e| DaemonError::internal(format!("serialize net config: {e}")))?,
+        )?;
+        Ok(path)
+    }
+
+    /// Push the current running-member directory to every running VM on the
+    /// network. Called after a VM starts or leaves; best-effort per peer.
+    async fn publish_network_directory(self: &Arc<Self>, network: &str) -> DResult<()> {
+        let mut members = Vec::new();
+        let mut targets: Vec<StartSpec> = Vec::new();
+        for row in self.store.list_vms()? {
+            if row.info.network.as_deref() != Some(network) || row.info.state != VmState::Running {
+                continue;
+            }
+            if let Some(m) = self.network_member_json(&row.info) {
+                members.push(m);
+            }
+            if let Ok(spec) = self.spec_for(&row) {
+                targets.push(spec);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let req = serde_json::json!({"op": "net_directory", "members": members});
+        let mut tasks = Vec::new();
+        for spec in targets {
+            let backend = self.backend.clone();
+            let req = req.clone();
+            tasks.push(tokio::spawn(async move {
+                let r =
+                    tokio::time::timeout(Duration::from_millis(750), backend.control(&spec, &req))
+                        .await;
+                match r {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::debug!(
+                        vm = %spec.name,
+                        "network directory push failed: {}",
+                        e.body.error
+                    ),
+                    Err(_) => tracing::debug!(vm = %spec.name, "network directory push timed out"),
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        Ok(())
+    }
+
     // -- create / start / stop --------------------------------------------
 
     pub async fn create_vm(self: &Arc<Self>, req: CreateVmRequest) -> DResult<VmInfo> {
@@ -421,6 +726,8 @@ impl Daemon {
                     req.net.clone(),
                     false,
                     req.idle_secs,
+                    req.network.clone(),
+                    req.aliases.clone(),
                 )
                 .await
                 .map(|(vm, _)| vm);
@@ -466,6 +773,9 @@ impl Daemon {
         }
         let net = self.normalize_net(req.net.clone())?;
         let volumes = self.normalize_volumes(&req.volumes)?;
+        let net_guard = self.network_alloc.lock().await;
+        let (network, network_ip, aliases) =
+            self.prepare_network_attach(req.network.clone(), &req.aliases, &name)?;
 
         // Docker semantics: with no CMD, run the image's default command. The CLI
         // falls back to a shell only when the image has none.
@@ -537,6 +847,9 @@ impl Daemon {
             workdir: image.workdir.clone(),
             user: image.user.clone(),
             net,
+            network,
+            network_ip,
+            aliases,
             volumes,
             kernel: image.kernel.display().to_string(),
             rootfs: disk.display().to_string(),
@@ -555,6 +868,7 @@ impl Daemon {
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
+        drop(net_guard);
         dir_guard.keep = true;
         self.emit("vm.created", Some(&row.info), Some(row.info.state), None);
         let db_insert_ms = db_start.elapsed().as_millis() as u64;
@@ -613,6 +927,8 @@ impl Daemon {
         net_override: Option<String>,
         keep_secrets: bool,
         idle_override: Option<u64>,
+        network_override: Option<String>,
+        aliases: Vec<String>,
     ) -> DResult<(VmInfo, CloneTiming)> {
         let total_start = Instant::now();
         let requested_name = match (requested_name, name_prefix) {
@@ -699,6 +1015,13 @@ impl Daemon {
         let console_log = dir.join("console.log");
         let vmm_log = dir.join("vmm.log");
 
+        let net_guard = self.network_alloc.lock().await;
+        let requested_network = match network_override {
+            Some(n) => Some(n),
+            None => snap.network.clone(),
+        };
+        let (network, network_ip, aliases) =
+            self.prepare_network_attach(requested_network, &aliases, &name)?;
         let info = VmInfo {
             id: id.clone(),
             name,
@@ -741,6 +1064,9 @@ impl Daemon {
             workdir: snap.workdir.clone(),
             user: snap.user.clone(),
             net,
+            network,
+            network_ip,
+            aliases,
             volumes: snap.volumes.clone(),
             kernel: snap.path.clone(),
             rootfs: snap.path.clone(),
@@ -760,6 +1086,7 @@ impl Daemon {
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
+        drop(net_guard);
         dir_guard.keep = true;
         self.emit_snapshot(
             "vm.forked",
@@ -878,7 +1205,11 @@ impl Daemon {
         }
         self.validate_start_volumes(&row)?;
         self.check_admission(row.info.mem_mib)?;
-        let spec = self.spec_for(&row)?;
+        let mut spec = self.spec_for(&row)?;
+        if row.info.network.is_some() {
+            let path = self.write_net_config(&row)?;
+            spec.network_config = Some(path);
+        }
         if row.info.parent.is_some() && spec.restore.is_none() {
             return Err(DaemonError::conflict(format!(
                 "VM {} was forked from a snapshot that no longer exists, so it cannot be started",
@@ -971,6 +1302,11 @@ impl Daemon {
                 );
                 self.spawn_net_denied_watcher(&row.info);
                 self.spawn_monitor(spec, pid);
+                if let Some(net) = &row.info.network
+                    && let Err(e) = self.publish_network_directory(net).await
+                {
+                    tracing::debug!(network = %net, "publish network directory: {}", e.body.error);
+                }
                 let timings = StartTimings {
                     spawn_ms,
                     vmm_running_ms: ready.vmm_running_ms.unwrap_or(0),
@@ -1053,6 +1389,9 @@ impl Daemon {
                     Some(VmState::Stopped),
                     Some(message),
                 );
+                if let Some(net) = &row.info.network {
+                    let _ = d.publish_network_directory(net).await;
+                }
             }
         });
     }
@@ -1102,6 +1441,9 @@ impl Daemon {
             Some(VmState::Stopped),
             Some("stopped by user".into()),
         );
+        if let Some(net) = &row.info.network {
+            let _ = self.publish_network_directory(net).await;
+        }
         Ok(row.info)
     }
 
@@ -1259,6 +1601,9 @@ impl Daemon {
         }
         self.locks.lock().unwrap().remove(&id);
         self.emit("vm.removed", Some(&row.info), None, None);
+        if let Some(net) = &row.info.network {
+            let _ = self.publish_network_directory(net).await;
+        }
         self.gc_orphan_fork_snapshot(row.info.parent.as_deref())?;
         Ok(())
     }
@@ -1440,6 +1785,7 @@ impl Daemon {
             cpus: row.info.cpus,
             image: row.info.image.clone(),
             net: row.info.net.clone(),
+            network: row.info.network.clone(),
             volumes: row.info.volumes.clone(),
             agent: row.info.agent,
             labels,
@@ -1483,6 +1829,12 @@ impl Daemon {
             return Err(DaemonError::bad_request(
                 "use either --name or --name-prefix, not both",
             ));
+        }
+        if !req.aliases.is_empty() && count > 1 {
+            return Err(
+                DaemonError::bad_request("--alias only makes sense with a single fork")
+                    .with_hint("give each clone its own --name instead"),
+            );
         }
         let snap = match self.resolve_snapshot(source) {
             Ok(s) => s,
@@ -1558,6 +1910,8 @@ impl Daemon {
             let labels = req.labels.clone();
             let start = req.start;
             let idle_secs = req.idle_secs;
+            let network = req.network.clone();
+            let aliases = req.aliases.clone();
             futures.push(async move {
                 // Stagger starts by a few ms: restoring and syncing eight
                 // guests at once oversubscribes a laptop and inflates every
@@ -1576,6 +1930,8 @@ impl Daemon {
                     None,
                     keep_secrets,
                     idle_secs,
+                    network,
+                    aliases,
                 )
                 .await
             });
@@ -1975,7 +2331,7 @@ impl Daemon {
             mem_mib: info.mem_mib,
             cmdline: row.cmdline_extra.clone(),
             vm_dir: dir.clone(),
-            store: dir,
+            store: dir.clone(),
             vsock_uds: self.cfg.run_dir.join(&info.id).join("vsock.sock"),
             control_sock: self.cfg.run_dir.join(&info.id).join("control.sock"),
             console_log: PathBuf::from(&info.console_log),
@@ -1985,6 +2341,7 @@ impl Daemon {
             env: info.env.clone(),
             ports: info.ports.clone(),
             net: info.net.clone(),
+            network_config: info.network.as_ref().map(|_| dir.join("net.json")),
             volumes: info.volumes.clone(),
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
             expect_agent: restore_agent.unwrap_or(true),
@@ -2035,6 +2392,7 @@ impl Daemon {
             "images-build".to_string(),
             "builtin-agent".to_string(),
             "net-user".to_string(),
+            "networks".to_string(),
             "agent".to_string(),
             "virtio-fs".to_string(),
         ];
@@ -2324,6 +2682,7 @@ impl Daemon {
                     .collect()
             },
             net: w.net.clone(),
+            network: vm.info.network.clone(),
             env: w.env.clone(),
             secrets: w.secret_names.clone(),
             idle_secs: w.idle_secs,
@@ -2672,6 +3031,8 @@ impl Daemon {
             volumes: volumes.clone(),
             labels,
             net: Some(vm_net),
+            network: req.network.clone(),
+            aliases: req.aliases.clone(),
             start: Some(false),
             idle_secs: req.idle_secs,
             ..Default::default()
@@ -3059,6 +3420,8 @@ impl Daemon {
                 None
             },
             idle_secs: req.idle_secs,
+            network: req.network,
+            aliases: req.aliases,
         };
         let result = self
             .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)

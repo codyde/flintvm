@@ -121,6 +121,12 @@ pub struct WorkspaceCreateArgs {
     /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
+    /// Attach the workspace VM to a named network.
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias on the named network (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
     /// Env var for the workspace, KEY=VAL or KEY (repeatable).
     #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
     pub env: Vec<String>,
@@ -188,6 +194,12 @@ pub struct WorkspaceForkArgs {
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
+    /// Join a named network (default: inherit the workspace's network).
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias for a single fork (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -342,6 +354,8 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
         mounts,
         ports,
         net: args.net.clone(),
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
         env,
         secrets,
         host_repo,
@@ -370,6 +384,9 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
             format_mib(ws.mem_mib),
             ws.net
         );
+        if let Some(network) = &ws.network {
+            meta.push_str(&format!(" · network {network}"));
+        }
         if ws.repo_mode != "none" {
             let src = ws.repo_source.as_deref().unwrap_or("repo");
             meta.push_str(&format!(" · repo {src}"));
@@ -598,6 +615,8 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         allow_secrets_in_snapshot: args.allow_secrets_in_snapshot,
         idle_secs: args.idle,
         start: Some(!args.no_start),
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
     };
     let resp = ctx
         .client

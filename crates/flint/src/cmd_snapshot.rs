@@ -211,6 +211,8 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         start: Some(!args.no_start),
         allow_shared_writes: args.allow_shared_writes.then_some(true),
         idle_secs: args.idle,
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
     };
     let resp = ctx
         .client
