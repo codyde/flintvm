@@ -20,6 +20,8 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 | `exec` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `tty?: bool`, `rows?: n`, `cols?: n`, `user?: str` | `{"kind":"started","pid":N}`, then any number of `{"kind":"stdout","data":b64}` / `{"kind":"stderr","data":b64}` (no stderr when `tty`), then `{"kind":"exit","code":N}` or `{"kind":"exit","signal":N}` |
 | `read_file` | `path` | `{"kind":"file","mode":N,"size":N}`, then `{"kind":"chunk","data":b64}` frames, then `{"kind":"eof"}` |
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
+| `service_start` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `user?: str`, `restart?: "no"\|"on-failure"\|"always"` (default `no`), `stop_signal?: str` | `{"kind":"service_started","pid":N}` (pid omitted if the initial start failed; `service_status` then reports `exited(127)` with `error`) |
+| `service_status` | – | `{"kind":"service_status","state":"none"\|"running"\|"exited","pid"?:N,"exit_code"?:N,"signal"?:N,"restarts":N,"error"?:str}` |
 | `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str` | `{"kind":"synced"}` — sets the guest clock and mixes entropy into the RNG; `hostname` additionally sets it in the same op (one round trip after snapshot restore and fork) |
 | `configure` | `hostname?: str`, `net?: {ip, gateway, dns: [str]}` (CIDR `ip`) | `{"kind":"configured"}` |
 | `shutdown` | `reboot?: bool` | `{"kind":"ok"}` then powers off |
@@ -54,6 +56,14 @@ the host sends one `sync` with `hostname` instead of a separate `configure`.
 `127.0.0.1:<port>` in the guest, replies `{"kind":"connected"}`, and the vsock
 connection becomes a raw bidirectional byte pipe (half-close supported).
 
+Live host port changes (`flint port add/rm` and the API `POST
+/v1/vms/{key}/ports` / `DELETE /v1/vms/{key}/ports/{host}`) are daemon-managed:
+flintd opens or closes its host listener and uses this same `tcp_connect` op
+for each accepted connection, so no new guest-agent or VMM control op is
+required. The host listener binds `127.0.0.1` unless the API/CLI supplies an
+explicit IPv4 bind address; fork `HOST+:GUEST` expansion is CLI/daemon API
+behavior and never crosses the agent or VMM wire protocols.
+
 **Image config files** (written by flint-image from the OCI config; all optional):
 `/etc/flint/env` (one `KEY=VALUE` per line, no quoting; blank and `#` lines ignored;
 merged under the request `env`, request wins), `/etc/flint/workdir` (default `cwd`),
@@ -77,6 +87,24 @@ number of managed secrets the agent holds and the number of entries under
 `/run/secrets`. flintd clears secrets and then requires `count == 0 && files == 0`
 before snapshotting a VM that has managed secrets (fail closed); agents advertise the
 op as the `secrets-status` feature.
+
+**`service_start` / `service_status`** supervise the VM's main service (the image
+`ENTRYPOINT` + `CMD` for `flint run -d`). `service_start` runs `argv` as a child of
+PID 1 with the image defaults (`/etc/flint/{env,workdir,user}`, overridden by the
+request fields), redirects stdout/stderr to the guest console, and resolves `user`
+via `/etc/passwd` and `/etc/group`. `restart` controls supervision: `no` (default)
+reports the exit and stops, `on-failure` restarts non-zero/signal exits,
+`always` restarts all exits (100 ms → 1 s backoff). A signal death reports
+`exit_code = 128 + signal` and `signal`; `restarts` counts supervisor restarts.
+On `shutdown`/poweroff the agent sends `stop_signal` (default `SIGTERM`) to the
+service process group before syncing and powering off. Supervision state lives
+in guest memory, so snapshot restore/fork resumes a running service and its
+supervisor. `service_status` returns `state: "none"` before any start, or
+`"running"` / `"exited"` with the fields above. Agents advertise these ops as
+the `service` feature (alongside `virtiofs-mounts`, `secrets`,
+`secrets-status`, `image_exec`, `files`, `tcp_connect`); hosts must check the
+feature from `ping` and tell the user to rebuild older images
+(`flint pull IMAGE --refresh`).
 
 ## 2. VMM vsock UDS (Firecracker hybrid vsock)
 

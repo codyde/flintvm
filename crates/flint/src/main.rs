@@ -3,6 +3,7 @@
 mod cmd_build;
 mod cmd_exec;
 mod cmd_net;
+mod cmd_ports;
 mod cmd_run;
 mod cmd_snapshot;
 mod cmd_system;
@@ -12,6 +13,7 @@ mod daemon;
 mod doctor;
 mod error;
 mod mcp;
+mod publish;
 mod term;
 mod ui;
 
@@ -75,6 +77,8 @@ pub enum Cmd {
     Connect(ConnectArgs),
     /// Copy a file between the host and a VM (NAME:/path).
     Cp(CpArgs),
+    /// Add, remove or list a running VM's published ports.
+    Port(PortArgs),
     /// Stop a VM.
     Stop(NamesArgs),
     /// Start a stopped VM.
@@ -156,8 +160,9 @@ pub struct RunArgs {
     /// Environment variable for the VM (repeatable; KEY inherits from your shell).
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
-    /// Publish a port, host:guest (repeatable).
-    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    /// Publish a port: [ADDR:]HOST:GUEST, e.g. 8080:80 or 0.0.0.0:8080:80
+    /// (binds 127.0.0.1 by default; repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
     pub ports: Vec<String>,
     /// Label the VM, KEY=VAL (repeatable).
     #[arg(long = "label", value_name = "K=V")]
@@ -229,6 +234,36 @@ pub struct NetPolicyArgs {
     pub spec: Option<String>,
 }
 
+#[derive(Args, Debug)]
+pub struct PortArgs {
+    #[command(subcommand)]
+    pub cmd: PortCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PortCmd {
+    /// Publish a host port to a VM: [ADDR:]HOST:GUEST (default 127.0.0.1).
+    Add {
+        #[arg(value_name = "VM")]
+        vm: String,
+        #[arg(value_name = "[ADDR:]HOST:GUEST")]
+        publish: String,
+    },
+    /// Remove a published host port from a VM.
+    Rm {
+        #[arg(value_name = "VM")]
+        vm: String,
+        #[arg(value_name = "HOST")]
+        host: u16,
+    },
+    /// List a VM's published ports.
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(value_name = "VM")]
+        vm: String,
+    },
+}
+
 #[derive(Args, Debug, Default)]
 pub struct LsArgs {
     /// Show only VMs in this state (running, paused, stopped, error).
@@ -240,6 +275,9 @@ pub struct LsArgs {
     /// Add a REASON column for VMs in an error state.
     #[arg(short = 'w', long)]
     pub wide: bool,
+    /// Show forks nested under their source VM.
+    #[arg(long)]
+    pub tree: bool,
 }
 
 #[derive(Args, Debug)]
@@ -405,6 +443,10 @@ pub struct ForkArgs {
     /// write the same host directory).
     #[arg(long)]
     pub allow_shared_writes: bool,
+    /// Publish a port on every clone: [ADDR:]HOST:GUEST, or HOST+:GUEST to
+    /// increment the host port per clone (repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
+    pub ports: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -614,6 +656,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Shell(args) => cmd_exec::shell(&ctx(true)?, args),
         Cmd::Connect(args) => cmd_exec::connect(&ctx(true)?, args),
         Cmd::Cp(args) => cmd_exec::cp(&ctx(true)?, args),
+        Cmd::Port(args) => cmd_ports::run(&ctx(true)?, args),
         Cmd::Stop(args) => cmd_vm::stop(&ctx(true)?, args),
         Cmd::Start(args) => cmd_vm::start(&ctx(true)?, args),
         Cmd::Pause(args) => cmd_vm::pause(&ctx(true)?, args),

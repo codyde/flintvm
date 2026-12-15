@@ -114,6 +114,8 @@ fn workspaces_lifecycle_secrets_fork_remove() {
                 host: 45221,
                 guest: 80,
                 protocol: None,
+                bind: None,
+                stride: None,
             }],
             net: Some("full".into()),
             env: [("FOO".to_string(), "bar".to_string())].into(),
@@ -765,6 +767,274 @@ fn raw_connect_reaches_the_guest_agent() {
         }
         other => panic!("expected pong, got {other:?}"),
     }
+    stop_daemon(&socket, handle);
+}
+
+fn raw_http(socket: &Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut raw = UnixStream::connect(socket).unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    raw.write_all(req.as_bytes()).unwrap();
+    let mut response = String::new();
+    raw.read_to_string(&mut response).unwrap();
+    let status = response
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn api_accepts_service_request_fields_and_nested_image_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    // New create fields: entrypoint, cmd, no_cmd and restart are accepted by
+    // strict ApiJson and reflected in the created VM.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"svc-api","image":"alpine","entrypoint":["/bin/sh"],"cmd":["-c","echo hi"],"no_cmd":false,"restart":"on-failure","start":false}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let vm: VmInfo = serde_json::from_str(&body).unwrap();
+    assert_eq!(vm.cmd, vec!["/bin/sh", "-c", "echo hi"]);
+    let svc = vm.service_spec.expect("service_spec");
+    assert_eq!(svc.argv, vec!["/bin/sh", "-c", "echo hi"]);
+    assert_eq!(svc.restart, RestartPolicy::OnFailure);
+    assert!(vm.service.is_none());
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"svc-nocmd","image":"alpine","cmd":["/bin/true"],"no_cmd":true,"restart":"always"}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let vm: VmInfo = serde_json::from_str(&body).unwrap();
+    assert!(vm.service_spec.is_none(), "--no-cmd must skip the service");
+    assert_eq!(vm.cmd, vec!["/bin/true"]);
+
+    // Nested image config now includes our OCI StopSignal/ExposedPorts fields;
+    // they must pass RequestFields validation (the dev image store may reject
+    // the import itself, but never as an unknown field / invalid body).
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/images/import",
+        r#"{"name":"svc-cfg","path":"/nonexistent.ext4","config":{"entrypoint":["/bin/sh"],"cmd":["-c","true"],"env":["A=1"],"working_dir":"/tmp","user":"nobody","labels":{"k":"v"},"stop_signal":"SIGTERM","exposed_ports":["8080/tcp"]}}"#,
+    );
+    assert_ne!(status, 400, "nested config fields must be allowed: {body}");
+    assert!(!body.contains("unknown field"), "{body}");
+    assert!(!body.contains("invalid request body"), "{body}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn unknown_request_fields_return_400_with_the_field_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad","bogus_field":true}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "bad_request");
+    assert!(
+        v["error"].as_str().unwrap_or("").contains("bogus_field"),
+        "{body}"
+    );
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad2","ports":[{"host":18888,"guest":80,"nested_bogus":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("nested_bogus"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad3","volumes":[{"host":"/tmp","guest":"/x","vol_future":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("vol_future"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/workspaces",
+        r#"{"name":"badws","mounts":[{"host":"/tmp","guest":"/x","mount_future":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("mount_future"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/images/import",
+        r#"{"name":"x","path":"/tmp/x","config":{"future_cfg":1}}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("future_cfg"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/anything/fork",
+        r#"{"ports":[{"host":18080,"guest":80,"fork_future":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("fork_future"), "{body}");
+
+    // The hatchway driver's create body is accepted verbatim.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let hatchway = format!(
+        r#"{{"image":"alpine","name":"hatch","cpus":2,"mem_mib":256,"labels":{{"hatchway.owner":"u"}},"ports":[{{"host":{port},"guest":22}}],"net":"user","start":true}}"#
+    );
+    let (status, body) = raw_http(&socket, "POST", "/v1/vms", &hatchway);
+    assert_eq!(status, 201, "body: {body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hatch/ports",
+        r#"{"host":18081,"guest":80,"port_future":1}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("port_future"), "{body}");
+
+    // Live port API: list/add/remove on a running VM.
+    let c = Client::new(&socket);
+    let p = c
+        .add_vm_port(
+            "hatch",
+            &PortMapping {
+                host: {
+                    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = probe.local_addr().unwrap().port();
+                    drop(probe);
+                    p
+                },
+                guest: 80,
+                protocol: None,
+                bind: None,
+                stride: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p.ports.len(), 2);
+    let listed = c.list_vm_ports("hatch").unwrap();
+    assert_eq!(listed.ports.len(), 2);
+    let added = listed.ports[1].host;
+    let after = c.remove_vm_port("hatch", added).unwrap();
+    assert_eq!(after.ports.len(), 1);
+    assert!(after.ports[0].host == port);
+
+    // Unknown field on an exec body is also a 400 naming it.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hatch/exec",
+        r#"{"argv":["true"],"surprise":1}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("surprise"), "{body}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn client_deserializes_unknown_nested_response_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let vm = c
+        .create_vm(&CreateVmRequest {
+            name: Some("future".into()),
+            ports: vec![PortMapping {
+                host: port,
+                guest: 80,
+                protocol: None,
+                bind: None,
+                stride: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut value = serde_json::to_value(&vm).unwrap();
+    value["ports"][0]["future_field"] = serde_json::json!(true);
+    value["ports"][0]["future_nested"] = serde_json::json!({"a": 1});
+    value["lineage"] = serde_json::json!("snap:future");
+    let body = serde_json::to_vec(&value).unwrap();
+
+    // A mock daemon sends a newer response shape; the real client must accept
+    // it because shared response types are lenient on deserialize.
+    let mock = dir.path().join("mock.sock");
+    let _ = std::fs::remove_file(&mock);
+    let listener = std::os::unix::net::UnixListener::bind(&mock).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = s.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        let _ = s.flush();
+    });
+    let parsed = Client::new(&mock).get_vm("future").unwrap();
+    assert_eq!(parsed.ports[0].host, port);
+    assert_eq!(parsed.lineage.as_deref(), Some("snap:future"));
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&mock);
+
+    // Shared nested response types tolerate future fields too.
+    let ws: WorkspaceInfo = serde_json::from_str(
+        r#"{"name":"w","vm_id":"v","state":"running","image":"alpine","cpus":2,"mem_mib":256,"repo_mode":"none","repo_source":null,"host_repo":null,"base_commit":null,"workdir":"/work","mounts":[{"host":"/h","guest":"/work","future_field":1}],"net":"full","env":{},"secrets":[],"idle_secs":null,"created_at_ms":1,"last_used_at_ms":1,"state_snapshot":null,"warm":false,"ports":[{"host":8080,"guest":80,"future_field":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ws.mounts[0].host, "/h");
+    assert_eq!(ws.ports[0].host, 8080);
+    let cfg: ImageConfigInfo =
+        serde_json::from_str(r#"{"cmd":["true"],"future_field":1}"#).unwrap();
+    assert_eq!(cfg.cmd, vec!["true"]);
     stop_daemon(&socket, handle);
 }
 

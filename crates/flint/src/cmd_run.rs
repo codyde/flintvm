@@ -4,9 +4,7 @@
 use std::io::{IsTerminal, Read, Write};
 use std::time::Instant;
 
-use flint_api::{
-    CreateVmRequest, ExecRequest, PortMapping, VmInfo, format_mib, format_ms, parse_size_mib,
-};
+use flint_api::{CreateVmRequest, ExecRequest, VmInfo, format_mib, format_ms, parse_size_mib};
 
 use crate::Ctx;
 use crate::error::CliError;
@@ -20,13 +18,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         }
         None => None,
     };
-    let mut ports = Vec::new();
-    for p in &args.ports {
-        ports.push(
-            p.parse::<PortMapping>()
-                .map_err(|e| CliError::new(e).hint("use -p HOST:GUEST, e.g. -p 8080:80"))?,
-        );
-    }
+    let ports = crate::publish::parse_many(&args.ports)?;
     let env = crate::parse_kv(&args.env)?;
     let labels = crate::parse_kv(&args.labels)?;
     let volumes = parse_volumes(&args.volumes)?;

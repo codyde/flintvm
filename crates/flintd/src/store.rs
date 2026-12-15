@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS vms (
     cmdline_extra TEXT NOT NULL DEFAULT '',
     volumes TEXT NOT NULL DEFAULT '[]',
     idle_secs INTEGER,
-    paused_reason TEXT
+    paused_reason TEXT,
+    lineage TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -190,6 +191,7 @@ impl StateStore {
             "ALTER TABLE snapshots ADD COLUMN exposed_ports TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE snapshots ADD COLUMN service_spec TEXT",
             "ALTER TABLE snapshots ADD COLUMN service TEXT",
+            "ALTER TABLE vms ADD COLUMN lineage TEXT",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -213,9 +215,9 @@ impl StateStore {
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,exposed_ports,
                 service_spec,service,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason)
+                idle_secs,paused_reason,lineage)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
+                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
             params![
                 i.id,
                 i.name,
@@ -255,6 +257,7 @@ impl StateStore {
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
+                i.lineage,
             ],
         )?;
         Ok(())
@@ -268,7 +271,7 @@ impl StateStore {
                 ports=?15,cmd=?16,exposed_ports=?17,service_spec=?18,service=?19,kernel=?20,
                 rootfs=?21,vm_dir=?22,console_log=?23,vmm_log=?24,
                 workdir=?25,user=?26,net=?27,agent=?28,last_error=?29,cmdline_extra=?30,
-                volumes=?31,idle_secs=?32,paused_reason=?33 WHERE id=?1",
+                volumes=?31,idle_secs=?32,paused_reason=?33,lineage=?34 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -307,6 +310,7 @@ impl StateStore {
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
+                i.lineage,
             ],
         )?;
         Ok(())
@@ -660,6 +664,7 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
                 .unwrap_or(None)
                 .map(|v| v.max(0) as u64),
             paused_reason: r.get("paused_reason").unwrap_or(None),
+            lineage: r.get("lineage").unwrap_or(None),
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
@@ -735,6 +740,8 @@ mod tests {
                     host: 8080,
                     guest: 80,
                     protocol: None,
+                    bind: None,
+                    stride: None,
                 }],
                 cmd: vec!["echo".into(), "hi".into()],
                 exposed_ports: vec![],
@@ -753,6 +760,7 @@ mod tests {
                 last_error: None,
                 idle_secs: None,
                 paused_reason: None,
+                lineage: None,
                 timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),
@@ -776,6 +784,79 @@ mod tests {
         assert_eq!(s.get_vm_by_name("b").unwrap().unwrap().info.mem_mib, 256);
         s.delete_vm("a").unwrap();
         assert!(s.get_vm("a").unwrap().is_none());
+    }
+
+    #[test]
+    fn vm_lineage_service_and_pause_fields_round_trip() {
+        let s = StateStore::open_memory().unwrap();
+        let mut r = row("fields", 512, VmState::Paused);
+        r.info.lineage = Some("snap:app-base".into());
+        r.info.exposed_ports = vec!["8080/tcp".into(), "9090/tcp".into()];
+        r.info.service_spec = Some(ServiceSpec {
+            argv: vec!["postgres".into(), "-c".into(), "fsync=off".into()],
+            env: [("POSTGRES_PASSWORD".into(), "flint".into())].into(),
+            cwd: Some("/tmp".into()),
+            user: Some("postgres".into()),
+            restart: RestartPolicy::OnFailure,
+            stop_signal: Some("SIGTERM".into()),
+        });
+        r.info.service = Some(ServiceStatus {
+            state: ServiceState::Running,
+            pid: Some(112),
+            exit_code: None,
+            signal: None,
+            restarts: 3,
+            error: None,
+        });
+        r.info.idle_secs = Some(42);
+        r.info.paused_reason = Some("idle".into());
+        s.insert_vm(&r).unwrap();
+
+        let got = s.get_vm("fields").unwrap().unwrap().info;
+        assert_eq!(got.lineage.as_deref(), Some("snap:app-base"));
+        assert_eq!(got.exposed_ports, vec!["8080/tcp", "9090/tcp"]);
+        let spec = got.service_spec.clone().expect("service_spec");
+        assert_eq!(spec.argv, vec!["postgres", "-c", "fsync=off"]);
+        assert_eq!(spec.restart, RestartPolicy::OnFailure);
+        assert_eq!(spec.stop_signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(
+            spec.env.get("POSTGRES_PASSWORD").map(String::as_str),
+            Some("flint")
+        );
+        let svc = got.service.clone().expect("service");
+        assert_eq!(svc.state, ServiceState::Running);
+        assert_eq!(svc.pid, Some(112));
+        assert_eq!(svc.restarts, 3);
+        assert_eq!(got.idle_secs, Some(42));
+        assert_eq!(got.paused_reason.as_deref(), Some("idle"));
+
+        // Exercise the UPDATE path/placeholder numbering too.
+        let mut updated = s.get_vm("fields").unwrap().unwrap();
+        updated.info.lineage = Some("ws:blog".into());
+        updated.info.exposed_ports = vec!["443/tcp".into()];
+        updated.info.service_spec.as_mut().unwrap().restart = RestartPolicy::Always;
+        updated.info.service = Some(ServiceStatus {
+            state: ServiceState::Exited,
+            pid: None,
+            exit_code: Some(7),
+            signal: None,
+            restarts: 4,
+            error: Some("boom".into()),
+        });
+        updated.info.idle_secs = Some(0);
+        updated.info.paused_reason = None;
+        s.update_vm(&updated).unwrap();
+        let got = s.get_vm("fields").unwrap().unwrap().info;
+        assert_eq!(got.lineage.as_deref(), Some("ws:blog"));
+        assert_eq!(got.exposed_ports, vec!["443/tcp"]);
+        assert_eq!(got.service_spec.unwrap().restart, RestartPolicy::Always);
+        let svc = got.service.unwrap();
+        assert_eq!(svc.state, ServiceState::Exited);
+        assert_eq!(svc.exit_code, Some(7));
+        assert_eq!(svc.restarts, 4);
+        assert_eq!(svc.error.as_deref(), Some("boom"));
+        assert_eq!(got.idle_secs, Some(0));
+        assert_eq!(got.paused_reason, None);
     }
 
     #[test]

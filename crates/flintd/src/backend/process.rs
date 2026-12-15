@@ -921,6 +921,8 @@ mod tests {
                 host: 2222,
                 guest: 22,
                 protocol: None,
+                bind: None,
+                stride: None,
             }],
             ..Default::default()
         };
