@@ -1,0 +1,18 @@
+# Fixture short-name index. FIXTURE:<name> keys are generated and the file
+# is signed (with a generated fixture-index key) at test time. A real index
+# ships with flintvm's trust roots (milestone 5); this one is for tests.
+schema = 1
+version = 4
+expires = 2099-12-31T00:00:00Z
+
+[[plugins]]
+name = "hello-agent"
+url = "https://hello.example/hello-agent/plugin.toml"
+publisher_key = "FIXTURE:hello-publisher"
+min_release = 3
+
+[[plugins]]
+name = "hatchway"
+url = "https://hatchway.example/hatchway/plugin.toml"
+publisher_key = "FIXTURE:hatchway-publisher"
+min_release = 12

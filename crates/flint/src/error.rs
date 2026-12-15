@@ -6,6 +6,8 @@ use flint_client::Error as ClientError;
 pub struct CliError {
     pub message: String,
     pub hint: Option<String>,
+    /// Stable machine-readable code (`error[code]:`), where one is defined.
+    pub code: Option<String>,
     pub exit: i32,
     /// HTTP status from the daemon, when the error came from the API.
     #[allow(dead_code)]
@@ -17,9 +19,15 @@ impl CliError {
         Self {
             message: message.into(),
             hint: None,
+            code: None,
             exit: 1,
             status: None,
         }
+    }
+
+    pub fn code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
     }
 
     pub fn hint(mut self, hint: impl Into<String>) -> Self {
@@ -40,6 +48,7 @@ impl CliError {
             return Self {
                 message: body.error.clone(),
                 hint: body.hint.clone(),
+                code: None,
                 exit: 1,
                 status: Some(*status),
             };

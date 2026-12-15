@@ -4,6 +4,7 @@ mod cmd_build;
 mod cmd_exec;
 mod cmd_net;
 mod cmd_network;
+mod cmd_plugin;
 mod cmd_ports;
 mod cmd_run;
 mod cmd_snapshot;
@@ -126,6 +127,8 @@ pub enum Cmd {
     Network(NetworkArgs),
     /// Manage the flintvmd daemon.
     Daemon(DaemonArgs),
+    /// Review and install publisher plugins (signed manifests; dry run for now).
+    Plugin(cmd_plugin::PluginArgs),
     /// Print shell completions.
     Completions(CompletionsArgs),
     /// Print version information.
@@ -687,12 +690,21 @@ For all commands: flintvm --help"
         return;
     }
     let cli = Cli::parse();
+    let json = cli.json;
     let code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
             let ui = Ui::new(false, false);
-            eprintln!("{} {}", ui.red("error:"), e.message);
-            if let Some(hint) = &e.hint {
+            match &e.code {
+                // Coded errors keep the API's {error, code, hint} shape under --json.
+                Some(code) if json => eprintln!(
+                    "{}",
+                    serde_json::json!({"error": e.message, "code": code, "hint": e.hint})
+                ),
+                Some(code) => eprintln!("{} {}", ui.red(&format!("error[{code}]:")), e.message),
+                None => eprintln!("{} {}", ui.red("error:"), e.message),
+            }
+            if let (Some(hint), false) = (&e.hint, json && e.code.is_some()) {
                 eprintln!("  {} {hint}", ui.yellow("hint:"));
             }
             e.exit
@@ -723,9 +735,11 @@ fn run(cli: Cli) -> Result<i32, CliError> {
     // flint 0.1 kept its data in ~/.flint: move it before the first command
     // that touches the store. While old VMs still run, `stop` talks to the
     // old daemon so `flint stop --all` can unblock the move.
+    // Plugin commands only read ~/.flintvm/plugins (or nothing at all in a
+    // dry run) and must work while an old store is still in use.
     let migrates = !matches!(
         cli.cmd,
-        Cmd::Completions(_) | Cmd::Version | Cmd::Licenses | Cmd::Migrate
+        Cmd::Completions(_) | Cmd::Version | Cmd::Licenses | Cmd::Migrate | Cmd::Plugin(_)
     );
     if migrates && migrate::uses_default_store(cli.socket.is_some()) {
         match migrate::ensure(&ui) {
@@ -799,6 +813,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         }
         Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
         Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),
+        Cmd::Plugin(args) => cmd_plugin::run(&ctx(false)?, args),
         Cmd::Completions(args) => {
             use clap::CommandFactory as _;
             let mut cmd = Cli::command();

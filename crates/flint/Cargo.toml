@@ -14,6 +14,7 @@ path = "src/main.rs"
 flint-api = { path = "../flint-api" }
 flint-client = { path = "../flint-client" }
 flint-image = { path = "../flint-image" }
+flintvm-plugin = { path = "../flintvm-plugin" }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
 libc = "0.2"
@@ -22,5 +23,6 @@ serde_json = "1"
 
 [dev-dependencies]
 flintd = { path = "../flintd" }
+flintvm-plugin = { path = "../flintvm-plugin", features = ["fixtures"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }

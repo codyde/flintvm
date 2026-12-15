@@ -1,0 +1,57 @@
+# Fixture plugin: a minimal, unrelated publisher. One LaunchAgent that
+# serves a status page on loopback. Not a real program; see ../README.md.
+schema = 1
+name = "hello-agent"
+version = "0.1.0"
+release = 3
+min_flintvm = "0.2.0"
+plugin_api = 1
+description = "Serve a small status page for this Mac on 127.0.0.1:47800"
+
+[publisher]
+id = "example.hello"
+website = "https://hello.example"
+minisign_key = "FIXTURE:hello-publisher"  # replaced by a key generated at test time
+team_id = "HELLO12345"
+
+[[artifacts]]
+id = "hello-agent"
+kind = "executable"
+target = "aarch64-apple-darwin"
+url = "https://hello.example/hello-agent/artifacts/hello-agent"
+sha256 = "94ccb3240e983523258f875268b0108a2c3da6058fcd12cb050ef2adcd4824f4"
+size = 105
+
+[config.title]
+type = "slug"
+default_from = "local-hostname"
+max_length = 24
+
+[config.greeting]
+type = "enum"
+values = ["hello", "howdy"]
+default = "hello"
+
+[permissions]
+inbound = ["127.0.0.1:47800"]
+
+[[files]]
+path = "config/hello.toml"
+format = "toml"
+data = { listen = "127.0.0.1:47800", title = "${config.title}", greeting = "${config.greeting}", state_dir = "${state}" }
+
+[[services]]
+id = "web"
+artifact = "hello-agent"
+args = ["serve", "--config", "${config_dir}/hello.toml"]
+env = { HELLO_LOG = "info" }
+restart = "on-failure"
+throttle_seconds = 5
+health = { kind = "report", expect = "ready", timeout_seconds = 10 }
+
+[upgrade]
+strategy = "stop-and-replace"
+state_schema = 1
+
+[uninstall]
+retain = ["state/visits.log"]

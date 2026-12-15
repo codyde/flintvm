@@ -66,13 +66,15 @@ jobs:
           cargo clippy --locked --all-targets \
             -p flint-api -p flint-client -p flintd -p flint \
             -p flint-proto -p flint-agent-client -p flint-image \
+            -p flintvm-plugin \
             -- -D warnings
 
       - name: Test, pure crates
         run: |
           cargo test --locked \
             -p flint-api -p flint-client -p flintd -p flint \
-            -p flint-proto -p flint-agent-client -p flint-image
+            -p flint-proto -p flint-agent-client -p flint-image \
+            -p flintvm-plugin
 
       - name: Test kernel config drift filter
         run: images/kernel/test-drift-filter.sh

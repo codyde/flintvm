@@ -1,6 +1,7 @@
 # Dependency license audit
 
-Audit date: 2026-12-14. Scope: every third-party crate linked into the flintvm
+Audit date: 2026-12-14; dependency list refreshed 2026-12-15 for the plugin
+crate (`crates/flintvm-plugin`). Scope: every third-party crate linked into the flintvm
 CLI, daemon, VMM, image builder, network stack and guest agent (main workspace
 plus `crates/flint-agent`), and the non-Cargo components bundled in a release.
 This is an engineering license-metadata audit, not legal advice.
@@ -37,7 +38,7 @@ Accepted license identifiers in `about.toml`:
 
 ## Results
 
-- **198 third-party crates** across the two workspaces (deduplicated). Full
+- **262 third-party crates** across the two workspaces (deduplicated). Full
   list: [third_party/dependency-licenses.tsv](../third_party/dependency-licenses.tsv).
 - **No GPL, AGPL or LGPL-only crate is linked.** Every dual/triple-licensed
   crate offers a permissive option that flintvm relies on.
@@ -45,17 +46,18 @@ Accepted license identifiers in `about.toml`:
 
 | Crates | Expression |
 |---:|---|
-| 112 | MIT OR Apache-2.0 |
-| 32 | MIT |
-| 7 | Apache-2.0 OR MIT |
-| 7 | MIT/Apache-2.0 (legacy SPDX form) |
+| 154 | MIT OR Apache-2.0 |
+| 42 | MIT |
+| 13 | Apache-2.0 OR MIT |
+| 10 | MIT/Apache-2.0 (legacy SPDX form) |
 | 6 | Unlicense OR MIT |
 | 5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| 3 | Apache-2.0 |
+| 3 | ISC |
 | 3 | BSD-3-Clause |
 | 2 | Zlib |
 | 2 | 0BSD |
 | 2 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
-| 2 | ISC |
 | 2 | Apache-2.0 OR BSD-3-Clause |
 | 2 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | 1 each | remaining permissive combinations (0BSD, Apache-2.0, BSL-1.0, CC0-1.0, CDLA-Permissive-2.0, MPL-2.0, Unicode-3.0, Zlib, Zstd's BSD-2/3, AWS-LC's ISC/Apache/MIT/BSD) |
@@ -72,6 +74,10 @@ Accepted license identifiers in `about.toml`:
 | `r-efi` | 5.3.0, 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | We rely on the MIT/Apache option; no LGPL code is linked under LGPL terms. |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode data license notice required (preserved in crate sources). |
 | `zlib-rs`, `miniz_oxide`, `ryu`, `dunce`, `zstd-sys` | — | Zlib / BSL-1.0 / CC0-1.0 / BSD-2-Clause / BSD-3-Clause | Permissive, attribution preserved in `third_party/dependency-licenses.tsv` and crate sources. |
+| `minisign-verify` | 0.3.2 | MIT | Plugin manifest/index signature verification in `crates/flintvm-plugin` (linked into `flintvm`). No dependencies. |
+| `plist`, `quick-xml`, `time`, `toml`, `semver` | 1.10.5, 0.42.0, 0.3.55, 1.2.3, 1.0.28 | MIT / MIT OR Apache-2.0 | Plugin plans: LaunchAgent property lists, manifest parsing, version checks (`crates/flintvm-plugin`). |
+| `minisign` (+ `scrypt`, `salsa20`, `pbkdf2`, `hmac`, `ct-codecs`, `rpassword`, `rtoolbox`) | 0.11.0 | MIT / Apache-2.0 / MIT OR Apache-2.0 | **Test and publisher tooling only** (`flintvm-plugin` feature `fixtures`: key generation and signing for fixtures). Not linked into shipped binaries. |
+| `rcgen` (+ `pem`, `yasna`; `x509-parser`/`asn1-rs` family listed by cargo metadata as optional) | 0.14.12 | MIT OR Apache-2.0 / MIT / ISC | **Test and publisher tooling only** (`fixtures` feature): throwaway TLS CA and leaf certificates generated at test time, so no private keys are committed. Not linked into shipped binaries. |
 
 ### cargo-deny findings and fixes (2026-12-14)
 
