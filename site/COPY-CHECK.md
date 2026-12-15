@@ -256,3 +256,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - Mobile: installer command stays on one line (horizontal scroll + right-edge fade) instead of breaking mid-word; copy button copies the full command.
 - Social title (og:title, twitter:title): "flintvm — A Fleet of VMs in your Mac" (user request).
 - Demo snapshot renamed warm → store (user request; avoids confusion with warm restore / warm stop). Captions: flint snapshot app --name store; flint fork store -n N.
+- Hero lead (user copy): "Run Firecracker-style microVMs on Apple silicon. Give each agent an entire fleet of computers. Create, fork and snapshot them. Build workspaces and run Docker images." 'Firecracker-style' not 'Firecracker-based': NOTICE says modeled on Firecracker, shares no Firecracker source. Docker images = OCI images pulled from registries incl. Docker Hub (README, docs/CLI.md pull).
