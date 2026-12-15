@@ -31,6 +31,43 @@ All notable changes to flint are documented here. The format follows
   pre-snapshot secret scrub is unchanged for snapshots/warm stops. VMM control
   `{"op":"stats"}` exposes userspace-net byte/connection counters.
 
+### Performance
+
+- **Cold-cache snapshot restore: 49–53 ms → 25–34 ms p50 with snapshot files
+  evicted** (rootless `msync(MS_INVALIDATE)` method, `mincore`-verified; see
+  `docs/benchmarks.md`). Restore maps the sparse `memory.bin` `MAP_PRIVATE` and previously paid one
+  random disk read per touched 16 KiB page after the vCPUs resumed. On restore,
+  `crates/vmm/src/memory_prefetch.rs` now discovers the file's allocated extents
+  with `SEEK_DATA`/`SEEK_HOLE` (holes/zero pages are never read), warms them via
+  parallel `madvise(MADV_WILLNEED)` over a temporary read-only mapping
+  overlapped with VM/GIC/device setup, and unmaps that mapping before vCPUs run
+  so clone `phys_footprint` (~6 MiB) and copy-on-write fork sharing are
+  unchanged. A cheap `mincore` sample skips all prefetch work on a warm cache.
+  No snapshot format change: existing `ignition-snapshot-v3` snapshots work,
+  dense files and filesystems without hole reporting fall back to whole-file
+  prefetch, and any error is non-fatal.
+  Measured on the M1 Pro (n=20 warm + n=20 cold per config, baseline VMM
+  `9722d1ea141f8089` → prefetch `ba955c3aa339995e`; 512 MiB / 2 GiB, 1–4 vCPU):
+  snapshot-files-evicted cold p50 49–53 ms → **25–34 ms** (**44–48 %** faster
+  at 512 MiB, **31–41 %** at 2 GiB), while warm p50 stays 17.5–19.0 ms. Fork-8
+  cold wall p50 55–59 ms → **37–43 ms**; all clones pinged and per-clone
+  footprint stayed ~6 MiB. These numbers were measured with idle foreign VMMs
+  present; not gate-quality (no zero-foreign window was available on the
+  shared M1). The older 0.2–1.2 s soak-warmup/first-restore figure was not
+  re-measured with prefetch and is kept only as a historical caveat.
+- **Cold-cache restore benchmark** (`bench/bench.py coldrestore`): rootless
+  cold cache via `msync(MS_INVALIDATE)` on each snapshot file (verified with
+  `mincore`: 0 resident pages, no sudo/copy), warm+cold p50/p95 at 1/2/4 vCPU
+  and configurable RAM, and cold fork-8 fan-out, plus cold-restore breakdown
+  fields in `Restore-breakdown` (`prefetch`).
+
+### Tests
+
+- 8 unit tests in `crates/vmm/src/memory_prefetch.rs` for extent discovery,
+  hole skipping, chunk/worker planning, asynchronous prefetch, warm-cache skip
+  and non-fatal no-op paths; `cargo test -p flint-vmm` 77/77 passed and
+  `tests/e2e-mac.sh` 35/35 passed (after merging main).
+
 ## [0.1.3] - 2026-12-14
 
 **Snapshots, forks and warm stops of VMs with secrets now fail closed unless
@@ -341,9 +378,10 @@ workloads — there is no security boundary between guest and host yet.
 - Snapshots and forks via the CLI are limited to VMs with at most 2 vCPUs in
   this release (the 4-vCPU restore soak passes 200 sequential + 4×16 concurrent
   restores, but the CLI guard stays).
-- Restore outliers: the first restore after the snapshot memory file leaves
-  the page cache takes 0.2–1.2 s, and about one restore in 500 shows a ~1 s
-  first reply (under investigation; medians are unaffected).
+- Restore outliers (pre-prefetch historical caveat, not re-measured with
+  prefetch): the first restore after the snapshot memory file leaves the page
+  cache took 0.2–1.2 s in soak warmups, and about one restore in 500 shows a
+  ~1 s first reply (under investigation; medians are unaffected).
 - Userspace networking is IPv4-only; `-p` forwards bind host loopback;
   `socket_vmnet` needs its privileged daemon.
 - Snapshots are host- and VMM-build-specific (no host fingerprint check yet)

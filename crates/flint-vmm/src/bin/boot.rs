@@ -2745,6 +2745,19 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     //    modified), and every restore maps the SAME base vnode, so its page
     //    cache stays warm across launches. No per-instance memory clone.
     let basef = fs::File::open(&root_paths.memory)?;
+    // Discover the sparse file's allocated extents before closing the fd. We
+    // prefetch these into the page cache with MADV_WILLNEED, overlapped with
+    // VM/GIC/device setup, so the guest's first touches don't pay one random
+    // cold disk read per 16 KiB fault. Existing v3 snapshots work unchanged:
+    // SEEK_DATA/SEEK_HOLE reads the layout already on disk. Any failure here is
+    // non-fatal; restore falls back to the previous lazy-fault path.
+    let mut root_extents = match flint_vmm::memory_prefetch::data_extents(&basef, mem_size) {
+        Ok(extents) => extents,
+        Err(e) => {
+            log::debug!("snapshot memory extent scan failed: {e}");
+            Vec::new()
+        }
+    };
     let host = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -2761,6 +2774,27 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     drop(basef); // the mapping keeps the underlying file alive after the fd closes
     let host_addr = host as u64;
     let t_mmap = restore_start.elapsed();
+    let start_prefetch =
+        |extents: Vec<flint_vmm::memory_prefetch::Extent>| -> Option<flint_vmm::memory_prefetch::PrefetchHandle> {
+            if extents.is_empty() {
+                None
+            } else {
+                Some(flint_vmm::memory_prefetch::prefetch_async(
+                    &root_paths.memory,
+                    mem_size as usize,
+                    extents,
+                    flint_vmm::memory_prefetch::PREFETCH_THREADS,
+                ))
+            }
+        };
+    // Single-layer (full) snapshot: start prefetching immediately so it
+    // overlaps the VM/GIC/device setup below. Diff chains write into the
+    // mapping in step 2b, so they start prefetch after the overlay instead.
+    let mut prefetch = if chain.len() == 1 {
+        start_prefetch(std::mem::take(&mut root_extents))
+    } else {
+        None
+    };
 
     // 2b. Overlay each Diff layer in order onto the MAP_PRIVATE mapping. Writes
     //     copy-on-write to private anon pages (the base file stays immutable),
@@ -2780,6 +2814,9 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
             chain.len() - 1,
             leaf.name
         );
+        // Now that the private overlay writes are done, prefetch the root's
+        // still-file-backed pages for the remaining setup window.
+        prefetch = start_prefetch(std::mem::take(&mut root_extents));
     }
     let t_diff = restore_start.elapsed();
 
@@ -3038,11 +3075,18 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     }
 
     eprintln!("== flint restore == (no kernel boot; resuming from saved PC)");
+    // Ensure every prefetch worker has finished before the vCPUs run. On a
+    // warm cache this wait is ~0 because the workers finished during setup.
+    let t_prefetch_join = std::time::Instant::now();
+    if let Some(p) = prefetch.take() {
+        p.wait();
+    }
+    let t_prefetch_wait = t_prefetch_join.elapsed();
     let total = restore_start.elapsed();
     let us = |d: std::time::Duration| d.as_micros();
     log::info!(
         "Restore-breakdown = chain:{}us read:{}us clone:{}us mmap:{}us diff:{}us \
-         vm:{}us gic:{}us map:{}us protect:{}us dev:{}us total:{}us",
+         vm:{}us gic:{}us map:{}us protect:{}us dev:{}us prefetch:{}us total:{}us",
         us(t_chain),
         us(t_read - t_chain),
         us(t_clone - t_read),
@@ -3053,6 +3097,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
         us(t_map - t_gic),
         us(t_protect - t_map),
         us(t_dev - t_protect),
+        us(t_prefetch_wait),
         us(total),
     );
     log::info!("Restore-time = {} ms", total.as_millis());

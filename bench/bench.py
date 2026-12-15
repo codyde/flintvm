@@ -23,6 +23,7 @@ Only the Python standard library is used. No sudo anywhere.
 """
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -114,6 +115,124 @@ def vm_stat():
 
 FOOT_RE = re.compile(r"Footprint:\s+([\d.]+)\s*(KB|MB|GB)")
 
+# ----------------------------------------------------------------- cold cache
+#
+# Cold-cache snapshot restore without sudo. `purge` needs root, so we evict the
+# snapshot's files from the unified buffer cache ourselves: map each file
+# PROT_READ/MAP_SHARED and call msync(MS_INVALIDATE). On macOS that drops all
+# clean cached pages for the vnode (verified with mincore: resident pages go to
+# zero). It does not modify the file or require a copy. Mapping a 512 MiB file is
+# virtual-only; the syscall itself took ~0.4 ms in profiling.
+
+_LIBC = None
+
+
+def _libc():
+    global _LIBC
+    if _LIBC is None:
+        libc = ctypes.CDLL("libc.dylib", use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        _LIBC = libc
+    return _LIBC
+
+
+def evict_file_cache(path):
+    """Drop a file's clean pages from the macOS unified buffer cache.
+    Returns True on success. Requires no privileges."""
+    size = path.stat().st_size
+    if size == 0:
+        return True
+    libc = _libc()
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, size, 1, 1, fd, 0)  # PROT_READ, MAP_SHARED
+        if addr == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            rc = libc.msync(ctypes.c_void_p(addr), ctypes.c_size_t(size), 2)  # MS_INVALIDATE
+            return rc == 0
+        finally:
+            libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(size))
+    finally:
+        os.close(fd)
+
+
+def file_resident_pages(path):
+    """Count resident host pages in a file using mincore (verification only)."""
+    size = path.stat().st_size
+    if size == 0:
+        return 0
+    libc = _libc()
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, size, 1, 1, fd, 0)
+        if addr == ctypes.c_void_p(-1).value:
+            return -1
+        n = (size + 16383) // 16384
+        vec = (ctypes.c_char * n)()
+        try:
+            if libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec) != 0:
+                return -1
+            return sum(1 for b in vec if ord(b) & 1)
+        finally:
+            libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(size))
+    finally:
+        os.close(fd)
+
+
+def evict_snapshot(snap_dir):
+    """Evict every regular file in a snapshot directory. Returns list of failed paths."""
+    failed = []
+    for p in sorted(Path(snap_dir).rglob("*")):
+        if p.is_file() and not evict_file_cache(p):
+            failed.append(str(p))
+    return failed
+
+
+RESTORE_BD_RE = re.compile(r"Restore-breakdown = (.*)")
+
+
+def parse_restore_breakdown(logpath):
+    """Parse the VMM's Restore-breakdown line into {stage: milliseconds}."""
+    try:
+        text = Path(logpath).read_text(errors="replace")
+    except OSError:
+        return {}
+    m = RESTORE_BD_RE.search(text)
+    if not m:
+        return {}
+    out = {}
+    for tok in m.group(1).split():
+        if ":" not in tok:
+            continue
+        k, v = tok.split(":", 1)
+        if v.endswith("us"):
+            try:
+                out[k] = float(v[:-2]) / 1000.0
+            except ValueError:
+                pass
+    return out
+
+
+def summarize_breakdown(rows):
+    if not rows:
+        return {}
+    keys = sorted({k for r in rows for k in r})
+    out = {}
+    for k in keys:
+        vals = [r[k] for r in rows if k in r]
+        if vals:
+            out[k] = {"p50": percentiles(vals).get("p50"),
+                      "p95": round(sorted(vals)[min(len(vals) - 1, max(0, int(0.95 * len(vals)) - 1))], 2)}
+    return out
+
+
+
 
 def phys_footprint_mib(pid):
     rc, out = run(["footprint", "-p", str(pid)])
@@ -140,6 +259,7 @@ def percentiles(samples):
         "min": round(s[0], 2),
         "p50": round(q(0.50), 2),
         "p90": round(q(0.90), 2),
+        "p95": round(q(0.95), 2),
         "p99": round(q(0.99), 2),
         "max": round(s[-1], 2),
         "mean": round(statistics.fmean(s), 2),
@@ -644,6 +764,146 @@ def bench_restore(b, n):
     return section, payload
 
 
+def bench_coldrestore(b, cpus_list, n_warm, n_cold, fork_n, fork_reps):
+    section = "restore-cold"
+    print(f"\n== cold-cache restore: cpus={cpus_list} mem={b.mem_mib} MiB "
+          f"warm_n={n_warm} cold_n={n_cold} fork={fork_n}x{fork_reps}")
+    if not b.wait_quiet(section):
+        return section, {"skipped": "host busy"}
+    results = []
+    for cpus in cpus_list:
+        b.vcpus = cpus
+        snap = f"cold-{b.mem_mib}m-{cpus}cpu"
+        if not make_snapshot(b, name=snap, smp=cpus):
+            results.append({"cpus": cpus, "mem_mib": b.mem_mib, "error": "snapshot failed"})
+            continue
+        snap_dir = b.store / "snapshots" / snap
+        # Flush dirty snapshot writes so MS_INVALIDATE can evict every page.
+        subprocess.run(["sync"], check=False)
+        # One untimed warmup so "warm" really means every snapshot page is cached.
+        wp, wms, wpong = b.cycle(f"cr-warmup-{cpus}", restore=snap, ping_timeout=60.0)
+        if wms is None:
+            b.fail(section, f"{cpus}cpu warmup restore failed: {wpong}", wp)
+        b.stop(wp)
+        print(f"  {cpus} vCPU: snapshot ready, warmup {wms and round(wms, 1)} ms")
+
+        def run_batch(kind, n):
+            samples, footprints, bds, failures = [], [], [], 0
+            for i in range(n):
+                if kind == "cold":
+                    failed = evict_snapshot(snap_dir)
+                    if failed:
+                        failures += 1
+                        b.fail(section, f"{cpus}cpu cold evict failed for {failed}")
+                        break
+                    if i == 0:
+                        # One-time proof the cache is actually cold (out of band).
+                        res = file_resident_pages(snap_dir / "memory.bin")
+                        print(f"    [cold check] memory.bin resident pages after eviction: {res}")
+                        if res != 0:
+                            failures += 1
+                            b.fail(section, f"{cpus}cpu eviction left {res} resident pages")
+                            break
+                p, ms, pong = b.cycle(f"cr-{kind}-{cpus}-{i}", restore=snap, ping_timeout=60.0)
+                if ms is None:
+                    failures += 1
+                    b.fail(section, f"{cpus}cpu {kind} restore {i} failed: {pong}", p)
+                    b.stop(p)
+                    continue
+                logpath = p._flint["log"]
+                if i < 3:
+                    fp = phys_footprint_mib(p.pid)
+                    if fp is not None:
+                        footprints.append(fp)
+                b.stop(p)
+                samples.append(ms)
+                bd = parse_restore_breakdown(logpath)
+                if bd:
+                    bds.append(bd)
+                if i % 5 == 0:
+                    print(f"    {kind} {i:3d}  {ms:7.1f} ms")
+            stats = percentiles(samples)
+            return {
+                "n": n, "failures": failures,
+                "samples_ms": [round(x, 2) for x in samples],
+                "stats": stats,
+                "footprint_mib": {
+                    "p50": percentiles(footprints).get("p50"),
+                    "max": max(footprints) if footprints else None,
+                },
+                "breakdown_ms": summarize_breakdown(bds),
+            }
+
+        warm = run_batch("warm", n_warm)
+        cold = run_batch("cold", n_cold)
+        print(f"  {cpus} vCPU warm p50={warm['stats'].get('p50')} ms p95={warm['stats'].get('p95')} ms; "
+              f"cold p50={cold['stats'].get('p50')} ms p95={cold['stats'].get('p95')} ms")
+
+        fork_cold = None
+        if fork_n:
+            snap_dir = b.store / "snapshots" / snap
+            walls, individuals, failures, footprints = [], [], 0, []
+            for rep in range(fork_reps):
+                failed = evict_snapshot(snap_dir)
+                if failed:
+                    failures += 1
+                    b.fail(section, f"{cpus}cpu fork cold evict failed for {failed}")
+                    break
+                t0 = time.monotonic()
+                procs = [b.start(f"cr-fork-{cpus}-{rep}-{k}", restore=snap) for k in range(fork_n)]
+                replied, lock = {}, threading.Lock()
+                deadline = time.monotonic() + 60.0
+
+                def wait_clone(p):
+                    try:
+                        t, _ = wait_ping(p._flint["vsock"], deadline)
+                        with lock:
+                            replied[p.pid] = (t - t0) * 1000.0
+                    except (TimeoutError, OSError, EOFError, ValueError):
+                        pass
+
+                threads = [threading.Thread(target=wait_clone, args=(p,), daemon=True) for p in procs]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=max(0.1, deadline - time.monotonic()))
+                failures += len(procs) - len(replied)
+                individuals += list(replied.values())
+                rep_fp = [phys_footprint_mib(p.pid) for p in procs if p.pid in replied]
+                footprints += [f for f in rep_fp if f]
+                wall = max(replied.values()) if replied else None
+                for p in procs:
+                    b.stop(p)
+                if wall:
+                    walls.append(wall)
+                print(f"    fork-{fork_n} cold rep {rep}: {len(replied)}/{fork_n} replied, wall {wall and round(wall, 1)} ms")
+            fork_cold = {
+                "n": fork_n, "reps": fork_reps, "failures": failures,
+                "wall_ms": [round(x, 2) for x in walls],
+                "wall_stats": percentiles(walls),
+                "clone_stats": percentiles(individuals),
+                "footprint_mib": {
+                    "p50": percentiles(footprints).get("p50"),
+                    "max": max(footprints) if footprints else None,
+                },
+            }
+            print(f"    fork-{fork_n} cold wall p50={fork_cold['wall_stats'].get('p50')} ms "
+                  f"p95={fork_cold['wall_stats'].get('p95')} ms")
+
+        rec = {
+            "cpus": cpus, "mem_mib": b.mem_mib,
+            "warm": warm, "cold": cold,
+            "fork_cold": fork_cold,
+            "cold_method": "msync(MS_INVALIDATE) on MAP_SHARED PROT_READ mapping of every snapshot file; no sudo",
+            "loadavg": loadavg(), "other_vmms": other_vmms(b.spawned),
+            "pressure": pressure_level(), "mem_after": vm_stat(),
+        }
+        results.append(rec)
+        b.save(f"restore-cold-{cpus}cpu-{b.mem_mib}mib", rec)
+    return section, {"mem_mib": b.mem_mib, "results": results,
+                     "loadavg": loadavg(), "other_vmms": other_vmms(b.spawned)}
+
+
 def bench_fork(b, sizes, reps=3):
     section = "fork"
     print(f"\n== fork fan-out, N={sizes}")
@@ -1082,7 +1342,7 @@ def bench_net(b):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["setup", "cold", "restore", "fork", "density", "soak", "soak4", "net", "all", "report"])
+    ap.add_argument("command", choices=["setup", "cold", "restore", "coldrestore", "fork", "density", "soak", "soak4", "net", "all", "report"])
     ap.add_argument("--vmm", default=str(DEFAULT_VMM))
     ap.add_argument("--assets", default=str(DEFAULT_ASSETS))
     ap.add_argument("--work", default=str(DEFAULT_WORK))
@@ -1091,6 +1351,8 @@ def main():
     ap.add_argument("--mem", type=int, default=512, help="guest MiB")
     ap.add_argument("--n-cold", type=int, default=50)
     ap.add_argument("--n-restore", type=int, default=50)
+    ap.add_argument("--n-cold-restore", type=int, default=20, help="cold-cache restore samples per CPU count")
+    ap.add_argument("--cold-fork", type=int, default=8, help="fork N clones from a cold snapshot (0=off)")
     ap.add_argument("--n-soak", type=int, default=500)
     ap.add_argument("--n-soak4", type=int, default=200, help="sequential 4-vCPU restores")
     ap.add_argument("--soak4-rounds", type=int, default=4)
@@ -1130,6 +1392,11 @@ def main():
                 b.save(name, payload)
         elif args.command == "restore":
             name, payload = bench_restore(b, args.n_restore)
+            b.save(name, payload)
+        elif args.command == "coldrestore":
+            cpus_list = [int(x) for x in args.cpus.split(",")]
+            name, payload = bench_coldrestore(b, cpus_list, args.n_restore, args.n_cold_restore,
+                                              args.cold_fork, args.fork_reps)
             b.save(name, payload)
         elif args.command == "fork":
             name, payload = bench_fork(b, [int(x) for x in args.fork.split(",")], args.fork_reps)

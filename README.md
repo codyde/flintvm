@@ -282,9 +282,12 @@ and the raw JSON are in [docs/benchmarks.md](docs/benchmarks.md) (2026-12-14,
 | Agent ping | 0.24 ms p50 | vsock |
 
 That is **0 failures across ~1,800 VM lifecycles** in the soak and 4-vCPU restore
-runs. Known outliers are listed in [docs/benchmarks.md](docs/benchmarks.md): the
-first restore after the snapshot's memory file leaves the page cache costs
-0.2–1.2 s, and about one restore in 500 shows a ~1 s first reply (open item).
+runs. With snapshot files evicted from the page cache by the rootless `msync`
+method in [docs/benchmarks.md](docs/benchmarks.md), parallel extent prefetch cuts
+restore from 49–53 ms to **25–34 ms p50** (warm 18–19 ms; measured with idle
+foreign VMMs present; not gate-quality); about one restore in 500 still shows a
+~1 s first reply (open item). An older 0.2–1.2 s soak-warmup caveat has not been
+re-measured with prefetch.
 
 First-run experience on 0.1.3, measured end to end: `install.sh` **0.43 s**,
 then `flint run alpine -- uname -a` **2.38 s** including the 1.57 s image pull;
@@ -342,8 +345,11 @@ flint 0.1 is usable today, with deliberate limits:
   over vsock and mirrored in `/run/secrets`; snapshots clear them, but snapshots
   themselves are plaintext at rest.
 - **Restore outliers.** About one restore in 500 shows a ~1 s first reply
-  (under investigation; medians are unaffected), and the first restore after
-  the snapshot's memory file leaves the page cache takes 0.2–1.2 s.
+  (under investigation; medians are unaffected). With snapshot files evicted,
+  sparse-extent prefetch brings a cold 512 MiB–2 GiB restore to 25–34 ms p50
+  (warm 18–19 ms; measured with idle foreign VMMs present; not gate-quality; see
+  [docs/benchmarks.md](docs/benchmarks.md)). The older 0.2–1.2 s
+  soak-warmup/first-restore caveat has not been re-measured with prefetch.
 - **Snapshots are host-specific.** They encode CPU and device state for a
   specific VMM build. There is no host fingerprint check yet, so restoring on
   another macOS build or chip is unsupported and untested. Snapshots are not a

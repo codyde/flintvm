@@ -18,6 +18,7 @@
 pub mod device_manager;
 pub mod dirty;
 pub mod fuzz;
+pub mod memory_prefetch;
 pub mod names;
 pub mod reset;
 pub mod snapshot;
