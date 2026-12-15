@@ -28,10 +28,10 @@ BENCH=0
 fail() { echo "FAIL  $*" >&2; exit 1; }
 pass() { echo "PASS  $*"; }
 [ "$(uname -s)" = Darwin ] || fail "run this on the macOS testbed"
-for f in "$FLINT" "$FLINTD" "$VMM" "$KERNEL"; do
-  [ -f "$f" ] && [ -x "$f" ] || fail "missing executable/asset: $f"
+for f in "$FLINT" "$FLINTD" "$VMM"; do
+  [ -f "$f" ] && [ -x "$f" ] || fail "missing executable: $f"
 done
-for f in "$AGENT" ${IMG:+"$IMG"}; do
+for f in "$KERNEL" "$AGENT" ${IMG:+"$IMG"}; do
   [ -f "$f" ] || fail "missing asset: $f"
 done
 
