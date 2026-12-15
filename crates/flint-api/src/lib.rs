@@ -116,7 +116,6 @@ impl std::str::FromStr for VmState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct PortMapping {
     pub host: u16,
     pub guest: u16,
@@ -356,7 +355,6 @@ pub struct ForkResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceMount {
     pub host: String,
     pub guest: String,
@@ -560,7 +558,6 @@ pub struct WorkspaceList {
 
 /// A host directory shared into the guest over virtio-fs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Volume {
     /// Absolute host directory path.
     pub host: String,
@@ -855,7 +852,6 @@ pub struct PullImageResponse {
 /// Image-level defaults (OCI config subset) carried by images created by
 /// `flint build` and imported disks. Additive: older clients omit it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImageConfigInfo {
     #[serde(default)]
     pub entrypoint: Vec<String>,
@@ -1237,6 +1233,23 @@ mod tests {
             decode_exec_event(r#"{"error":"boom"}"#).unwrap(),
             ExecEvent::Error("boom".into())
         );
+    }
+
+    #[test]
+    fn shared_types_ignore_future_fields_in_responses() {
+        let p: PortMapping =
+            serde_json::from_str(r#"{"host":8080,"guest":80,"bind":null,"future_field":true}"#)
+                .unwrap();
+        assert_eq!(p.host, 8080);
+        let v: Volume =
+            serde_json::from_str(r#"{"host":"/h","guest":"/g","future_field":true}"#).unwrap();
+        assert_eq!(v.guest, "/g");
+        let m: WorkspaceMount =
+            serde_json::from_str(r#"{"host":"/h","guest":"/g","future_field":true}"#).unwrap();
+        assert_eq!(m.host, "/h");
+        let c: ImageConfigInfo =
+            serde_json::from_str(r#"{"cmd":["sh"],"future_field":true}"#).unwrap();
+        assert_eq!(c.cmd, vec!["sh"]);
     }
 
     #[test]

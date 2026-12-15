@@ -215,11 +215,15 @@ POST /v1/shutdown                  graceful daemon exit
 
 Errors are `{"error": "...", "code": "...", "hint": "..."}` with a 4xx/5xx status.
 The CLI prints the error and hint as two lines and exits non-zero. Request
-bodies use strict deserialization (`deny_unknown_fields`): unknown fields return
-HTTP 400 (`code: bad_request`) naming the offending field. `VmInfo` / `ls
---json` includes `lineage` (`snap:<snapshot>` or `ws:<workspace>`) and `parent`
-(snapshot id) for forks, plus `ports[].bind` when a non-default bind address is
-configured.
+bodies are strict: unknown top-level fields (request structs) and unknown
+fields inside shared nested request objects (`ports`, `volumes`, `mounts`,
+`config`) return HTTP 400 (`code: bad_request`) naming the offending field.
+Shared response types (`PortMapping`, `Volume`, `WorkspaceMount`,
+`ImageConfigInfo`) stay lenient when clients deserialize responses, so a newer
+daemon can add fields without breaking older CLIs/MCP/third-party clients.
+`VmInfo` / `ls --json` includes `lineage` (`snap:<snapshot>` or
+`ws:<workspace>`) and `parent` (snapshot id) for forks, plus `ports[].bind`
+when a non-default bind address is configured.
 
 ### Event schema (`GET /v1/events`, SSE)
 

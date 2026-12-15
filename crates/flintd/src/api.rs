@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -29,26 +28,148 @@ use crate::images::ProgressFn;
 use crate::manager::Daemon;
 use crate::store::VmRow;
 
-/// Strict JSON body extractor: deserialisation failures (including unknown
-/// fields via `deny_unknown_fields`) become a 400 `ApiErrorBody` naming the
-/// offending field instead of axum's default 422 plain-text rejection.
+/// Request-side unknown-field validation. Request-only structs use
+/// `deny_unknown_fields`; shared response/request types (PortMapping, Volume,
+/// WorkspaceMount, ImageConfigInfo) stay lenient on deserialize so clients can
+/// read responses from a newer daemon, while nested request objects are
+/// checked here before deserialisation.
+trait RequestFields {
+    fn check_fields(_value: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn check_keys(value: &serde_json::Value, allowed: &[&str]) -> Result<(), String> {
+    if let Some(obj) = value.as_object() {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("unknown field `{key}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_array<T: RequestFields>(value: &serde_json::Value, field: &str) -> Result<(), String> {
+    if let Some(arr) = value.get(field).and_then(|v| v.as_array()) {
+        for item in arr {
+            T::check_fields(item)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_nested<T: RequestFields>(value: &serde_json::Value, field: &str) -> Result<(), String> {
+    if let Some(item) = value.get(field)
+        && !item.is_null()
+    {
+        T::check_fields(item)?;
+    }
+    Ok(())
+}
+
+impl RequestFields for flint_api::PortMapping {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(value, &["host", "guest", "protocol", "bind", "stride"])
+    }
+}
+
+impl RequestFields for Volume {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(value, &["host", "guest", "read_only"])
+    }
+}
+
+impl RequestFields for WorkspaceMount {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(value, &["host", "guest", "read_only"])
+    }
+}
+
+impl RequestFields for ImageConfigInfo {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(
+            value,
+            &["entrypoint", "cmd", "env", "working_dir", "user", "labels"],
+        )
+    }
+}
+
+impl RequestFields for CreateVmRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")?;
+        check_array::<Volume>(value, "volumes")
+    }
+}
+
+impl RequestFields for ForkRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")
+    }
+}
+
+impl RequestFields for WorkspaceCreateRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")?;
+        check_array::<WorkspaceMount>(value, "mounts")
+    }
+}
+
+impl RequestFields for WorkspaceForkRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")
+    }
+}
+
+impl RequestFields for ImportImageRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_nested::<ImageConfigInfo>(value, "config")
+    }
+}
+
+macro_rules! no_nested_request_fields {
+    ($($t:ty),* $(,)?) => {
+        $(impl RequestFields for $t {})*
+    };
+}
+no_nested_request_fields!(
+    CreateSnapshotRequest,
+    PruneSnapshotsRequest,
+    WorkspaceSecretsUpdate,
+    WorkspaceStopRequest,
+    WorkspacePullRequest,
+    PullImageRequest,
+    BuildImageRequest,
+);
+
+/// Strict JSON body extractor: deserialisation failures and unknown fields in
+/// request-only types or nested shared types become a 400 `ApiErrorBody`
+/// naming the offending field instead of axum's default 422 plain-text
+/// rejection. Shared response types themselves remain lenient.
 pub struct ApiJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for ApiJson<T>
 where
     S: Send + Sync,
-    axum::Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    T: serde::de::DeserializeOwned + RequestFields,
 {
     type Rejection = DaemonError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        match axum::Json::<T>::from_request(req, state).await {
-            Ok(axum::Json(v)) => Ok(ApiJson(v)),
-            Err(rej) => Err(DaemonError::bad_request(format!(
-                "invalid request body: {}",
-                rej.body_text()
-            ))),
-        }
+        let value = match axum::Json::<serde_json::Value>::from_request(req, state).await {
+            Ok(axum::Json(v)) => v,
+            Err(rej) => {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid request body: {}",
+                    rej.body_text()
+                )));
+            }
+        };
+        T::check_fields(&value)
+            .map_err(|m| DaemonError::bad_request(format!("invalid request body: {m}")))?;
+        serde_json::from_value::<T>(value)
+            .map(ApiJson)
+            .map_err(|e| DaemonError::bad_request(format!("invalid request body: {e}")))
     }
 }
 

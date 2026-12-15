@@ -54,9 +54,12 @@ All notable changes to flint are documented here. The format follows
   `ws:<workspace>`) and `--tree` to nest forks under their source VM; `VmInfo`
   JSON carries `lineage`.
 - **Strict request bodies.** API request types use `deny_unknown_fields` and a
-  custom JSON extractor: unknown fields return HTTP 400 with the field name.
-  The hatchway driver (`vmd-flint`) sends only known fields, so no compatibility
-  exceptions were needed.
+  custom JSON extractor that also validates nested objects for shared types:
+  unknown fields in requests return HTTP 400 with the field name. Shared
+  response/request types (`PortMapping`, `Volume`, `WorkspaceMount`,
+  `ImageConfigInfo`) remain lenient on deserialize so clients can read
+  responses from a newer daemon. The hatchway driver (`vmd-flint`) sends only
+  known fields, so no compatibility exceptions were needed.
 - **Papercuts.** `flint rm` reports snapshots removed with a VM (`removed N
   snapshot(s): a, b`), `flint snapshots rm` on a missing name hints that
   snapshots go with their VM, and removing a running VM hints the exact force
