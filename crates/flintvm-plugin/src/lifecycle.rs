@@ -50,6 +50,8 @@ pub struct Machine {
     pub flintvm_version: String,
     pub keychain: Box<dyn SecretStore>,
     pub launchd: Box<dyn Launchd>,
+    /// The main flintvmd socket (image registration, session revocation).
+    pub daemon_socket: PathBuf,
 }
 
 impl Machine {
@@ -67,6 +69,7 @@ impl Machine {
             flintvm_version: flintvm_version.to_string(),
             keychain: keychain::default_store()?,
             launchd: launchd::default_launchd(),
+            daemon_socket: crate::daemon::main_socket(),
         })
     }
 
@@ -261,6 +264,43 @@ fn stage_release(
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn daemon(mc: &Machine) -> flint_client::Client {
+    flint_client::Client::new(&mc.daemon_socket)
+}
+
+/// Register the plan's guest images with flintvmd by digest, for this
+/// installation. Only the manager does this; plugins can't import images.
+fn register_images(mc: &Machine, layout: &Layout, p: &Plan, installation: &str) -> Result<()> {
+    let Some(v) = &p.vms else { return Ok(()) };
+    for img in &v.images {
+        let path = layout.release(p.plugin.release).join(&img.id);
+        daemon(mc)
+            .plugin_image(&flint_api::PluginImageRequest {
+                installation: installation.to_string(),
+                alias: img.id.clone(),
+                path: path.to_string_lossy().into_owned(),
+                sha256: img.sha256.clone(),
+            })
+            .map_err(|e| match e.status() {
+                Some(_) => Error::new(code::DAEMON_FAILED, format!("flintvmd refused image {}: {e}", img.id)),
+                None => Error::new(
+                    code::DAEMON_UNAVAILABLE,
+                    format!("{} manages VMs and needs flintvmd, which is not running", p.plugin.name),
+                )
+                .hint("start it with `flintvm daemon start` (or `flintvm daemon install` to start it at login), then retry"),
+            })?;
+    }
+    Ok(())
+}
+
+/// End every daemon session of an installation (its connections and
+/// streams close). Best effort: a stopped daemon has none.
+fn revoke_daemon(mc: &Machine, p: &Plan, installation: &str) {
+    if p.vms.is_some() {
+        let _ = daemon(mc).plugin_revoke(installation);
+    }
 }
 
 /// Plist files flintvm owns for one plugin in the LaunchAgents directory.
@@ -705,6 +745,7 @@ fn install_locked(
     crash_at("enrolled");
 
     configure(mc, layout, &p)?;
+    register_images(mc, layout, &p, &installation)?;
     advance(&mut j, Step::Configured)?;
     crash_at("configured");
 
@@ -736,6 +777,7 @@ fn install_locked(
     ui.say("Starting services");
     if let Err(e) = activate(mc, layout, &p) {
         let _ = stop_all(mc, &p);
+        revoke_daemon(mc, &p, &installation);
         rc.state = InstallState::Failed;
         rc.updated_at = fsx::now();
         store.write_receipt(&rc)?;
@@ -987,7 +1029,9 @@ pub fn upgrade(
     }
     ui.say(&format!("Stopping {} {}", name, old_receipt.version));
     stop_all(mc, &old.plan)?;
+    revoke_daemon(mc, &old.plan, &old_receipt.installation);
     configure(mc, &layout, &p)?;
+    register_images(mc, &layout, &p, &old_receipt.installation)?;
     let mut rc = old_receipt.clone();
     rc.version = m.version.clone();
     rc.release = m.release;
@@ -1060,6 +1104,8 @@ pub struct RemoveSummary {
     pub remote: String,
     pub keychain_items_deleted: usize,
     pub retained: Vec<String>,
+    /// VMs the plugin created, left running or stopped under local control.
+    pub vms_left: Vec<String>,
 }
 
 /// Remove a plugin: stop and unload its jobs, revoke its remote identity if
@@ -1111,6 +1157,26 @@ pub fn remove(mc: &Machine, name: &str, purge: bool, ui: &mut dyn Ui) -> Result<
         mc.launchd.bootout(l)?;
     }
     crash_at("rm-booted-out");
+    let uses_daemon = manifest.as_ref().is_some_and(|m| m.flintvmd.is_some());
+    if uses_daemon && let Some(inst) = &installation {
+        let _ = daemon(mc).plugin_revoke(inst);
+    }
+    // VMs the plugin created stay, under your control (never reclaimed by a
+    // reinstall, which gets a new installation ID).
+    let vms_left: Vec<String> = installation
+        .as_ref()
+        .filter(|_| uses_daemon)
+        .and_then(|inst| {
+            let labels = std::collections::BTreeMap::from([(
+                flint_api::OWNER_LABEL.to_string(),
+                inst.clone(),
+            )]);
+            daemon(mc).list_vms_with_labels(&labels).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v.name)
+        .collect();
 
     let mut remote = "not-needed".to_string();
     if let (Some(m), Some(inst)) = (&manifest, &installation)
@@ -1210,7 +1276,24 @@ pub fn remove(mc: &Machine, name: &str, purge: bool, ui: &mut dyn Ui) -> Result<
             .iter()
             .map(|r| layout.root.join(r).to_string_lossy().into_owned())
             .collect(),
+        vms_left,
     })
+}
+
+/// `plugin adopt NAME VM…`: explicitly move unowned VMs (and their
+/// snapshots) into this installation's flintvmd namespace.
+pub fn adopt(mc: &Machine, name: &str, vms: &[String]) -> Result<flint_api::PluginAdoptResponse> {
+    let rc = require_receipt(&mc.store(), name)?;
+    daemon(mc)
+        .plugin_adopt(
+            &rc.installation,
+            &flint_api::PluginAdoptRequest { vms: vms.to_vec() },
+        )
+        .map_err(|e| match e.status() {
+            Some(_) => Error::new(code::DAEMON_FAILED, e.to_string()),
+            None => Error::new(code::DAEMON_UNAVAILABLE, "flintvmd is not running")
+                .hint("flintvm daemon start"),
+        })
 }
 
 /// `plugin auth NAME login`: (re)run the login with the same installation,
@@ -1270,6 +1353,7 @@ pub fn auth_logout(mc: &Machine, name: &str, ui: &mut dyn Ui) -> Result<String> 
         ));
     };
     stop_all(mc, &inst.plan)?;
+    revoke_daemon(mc, &inst.plan, &rc.installation);
     let mut remote = "not-needed".to_string();
     if !a.revoke_args.is_empty() && !rc.outputs.is_empty() {
         ui.say("Revoking the remote identity");

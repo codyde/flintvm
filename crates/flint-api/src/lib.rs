@@ -1706,6 +1706,138 @@ pub fn new_id() -> String {
     format!("{:012x}", z & 0xffff_ffff_ffff)
 }
 
+// ---------------------------------------------------------------------------
+// Plugins: the restricted listener (PROTOCOL.md §7)
+// ---------------------------------------------------------------------------
+
+/// The reserved label naming the plugin installation that owns a VM,
+/// snapshot or image. Set only by the daemon (scoped creates and explicit
+/// adoption); every API request that tries to set it is refused.
+pub const OWNER_LABEL: &str = "flint.owner";
+
+/// VM names in a plugin's namespace are stored as `plugin.<tag>.<name>`;
+/// local creates may not use this prefix.
+pub const PLUGIN_NAME_PREFIX: &str = "plugin.";
+
+/// What one plugin installation's daemon client may do, from its verified
+/// manifest (`[flintvmd]`). The daemon enforces every field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginGrants {
+    pub operations: Vec<String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub guest_vsock_ports: Vec<u32>,
+    #[serde(default)]
+    pub guest_tcp_ports: Vec<u16>,
+    /// `127.0.0.1:auto|PORT:GUEST`.
+    #[serde(default)]
+    pub forward: Vec<String>,
+    pub max_vms: u32,
+    pub max_cpus_per_vm: u32,
+    pub max_total_mem_mib: u64,
+    /// Image alias → sha256 of the registered guest disk.
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+    /// Allowed egress presets (`none`, `dev`, `llm`).
+    #[serde(default)]
+    pub egress: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_egress: Option<String>,
+    #[serde(default)]
+    pub default_env: BTreeMap<String, String>,
+}
+
+/// `POST /v1/plugins/sessions` (main socket only): mint a capability for one
+/// plugin service. The flintvm launcher calls this; plugins never see it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSessionRequest {
+    /// Installation ID (`i_` + 16 hex): the owner of everything it creates.
+    pub installation: String,
+    pub plugin: String,
+    pub release: u64,
+    pub service: String,
+    pub grants: PluginGrants,
+    /// Session lifetime (default 600, at most 3600). Connections close when
+    /// it ends; the client asks its launcher for a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginSession {
+    /// Opaque; presented on the restricted socket as `FLINTVM-CAP <token>\n`.
+    pub token: String,
+    /// The restricted listener's socket path.
+    pub socket: String,
+    pub expires_in: u64,
+}
+
+/// `POST /v1/plugins/images` (main socket only): register a verified guest
+/// disk as an installation's image alias.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginImageRequest {
+    pub installation: String,
+    pub alias: String,
+    /// A path the flintvm manager staged and verified.
+    pub path: String,
+    pub sha256: String,
+}
+
+/// `POST /v1/plugins/{installation}/adopt` (main socket only): explicitly
+/// move unowned VMs (and their snapshots) into an installation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginAdoptRequest {
+    pub vms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginAdoptResponse {
+    pub adopted: Vec<String>,
+    pub snapshots: usize,
+}
+
+/// One event on the restricted listener's `/v1/events`: owned objects only,
+/// no labels or messages, a per-subscription sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedEvent {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub kind: String,
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<VmState>,
+}
+
+/// The short namespace tag for an installation (8 hex).
+pub fn plugin_tag(installation: &str) -> String {
+    // FNV-1a 64 → 8 hex: stable, dependency-free; collisions only cost a
+    // name clash between two installations, never access (owner is the label).
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in installation.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h >> 32) as u32 ^ h as u32)
+}
+
+/// Whether a string looks like an installation ID (`i_` + 16 hex).
+pub fn is_installation_id(s: &str) -> bool {
+    s.len() == 18
+        && s.starts_with("i_")
+        && s[2..]
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

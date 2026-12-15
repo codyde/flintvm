@@ -306,6 +306,8 @@ pub struct Daemon {
     pub(crate) builtin_agent_lock: tokio::sync::Mutex<()>,
     /// Serialises named-network IP allocation + insert (parallel forks).
     network_alloc: AsyncMutex<()>,
+    /// Plugin capabilities and sessions on the restricted listener.
+    pub plugins: crate::scoped::Sessions,
 }
 
 impl Daemon {
@@ -356,6 +358,7 @@ impl Daemon {
             shutdown_tx,
             builtin_agent_lock: tokio::sync::Mutex::new(()),
             network_alloc: AsyncMutex::new(()),
+            plugins: crate::scoped::Sessions::default(),
         }))
     }
 
@@ -1370,6 +1373,9 @@ impl Daemon {
             self.prepare_network_attach(requested_network, &aliases, &name)?;
         let merged_labels = {
             let mut merged = snap.labels.clone();
+            // A clone belongs to whoever forks it: never inherit a plugin
+            // owner (the restricted listener passes its own in `labels`).
+            merged.remove(flint_api::OWNER_LABEL);
             merged.extend(labels);
             merged.insert(
                 "forked-from".to_string(),

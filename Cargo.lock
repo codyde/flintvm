@@ -842,6 +842,8 @@ name = "flintvm-plugin"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "flint-api",
+ "flint-client",
  "flintvm-plugin",
  "hex",
  "libc",

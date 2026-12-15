@@ -11,7 +11,8 @@
 //! Authorization is the manifest's credential table: readers may `get`; the
 //! writer may `put`, `delete` and `get` back what it writes (to roll back).
 //! Codes: `not_found`, `denied`, `keychain_locked`, `keychain_failed`,
-//! `protocol`, `unsupported` (`daemon`, until milestone 3).
+//! `protocol`. `daemon` is answered by the launcher for the manifest's
+//! flintvmd service (crate::daemon); anyone else asking gets `denied`.
 //!
 //! Every value that crosses the broker is remembered for log redaction.
 
@@ -99,8 +100,8 @@ impl<'a> Broker<'a> {
         let op = crate::frame::op(v);
         if op == "daemon" {
             return Some(error(
-                "unsupported",
-                "the flintvmd capability arrives with flintvm plugin milestone 3",
+                "denied",
+                "only the plugin's [flintvmd] service may open daemon connections",
             ));
         }
         if !matches!(op, "get" | "put" | "delete") {
@@ -217,7 +218,7 @@ mod tests {
             r(json!({"op":"delete","credential":"model-keys"}))["existed"],
             false
         );
-        assert_eq!(r(json!({"op":"daemon"}))["code"], "unsupported");
+        assert_eq!(r(json!({"op":"daemon"}))["code"], "denied");
         assert!(b.handle(&json!({"op":"report","status":"ready"})).is_none());
         assert_eq!(b.secrets.lock().unwrap().as_slice(), [b"k1".to_vec()]);
     }

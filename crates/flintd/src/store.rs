@@ -602,6 +602,16 @@ impl StateStore {
         Ok(rows)
     }
 
+    /// Replace a snapshot's labels (plugin adoption stamps the owner).
+    pub fn set_snapshot_labels(&self, id: &str, labels: &BTreeMap<String, String>) -> Result<()> {
+        let json = serde_json::to_string(labels).unwrap_or_else(|_| "{}".into());
+        self.conn.lock().unwrap().execute(
+            "UPDATE snapshots SET labels=?1 WHERE id=?2",
+            rusqlite::params![json, id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_snapshot(&self, id: &str) -> Result<()> {
         self.conn
             .lock()

@@ -248,9 +248,39 @@ pub fn router(d: Arc<Daemon>) -> Router {
             get(get_network).delete(delete_network),
         )
         .route("/v1/events", get(events))
+        .route("/v1/plugins/sessions", post(plugin_session))
+        .route(
+            "/v1/plugins/{installation}/sessions",
+            axum::routing::delete(plugin_revoke),
+        )
+        .route("/v1/plugins/images", post(plugin_image))
+        .route("/v1/plugins/{installation}/adopt", post(plugin_adopt))
         .route("/v1/shutdown", post(shutdown))
         .fallback(not_found)
         .with_state(d)
+}
+
+/// Plugin-owned objects are stamped only by the restricted listener and
+/// explicit adoption; local requests may not use the owner label or the
+/// plugin name namespace.
+fn reserved_label(labels: &std::collections::BTreeMap<String, String>) -> DResult<()> {
+    if labels.contains_key(OWNER_LABEL) {
+        return Err(DaemonError::bad_request(format!(
+            "the label {OWNER_LABEL:?} is reserved for flintvm plugins"
+        )));
+    }
+    Ok(())
+}
+
+fn reserved_name(name: Option<&str>) -> DResult<()> {
+    if let Some(n) = name
+        && n.starts_with(PLUGIN_NAME_PREFIX)
+    {
+        return Err(DaemonError::bad_request(format!(
+            "names starting with {PLUGIN_NAME_PREFIX:?} are reserved for flintvm plugins"
+        )));
+    }
+    Ok(())
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -271,7 +301,7 @@ async fn info(State(d): State<Arc<Daemon>>) -> Json<Info> {
     Json(d.info())
 }
 
-fn label_filters(q: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn label_filters(q: &[(String, String)]) -> Vec<(String, String)> {
     q.iter()
         .filter(|(k, _)| k == "label")
         .filter_map(|(_, v)| v.split_once('='))
@@ -335,6 +365,8 @@ async fn create_vm(
     State(d): State<Arc<Daemon>>,
     ApiJson(req): ApiJson<CreateVmRequest>,
 ) -> DResult<Response> {
+    reserved_label(&req.labels)?;
+    reserved_name(req.name.as_deref())?;
     let info = d.create_vm(req).await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
 }
@@ -346,7 +378,7 @@ async fn get_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResul
 #[derive(Debug, Default, Deserialize)]
 pub struct DeleteQuery {
     #[serde(default)]
-    force: Option<String>,
+    pub(crate) force: Option<String>,
 }
 
 async fn delete_vm(
@@ -463,7 +495,7 @@ async fn connect_vm(
 // exec: chunked NDJSON
 // ---------------------------------------------------------------------------
 
-fn no_agent_error(info: &VmInfo) -> DaemonError {
+pub(crate) fn no_agent_error(info: &VmInfo) -> DaemonError {
     DaemonError::unavailable(
         format!("VM {} has no reachable guest agent", info.name),
         "the console is available with `flintvm logs NAME`; if the image was built without flint-agent, pull it again",
@@ -474,10 +506,10 @@ fn no_agent_error(info: &VmInfo) -> DaemonError {
 pub struct ExecQuery {
     /// `raw` sends the request JSON in `X-Flint-Exec` and stdin in the body.
     #[serde(default)]
-    stdin: Option<String>,
+    pub(crate) stdin: Option<String>,
 }
 
-async fn exec_vm(
+pub(crate) async fn exec_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Query(q): Query<ExecQuery>,
@@ -948,12 +980,12 @@ where
 #[derive(Debug, Default, Deserialize)]
 pub struct LogQuery {
     #[serde(default)]
-    follow: Option<String>,
+    pub(crate) follow: Option<String>,
     #[serde(default)]
-    tail: Option<usize>,
+    pub(crate) tail: Option<usize>,
     /// "console" (default) or "vmm" for VMM diagnostics/events.
     #[serde(default)]
-    source: Option<String>,
+    pub(crate) source: Option<String>,
 }
 
 async fn net_policy_get(
@@ -984,7 +1016,7 @@ async fn net_log_get(
     Ok(Json(d.net_log(&key, since, limit).await?))
 }
 
-async fn logs_vm(
+pub(crate) async fn logs_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Query(q): Query<LogQuery>,
@@ -1080,12 +1112,12 @@ async fn logs_vm(
 
 #[derive(Debug, Deserialize)]
 pub struct FileQuery {
-    path: String,
+    pub(crate) path: String,
     #[serde(default)]
-    mode: Option<String>,
+    pub(crate) mode: Option<String>,
 }
 
-async fn download_file(
+pub(crate) async fn download_file(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Query(q): Query<FileQuery>,
@@ -1158,7 +1190,7 @@ impl std::io::Read for ChannelReader {
     }
 }
 
-async fn upload_file(
+pub(crate) async fn upload_file(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
     Query(q): Query<FileQuery>,
@@ -1226,6 +1258,7 @@ async fn snapshot_vm(
     Path(key): Path<String>,
     ApiJson(req): ApiJson<CreateSnapshotRequest>,
 ) -> DResult<Response> {
+    reserved_label(&req.labels)?;
     let snap = d
         .snapshot_vm_with_fork_options(
             &key,
@@ -1282,6 +1315,9 @@ async fn fork_vm(
     Path(key): Path<String>,
     ApiJson(req): ApiJson<ForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
+    reserved_label(&req.labels)?;
+    reserved_name(req.name.as_deref())?;
+    reserved_name(req.name_prefix.as_deref())?;
     Ok(Json(d.fork_snapshot(&key, req).await?))
 }
 
@@ -1329,6 +1365,7 @@ async fn create_workspace(
     State(d): State<Arc<Daemon>>,
     ApiJson(req): ApiJson<WorkspaceCreateRequest>,
 ) -> DResult<Json<WorkspaceInfo>> {
+    reserved_name(Some(&req.name))?;
     Ok(Json(d.create_workspace(req).await?))
 }
 
@@ -1372,6 +1409,8 @@ async fn fork_workspace(
     Path(name): Path<String>,
     ApiJson(req): ApiJson<WorkspaceForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
+    reserved_name(req.name.as_deref())?;
+    reserved_name(req.name_prefix.as_deref())?;
     Ok(Json(d.fork_workspace(&name, req).await?))
 }
 
@@ -1544,6 +1583,8 @@ async fn import_image(
     State(d): State<Arc<Daemon>>,
     ApiJson(req): ApiJson<ImportImageRequest>,
 ) -> DResult<Response> {
+    reserved_label(&req.labels)?;
+    reserved_name(Some(&req.name))?;
     let path = std::path::PathBuf::from(&req.path);
     let info = d
         .images
@@ -1589,6 +1630,45 @@ async fn events(
             }
         });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+// ---------------------------------------------------------------------------
+// plugins (main socket only; see scoped.rs for the restricted listener)
+// ---------------------------------------------------------------------------
+
+no_nested_request_fields!(PluginSessionRequest, PluginImageRequest, PluginAdoptRequest);
+
+async fn plugin_session(
+    State(d): State<Arc<Daemon>>,
+    ApiJson(req): ApiJson<PluginSessionRequest>,
+) -> DResult<Response> {
+    let socket = crate::scoped::socket_path(&d.cfg.socket);
+    let s = d.plugins.mint(req, &socket)?;
+    Ok((StatusCode::CREATED, Json(s)).into_response())
+}
+
+async fn plugin_revoke(
+    State(d): State<Arc<Daemon>>,
+    Path(installation): Path<String>,
+) -> Json<serde_json::Value> {
+    let n = d.plugins.revoke(&installation);
+    Json(serde_json::json!({ "revoked": n }))
+}
+
+async fn plugin_image(
+    State(d): State<Arc<Daemon>>,
+    ApiJson(req): ApiJson<PluginImageRequest>,
+) -> DResult<Response> {
+    let info = crate::scoped::register_image(&d, req).await?;
+    Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+async fn plugin_adopt(
+    State(d): State<Arc<Daemon>>,
+    Path(installation): Path<String>,
+    ApiJson(req): ApiJson<PluginAdoptRequest>,
+) -> DResult<Json<PluginAdoptResponse>> {
+    Ok(Json(crate::scoped::adopt(&d, &installation, req)?))
 }
 
 async fn shutdown(State(d): State<Arc<Daemon>>) -> Json<serde_json::Value> {

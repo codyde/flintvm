@@ -317,7 +317,22 @@ pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i
         machine.keychain.as_ref(),
         std::sync::Arc::new(Mutex::new(secrets)),
     );
-    match run(&layout, &agent, &broker, &mut health) {
+    // The manifest's flintvmd client may ask for daemon connections.
+    let link = match (&installed.plan.vms, agent.flintvmd_client) {
+        (Some(v), true) => Some(crate::daemon::DaemonLink::new(
+            crate::daemon::main_socket(),
+            flint_api::PluginSessionRequest {
+                installation: receipt.installation.clone(),
+                plugin: plugin.to_string(),
+                release,
+                service: service.to_string(),
+                grants: crate::daemon::grants_from_plan(v),
+                ttl_secs: None,
+            },
+        )),
+        _ => None,
+    };
+    match run(&layout, &agent, &broker, link.as_ref(), &mut health) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("flintvm plugin launch {plugin}/{service}: {e}");
@@ -334,6 +349,7 @@ fn run(
     layout: &Layout,
     agent: &crate::plan::PlanAgent,
     broker: &crate::broker::Broker<'_>,
+    link: Option<&crate::daemon::DaemonLink>,
     health: &mut Health,
 ) -> Result<i32> {
     let fail =
@@ -376,6 +392,29 @@ fn run(
             let mut writer = sock;
             scope.spawn(move || {
                 while let Ok(v) = frame::read_frame(&mut reader) {
+                    if frame::op(&v) == "daemon" {
+                        let sent = match link.map(|l| (l, l.connect())) {
+                            Some((l, Ok(conn))) => {
+                                use std::os::fd::AsRawFd;
+                                crate::fdpass::send_frame_with_fd(&writer, &l.ok_frame(), conn.as_raw_fd())
+                                    .is_ok()
+                            }
+                            Some((_, Err(e))) => frame::write_frame(
+                                &mut writer,
+                                &json!({"op": "error", "code": e.code, "message": e.message}),
+                            )
+                            .is_ok(),
+                            None => frame::write_frame(
+                                &mut writer,
+                                &json!({"op": "error", "code": "denied", "message": "this service is not the plugin's flintvmd client"}),
+                            )
+                            .is_ok(),
+                        };
+                        if !sent {
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(reply) = broker.handle(&v) {
                         if frame::write_frame(&mut writer, &reply).is_err() {
                             break;

@@ -103,4 +103,8 @@ pub mod code {
     pub const UPGRADE_FAILED: &str = "upgrade_failed";
     pub const ARTIFACT_CHANGED: &str = "artifact_changed";
     pub const SERVICE_UNKNOWN: &str = "service_unknown";
+
+    // Milestone 3: the scoped daemon.
+    pub const DAEMON_UNAVAILABLE: &str = "daemon_unavailable";
+    pub const DAEMON_FAILED: &str = "daemon_failed";
 }

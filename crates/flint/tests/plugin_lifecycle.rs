@@ -33,6 +33,8 @@ struct Lab {
     world: World,
     home: tempfile::TempDir,
     port: u16,
+    /// A flintvmd for plugins that declare [flintvmd].
+    daemon: Option<PathBuf>,
     /// The prepared manifest as first signed; every edit starts from it.
     base: String,
 }
@@ -58,6 +60,7 @@ impl Lab {
             world,
             home,
             port,
+            daemon: None,
             base,
         };
         lab.publish(|t| t.to_string());
@@ -101,6 +104,9 @@ impl Lab {
             .env("NO_COLOR", "1")
             .env_remove("FLINTVM_PLUGIN_CRASH_AT")
             .stdin(std::process::Stdio::null());
+        if let Some(d) = &self.daemon {
+            c.env("FLINTVM_SOCKET", d);
+        }
         c
     }
 
@@ -1100,6 +1106,83 @@ fn real_hatchway_host_helper() {
     }
 }
 
+/// Start an in-process flintvmd (fake VMM) for this lab.
+fn start_daemon(lab: &mut Lab) -> flint_client::Client {
+    let dir = lab.home.path().join("d");
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("vmlinux"), b"fake-kernel").unwrap();
+    std::fs::write(assets.join("alpine.ext4"), vec![0u8; 16 * 1024]).unwrap();
+    let mut cfg = flintd::Config::resolve(true, Some(dir.clone()));
+    cfg.socket = dir.join("flintvmd.sock");
+    cfg.fake_boot_ms = 5;
+    cfg.boot_timeout = Duration::from_secs(5);
+    let socket = cfg.socket.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(flintd::server::serve(cfg));
+    });
+    flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("flintvmd");
+    lab.daemon = Some(socket.clone());
+    flint_client::Client::new(socket)
+}
+
+fn scoped_daemon_through_the_launcher() {
+    let mut lab = Lab::new();
+    let main = start_daemon(&mut lab);
+    lab.publish(|t| {
+        t.replace("HELLO_LOG = \"info\"", "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"")
+            .replace(
+                "[[files]]",
+                "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+            )
+    });
+    lab.install();
+    // A local VM the plugin must never see.
+    main.create_vm(&flint_api::CreateVmRequest {
+        name: Some("local-only".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let page = lab.page().expect("status page");
+    let d = &page["daemon"];
+    assert_eq!(
+        d["status"], "200",
+        "a capability connection from the launcher: {page}"
+    );
+    assert_eq!(
+        d["vms"],
+        serde_json::json!([]),
+        "the local VM is not in the plugin's namespace: {page}"
+    );
+    // The plugin's own VM is visible once it exists (adopted explicitly here).
+    let st = lab.status();
+    let inst = st["installation"].as_str().unwrap().to_string();
+    let out = lab.ok(&["plugin", "adopt", "hello-agent", "local-only"]);
+    assert!(out.contains("now manages local-only"), "{out}");
+    let page = lab.page().unwrap();
+    assert_eq!(
+        page["daemon"]["vms"],
+        serde_json::json!(["local-only"]),
+        "{page}"
+    );
+    // Removal revokes the sessions and reports the VM left behind.
+    let out = lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    assert!(
+        out.contains("1 VMs it created stay") && out.contains("local-only"),
+        "{out}"
+    );
+    let left = main.get_vm("local-only").unwrap();
+    assert_eq!(
+        left.labels.get(flint_api::OWNER_LABEL).map(String::as_str),
+        Some(inst.as_str())
+    );
+    let _ = main.shutdown();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Running as the hello-agent fixture program?
@@ -1143,6 +1226,10 @@ fn main() {
         (
             "launcher_refuses_a_changed_program",
             launcher_refuses_a_changed_program,
+        ),
+        (
+            "scoped_daemon_through_the_launcher",
+            scoped_daemon_through_the_launcher,
         ),
         ("contract_transcripts", contract_transcripts),
         ("real_hatchway_host_helper", real_hatchway_host_helper),

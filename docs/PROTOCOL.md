@@ -242,3 +242,97 @@ fields for forward-compatible clients; request-only and nested request types are
 validated strictly. `--net none` without `network` remains "no NIC"; with
 `network` it is accepted as policy `none` on the userspace NIC (same-network
 peers only).
+
+## 6. Restricted listener for plugins (milestone 3)
+
+Plugins never see `flintvmd.sock`. flintvmd serves a second socket beside it,
+`flintvmd-plugins.sock` (mode 0600), that speaks a small, owner-scoped subset
+of the API. Access is by capability: the plugin's launcher (`flintvm plugin
+launch`, see [plugins.md](plugins.md#7-running-under-flintvm-the-plugin-channel))
+mints a session on the main socket, connects to the restricted socket,
+presents the token, and hands the connected socket to the plugin's declared
+flintvmd service with `SCM_RIGHTS`.
+
+### Main-socket administration (the local user and `flintvm plugin`)
+
+| endpoint | body / response |
+|---|---|
+| `POST /v1/plugins/sessions` | `PluginSessionRequest{installation, plugin, release, service, grants: PluginGrants, ttl_secs?}` → `PluginSession{token, socket, expires_in}`. TTL default 600 s, max 3600 s. Grants are validated (closed operation and event lists, no vsock 5252, loopback forwards, presets `none`/`dev`/`llm`, images as `alias → sha256`) |
+| `DELETE /v1/plugins/{installation}/sessions` | `{"revoked": n}`: ends every session of the installation and closes its open connections and streams |
+| `POST /v1/plugins/images` | `PluginImageRequest{installation, alias, path, sha256}` → `ImageInfo`. Verifies the SHA-256, imports as `plugin.<tag>.<alias>.<sha12>` with labels `flint.owner`, `flint.plugin_image`, `flint.digest` |
+| `POST /v1/plugins/{installation}/adopt` | `PluginAdoptRequest{vms}` → `PluginAdoptResponse{adopted, snapshots}`. Stamps unowned, non-workspace VMs and their snapshots; never moves a VM between installations |
+
+`<tag>` is `flint_api::plugin_tag(installation)` (8 hex). Images are only
+registered by `flintvm plugin install`/`upgrade` from the verified release;
+a plugin can't import anything.
+
+### Handshake
+
+```text
+→ FLINTVM-CAP <token>\n
+← OK <seconds left>\n          then HTTP/1.1 on the same connection
+← DENIED\n                     unknown, expired or revoked token; the socket closes
+```
+
+The line must arrive within 5 s. A connection is bound to its session: when
+the session expires or is revoked, the connection and anything upgraded or
+streamed on it close, and requests still in flight get 401
+`capability_expired`. The launcher opens one connection per `daemon` request
+(one HTTP request or one upgrade) and renews its session before expiry.
+
+### Ownership
+
+Everything a session creates carries the reserved label
+`flint.owner=<installation>`: VMs on create and fork, snapshots (inherited
+from the VM), registered images. The label is never shown to the plugin, and
+the main API refuses it in create, fork, snapshot and image import
+(400 `bad_request`, "reserved"). Plugin VM names are stored as
+`plugin.<tag>.<name>`; the restricted listener shows and accepts `<name>`,
+and the main API refuses new `plugin.` names. A local fork of a plugin's
+snapshot is local (the owner is not inherited). Moving existing VMs into a
+plugin is explicit (`flintvm plugin adopt`), never implicit.
+
+Lookups (IDs, ID prefixes, names, `VM/SNAPSHOT` keys, `?vm=`, `parent`)
+resolve among the caller's own objects only. Anything else, including
+another installation's or the local user's objects, gets exactly the
+response a key that matches nothing gets (404 `not_found`). Label filters
+apply within the owned set.
+
+### Routes
+
+Every route maps to a manifest operation; an ungranted one is 403
+`forbidden`. Any other path is 404 or 405.
+
+| route | operation | restrictions |
+|---|---|---|
+| `GET /v1/health` | `health` | `{ok, plugin, service, expires_in}`; no daemon version or host details |
+| `GET /v1/vms`, `GET /v1/vms/{key}` | `vm.list`, `vm.inspect` | owned only; `flint.*` labels hidden |
+| `POST /v1/vms` | `vm.create` | see below |
+| `POST /v1/vms/{key}/start`, `/stop`; `DELETE /v1/vms/{key}` | `vm.start`, `vm.stop`, `vm.remove` | start re-checks memory quota |
+| `GET /v1/vms/{key}/logs` | `vm.logs` | console only; `source=vmm` is 403 |
+| `POST /v1/vms/{key}/exec` | `vm.exec` | as the main API |
+| `GET`/`PUT /v1/vms/{key}/files` | `vm.files.read`/`write` | guest paths only |
+| `GET /v1/snapshots[?vm=]`, `GET`/`DELETE /v1/snapshots/{key}`, `POST /v1/vms/{key}/snapshots` | `snapshot.list`/`create`/`remove` | no `flint.*` labels |
+| `POST /v1/vms/{key}/fork` | `vm.fork` | clones are owned; counted against quota |
+| `POST /v1/vms/{key}/connect?port=N` (`Upgrade: flint-connect`) | `guest.connect` | `N` in `guest_vsock_ports`; 5252 never |
+| `POST /v1/vms/{key}/tcp?port=N` (`Upgrade: flint-tcp`) | `guest.tcp` | `N` in `guest_tcp_ports`; the daemon opens the guest TCP connection through flint-agent and pipes it |
+| `GET /v1/events` | `events.read` | SSE of `ScopedEvent` |
+
+**Create** (`CreateVmRequest`, strictly parsed) refuses with 403 `forbidden`:
+`kernel`, `rootfs`, `volumes` (host mounts), `network`, `aliases`, `flint.*`
+labels, an egress (`net`) outside the granted presets (`full` and `allow:` are
+never grantable), and ports that aren't loopback or whose guest port isn't
+declared in `forward`. `image` must be a granted alias whose digest is
+registered for this installation (else 404). Omitted `image`, `net` and `env`
+take `[flintvmd.defaults]`. `host: 0` (`auto`) picks a free loopback port.
+
+**Quotas** (`max_vms`, `max_cpus_per_vm`, `max_total_mem_mib`) are checked
+under a per-installation lock at create, start and fork: 409
+`quota_exceeded`. Every owned VM counts toward `max_vms`; only running ones
+hold memory. Other installations' and local usage don't count.
+
+**Events** are `ScopedEvent{seq, at_ms, kind, vm_id, vm_name?, state?}`:
+owned VMs only, kinds limited to the grant (`vm.created`, `vm.ready`,
+`vm.stopped`, `vm.removed`, `vm.error`), `seq` counted per subscription,
+no labels or messages. The stream ends when the session does; subscribers
+reconnect and reconcile with `GET /v1/vms`.

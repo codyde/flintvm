@@ -99,6 +99,18 @@ pub async fn serve(cfg: Config) -> DResult<()> {
         "flintvmd listening"
     );
 
+    // The restricted listener for plugin daemon clients (PROTOCOL.md §7).
+    let restricted = crate::scoped::socket_path(&cfg.socket);
+    {
+        let d = Arc::clone(&daemon);
+        let path = restricted.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::scoped::serve(d, path).await {
+                tracing::warn!("restricted plugin listener failed: {e}");
+            }
+        });
+    }
+
     let app = crate::api::router(Arc::clone(&daemon));
     let shutdown_daemon = Arc::clone(&daemon);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -142,6 +154,7 @@ pub async fn serve(cfg: Config) -> DResult<()> {
         }
     };
     let _ = std::fs::remove_file(&cfg.socket);
+    let _ = std::fs::remove_file(&restricted);
     let _ = std::fs::remove_file(&pid_file);
     result.map_err(|e| crate::error::DaemonError::internal(format!("server error: {e}")))?;
     Ok(())

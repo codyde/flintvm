@@ -147,7 +147,7 @@ pub fn validate_ext4(path: &std::path::Path) -> Result<u64, String> {
     Ok(size)
 }
 
-fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+pub(crate) fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
     use sha2::Digest as _;
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
