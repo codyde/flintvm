@@ -203,7 +203,7 @@ Guest images can stay small to download: a plugin that declares
 and the guest's filesystem grows with them at boot. The plan says "disks up
 to N GiB each"; a larger cap in an upgrade asks again. Disks are sparse
 files, so they only use the space the guest writes. A manifest using these
-fields needs flintvm 0.3.2 or newer (`min_flintvm = "0.3.2"`); older versions
+fields needs flintvm 0.3.1 or newer (`min_flintvm = "0.3.1"`); older versions
 refuse it as an unknown field.
 
 A plugin that runs a service for its boxes on the Mac (a model gateway on
