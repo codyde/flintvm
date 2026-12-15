@@ -146,8 +146,8 @@ pub fn apply(paths: &SandboxPaths) -> Result<(), SandboxError> {
     }
 
     let profile = build_profile(&canonical);
-    if (std::env::var_os("FLINTVM_SANDBOX_DEBUG").is_some()
-        || std::env::var_os("FLINTVM_SANDBOX_DEBUG").is_some())
+    if std::env::var_os("FLINTVM_SANDBOX_DEBUG").is_some()
+        || std::env::var_os("FLINT_SANDBOX_DEBUG").is_some()
     {
         eprintln!("sandbox profile:\n{profile}");
     }
