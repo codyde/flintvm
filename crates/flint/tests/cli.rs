@@ -876,3 +876,159 @@ fn fork_on_fork_hook_and_env_overrides() {
     let out = f.flint(&["exec", "override", "--", "printenv", "DB_HOST"]);
     assert_eq!(stdout(&out), "fork-db\n");
 }
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = l.local_addr().unwrap().port();
+    drop(l);
+    p
+}
+
+fn free_port_block(n: u16) -> u16 {
+    let seed = free_port() as usize;
+    for off in 0..4000usize {
+        let base = 20_000 + ((seed + off * 17) % 44_000);
+        if base as u32 + n as u32 >= 65_000 {
+            continue;
+        }
+        let probes: Vec<_> = (0..n)
+            .map(|i| std::net::TcpListener::bind(("127.0.0.1", (base + i as usize) as u16)))
+            .collect();
+        if probes.iter().all(Result::is_ok) {
+            drop(probes);
+            return base as u16;
+        }
+    }
+    panic!("no consecutive free ports");
+}
+
+#[test]
+fn fork_publish_live_ports_lineage_and_rm_papercuts() {
+    let f = Fixture::new();
+    let out = f.flint(&["run", "-d", "--name", "pvm"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+
+    // Live port add/ls/rm, including bind address + warning.
+    let p1 = free_port();
+    let out = f.flint(&["port", "add", "pvm", &format!("127.0.0.1:{p1}:80")]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains(&format!("127.0.0.1:{p1}:80")));
+    let p2 = free_port();
+    let out = f.flint(&["port", "add", "pvm", &format!("0.0.0.0:{p2}:81")]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("warning:"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("non-loopback"), "{}", stderr(&out));
+    let out = f.flint(&["--json", "port", "ls", "pvm"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let ports: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(ports.as_array().unwrap().len(), 2);
+    assert_eq!(ports[1]["bind"], "0.0.0.0");
+    let out = f.flint(&["port", "rm", "pvm", &p1.to_string()]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&["port", "rm", "pvm", &p1.to_string()]);
+    assert_ne!(code(&out), 0);
+    assert!(
+        stderr(&out).contains("flint port ls pvm"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Fork --publish per-clone increment and lineage/FROM.
+    let out = f.flint(&["snapshot", "pvm", "--name", "base"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let base = free_port_block(2);
+    let out = f.flint(&[
+        "fork",
+        "base",
+        "-n",
+        "2",
+        "--name-prefix",
+        "c-",
+        "--publish",
+        &format!("{base}+:3000"),
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains(&format!("{base}:3000")), "{text}");
+    assert!(text.contains(&format!("{}:3000", base + 1)), "{text}");
+    let out = f.flint(&["--json", "ls"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let vms: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let forked = vms
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"].as_str().is_some_and(|n| n.starts_with("c-")))
+        .unwrap();
+    assert_eq!(forked["lineage"], "snap:base");
+    let out = f.flint(&["ls"]);
+    assert!(stdout(&out).contains("snap:base"), "{}", stdout(&out));
+    let out = f.flint(&["ls", "--tree"]);
+    assert!(stdout(&out).contains("snap:base"), "{}", stdout(&out));
+
+    // Workspace fork --publish and ws: lineage.
+    let out = f.flint(&["workspace", "create", "blog"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let p3 = free_port();
+    let out = f.flint(&[
+        "workspace",
+        "fork",
+        "blog",
+        "--clone-name",
+        "wsfork",
+        "--publish",
+        &format!("{p3}:8000"),
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains(&format!("{p3}:8000")),
+        "{}",
+        stdout(&out)
+    );
+    let out = f.flint(&["--json", "inspect", "wsfork"]);
+    let ws: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(ws["lineage"], "ws:blog");
+
+    // rm reports removed snapshots; snapshots rm missing hints at VM ownership.
+    let out = f.flint(&["rm", "-f", "pvm"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("removed 1 snapshot: base"),
+        "{}",
+        stdout(&out)
+    );
+    let out = f.flint(&["snapshots", "rm", "no-such-snapshot"]);
+    assert_ne!(code(&out), 0);
+    assert!(
+        stderr(&out).contains("snapshots go with their VM"),
+        "{}",
+        stderr(&out)
+    );
+
+    // rm on a running VM prints the exact force command.
+    let out = f.flint(&["run", "-d", "--name", "web-test"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = f.flint(&["rm", "web-test"]);
+    assert_ne!(code(&out), 0);
+    assert!(
+        stderr(&out).contains("flint rm -f web-test"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Non-loopback warning on run and bind stored in JSON.
+    let p4 = free_port();
+    let out = f.flint(&[
+        "run",
+        "-d",
+        "--name",
+        "bindvm",
+        "--publish",
+        &format!("0.0.0.0:{p4}:80"),
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("warning:"), "{}", stderr(&out));
+    let out = f.flint(&["--json", "inspect", "bindvm"]);
+    let vm: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(vm["ports"][0]["bind"], "0.0.0.0");
+}

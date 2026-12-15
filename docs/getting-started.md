@@ -139,7 +139,7 @@ filters by label.
 
 ```sh
 flint run -d --name base alpine
-flint snapshot base --name clean       # at most 2 vCPU VMs in 1.0
+flint snapshot base --name clean       # at most 4 vCPU VMs
 flint fork clean -n 4
 flint ls
 ```
@@ -161,8 +161,9 @@ flint snapshots inspect base/clean
 ```
 
 `flint fork SOURCE --no-start` creates the clones without booting them.
-Snapshots are limited to at most 2 vCPU VMs in 1.0; a 4-vCPU VM is refused with a
-hint.
+Snapshots are limited to at most 4 vCPU VMs; a 5-vCPU VM is refused with a hint.
+VMs with 1–4 vCPUs snapshot, restore, fork and warm-stop, including cores parked
+in WFI or PSCI CPU_OFF at capture time.
 
 ## Images
 
@@ -328,7 +329,7 @@ rm -rf ~/.flint
 | `kernel: flint kernel not installed` | `flint pull alpine` fetches the pinned kernel, or set `FLINT_KERNEL` to an uncompressed arm64 Image. |
 | `flint-vmm exited before the guest was ready` | Run `flint logs NAME --vmm`; the hint shows the console tail. Usually the kernel has no virtio-blk or the init path is wrong (`FLINT_INIT`). |
 | `no VM matching "x"` | `flint ls` shows names; `flint run` creates one. |
-| Snapshot refused | 0.1 snapshots VMs with at most 2 vCPUs; recreate with `--cpus 2`. |
+| Snapshot refused | snapshots/fork/warm stop support at most 4 vCPUs; recreate with `--cpus 4` or fewer. |
 | First command is slow | `flintd` starts on demand and the first image pull is cached; later runs are fast. |
 | VM tests fail in CI | GitHub's hosted macOS runners cannot use HVF. Use a self-hosted Mac. |
 

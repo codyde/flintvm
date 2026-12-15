@@ -79,6 +79,24 @@ All notable changes to flint are documented here. The format follows
   divergence was measured separately on the M1 (20 × 8 clones, 16/16 unique
   every rep).
 
+- **`flint run -d IMAGE` runs the image's ENTRYPOINT + CMD as a supervised main
+  service, like `docker run -d`.** The guest agent (PID 1) starts and supervises
+  the process; output goes to the guest console (`flint logs`); `flint inspect`
+  reports `service: running` / `service: exited(CODE)` and its exit code/restart
+  count. The OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` (name or
+  `uid:gid` via `/etc/passwd`/`/etc/group`) and `StopSignal` are honoured;
+  `ExposedPorts` prints a `--publish` hint when not mapped. Trailing args
+  replace CMD (keeping ENTRYPOINT), `--entrypoint CMD` replaces ENTRYPOINT,
+  `--restart no|on-failure|always` supervises restarts (default `no`), and
+  `--no-cmd` boots an exec-driven VM with no service. Single-shell image CMDs
+  (`/bin/sh`, `bash`, …; alpine/ubuntu/agent) are treated as "no service" for
+  `-d`; foreground `flint run` is unchanged and `flint build`/workspace VMs never
+  start a service. Snapshots/forks restore a running service and its supervision
+  state; images with an older guest agent fail with a `flint pull IMAGE
+  --refresh` hint. Additive agent ops `service_start` / `service_status` and a
+  `"service"` entry in `AGENT_FEATURES`. E2E covers Postgres + psql, fork of a
+  running Postgres, override args/`--entrypoint`, `--no-cmd`, non-root User,
+  nginx `--publish`+curl, the ExposedPorts hint and `--restart on-failure`.
 - **Idle auto-pause for every VM, not just workspaces.** `flint run --idle SECS`
   and `flint fork --idle SECS` (plus `workspace fork --idle`) set a per-VM
   timeout (`0`/`off` disables; `30s`/`30m`/`1h` accepted); forks inherit the
@@ -101,6 +119,53 @@ All notable changes to flint are documented here. The format follows
   copy-on-write memory and agent-held secrets are untouched; the fail-closed
   pre-snapshot secret scrub is unchanged for snapshots/warm stops. VMM control
   `{"op":"stats"}` exposes userspace-net byte/connection counters.
+- **Snapshots, forks and warm stops now support 3- and 4-vCPU VMs** (up from 2).
+  5+ vCPUs are refused with a clear error that names the 4-vCPU limit. Multi-vCPU
+  capture/restore keeps one `VcpuCheckpoint` per core (including an `offline`
+  marker for cores parked in PSCI CPU_OFF), restores all GIC redistributors and
+  per-vCPU ICC/vtimer state, re-applies device IRQ lines, and forces the vtimer
+  unmasked so idle secondary cores cannot restore with a dead timer. Workspaces
+  can be created with `--cpus` up to 4, and the MCP schema allows 4 vCPUs.
+
+### Ports, forks and API hardening
+
+- **Forks can publish ports.** `flint fork SNAP -p/--publish [ADDR:]HOST:GUEST`
+  and `flint workspace fork --publish` assign forwards to clones (API
+  `ForkRequest.ports` / `WorkspaceForkRequest.ports`; previously silently
+  ignored). `HOST+:GUEST` (e.g. `8081+:3000`) increments the host port per
+  clone (`clone i = host + i`); the whole fork fails up front if any clone port
+  duplicates or is already taken (another VM or a host listener), and the fork
+  output prints the PORTS mapping per clone. Forks without `--publish` still
+  start with no forwards.
+- **Live port changes.** `flint port add VM [ADDR:]HOST:GUEST`, `flint port rm
+  VM HOST`, `flint port ls VM` plus `GET/POST /v1/vms/{key}/ports` and `DELETE
+  /v1/vms/{key}/ports/{host}` add/remove forwarders on running (or paused)
+  VMs immediately and persist them for stopped VMs; daemon-managed via the
+  existing agent `tcp_connect` path (no new VMM control op; documented in
+  `docs/PROTOCOL.md`).
+- **Bind address.** `--publish`/`-p` accepts `[ADDR:]HOST:GUEST`, defaulting
+  to `127.0.0.1`; binding a non-loopback address prints a one-line warning and
+  is stored as `ports[].bind` in JSON/inspect.
+- **Lineage in `ls`.** `flint ls` gained a `FROM` column (`snap:<snapshot>` /
+  `ws:<workspace>`) and `--tree` to nest forks under their source VM; `VmInfo`
+  JSON carries `lineage`.
+- **Strict request bodies.** API request types use `deny_unknown_fields` and a
+  custom JSON extractor that also validates nested objects for shared types:
+  unknown fields in requests return HTTP 400 with the field name. Shared
+  response/request types (`PortMapping`, `Volume`, `WorkspaceMount`,
+  `ImageConfigInfo`) remain lenient on deserialize so clients can read
+  responses from a newer daemon. The hatchway driver (`vmd-flint`) sends only
+  known fields, so no compatibility exceptions were needed.
+- **Papercuts.** `flint rm` reports snapshots removed with a VM (`removed N
+  snapshot(s): a, b`), `flint snapshots rm` on a missing name hints that
+  snapshots go with their VM, and removing a running VM hints the exact force
+  command with its resolved name (`flint rm -f web-test`).
+- **Tests.** Fake-backend unit tests cover fork port expansion/conflict refusal,
+  workspace fork ports/lineage, live add/list/remove/bind, lineage, snapshots/
+  running-rm hints, strict 400s (including nested fields and hatchway's create
+  body), and CLI output/warnings; macOS e2e adds fork `--publish` N clones
+  (curl each + conflict refusal + lineage), live `port add/rm`, and unknown
+  field 400.
 
 ### Performance
 
@@ -131,13 +196,41 @@ All notable changes to flint are documented here. The format follows
   `mincore`: 0 resident pages, no sudo/copy), warm+cold p50/p95 at 1/2/4 vCPU
   and configurable RAM, and cold fork-8 fan-out, plus cold-restore breakdown
   fields in `Restore-breakdown` (`prefetch`).
+- **4-vCPU snapshot/restore/fork measurements** on the merged code: cold boot
+  p50 174.3 ms, warm restore p50 18.5 ms (n=50), fork-8 wall median 35.3 ms at
+  4 vCPU / 512 MiB; 30 busy + 30 idle snapshot→restore→fork cycles at 4 vCPU
+  after the merge (and 30 each at 1/2/3/4 vCPU before it) all passed
+  (`docs/benchmarks.md`).
+
+### Fixed
+
+- **PSCI CPU_OFF / CPU_ON on secondary vCPUs.** CPU_OFF previously returned
+  `NOT_SUPPORTED`, which made Linux BUG in `cpu_die()`; offline cores are now
+  parked (still participating in snapshot/pause rendezvous) and restored
+  offline, and a later CPU_ON resets the core to its architectural reset state
+  with the shared CNTVCT offset before starting it. PSCI AFFINITY_INFO reports
+  ON/OFF so hotplug does not wait for a timeout.
+- **Secondary-core vtimer restore.** Restored vCPUs are unmasked even if the
+  snapshot captured `vtimer_mask=true` mid timer activation, matching the reset
+  path and preventing a wedged timer/RCU stall on idle cores.
+- **Snapshot/fork error text** no longer mentions a stale version number.
 
 ### Tests
 
 - 8 unit tests in `crates/vmm/src/memory_prefetch.rs` for extent discovery,
   hole skipping, chunk/worker planning, asynchronous prefetch, warm-cache skip
   and non-fatal no-op paths; `cargo test -p flint-vmm` 77/77 passed and
-  `tests/e2e-mac.sh` 35/35 passed (after merging main).
+  `tests/e2e-mac.sh` 36/36 passed (after merging main, including the 4-vCPU
+  workspace warm-stop/fork/diff/pull step added by lane/vmm).
+- Service supervision tests: `crates/flint-agent` 48/48 (service lifecycle
+  running/exited status, `on-failure` restart, default SIGTERM stop, StopSignal
+  parsing, env parsing); `cargo test -p flintd -p flint -p flint-client` passed
+  (52+16+11+9+4 tests) plus `flint-proto`, `flint-api`, `flint-image`; real-HVF
+  `tests/e2e-mac.sh` **49/49 passed** on the M1 Pro (merged with `lane/cli`) with the new `run -d`
+  service steps (Postgres+psql, fork of running Postgres, override args,
+  `--entrypoint`, `--no-cmd`, non-root User + WorkingDir, nginx
+  `--publish`+curl, ExposedPorts hint, on-failure restart, stop/start cold
+  service restart).
 
 ## [0.1.3] - 2026-12-14
 

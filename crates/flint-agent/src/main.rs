@@ -12,6 +12,7 @@ mod net;
 mod ready;
 mod reseed;
 mod secrets;
+mod service;
 mod tcp;
 
 use std::io::BufReader;
@@ -361,6 +362,37 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
                 },
             )
         }
+        Request::ServiceStart {
+            argv,
+            env,
+            cwd,
+            user,
+            restart,
+            stop_signal,
+        } => {
+            let status = service::start(service::ServiceConfig {
+                argv,
+                env,
+                cwd,
+                user,
+                restart,
+                stop_signal,
+            })?;
+            out.send(&Event::ServiceStarted { pid: status.pid });
+            Ok(())
+        }
+        Request::ServiceStatus => {
+            let s = service::status();
+            out.send(&Event::ServiceStatus {
+                state: s.state.to_string(),
+                pid: s.pid,
+                exit_code: s.exit_code,
+                signal: s.signal,
+                restarts: s.restarts,
+                error: s.error,
+            });
+            Ok(())
+        }
         Request::ReadFile { path } => fsops::read_file(out, &path),
         Request::WriteFile { path, mode, mkdirs } => {
             fsops::write_file(out, rd, &path, mode, mkdirs.unwrap_or(false))
@@ -617,8 +649,10 @@ mod loopback_tests {
         assert_eq!(out.stdout, b"yes\n/\n");
 
         // Resolving a bogus user fails before the child starts.
-        let mut opts = ExecOptions::default();
-        opts.user = Some("definitely-no-such-user".into());
+        let opts = ExecOptions {
+            user: Some("definitely-no-such-user".into()),
+            ..Default::default()
+        };
         assert!(c.run(vec!["true".into()], opts).is_err());
     }
 
@@ -636,10 +670,12 @@ mod loopback_tests {
     #[test]
     fn pty_exec_has_a_terminal_and_no_stderr() {
         let mut c = connect();
-        let mut opts = ExecOptions::default();
-        opts.tty = true;
-        opts.rows = Some(30);
-        opts.cols = Some(100);
+        let opts = ExecOptions {
+            tty: true,
+            rows: Some(30),
+            cols: Some(100),
+            ..Default::default()
+        };
         // `tty` prints the terminal path; on a PTY that is /dev/pts/N.
         let out = c.run(vec!["tty".into()], opts).unwrap();
         assert_eq!(out.code, Some(0));
@@ -651,10 +687,12 @@ mod loopback_tests {
     #[test]
     fn pty_reports_its_size() {
         let mut c = connect();
-        let mut opts = ExecOptions::default();
-        opts.tty = true;
-        opts.rows = Some(31);
-        opts.cols = Some(101);
+        let opts = ExecOptions {
+            tty: true,
+            rows: Some(31),
+            cols: Some(101),
+            ..Default::default()
+        };
         let out = c
             .run(vec!["sh".into(), "-c".into(), "stty size".into()], opts)
             .unwrap();

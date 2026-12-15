@@ -412,6 +412,7 @@ pub fn run(
 
 /// Apply one in-exec request frame. `child_gone` is set while draining frames
 /// after the child exited: stdin bytes are discarded (writing would EPIPE).
+#[allow(clippy::too_many_arguments)]
 fn handle_request(
     req: Request,
     stdin_closed: &mut bool,
@@ -442,10 +443,8 @@ fn handle_request(
                 set_winsize(fd.as_raw_fd(), rows, cols);
             }
         }
-        Request::Signal { signal } => {
-            if signal > 0 && signal < 128 {
-                unsafe { libc::kill(-pid, signal) };
-            }
+        Request::Signal { signal } if signal > 0 && signal < 128 => {
+            unsafe { libc::kill(-pid, signal) };
         }
         _ => {} // not meaningful during exec
     }
@@ -967,12 +966,7 @@ fn open_console_or_null() -> OwnedFd {
         }
     }
     // Last resort: /dev/null, or dup stdout (should never happen).
-    let fd = unsafe {
-        libc::open(
-            b"/dev/null\0".as_ptr() as *const libc::c_char,
-            libc::O_WRONLY,
-        )
-    };
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
     if fd >= 0 {
         set_cloexec(fd);
         unsafe { OwnedFd::from_raw_fd(fd) }
@@ -983,12 +977,7 @@ fn open_console_or_null() -> OwnedFd {
 }
 
 fn open_null_read() -> OwnedFd {
-    let fd = unsafe {
-        libc::open(
-            b"/dev/null\0".as_ptr() as *const libc::c_char,
-            libc::O_RDONLY | libc::O_CLOEXEC,
-        )
-    };
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd >= 0 {
         unsafe { OwnedFd::from_raw_fd(fd) }
     } else {
@@ -1014,8 +1003,10 @@ pub fn run_post_fork_hook(
         }
         None => (resolve_uid(0).ok(), None),
     };
-    let mut opts = ExecOptions::default();
-    opts.env = crate::secrets::env();
+    let mut opts = ExecOptions {
+        env: crate::secrets::env(),
+        ..Default::default()
+    };
     opts.env.extend(extra_env.clone());
     let env = build_env(&opts, &defaults, user_info.as_ref());
     let cwd = defaults
@@ -1210,7 +1201,7 @@ struct Spawned {
 }
 
 fn clamp_dim(v: u16) -> u16 {
-    v.max(1).min(4096)
+    v.clamp(1, 4096)
 }
 
 fn spawn(cmd: SpawnCmd, exit_w: OwnedFd) -> io::Result<Spawned> {

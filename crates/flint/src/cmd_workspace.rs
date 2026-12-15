@@ -106,7 +106,7 @@ pub struct WorkspaceCreateArgs {
     /// Guest image (e.g. agent, ubuntu:24.04, alpine).
     #[arg(long, value_name = "IMAGE")]
     pub image: Option<String>,
-    /// vCPUs (1-2; snapshot/restore limit in 1.0).
+    /// vCPUs (1-4; snapshots, forks and warm stop support at most 4).
     #[arg(long)]
     pub cpus: Option<u32>,
     /// Memory, e.g. 512m or 2g.
@@ -115,8 +115,9 @@ pub struct WorkspaceCreateArgs {
     /// Mount a host directory HOST:GUEST[:ro] (virtio-fs; live edits).
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
     pub mounts: Vec<String>,
-    /// Publish a port, host:guest (repeatable). Tied to the workspace lifecycle.
-    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    /// Publish a port: [ADDR:]HOST:GUEST (default 127.0.0.1; repeatable).
+    /// Tied to the workspace lifecycle.
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
     pub ports: Vec<String>,
     /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
     #[arg(long, value_name = "POLICY")]
@@ -185,6 +186,10 @@ pub struct WorkspaceForkArgs {
     /// (0 disables).
     #[arg(long, value_name = "SECS", value_parser = crate::parse_idle_secs)]
     pub idle: Option<u64>,
+    /// Publish a port on every clone: [ADDR:]HOST:GUEST, or HOST+:GUEST to
+    /// increment the host port per clone (repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
+    pub ports: Vec<String>,
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
@@ -238,14 +243,7 @@ fn parse_secrets(items: &[String]) -> Result<BTreeMap<String, String>, CliError>
 }
 
 fn parse_ports(items: &[String]) -> Result<Vec<PortMapping>, CliError> {
-    let mut out = Vec::new();
-    for p in items {
-        out.push(
-            p.parse::<PortMapping>()
-                .map_err(|e| CliError::new(e).hint("use -p HOST:GUEST, e.g. -p 8080:80"))?,
-        );
-    }
-    Ok(out)
+    crate::publish::parse_many(items)
 }
 
 fn parse_mounts(items: &[String]) -> Result<Vec<WorkspaceMount>, CliError> {
@@ -580,6 +578,12 @@ fn stop(ctx: &Ctx, args: WorkspaceStopArgs) -> Result<i32, CliError> {
 }
 
 fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
+    let snapshots = ctx
+        .client
+        .get_vm(&args.name)
+        .ok()
+        .and_then(|vm| ctx.client.list_snapshots(Some(&vm.id)).ok())
+        .unwrap_or_default();
     ctx.client
         .delete_workspace(&args.name, args.force)
         .map_err(CliError::from_client)?;
@@ -589,6 +593,15 @@ fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
             ctx.ui.green("✓"),
             ctx.ui.bold(&args.name)
         ));
+        if !snapshots.is_empty() {
+            let names: Vec<&str> = snapshots.iter().map(|s| s.name.as_str()).collect();
+            ctx.ui.say(&format!(
+                "  removed {} snapshot{}: {}",
+                names.len(),
+                if names.len() == 1 { "" } else { "s" },
+                names.join(", ")
+            ));
+        }
     }
     Ok(0)
 }
@@ -596,6 +609,7 @@ fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
 fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
     let env = crate::parse_kv(&args.env)?;
+    let ports = crate::publish::parse_for_fork(&args.ports, args.count)?;
     let req = WorkspaceForkRequest {
         count: Some(args.count),
         name: args.clone_name.clone(),
@@ -604,6 +618,7 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         allow_shared_writes: args.allow_shared_writes,
         allow_secrets_in_snapshot: args.allow_secrets_in_snapshot,
         idle_secs: args.idle,
+        ports,
         start: Some(!args.no_start),
         on_fork: args.on_fork.clone(),
         env,
@@ -626,11 +641,21 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
     if ctx.json {
         return ctx.by_json(&resp.vms);
     }
-    let mut t = Table::new(&["NAME", "STATE", "BOOT"]).right_align(&[2]);
+    let mut t = Table::new(&["NAME", "STATE", "PORTS", "BOOT"]).right_align(&[3]);
     for vm in &resp.vms {
+        let ports = if vm.ports.is_empty() {
+            "-".to_string()
+        } else {
+            vm.ports
+                .iter()
+                .map(|p| p.spec())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         t.row(vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),
+            ports,
             vm.boot_ms.map(format_ms).unwrap_or_else(|| "-".into()),
         ]);
     }

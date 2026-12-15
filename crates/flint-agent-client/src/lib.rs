@@ -609,6 +609,8 @@ fn describe(ev: &Event) -> String {
         Event::Ready { .. } => "ready".into(),
         Event::Connected => "connected".into(),
         Event::Written { .. } => "written".into(),
+        Event::ServiceStarted { .. } => "service_started".into(),
+        Event::ServiceStatus { .. } => "service_status".into(),
         Event::Synced => "synced".into(),
         Event::SecretsApplied => "secrets_applied".into(),
         Event::SecretsStatus { .. } => "secrets_status".into(),

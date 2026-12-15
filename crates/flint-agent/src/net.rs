@@ -312,7 +312,7 @@ fn push_attr(buf: &mut Vec<u8>, ty: u16, payload: &[u8]) {
     buf.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
     buf.extend_from_slice(&ty.to_ne_bytes());
     buf.extend_from_slice(payload);
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
@@ -440,10 +440,7 @@ pub fn add_default_route(ifname: &str, gateway: Ipv4Addr) -> io::Result<()> {
         }
         off += align4(hdr.len as usize);
     }
-    Err(io::Error::new(
-        io::ErrorKind::Other,
-        "netlink: no RTM_NEWROUTE acknowledgement",
-    ))
+    Err(io::Error::other("netlink: no RTM_NEWROUTE acknowledgement"))
 }
 
 #[cfg(test)]

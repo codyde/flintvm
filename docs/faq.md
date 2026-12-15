@@ -120,8 +120,8 @@ local checkpoints. Exporting a disk image is a separate, future feature.
 
 Yes. `flint fork SNAPSHOT -n 4` restores clones in parallel, each with its own
 disk clone, MAC and clock/RNG reseed; 8 clones take ~110–130 ms via the CLI.
-Snapshots are limited to VMs with at most 2 vCPUs in 0.1, so a 4-vCPU VM is
-refused with a hint (the 4-vCPU restore soak itself passes). Clones inherit the image's machine-id and SSH host keys;
+Snapshots, forks and warm stop are limited to VMs with at most 4 vCPUs; a 5+
+vCPU VM is refused with a hint. Clones inherit the image's machine-id and SSH host keys;
 rotate them if that matters to you.
 
 ### Where do images, VMs and snapshots live?

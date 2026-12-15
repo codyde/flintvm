@@ -48,6 +48,7 @@ pub const AGENT_FEATURES: &[&str] = &[
     "on-fork",
     // `spawn` starts a detached process and returns its pid.
     "exec-detach",
+    "service",
 ];
 
 /// Reserved guest vsock port for the VMM's raw post-restore entropy push
@@ -267,6 +268,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    /// Start and supervise the VM's main service (the image ENTRYPOINT+CMD).
+    /// The agent drains its output to the guest console and keeps the
+    /// supervision state in guest memory so snapshots/forks restore it running.
+    ServiceStart {
+        argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// `no`, `on-failure` or `always`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        restart: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_signal: Option<String>,
+    },
+    /// Report the supervised service's current state.
+    ServiceStatus,
     ReadFile {
         path: String,
     },
@@ -550,6 +570,26 @@ pub enum Event {
     },
     /// Reply to the write_file `eof` frame.
     Written { size: u64 },
+    /// Reply to `service_start`.
+    ServiceStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    /// Reply to `service_status`. `state` is `none`, `running` or `exited`;
+    /// a signal death also fills in `exit_code` as `128 + signal`.
+    ServiceStatus {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
+        #[serde(default)]
+        restarts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Reply to `sync`.
     Synced,
     /// Reply to `secrets`.
@@ -743,6 +783,30 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+        match roundtrip_request(
+            r#"{"op":"service_start","argv":["postgres"],"env":{"A":"b"},"cwd":"/","user":"postgres","restart":"on-failure","stop_signal":"SIGTERM"}"#,
+        ) {
+            Request::ServiceStart {
+                argv,
+                env,
+                cwd,
+                user,
+                restart,
+                stop_signal,
+            } => {
+                assert_eq!(argv, ["postgres"]);
+                assert_eq!(env.get("A").map(String::as_str), Some("b"));
+                assert_eq!(cwd.as_deref(), Some("/"));
+                assert_eq!(user.as_deref(), Some("postgres"));
+                assert_eq!(restart, "on-failure");
+                assert_eq!(stop_signal.as_deref(), Some("SIGTERM"));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            roundtrip_request(r#"{"op":"service_status"}"#),
+            Request::ServiceStatus
+        );
         assert_eq!(
             roundtrip_request(r#"{"op":"image_exec"}"#),
             Request::ImageExec {
@@ -860,6 +924,7 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"op":"exec","argv":"nope"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"op":"image_exec","args":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"op":"service_start"}"#).is_err());
     }
 
     #[test]
@@ -934,6 +999,24 @@ mod tests {
             json(r#"{"kind":"synced"}"#)
         );
         assert_eq!(
+            json(&serde_json::to_string(&Event::ServiceStarted { pid: Some(42) }).unwrap()),
+            json(r#"{"kind":"service_started","pid":42}"#)
+        );
+        assert_eq!(
+            json(
+                &serde_json::to_string(&Event::ServiceStatus {
+                    state: "exited".into(),
+                    pid: None,
+                    exit_code: Some(1),
+                    signal: None,
+                    restarts: 0,
+                    error: None,
+                })
+                .unwrap()
+            ),
+            json(r#"{"kind":"service_status","state":"exited","exit_code":1,"restarts":0}"#)
+        );
+        assert_eq!(
             json(&serde_json::to_string(&Event::Configured).unwrap()),
             json(r#"{"kind":"configured"}"#)
         );
@@ -958,6 +1041,9 @@ mod tests {
             r#"{"kind":"connected"}"#,
             r#"{"kind":"written","size":1}"#,
             r#"{"kind":"synced"}"#,
+            r#"{"kind":"service_started","pid":7}"#,
+            r#"{"kind":"service_status","state":"running","pid":7,"restarts":0}"#,
+            r#"{"kind":"service_status","state":"exited","exit_code":1,"restarts":2}"#,
             r#"{"kind":"configured"}"#,
             r#"{"kind":"ok"}"#,
             r#"{"kind":"error","message":"x","code":"EIO"}"#,

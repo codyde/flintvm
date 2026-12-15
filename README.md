@@ -48,6 +48,11 @@ boot and gigabytes of disk. flint closes the gap:
   surviving snapshot restore.
 - **Egress policy.** Per-VM network allowlists with `dev`/`llm` presets, DNS
   name filtering and an audit log.
+- **`docker run -d` services.** `flint run -d IMAGE` runs the OCI ENTRYPOINT+CMD
+  as a supervised main service (Env, WorkingDir, User, StopSignal, logs via
+  `flint logs`, status/exit code in `flint inspect`), with `--entrypoint`,
+  trailing-arg overrides, `--no-cmd` and `--restart`; snapshots and forks
+  restore the service running.
 
 ## Ten-second demo
 
@@ -156,7 +161,10 @@ flint doctor                       # every prerequisite, with a fix for each
 flint run                          # boot the default image, open a shell
 flint run alpine -- uname -a       # run a command, exit with its status
 flint run --name web -p 8080:80 nginx
-flint run -d --name web alpine     # boot in the background
+flint run -d --name web alpine     # boot in the background (shell CMD = no service)
+flint run -d --name pg -e POSTGRES_PASSWORD=flint postgres:17-alpine  # ENTRYPOINT+CMD as a service
+flint exec pg -- psql -U postgres -tAc 'select version()'   # psql via exec
+flint logs pg --tail 20             # service stdout/stderr on the console log
 flint run --net dev -- pip install requests   # egress allowlist (registries, git)
 flint run --net none -- ip addr    # no egress at all; forwards still work
 flint ls                           # NAME STATE IMAGE CPUS MEM PORTS AGE ID
@@ -166,7 +174,7 @@ flint connect web 5252             # raw guest vsock (agent); Ctrl-] detaches
 flint logs web --tail 20           # the guest console
 flint cp ./src web:/srv/src        # files and directories
 
-flint snapshot web --name clean    # ≤2 vCPU VMs (see limits)
+flint snapshot web --name clean    # ≤4 vCPU VMs (see limits)
 flint fork clean -n 8              # 8 running clones, parallel restore
 flint snapshots ls
 flint stop web && flint rm web
@@ -325,10 +333,11 @@ flint 0.1 is usable today, with deliberate limits:
 - **ARM64 Linux guests only.** x86-64 images do not run; there is no emulation.
 - **Trusted workloads only.** The guest is not yet a security boundary against
   the host. Do not run untrusted code in flint.
-- **Snapshots are limited to VMs with at most 2 vCPUs in 0.1.** A 4-vCPU VM is
+- **Snapshots are limited to VMs with at most 4 vCPUs.** A 5+-vCPU VM is
   refused with a hint; workspaces inherit the same limit because warm stop and
-  fork use snapshots. The 4-vCPU restore soak passes (200 sequential + 4×16
-  concurrent restores, zero failures), but the CLI guard stays for this release.
+  fork use snapshots. 1–4 vCPU snapshots, restores, forks and warm stops are
+  stress-tested on the M1 Pro including busy/idle capture and offline (PSCI
+  CPU_OFF) cores.
 - **Userspace networking is IPv4-only.** Port forwards bind host loopback; there
   is no bridged LAN mode without `socket_vmnet`. Egress policy (`--net dev|llm|
   allow:…`) filters domains/CIDRs/ports; host LAN, link-local and cloud-metadata

@@ -21,7 +21,7 @@ pub fn read_file(out: &Out, path: &str) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
     }
     if !out.send(&Event::File {
-        mode: (meta.mode() & 0o7777) as u32,
+        mode: meta.mode() & 0o7777,
         size: meta.len(),
     }) {
         return Ok(());

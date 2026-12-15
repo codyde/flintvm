@@ -121,32 +121,209 @@ pub struct PortMapping {
     pub guest: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// Bind address (IPv4). `None` means 127.0.0.1 (loopback only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// Request-only per-clone host port increment (CLI `8081+:3000`);
+    /// resolved to concrete host ports before a fork is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<u16>,
+}
+
+impl PortMapping {
+    /// Parse and validate the bind address (default loopback).
+    pub fn bind_ip(&self) -> Result<std::net::Ipv4Addr, String> {
+        match &self.bind {
+            Some(b) => b
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|e| format!("bad bind address {b:?}: {e}")),
+            None => Ok(std::net::Ipv4Addr::LOCALHOST),
+        }
+    }
+
+    pub fn bind_ip_or_default(&self) -> std::net::Ipv4Addr {
+        self.bind_ip().unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    pub fn is_non_loopback(&self) -> bool {
+        self.bind_ip().is_ok_and(|ip| !ip.is_loopback())
+    }
+
+    pub fn endpoint(&self) -> Result<std::net::SocketAddr, String> {
+        Ok(std::net::SocketAddr::from((self.bind_ip()?, self.host)))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.host == 0 {
+            return Err("host port must be 1-65535".into());
+        }
+        if self.guest == 0 {
+            return Err("guest port must be 1-65535".into());
+        }
+        self.bind_ip()?;
+        if self.stride == Some(0) {
+            return Err("port increment must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Human/CLI spec: `[ADDR:]HOST:GUEST`.
+    pub fn spec(&self) -> String {
+        match &self.bind {
+            Some(b) => format!("{b}:{}:{}", self.host, self.guest),
+            None => format!("{}:{}", self.host, self.guest),
+        }
+    }
 }
 
 impl fmt::Display for PortMapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.host, self.guest)
+        write!(f, "{}", self.spec())
     }
 }
 
 impl std::str::FromStr for PortMapping {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (host, guest) = s
-            .split_once(':')
-            .ok_or_else(|| format!("port mapping {s:?} must look like 8080:80"))?;
+        let parts: Vec<&str> = s.split(':').collect();
+        let (bind, host, guest) = match parts.as_slice() {
+            [h, g] => (None, *h, *g),
+            [b, h, g] => {
+                let ip: std::net::Ipv4Addr = b
+                    .parse()
+                    .map_err(|e| format!("bad bind address {b:?}: {e}"))?;
+                (Some(ip.to_string()), *h, *g)
+            }
+            _ => {
+                return Err(format!(
+                    "port mapping {s:?} must look like HOST:GUEST or ADDR:HOST:GUEST"
+                ));
+            }
+        };
         let host: u16 = host
             .parse()
             .map_err(|_| format!("bad host port {host:?} (want 1-65535)"))?;
         let guest: u16 = guest
             .parse()
             .map_err(|_| format!("bad guest port {guest:?} (want 1-65535)"))?;
+        if host == 0 {
+            return Err("host port must be 1-65535".into());
+        }
+        if guest == 0 {
+            return Err("guest port must be 1-65535".into());
+        }
         Ok(PortMapping {
             host,
             guest,
             protocol: None,
+            bind,
+            stride: None,
         })
     }
+}
+
+/// Restart policy for the VM's supervised main service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RestartPolicy {
+    /// Do not restart (default, like `docker run`).
+    #[default]
+    #[serde(rename = "no")]
+    No,
+    /// Restart only after a non-zero exit or signal.
+    #[serde(rename = "on-failure")]
+    OnFailure,
+    /// Always restart.
+    #[serde(rename = "always")]
+    Always,
+}
+
+impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestartPolicy::No => "no",
+            RestartPolicy::OnFailure => "on-failure",
+            RestartPolicy::Always => "always",
+        }
+    }
+}
+
+impl fmt::Display for RestartPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RestartPolicy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "no" => Ok(RestartPolicy::No),
+            "on-failure" => Ok(RestartPolicy::OnFailure),
+            "always" => Ok(RestartPolicy::Always),
+            other => Err(format!(
+                "unknown restart policy {other:?} (use no, on-failure or always)"
+            )),
+        }
+    }
+}
+
+/// How the daemon configures and starts the VM's main service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ServiceSpec {
+    /// Final argv (entrypoint + cmd/args) executed as the service.
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceState {
+    Running,
+    Exited,
+}
+
+/// Last known status of the VM's supervised main service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub state: ServiceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ServiceStatus {
+    /// Compact status shown by `flint inspect` (`running`, `exited(1)`).
+    pub fn status_text(&self) -> String {
+        match self.state {
+            ServiceState::Running => "running".to_string(),
+            ServiceState::Exited => match self.exit_code {
+                Some(code) => format!("exited({code})"),
+                None => "exited".to_string(),
+            },
+        }
+    }
+}
+
+/// `GET /v1/vms/{key}/ports` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortList {
+    pub ports: Vec<PortMapping>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +350,9 @@ pub struct VmInfo {
     /// Snapshot this VM was forked from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Human-readable fork lineage, e.g. `snap:app-base` or `ws:blog`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
@@ -181,6 +361,15 @@ pub struct VmInfo {
     pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Ports the image exposes (OCI `ExposedPorts`, informational).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    /// Main service configuration when the VM was created with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_spec: Option<ServiceSpec>,
+    /// Last known state of the main service (`running` / `exited(N)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
     /// Working directory for exec/shell (from the image config or a request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
@@ -348,6 +537,7 @@ pub struct WorkspaceInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceCreateRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,6 +571,7 @@ pub struct WorkspaceCreateRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceStopRequest {
     #[serde(default)]
     pub cold: bool,
@@ -391,6 +582,7 @@ pub struct WorkspaceStopRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
@@ -412,6 +604,10 @@ pub struct WorkspaceForkRequest {
     /// value inherited through the snapshot; 0 disables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// Host port forwards to publish on the new clones (empty by default;
+    /// `stride` expands `HOST+:GUEST` per clone).
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
     /// Post-restore hook for the clones (overrides the snapshot's default).
@@ -423,6 +619,7 @@ pub struct WorkspaceForkRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspacePullRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -449,6 +646,7 @@ pub struct WorkspaceSecretsResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSecretsUpdate {
     #[serde(default)]
     pub set: BTreeMap<String, String>,
@@ -505,6 +703,7 @@ impl Volume {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateVmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
@@ -526,6 +725,15 @@ pub struct CreateVmRequest {
     pub rootfs: Option<String>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Override the image ENTRYPOINT (an empty vec clears it). `None` keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+    /// Do not run the image command as the VM's main service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_cmd: bool,
+    /// Restart policy for the main service (default `no`).
+    #[serde(default)]
+    pub restart: RestartPolicy,
     /// Boot immediately (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
@@ -545,6 +753,7 @@ pub struct CreateVmRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
@@ -578,6 +787,10 @@ pub struct ForkRequest {
     /// the snapshot's recorded overrides).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Host port forwards to publish on the new clones (empty by default;
+    /// `stride` expands `HOST+:GUEST` per clone).
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +830,14 @@ pub struct SnapshotInfo {
     /// The source VM's effective command (image default or explicit).
     #[serde(default)]
     pub cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    /// Main service configuration inherited by forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_spec: Option<ServiceSpec>,
+    /// Service status at snapshot time (refreshed after restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
     /// Per-VM idle auto-pause timeout of the source VM (inherited by forks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
@@ -629,6 +850,7 @@ pub struct SnapshotInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSnapshotRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -651,6 +873,7 @@ pub struct CreateSnapshotRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
     #[serde(default)]
@@ -778,6 +1001,7 @@ pub struct ImageInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PullImageRequest {
     pub reference: String,
 }
@@ -805,9 +1029,16 @@ pub struct ImageConfigInfo {
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// OCI `StopSignal` (name like `SIGTERM` or a number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    /// OCI `ExposedPorts` (e.g. `80/tcp`), informational.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportImageRequest {
     /// Name to register, usable as `flint run NAME`.
     pub name: String,
@@ -822,6 +1053,7 @@ pub struct ImportImageRequest {
 
 /// Request to build an image from a Flintfile recipe (`POST /v1/images/build`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildImageRequest {
     /// Name to register the result under.
     pub tag: String,
@@ -877,6 +1109,7 @@ pub struct BuildProgress {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PruneSnapshotsRequest {
     /// Also remove snapshots whose VM records are gone (always true) or only
     /// those with missing files.
@@ -1173,14 +1406,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_types_ignore_future_fields_in_responses() {
+        let p: PortMapping =
+            serde_json::from_str(r#"{"host":8080,"guest":80,"bind":null,"future_field":true}"#)
+                .unwrap();
+        assert_eq!(p.host, 8080);
+        let v: Volume =
+            serde_json::from_str(r#"{"host":"/h","guest":"/g","future_field":true}"#).unwrap();
+        assert_eq!(v.guest, "/g");
+        let m: WorkspaceMount =
+            serde_json::from_str(r#"{"host":"/h","guest":"/g","future_field":true}"#).unwrap();
+        assert_eq!(m.host, "/h");
+        let c: ImageConfigInfo =
+            serde_json::from_str(r#"{"cmd":["sh"],"future_field":true}"#).unwrap();
+        assert_eq!(c.cmd, vec!["sh"]);
+    }
+
+    #[test]
     fn port_mapping_parse() {
         assert_eq!(
             "8080:80".parse::<PortMapping>().unwrap(),
             PortMapping {
                 host: 8080,
                 guest: 80,
-                protocol: None
+                protocol: None,
+                bind: None,
+                stride: None,
             }
+        );
+        assert_eq!(
+            "0.0.0.0:8080:80".parse::<PortMapping>().unwrap().spec(),
+            "0.0.0.0:8080:80"
         );
         assert!("80".parse::<PortMapping>().is_err());
     }
