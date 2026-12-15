@@ -429,6 +429,15 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
     let _ = wr.flush();
     if port != flint_proto::AGENT_PORT {
         // Raw TCP-like echo service for `flintvm connect NAME PORT` tests.
+        //
+        // The host half-closes after its last byte and waits for our EOF. On
+        // macOS a blocking recv() here can miss that half-close: under load the
+        // read sleeps forever although the socket is already at EOF (a re-read
+        // returns 0 at once). Wake up every 50 ms and read again instead of
+        // trusting the wakeup.
+        let _ = rd
+            .get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)));
         let mut buf = [0u8; 8192];
         loop {
             match rd.get_mut().read(&mut buf) {
@@ -438,7 +447,16 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                         return;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => return,
             }
         }
