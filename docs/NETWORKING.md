@@ -189,17 +189,18 @@ shared testbed, not a quiet-host benchmark:
 
 | Measurement | Result |
 |---|---|
-| TCP round-trip latency (2000 × 1-byte echo, 3 runs) | median **0.133–0.163 ms**, p95 0.23–0.27 ms, min 0.070–0.104 ms |
-| TCP throughput (64 MiB one-way, 3 runs, `client -> db`) | **174–191 MiB/s** (median 189 MiB/s) |
-| `psql -h db` query round-trip (100 × `select 1`, one connection) | median **0.186 ms**, min 0.120 ms |
+| TCP round-trip latency (2000 × 1-byte echo, 3 runs) | median **0.102–0.141 ms**, p95 0.16–0.18 ms, min 0.071–0.080 ms (an earlier same-code set: 0.133–0.163 ms median) |
+| TCP throughput (64 MiB one-way, 3 runs, `client -> db`) | **199.9–203.0 MiB/s** (median 200.4 MiB/s; earlier same-code set 174–191 MiB/s) |
+| `psql -h db` query round-trip (100 × `select 1`, one connection) | median **0.233 ms**, min 0.112 ms (earlier set: 0.186 / 0.120 ms) |
 | DNS by name/alias | local answer, < 1 ms (busybox `nslookup`) |
 | same-network TCP under `--net none` | works; internet egress still blocked (RST/refused) |
 
 The host AF_UNIX default on macOS is only 8 KiB per direction, which capped the
 same test at ~18 MiB/s before widening the peer socket buffers; the 128 KiB TCP
-buffers also lift guest→host upload throughput. Throughput is host-load
-sensitive (shared testbed): earlier runs with the same code measured 137 MiB/s
-and 17–19 MiB/s was the pre-buffer-width baseline. Compare the host-mediated
+buffers also lift guest→host upload throughput. Throughput/latency are host-load
+sensitive (shared testbed): two 3-run sets on the same code measured 174–203
+MiB/s throughput and 0.10–0.16 ms median latency; 17–19 MiB/s was the
+pre-buffer-width baseline. Compare the host-mediated
 path: two VMM stacks + host loopback has extra process hops and is not used for
 same-network traffic.
 

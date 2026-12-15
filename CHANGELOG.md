@@ -69,11 +69,12 @@ All notable changes to flint are documented here. The format follows
 ### Performance
 
 - **Named-network VM-to-VM performance (M1, 2 vCPU/512 MiB Alpine VMs, release):**
-  TCP round-trip latency median 0.133–0.163 ms (p95 0.23–0.27 ms, 2000 round
-  trips, 3 runs); 64 MiB one-way TCP throughput 174–191 MiB/s (median
-  189 MiB/s); `psql -h db` query round trip median 0.186 ms. Conditions and
-  method are in `docs/NETWORKING.md`; measured on the shared testbed with
-  `bench/netprobe.rs`. Host AF_UNIX default buffers on macOS are 8 KiB per
+  TCP round-trip latency median 0.102–0.141 ms (p95 0.16–0.18 ms, 2000 round
+  trips, 3 runs; earlier same-code set 0.133–0.163 ms); 64 MiB one-way TCP
+  throughput 199.9–203.0 MiB/s (median 200.4; earlier set 174–191 MiB/s);
+  `psql -h db` query round trip median 0.233 ms (earlier set 0.186 ms).
+  Conditions and method are in `docs/NETWORKING.md`; measured on the shared
+  testbed with `bench/netprobe.rs`. Host AF_UNIX default buffers on macOS are 8 KiB per
   direction, which capped the same path at ~18 MiB/s; peer sockets are widened
   to 1 MiB and TCP socket buffers raised from 64 KiB to 128 KiB per direction.
 - **Cold-cache snapshot restore: 49–53 ms → 25–34 ms p50 with snapshot files
