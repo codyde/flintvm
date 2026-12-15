@@ -78,7 +78,7 @@ for path in tracked():
     if not os.path.isfile(path):
         continue
     # Data snapshots that may contain unrelated crate/image version numbers.
-    if path.startswith(("third_party/", "bench/results/", "feed/")):
+    if path.startswith(("third_party/", "bench/results/", "feed/", "site/")):
         continue
     try:
         text = open(path, encoding="utf-8").read()
@@ -121,7 +121,8 @@ for path in tracked():
         if new_text != text:
             write(path, new_text)
         continue
-    new_text = text.replace(old, new)
+    # Whole version numbers only: `0.1.3` must not match inside `10.1.3.3`.
+    new_text = re.sub(r'(?<![\d.])' + re.escape(old) + r'(?![\d])', new, text)
     if path == "packaging/homebrew/flintvm.rb" and sha:
         new_text = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', new_text)
     if new_text != text:
