@@ -107,6 +107,17 @@ pub struct StartSpec {
     /// Managed secrets to install at start/restore. `None` leaves the guest's
     /// current set alone; `Some(map)` replaces it (empty clears, used for forks).
     pub secrets: Option<BTreeMap<String, String>>,
+    /// Post-restore hook command for a fork (runs after reseed, before ready).
+    pub on_fork: Option<String>,
+    /// `/run/flint/env` overrides for a fork (cleared when empty on forks).
+    pub fork_env: BTreeMap<String, String>,
+    /// 0-based fork index exported as FLINT_FORK_INDEX.
+    pub fork_index: Option<u32>,
+    /// Parent identifier (`vm/snapshot`) exported as FLINT_PARENT.
+    pub fork_parent: Option<String>,
+    /// Reject restores when the guest agent cannot confirm an immediate CRNG
+    /// reseed (old images fall back to VMGenID-only otherwise).
+    pub strict_reseed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,6 +132,8 @@ pub struct Ready {
     pub agent_ready_ms: Option<u64>,
     /// Capability names reported by the guest agent (empty for old agents).
     pub features: Vec<String>,
+    /// RNG reseed evidence: `"confirmed"` or `"vmgenid-only"`.
+    pub rng_reseed: Option<String>,
 }
 
 /// Userspace-net counters used by idle detection.

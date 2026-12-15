@@ -371,6 +371,42 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
     Ok(a)
 }
 
+/// Gate restore/fork features. Hook/env features fail closed whenever the
+/// user requested them. The host-entropy reseed is fail-closed only in strict
+/// mode (`FLINT_STRICT_RESEED=1` / config `strict_reseed`); otherwise old
+/// agents fall back to the kernel's VMGenID reseed and the clone is marked
+/// `rng_reseed: "vmgenid-only"`.
+fn check_restore_features(features: &[String], spec: &StartSpec) -> DResult<&'static str> {
+    let has = |f: &str| features.iter().any(|x| x == f);
+    let want_env = !spec.fork_env.is_empty() || spec.on_fork.is_some();
+    let missing = if spec.on_fork.is_some() && !has("on-fork") {
+        Some("run the post-restore --on-fork hook")
+    } else if want_env && !has("fork-env") {
+        Some("write /run/flint/env overrides")
+    } else if spec.strict_reseed && !has("rng-reseed") {
+        Some("confirm the RNG reseed")
+    } else {
+        None
+    };
+    if let Some(what) = missing {
+        return Err(DaemonError::unavailable(
+            format!(
+                "the guest agent in image {} cannot {} (older agent)",
+                spec.image, what
+            ),
+            format!(
+                "image built by an older flint; rebuild it: `flint pull {} --refresh` (or re-import an updated disk)",
+                spec.image
+            ),
+        ));
+    }
+    Ok(if has("rng-reseed") {
+        "confirmed"
+    } else {
+        "vmgenid-only"
+    })
+}
+
 #[async_trait]
 impl VmmBackend for ProcessBackend {
     fn name(&self) -> &'static str {
@@ -483,6 +519,14 @@ impl VmmBackend for ProcessBackend {
             let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
             let secrets = spec.secrets.clone();
+            let on_fork = spec.on_fork.clone();
+            // Only send /run/flint/env (and require fork-env) when the user
+            // actually asked for env overrides (or a hook, which may use them).
+            let want_env = !spec.fork_env.is_empty() || on_fork.is_some();
+            let fork_env = want_env.then(|| spec.fork_env.clone());
+            let fork_index = spec.fork_index;
+            let fork_parent = spec.fork_parent.clone();
+            let fork_name = Some(name.clone());
             let sync_deadline = Instant::now() + timeout;
             let mut sync = tokio::task::spawn_blocking(move || {
                 #[allow(unused_assignments)]
@@ -497,7 +541,15 @@ impl VmmBackend for ProcessBackend {
                         // multi-second fork.
                         let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(250))?;
                         c.set_timeout(Some(Duration::from_millis(500)))?;
-                        c.sync_with_hostname_secrets(Some(name.clone()), secrets.clone())
+                        c.sync_restore(
+                            Some(name.clone()),
+                            secrets.clone(),
+                            on_fork.clone(),
+                            fork_env.clone(),
+                            fork_index,
+                            fork_parent.clone(),
+                            fork_name.clone(),
+                        )
                     })();
                     match attempt {
                         Ok(()) => {
@@ -557,15 +609,27 @@ impl VmmBackend for ProcessBackend {
                 .map_err(|_| DaemonError::internal("agent sync timed out after restore"))??;
             joined.map_err(|e| {
                 DaemonError::internal(format!("agent sync failed after restore: {e}"))
-                    .with_hint(format!("inspect `flint logs {}`", spec.name))
+                    .with_hint(format!(
+                        "inspect `flint logs {}`; if the image bakes an older flint-agent, rebuild it with `flint pull {} --refresh`",
+                        spec.name, spec.image
+                    ))
             })?;
+            // Confirm the agent actually supports an immediate CRNG reseed
+            // (RNDADDENTROPY + RNDRESEEDCRNG) and any fork features we asked
+            // for. Old agents silently ignore extra sync fields, so the
+            // feature list is what makes this fail closed.
+            let features = probe_agent_features(&spec.vsock_uds).await?;
+            let reseed = check_restore_features(&features, spec)?;
+            if reseed == "vmgenid-only" {
+                tracing::warn!(
+                    vm = %spec.name,
+                    image = %spec.image,
+                    "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                    spec.image
+                );
+            }
             let boot_ms = started.elapsed().as_millis() as u64;
             let running_ms = running_ms.unwrap_or(boot_ms).min(boot_ms);
-            let features = if spec.volumes.is_empty() {
-                Vec::new()
-            } else {
-                probe_agent_features(&spec.vsock_uds).await?
-            };
             return Ok(Ready {
                 boot_ms,
                 agent: true,
@@ -573,6 +637,7 @@ impl VmmBackend for ProcessBackend {
                 vmm_running_ms: Some(running_ms),
                 agent_ready_ms: Some(boot_ms.saturating_sub(running_ms)),
                 features,
+                rng_reseed: Some(reseed.to_string()),
             });
         }
 
@@ -660,6 +725,7 @@ impl VmmBackend for ProcessBackend {
                     vmm_running_ms: running_ms,
                     agent_ready_ms: Some(agent_ready_ms),
                     features,
+                    rng_reseed: None,
                 })
             }
             Err(e) => {
@@ -984,6 +1050,58 @@ mod tests {
             got.windows(2).any(|w| w == ["--share", "vol1=/tmp/ro:ro"]),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn restore_feature_gate_policy_for_old_agents() {
+        // Default (non-strict): old agents without rng-reseed are allowed for a
+        // plain fork, marked vmgenid-only.
+        let mut spec = StartSpec {
+            image: "oldimg".into(),
+            fork_index: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_restore_features(&["virtiofs-mounts".into()], &spec).unwrap(),
+            "vmgenid-only"
+        );
+        // Strict mode keeps fail-closed for the reseed.
+        spec.strict_reseed = true;
+        let err = check_restore_features(&["virtiofs-mounts".into()], &spec).unwrap_err();
+        assert!(err.body.error.contains("RNG reseed"), "{}", err.body.error);
+        assert!(
+            err.body
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("flint pull oldimg --refresh")
+        );
+        spec.strict_reseed = false;
+
+        // on-fork / env requests always require their features, even non-strict.
+        spec.on_fork = Some("echo hi".into());
+        let err = check_restore_features(&["virtiofs-mounts".into()], &spec).unwrap_err();
+        assert!(
+            err.body.error.contains("--on-fork hook"),
+            "{}",
+            err.body.error
+        );
+        let ok = vec![
+            "rng-reseed".to_string(),
+            "on-fork".to_string(),
+            "fork-env".to_string(),
+        ];
+        assert_eq!(check_restore_features(&ok, &spec).unwrap(), "confirmed");
+        spec.on_fork = None;
+        spec.fork_env = [("DB".to_string(), "x".to_string())].into();
+        assert!(check_restore_features(&["on-fork".to_string()], &spec).is_err());
+        assert_eq!(
+            check_restore_features(&["fork-env".to_string()], &spec).unwrap(),
+            "vmgenid-only"
+        );
+        // Plain fork with an old agent that lacks fork-env is fine too.
+        spec.fork_env.clear();
+        assert_eq!(check_restore_features(&[], &spec).unwrap(), "vmgenid-only");
     }
 
     #[test]

@@ -51,16 +51,34 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    let stdin = if std::io::stdin().is_terminal() {
+    if args.detach {
+        let req = ExecRequest {
+            argv: args.cmd,
+            cwd: args.workdir,
+            user: args.user,
+            detach: true,
+            ..Default::default()
+        };
+        let pid = ctx
+            .client
+            .exec_detached(&vm.name, &req)
+            .map_err(CliError::from_client)?;
+        if ctx.json {
+            println!("{}", serde_json::json!({"pid": pid}));
+        } else {
+            println!("{pid}");
+        }
+        return Ok(0);
+    }
+    // Stream stdin as an HTTP chunked body; reading to EOF first made piped
+    // input wait for the producer to finish before the guest saw any bytes.
+    let stdin: Option<Box<dyn Read + Send>> = if std::io::stdin().is_terminal() {
         None
     } else {
-        let mut buf = Vec::new();
-        let _ = std::io::stdin().read_to_end(&mut buf);
-        Some(buf)
+        Some(Box::new(std::io::stdin()))
     };
     let req = ExecRequest {
         argv: args.cmd,
-        stdin: stdin.map(|b| flint_api::b64_encode(&b)),
         cwd: args.workdir,
         user: args.user,
         ..Default::default()
@@ -71,16 +89,18 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
     let mut agent_error: Option<String> = None;
     let status = ctx
         .client
-        .exec(&vm.name, &req, |ev| match ev {
+        .exec_streaming(&vm.name, &req, stdin, |ev| match ev {
             flint_api::ExecEvent::Stdout(d) => {
                 if !broken_pipe && out.write_all(&d).is_err() {
                     broken_pipe = true;
                 }
+                let _ = out.flush();
             }
             flint_api::ExecEvent::Stderr(d) => {
                 if !broken_pipe && err.write_all(&d).is_err() {
                     broken_pipe = true;
                 }
+                let _ = err.flush();
             }
             flint_api::ExecEvent::Error(m) => agent_error = Some(m),
             flint_api::ExecEvent::Exit { .. } => {}
@@ -381,11 +401,28 @@ pub fn connect(ctx: &Ctx, args: crate::ConnectArgs) -> Result<i32, CliError> {
         let mut stdin = std::io::stdin().lock();
         let _ = std::io::copy(&mut stdin, &mut writer);
         let _ = writer.flush();
+        // stdin EOF is a write-side half-close, not a reason to close the
+        // response direction: the guest can finish replying and then close.
+        writer.shutdown_write();
     });
     let mut reader = session;
     let mut stdout = std::io::stdout().lock();
-    let result = std::io::copy(&mut reader, &mut stdout);
-    let _ = stdout.flush();
+    let mut buf = [0u8; 16 * 1024];
+    let result: std::io::Result<u64> = (|| {
+        let mut total = 0u64;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return Ok(total),
+                Ok(n) => {
+                    stdout.write_all(&buf[..n])?;
+                    stdout.flush()?;
+                    total += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    })();
     // The writer thread blocks on stdin; the process exits after the guest
     // closes, so detach instead of joining an interactive stdin read.
     drop(writer_thread);

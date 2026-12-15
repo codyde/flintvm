@@ -199,6 +199,12 @@ pub struct WorkspaceForkArgs {
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
+    /// Post-restore hook to run in each clone after RNG reseed, before ready.
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Env override for clones, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
     /// Join a named network (default: inherit the workspace's network).
     #[arg(long, value_name = "NETWORK")]
     pub network: Option<String>,
@@ -619,6 +625,7 @@ fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
 
 fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
+    let env = crate::parse_kv(&args.env)?;
     let ports = crate::publish::parse_for_fork(&args.ports, args.count)?;
     let req = WorkspaceForkRequest {
         count: Some(args.count),
@@ -630,6 +637,8 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         idle_secs: args.idle,
         ports,
         start: Some(!args.no_start),
+        on_fork: args.on_fork.clone(),
+        env,
         network: args.network.clone(),
         aliases: args.aliases.clone(),
     };
@@ -638,6 +647,16 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         .fork_workspace(&args.name, &req)
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
+    if let Some(vm) = resp
+        .vms
+        .iter()
+        .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
+    {
+        ctx.ui.warn(&format!(
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+            vm.image
+        ));
+    }
     if ctx.json {
         return ctx.by_json(&resp.vms);
     }

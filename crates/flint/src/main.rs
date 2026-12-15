@@ -331,6 +331,9 @@ pub struct ExecArgs {
     /// User to run as (name or uid); defaults to the image's USER.
     #[arg(short = 'u', long, value_name = "USER")]
     pub user: Option<String>,
+    /// Start the command detached (setsid, stdio to the VM log) and print its PID.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
 }
 
 #[derive(Args, Debug)]
@@ -398,6 +401,13 @@ pub struct SnapshotArgs {
     /// cleared. The snapshot will contain secrets still held in guest memory.
     #[arg(long)]
     pub allow_secrets_in_snapshot: bool,
+    /// Default post-restore hook for forks of this snapshot (runs in each clone
+    /// after RNG reseed, before it reports ready).
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Default env override for forks, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -477,6 +487,13 @@ pub struct ForkArgs {
     /// write the same host directory).
     #[arg(long)]
     pub allow_shared_writes: bool,
+    /// Post-restore hook to run in each clone after RNG reseed, before ready
+    /// (overrides the snapshot's recorded default).
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Env override for clones, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
     /// Join a named network (default: inherit the snapshot's network).
     #[arg(long, value_name = "NETWORK")]
     pub network: Option<String>,

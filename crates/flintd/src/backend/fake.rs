@@ -7,7 +7,7 @@
 //! what gets tested.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,12 +23,14 @@ use crate::error::{DResult, DaemonError};
 
 type SecretMap = std::sync::Arc<Mutex<BTreeMap<String, String>>>;
 type SecretMaps = Mutex<HashMap<String, SecretMap>>;
+type ForkEnvMaps = Mutex<HashMap<String, std::sync::Arc<Mutex<BTreeMap<String, String>>>>>;
 
 pub struct FakeBackend {
     boot_ms: u64,
     running: Mutex<HashSet<String>>,
     listeners: Mutex<HashMap<String, std::sync::Arc<AtomicBool>>>,
     secret_maps: SecretMaps,
+    fork_envs: ForkEnvMaps,
     pid: u32,
 }
 
@@ -96,6 +98,7 @@ impl FakeBackend {
             running: Mutex::new(HashSet::new()),
             listeners: Mutex::new(HashMap::new()),
             secret_maps: Mutex::new(HashMap::new()),
+            fork_envs: Mutex::new(HashMap::new()),
             pid: std::process::id(),
         }
     }
@@ -115,6 +118,7 @@ struct GuestCtx {
     hostname: String,
     image: String,
     env: BTreeMap<String, String>,
+    fork_env: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
     secrets: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
     service: std::sync::Arc<Mutex<Option<FakeService>>>,
     fs: PathBuf,
@@ -185,11 +189,17 @@ impl VmmBackend for FakeBackend {
             .lock()
             .unwrap()
             .insert(spec.vm_id.clone(), std::sync::Arc::clone(&secrets));
+        let fork_env = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        self.fork_envs
+            .lock()
+            .unwrap()
+            .insert(spec.vm_id.clone(), std::sync::Arc::clone(&fork_env));
         let ctx = GuestCtx {
             vm_id: spec.vm_id.clone(),
             hostname: spec.name.clone(),
             image: spec.image.clone(),
             env: spec.env.clone(),
+            fork_env,
             secrets,
             service: std::sync::Arc::new(Mutex::new(None)),
             fs: spec.vm_dir.join("fs"),
@@ -239,6 +249,25 @@ impl VmmBackend for FakeBackend {
                 "fake VM disappeared before it was ready",
             ));
         }
+        if spec.fork_index.is_some() || spec.on_fork.is_some() || !spec.fork_env.is_empty() {
+            if let Some(map) = self.fork_envs.lock().unwrap().get(&spec.vm_id).cloned() {
+                *map.lock().unwrap() = spec.fork_env.clone();
+            }
+            let record = json!({
+                "command": spec.on_fork,
+                "index": spec.fork_index,
+                "parent": spec.fork_parent,
+                "vm_name": spec.name,
+                "env": spec.fork_env,
+            });
+            append_log(&spec.vm_dir.join("fork-hook.log"), &record.to_string());
+            if let Some(cmd) = &spec.on_fork {
+                append_log(
+                    &spec.console_log,
+                    &format!("[flint-fake] on-fork hook: {cmd}"),
+                );
+            }
+        }
         append_log(
             &spec.console_log,
             &format!("[flint-fake] guest ready, pid {pid}"),
@@ -253,6 +282,7 @@ impl VmmBackend for FakeBackend {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            rng_reseed: Some("confirmed".into()),
         })
     }
 
@@ -397,6 +427,22 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
         return;
     }
     let _ = wr.flush();
+    if port != flint_proto::AGENT_PORT {
+        // Raw TCP-like echo service for `flint connect NAME PORT` tests.
+        let mut buf = [0u8; 8192];
+        loop {
+            match rd.get_mut().read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if wr.write_all(&buf[..n]).is_err() || wr.flush().is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+    }
     let started = Instant::now();
     loop {
         let req: Request = match read_message(&mut rd) {
@@ -432,6 +478,7 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
             } => {
                 let mut env = ctx.secrets.lock().unwrap().clone();
                 env.extend(ctx.env.clone());
+                env.extend(ctx.fork_env.lock().unwrap().clone());
                 env.extend(req_env);
                 if write_message(&mut wr, &Event::Started { pid: 1 }).is_err() {
                     return;
@@ -447,20 +494,21 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     argv
                 };
                 if argv.len() == 1 && argv[0] == "cat" {
-                    let mut data = Vec::new();
+                    // Echo each stdin frame as it arrives so streaming/latency
+                    // tests observe output before stdin closes.
                     loop {
                         match read_message::<_, Request>(&mut rd) {
                             Ok(Some(Request::Stdin { data: d })) => {
-                                if let Ok(mut b) = flint_proto::b64_decode(&d) {
-                                    data.append(&mut b);
+                                if let Ok(bytes) = flint_proto::b64_decode(&d)
+                                    && !bytes.is_empty()
+                                    && write_message(&mut wr, &Event::stdout(&bytes)).is_err()
+                                {
+                                    return;
                                 }
                             }
                             Ok(Some(Request::StdinClose)) | Err(_) | Ok(None) => break,
                             Ok(Some(_)) => {}
                         }
-                    }
-                    if !data.is_empty() {
-                        let _ = write_message(&mut wr, &Event::stdout(&data));
                     }
                     let _ = write_message(
                         &mut wr,
@@ -587,11 +635,29 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     }
                 }
             }
-            Request::Sync { secrets, .. } => {
+            Request::Sync {
+                secrets,
+                env,
+                on_fork,
+                ..
+            } => {
                 if let Some(map) = secrets {
                     *ctx.secrets.lock().unwrap() = map;
                 }
+                if let Some(map) = env {
+                    *ctx.fork_env.lock().unwrap() = map;
+                }
+                if let Some(cmd) = on_fork {
+                    append_log(
+                        &ctx.fs.join("fork-hook.log"),
+                        &json!({"command": cmd}).to_string(),
+                    );
+                }
                 let _ = write_message(&mut wr, &Event::Synced);
+            }
+            Request::Spawn { .. } => {
+                let _ = write_message(&mut wr, &Event::Spawned { pid: 4242 });
+                return;
             }
             Request::Secrets { secrets } => {
                 if secrets.is_empty() && scrub_failures().lock().unwrap().contains(&ctx.vm_id) {
@@ -990,6 +1056,11 @@ mod tests {
             boot_timeout_ms: 5_000,
             expect_agent: true,
             secrets: None,
+            on_fork: None,
+            fork_env: BTreeMap::new(),
+            fork_index: None,
+            fork_parent: None,
+            strict_reseed: false,
         }
     }
 

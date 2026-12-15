@@ -16,19 +16,37 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 
 | op | fields | agent replies |
 |---|---|---|
-| `ping` | – | `{"kind":"pong","version":"0.1.3","uptime_ms":N}` |
+| `ping` | – | `{"kind":"pong","version":"0.1.3","uptime_ms":N}` (or with additive `features: [str]`) |
 | `exec` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `tty?: bool`, `rows?: n`, `cols?: n`, `user?: str` | `{"kind":"started","pid":N}`, then any number of `{"kind":"stdout","data":b64}` / `{"kind":"stderr","data":b64}` (no stderr when `tty`), then `{"kind":"exit","code":N}` or `{"kind":"exit","signal":N}` |
 | `read_file` | `path` | `{"kind":"file","mode":N,"size":N}`, then `{"kind":"chunk","data":b64}` frames, then `{"kind":"eof"}` |
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
 | `service_start` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `user?: str`, `restart?: "no"\|"on-failure"\|"always"` (default `no`), `stop_signal?: str` | `{"kind":"service_started","pid":N}` (pid omitted if the initial start failed; `service_status` then reports `exited(127)` with `error`) |
 | `service_status` | – | `{"kind":"service_status","state":"none"\|"running"\|"exited","pid"?:N,"exit_code"?:N,"signal"?:N,"restarts":N,"error"?:str}` |
-| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str` | `{"kind":"synced"}` — sets the guest clock and mixes entropy into the RNG; `hostname` additionally sets it in the same op (one round trip after snapshot restore and fork) |
+| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str`, `secrets?: {NAME: value}`, `on_fork?: str`, `env?: {K: V}`, `fork_index?: n`, `parent?: str`, `fork_name?: str` | `{"kind":"synced"}` — sets the guest clock, adds entropy with `RNDADDENTROPY` and forces a CRNG reseed with `RNDRESEEDCRNG` (the reply is only sent after both succeed). `hostname`/`secrets` apply in the same op. Optional fork fields: `env` replaces `/run/flint/env`; `on_fork` runs `/bin/sh -c CMD` after reseed with `FLINT_FORK_INDEX`, `FLINT_VM_NAME` (from `fork_name` or `hostname`) and `FLINT_PARENT` in its environment, plus image defaults, secrets and `/run/flint/env`; a non-zero exit is an error frame (fail-closed restore). Older agents ignore the extra fields — daemons gate on `features`. |
 | `configure` | `hostname?: str`, `net?: {ip, gateway, dns: [str]}` (CIDR `ip`) | `{"kind":"configured"}` |
 | `shutdown` | `reboot?: bool` | `{"kind":"ok"}` then powers off |
+| `spawn` | `argv: [str]`, `env?`, `cwd?`, `user?` | `{"kind":"spawned","pid":N}` — starts argv detached with `setsid`, stdin `/dev/null`, stdout/stderr to `/dev/console` (or `/dev/null` fallback) and closes; no output/exit stream follows. Feature `exec-detach`. |
 
 **During `exec`**, the client may send more frames on the same connection:
 `{"op":"stdin","data":b64}`, `{"op":"stdin_close"}`, `{"op":"resize","rows":N,"cols":N}`,
 `{"op":"signal","signal":N}`.
+
+**Agent features.** `ping` (and the readiness frame) carries an additive
+`features: [str]` list. Current names: `virtiofs-mounts`, `secrets`,
+`secrets-status`, `image_exec`, `files`, `tcp_connect`, `rng-reseed`,
+`fork-env`, `on-fork`, `exec-detach`. Older agents omit the field; flintd
+treats a missing feature as unsupported, fails closed where required, and
+hints `flint pull IMAGE --refresh`. During `exec`, the agent streams stdin
+frames as they arrive, returns when the main child exits, drains output already
+buffered in the pipes, and does not wait for background descendants that
+inherited stdout/stderr.
+
+**Raw RNG reseed listener (vsock port 9000, guest → host is 5253).** Newer
+agents listen on VSOCK port **9000** for `flint-vmm`'s post-restore push. The
+VMM sends exactly 37 bytes: `"VMID"` + version byte `0x01` + 32-byte seed, then
+waits for `OK\n`. The agent applies `RNDADDENTROPY` + `RNDRESEEDCRNG` before
+acking; old agents have no listener, which is harmless because `sync` on 5252
+is authoritative and feature-gated.
 
 **Errors:** any failure is `{"kind":"error","message":"...","code":"ENOENT"|"EACCES"|"EINVAL"|"EIO"|"UNSUPPORTED"}`
 and the agent closes the connection.

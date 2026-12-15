@@ -55,6 +55,10 @@ pub struct VmRow {
     pub info: VmInfo,
     /// Extra kernel cmdline appended to the VMM default (init=..., hostname).
     pub cmdline_extra: String,
+    /// Recorded post-restore hook / env overrides / fork index for a fork.
+    pub on_fork: Option<String>,
+    pub fork_env: BTreeMap<String, String>,
+    pub fork_index: Option<u32>,
 }
 
 pub struct StateStore {
@@ -100,7 +104,11 @@ CREATE TABLE IF NOT EXISTS vms (
     volumes TEXT NOT NULL DEFAULT '[]',
     idle_secs INTEGER,
     paused_reason TEXT,
-    lineage TEXT
+    lineage TEXT,
+    on_fork TEXT,
+    fork_env TEXT NOT NULL DEFAULT '{}',
+    fork_index INTEGER,
+    rng_reseed TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -128,6 +136,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
     agent INTEGER NOT NULL DEFAULT 0,
     volumes TEXT NOT NULL DEFAULT '[]',
     idle_secs INTEGER,
+    on_fork TEXT,
+    fork_env TEXT NOT NULL DEFAULT '{}',
     UNIQUE(vm_id, name)
 );
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -205,6 +215,12 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE snapshots ADD COLUMN network TEXT",
             "ALTER TABLE vms ADD COLUMN lineage TEXT",
+            "ALTER TABLE snapshots ADD COLUMN on_fork TEXT",
+            "ALTER TABLE snapshots ADD COLUMN fork_env TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE vms ADD COLUMN on_fork TEXT",
+            "ALTER TABLE vms ADD COLUMN fork_env TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE vms ADD COLUMN fork_index INTEGER",
+            "ALTER TABLE vms ADD COLUMN rng_reseed TEXT",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -228,9 +244,11 @@ impl StateStore {
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,exposed_ports,
                 service_spec,service,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason,lineage,network,network_ip,aliases)
+                idle_secs,paused_reason,lineage,network,network_ip,aliases,on_fork,fork_env,
+                fork_index,rng_reseed)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38)",
+                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
+                ?41,?42)",
             params![
                 i.id,
                 i.name,
@@ -274,6 +292,10 @@ impl StateStore {
                 i.network,
                 i.network_ip,
                 serde_json::to_string(&i.aliases).unwrap_or_else(|_| "[]".into()),
+                row.on_fork,
+                serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
+                row.fork_index.map(|v| v as i64),
+                i.rng_reseed,
             ],
         )?;
         Ok(())
@@ -288,7 +310,8 @@ impl StateStore {
                 rootfs=?21,vm_dir=?22,console_log=?23,vmm_log=?24,
                 workdir=?25,user=?26,net=?27,agent=?28,last_error=?29,cmdline_extra=?30,
                 volumes=?31,idle_secs=?32,paused_reason=?33,lineage=?34,network=?35,
-                network_ip=?36,aliases=?37 WHERE id=?1",
+                network_ip=?36,aliases=?37,on_fork=?38,fork_env=?39,fork_index=?40,
+                rng_reseed=?41 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -331,6 +354,10 @@ impl StateStore {
                 i.network,
                 i.network_ip,
                 serde_json::to_string(&i.aliases).unwrap_or_else(|_| "[]".into()),
+                row.on_fork,
+                serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
+                row.fork_index.map(|v| v as i64),
+                i.rng_reseed,
             ],
         )?;
         Ok(())
@@ -510,9 +537,9 @@ impl StateStore {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
                 mem_mib,cpus,image,net,env,workdir,user,cmd,exposed_ports,service_spec,service,
-                labels,agent,volumes,idle_secs,network)
+                labels,agent,volumes,idle_secs,network,on_fork,fork_env)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25)",
+                ?21,?22,?23,?24,?25,?26,?27)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
                 s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
@@ -526,7 +553,9 @@ impl StateStore {
                 s.agent as i64,
                 serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
                 s.idle_secs.map(|v| v as i64),
-                s.network
+                s.network,
+                s.on_fork,
+                serde_json::to_string(&s.fork_env).unwrap_or_else(|_| "{}".into()),
             ],
         )?;
         Ok(())
@@ -767,9 +796,16 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
                 .map(|v| v.max(0) as u64),
             paused_reason: r.get("paused_reason").unwrap_or(None),
             lineage: r.get("lineage").unwrap_or(None),
+            rng_reseed: r.get("rng_reseed").unwrap_or(None),
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
+        on_fork: r.get("on_fork").unwrap_or(None),
+        fork_env: json_map(r.get::<_, String>("fork_env").unwrap_or_default()),
+        fork_index: r
+            .get::<_, Option<i64>>("fork_index")
+            .unwrap_or(None)
+            .map(|v| v.max(0) as u32),
     })
 }
 
@@ -814,6 +850,8 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
             .get::<_, Option<i64>>("idle_secs")
             .unwrap_or(None)
             .map(|v| v.max(0) as u64),
+        on_fork: r.get("on_fork").unwrap_or(None),
+        fork_env: json_map(r.get::<_, String>("fork_env").unwrap_or_default()),
     })
 }
 
@@ -867,9 +905,13 @@ mod tests {
                 idle_secs: None,
                 paused_reason: None,
                 lineage: None,
+                rng_reseed: None,
                 timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),
+            on_fork: None,
+            fork_env: BTreeMap::new(),
+            fork_index: None,
         }
     }
 
@@ -919,6 +961,10 @@ mod tests {
         r.info.network = Some("backend".into());
         r.info.network_ip = Some("10.89.3.7".into());
         r.info.aliases = vec!["db".into(), "postgres".into()];
+        r.info.rng_reseed = Some("confirmed".into());
+        r.on_fork = Some("echo hook".into());
+        r.fork_env = [("DB_HOST".into(), "db-0".into())].into();
+        r.fork_index = Some(2);
         s.insert_vm(&r).unwrap();
 
         let got = s.get_vm("fields").unwrap().unwrap().info;
@@ -941,6 +987,15 @@ mod tests {
         assert_eq!(got.network.as_deref(), Some("backend"));
         assert_eq!(got.network_ip.as_deref(), Some("10.89.3.7"));
         assert_eq!(got.aliases, vec!["db", "postgres"]);
+        assert_eq!(got.rng_reseed.as_deref(), Some("confirmed"));
+        let full = s.get_vm("fields").unwrap().unwrap();
+        assert_eq!(full.on_fork.as_deref(), Some("echo hook"));
+        assert_eq!(
+            full.fork_env.get("DB_HOST").map(String::as_str),
+            Some("db-0")
+        );
+        assert_eq!(full.fork_index, Some(2));
+        assert_eq!(full.cmdline_extra, "init=/sbin/flint-init");
 
         // Exercise the UPDATE path/placeholder numbering too.
         let mut updated = s.get_vm("fields").unwrap().unwrap();
@@ -960,8 +1015,21 @@ mod tests {
         updated.info.network = Some("frontend".into());
         updated.info.network_ip = Some("10.89.4.2".into());
         updated.info.aliases = vec!["web".into()];
+        updated.info.rng_reseed = Some("vmgenid-only".into());
+        updated.on_fork = None;
+        updated.fork_env = [("DB_HOST".into(), "db-9".into())].into();
+        updated.fork_index = Some(9);
         s.update_vm(&updated).unwrap();
-        let got = s.get_vm("fields").unwrap().unwrap().info;
+        let full = s.get_vm("fields").unwrap().unwrap();
+        assert_eq!(full.on_fork, None);
+        assert_eq!(
+            full.fork_env.get("DB_HOST").map(String::as_str),
+            Some("db-9")
+        );
+        assert_eq!(full.fork_index, Some(9));
+        assert_eq!(full.cmdline_extra, "init=/sbin/flint-init");
+        let got = full.info;
+        assert_eq!(got.rng_reseed.as_deref(), Some("vmgenid-only"));
         assert_eq!(got.lineage.as_deref(), Some("ws:blog"));
         assert_eq!(got.exposed_ports, vec!["443/tcp"]);
         assert_eq!(got.service_spec.unwrap().restart, RestartPolicy::Always);
@@ -1006,6 +1074,8 @@ mod tests {
             service: None,
             labels: [("suite".into(), "test".into())].into(),
             idle_secs: None,
+            on_fork: None,
+            fork_env: BTreeMap::new(),
         };
         s.insert_snapshot(&snap).unwrap();
         assert!(
@@ -1020,49 +1090,55 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_network_and_service_fields_round_trip() {
+    fn snapshot_network_service_and_fork_defaults_round_trip() {
         let s = StateStore::open_memory().unwrap();
         let snap = SnapshotInfo {
             id: "s2".into(),
-            name: "net-base".into(),
+            name: "svc".into(),
             vm_id: "vm2".into(),
             vm_name: "two".into(),
             created_at_ms: 6,
             path: "/p2".into(),
             kind: "full".into(),
-            parent: None,
+            parent: Some("s1".into()),
             size_bytes: 20,
-            mem_mib: 256,
-            cpus: 1,
+            mem_mib: 1024,
+            cpus: 4,
             image: "postgres".into(),
             net: Some("none".into()),
             network: Some("backend".into()),
             volumes: vec![],
             agent: true,
-            env: Default::default(),
-            workdir: None,
+            env: [("PATH".into(), "/bin".into())].into(),
+            workdir: Some("/".into()),
             user: Some("postgres".into()),
             cmd: vec!["postgres".into()],
             exposed_ports: vec!["5432/tcp".into()],
             service_spec: Some(ServiceSpec {
                 argv: vec!["postgres".into()],
-                env: Default::default(),
+                env: BTreeMap::new(),
                 cwd: None,
                 user: Some("postgres".into()),
                 restart: RestartPolicy::Always,
-                stop_signal: Some("SIGINT".into()),
+                stop_signal: None,
             }),
-            service: None,
-            labels: Default::default(),
+            service: Some(ServiceStatus {
+                state: ServiceState::Running,
+                pid: Some(7),
+                exit_code: None,
+                signal: None,
+                restarts: 1,
+                error: None,
+            }),
+            labels: [("suite".into(), "test".into())].into(),
             idle_secs: Some(30),
+            on_fork: Some("pg_ctl restart".into()),
+            fork_env: [("ROLE".into(), "replica".into())].into(),
         };
         s.insert_snapshot(&snap).unwrap();
         let got = s.get_snapshot("s2").unwrap().unwrap();
         assert_eq!(got.network.as_deref(), Some("backend"));
-        assert_eq!(got.net.as_deref(), Some("none"));
-        assert_eq!(got.exposed_ports, vec!["5432/tcp"]);
-        assert_eq!(got.service_spec.unwrap().restart, RestartPolicy::Always);
-        assert_eq!(got.user.as_deref(), Some("postgres"));
-        assert_eq!(got.idle_secs, Some(30));
+        assert_eq!(got.on_fork.as_deref(), Some("pg_ctl restart"));
+        assert_eq!(got, snap);
     }
 }

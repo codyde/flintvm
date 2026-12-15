@@ -638,6 +638,26 @@ impl Client {
         labels: std::collections::BTreeMap<String, String>,
         allow_secrets_in_snapshot: bool,
     ) -> Result<SnapshotInfo> {
+        self.snapshot_vm_with_hooks(
+            id,
+            name,
+            labels,
+            allow_secrets_in_snapshot,
+            None,
+            std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Snapshot with optional fork defaults (`--on-fork`, `--env`).
+    pub fn snapshot_vm_with_hooks(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        labels: std::collections::BTreeMap<String, String>,
+        allow_secrets_in_snapshot: bool,
+        on_fork: Option<String>,
+        env: std::collections::BTreeMap<String, String>,
+    ) -> Result<SnapshotInfo> {
         self.request_body(
             "POST",
             &format!("/v1/vms/{}/snapshots", percent(id)),
@@ -645,6 +665,8 @@ impl Client {
                 name: name.map(str::to_string),
                 labels,
                 allow_secrets_in_snapshot,
+                on_fork,
+                env,
             },
         )
     }
@@ -713,8 +735,11 @@ impl Client {
             let _ = body.read_to_end(&mut raw);
             return Err(error_from_body(head.status, &raw));
         }
+        let pending = reader.buffer().to_vec();
         Ok(ShellSession {
             inner: reader.into_inner(),
+            pending,
+            pos: 0,
         })
     }
 
@@ -904,6 +929,79 @@ impl Client {
         read_exec_stream(head, reader, on_event)
     }
 
+    /// Run argv with stdin streamed as an HTTP chunked request body. The
+    /// writer thread forwards local stdin chunks as they arrive (no read-to-EOF
+    /// buffering), so interactive pipes and `flint exec` streams stay low
+    /// latency; closing `stdin` ends the HTTP body and sends `stdin_close`.
+    pub fn exec_streaming(
+        &self,
+        id: &str,
+        req: &ExecRequest,
+        mut stdin: Option<Box<dyn Read + Send>>,
+        mut on_event: impl FnMut(ExecEvent),
+    ) -> Result<ExitStatus> {
+        let (head, reader) = if let Some(mut input) = stdin.take() {
+            let meta = serde_json::to_vec(req).expect("exec request serialises");
+            let meta = flint_api::b64_encode(&meta);
+            let mut s = self.connect()?;
+            let req_head = format!(
+                "POST /v1/vms/{}/exec?stdin=raw HTTP/1.1\r\nHost: flintd\r\nUser-Agent: flint-client/{}\r\nConnection: close\r\nAccept: application/x-ndjson\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nX-Flint-Exec: {meta}\r\n\r\n",
+                percent(id),
+                env!("CARGO_PKG_VERSION")
+            );
+            s.write_all(req_head.as_bytes())?;
+            s.flush()?;
+            let mut writer = s.try_clone()?;
+            let _ = std::thread::Builder::new()
+                .name("exec-stdin".into())
+                .spawn(move || {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        let n = match input.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        };
+                        if writer
+                            .write_all(format!("{n:x}\r\n").as_bytes())
+                            .and_then(|_| writer.write_all(&buf[..n]))
+                            .and_then(|_| writer.write_all(b"\r\n"))
+                            .and_then(|_| writer.flush())
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = writer.write_all(b"0\r\n\r\n");
+                    let _ = writer.flush();
+                });
+            let mut reader = BufReader::new(s);
+            let head = read_head(&mut reader)?;
+            (head, reader)
+        } else {
+            self.open(
+                "POST",
+                &format!("/v1/vms/{}/exec", percent(id)),
+                Some((
+                    "application/json",
+                    &serde_json::to_vec(req).expect("serialise"),
+                )),
+                &[("Accept", "application/x-ndjson")],
+            )?
+        };
+        read_exec_stream(head, reader, &mut on_event)
+    }
+
+    /// Start argv detached (`ExecRequest.detach = true`) and return its pid.
+    pub fn exec_detached(&self, id: &str, req: &ExecRequest) -> Result<u32> {
+        let mut req = req.clone();
+        req.detach = true;
+        let resp: DetachedExec =
+            self.request_body("POST", &format!("/v1/vms/{}/exec", percent(id)), &req)?;
+        Ok(resp.pid)
+    }
+
     /// Open an interactive shell (raw byte stream after the HTTP upgrade).
     pub fn shell(&self, id: &str, req: &ExecRequest) -> Result<ShellSession> {
         let bytes = serde_json::to_vec(req).expect("shell request serialises");
@@ -919,8 +1017,11 @@ impl Client {
             let _ = body.read_to_end(&mut raw);
             return Err(error_from_body(head.status, &raw));
         }
+        let pending = reader.buffer().to_vec();
         Ok(ShellSession {
             inner: reader.into_inner(),
+            pending,
+            pos: 0,
         })
     }
 
@@ -1081,17 +1182,31 @@ fn read_exec_stream(
 
 pub struct ShellSession {
     inner: UnixStream,
+    /// Bytes the HTTP header reader buffered past the response headers; they
+    /// are part of the upgraded stream and must not be discarded.
+    pending: Vec<u8>,
+    pos: usize,
 }
 
 impl ShellSession {
+    /// Clone the underlying socket for writing. Buffered unread bytes stay with
+    /// the original reader (a writer clone never reads them).
     pub fn try_clone(&self) -> std::io::Result<ShellSession> {
         Ok(ShellSession {
             inner: self.inner.try_clone()?,
+            pending: Vec::new(),
+            pos: 0,
         })
     }
 
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Half-close the writing direction (delivers EOF to the peer while reads
+    /// keep working; HTTP upgrade tunnels rely on this).
+    pub fn shutdown_write(&self) {
+        let _ = self.inner.shutdown(std::net::Shutdown::Write);
     }
 
     /// Bound blocking reads (useful for scripts and tests).
@@ -1102,6 +1217,16 @@ impl ShellSession {
 
 impl Read for ShellSession {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.pending.len() {
+            let n = buf.len().min(self.pending.len() - self.pos);
+            buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.pending.len() {
+                self.pending.clear();
+                self.pos = 0;
+            }
+            return Ok(n);
+        }
         self.inner.read(buf)
     }
 }
@@ -1258,5 +1383,51 @@ mod tests {
     fn default_socket_respects_env() {
         // Only checks the shape; env mutation would race other tests.
         assert!(default_socket_path().ends_with("flintd.sock"));
+    }
+}
+
+#[cfg(test)]
+mod upgrade_buffer_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn connect_guest_keeps_bytes_buffered_with_the_upgrade_response() {
+        let dir = PathBuf::from(format!("/tmp/flint-upg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("d.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(0) => return,
+                    Ok(_) => head.push(b[0]),
+                    Err(_) => return,
+                }
+            }
+            // Coalesce the 101 response with the first tunneled bytes, like a
+            // fast guest banner arriving in the same read.
+            s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: flint-connect\r\n\r\nBANNER\n",
+            )
+            .unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let c = Client::new(&sock);
+        let mut session = c.connect_guest("vm", 7000).unwrap();
+        let mut got = [0u8; 7];
+        session
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        session.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"BANNER\n");
+        drop(session);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

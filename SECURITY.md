@@ -105,6 +105,14 @@ private keys or personal data; redact logs.
 - Snapshot/fork/warm-stop secret scrubbing fails closed unless
   `--allow-secrets-in-snapshot` is passed; see `docs/SECURITY.md` for exactly
   what is and is not removed.
+- Restore/fork RNG reseed uses confirmed host entropy (`RNDADDENTROPY` +
+  `RNDRESEEDCRNG`) plus the kernel VMGenID interrupt. Images with an older
+  agent fall back to **VMGenID-only** by default (measured to diverge across
+  20 × 8-clone forks), get a one-line warning, and are recorded as
+  `rng_reseed: "vmgenid-only"`; set `FLINT_STRICT_RESEED=1` or config
+  `strict_reseed` to fail closed instead. Requested `--on-fork`/`--env`
+  features always fail closed when the agent lacks them. See
+  `docs/SECURITY.md` for guarantees and residual window.
 - Named networks keep isolation in `flint-net` (no flintd data-plane relay):
   the gateway answers local DNS only from the flintd-pushed directory and only
   opens TCP/UDP to live same-network peer VMMs (`peer.sock`/`udp.sock` under the

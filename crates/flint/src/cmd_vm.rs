@@ -161,6 +161,12 @@ pub fn start(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     let mut out = Vec::new();
     for name in &args.names {
         let vm = ctx.client.start_vm(name).map_err(CliError::from_client)?;
+        if vm.rng_reseed.as_deref() == Some("vmgenid-only") {
+            ctx.ui.warn(&format!(
+                "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                vm.image
+            ));
+        }
         if !ctx.quiet {
             ctx.ui.say(&format!(
                 "{} {}  {}",
@@ -339,6 +345,9 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     }
     if let Some(net) = &vm.net {
         lines.push(("network", net.clone()));
+    }
+    if let Some(r) = &vm.rng_reseed {
+        lines.push(("rng reseed", r.clone()));
     }
     if let Some(err) = &vm.last_error {
         lines.push(("last error", ui.red(err)));

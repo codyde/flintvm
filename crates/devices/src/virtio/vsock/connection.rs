@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::num::Wrapping;
 use std::os::unix::net::UnixStream;
 
@@ -36,15 +37,25 @@ pub struct Connection {
     peer_fwd_cnt: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
     fwd_cnt: Wrapping<u32>,
+    /// Guest->host bytes waiting for the host socket to accept them.
     txbuf: VecDeque<u8>,
-    /// The last `fwd_cnt` we advertised to the guest in any packet header. When
-    /// `fwd_cnt` advances past this (because a later flush reached the host), a
-    /// CREDIT_UPDATE must be sent or the guest can sleep forever waiting for
-    /// credit even though we consumed its bytes.
+    /// Raw control bytes (the `OK <port>\n` handshake line) waiting to be
+    /// written to the host socket. Kept separate so they never advance
+    /// `fwd_cnt` and are flushed before guest payload.
+    raw_out: VecDeque<u8>,
+    /// Host->guest bytes read while the connection was still LocalInit (or
+    /// pipelined right after `CONNECT`), delivered once established.
+    pending_host: VecDeque<u8>,
+    /// The last `fwd_cnt` we advertised to the guest in any packet header.
     sent_fwd: u32,
-    /// The guest sent OP_SHUTDOWN: stop accepting data, finish flushing
-    /// guest->host bytes, then close (never discard buffered payload).
-    peer_shutdown: bool,
+    /// The guest sent OP_SHUTDOWN with the SEND bit: it will send no more.
+    guest_send_closed: bool,
+    /// The guest sent OP_SHUTDOWN with the RCV bit: it will read no more.
+    guest_recv_closed: bool,
+    /// The host application closed its write side: no more host->guest data.
+    host_send_closed: bool,
+    /// Latch so the service loop emits OP_SHUTDOWN to the guest once.
+    host_shutdown_pending: bool,
 }
 
 impl Connection {
@@ -66,15 +77,28 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            raw_out: VecDeque::new(),
+            pending_host: VecDeque::new(),
             sent_fwd: 0,
-            peer_shutdown: false,
+            guest_send_closed: false,
+            guest_recv_closed: false,
+            host_send_closed: false,
+            host_shutdown_pending: false,
         }
     }
 
     /// A host-initiated connection awaiting the guest's RESPONSE. `host` is the
     /// accepted control stream (caller sets non-blocking), reused as the data
     /// stream once established. Credit fields fill in via `confirm_established`.
-    pub fn new_local_init(guest_port: u32, host_port: u32, host: UnixStream) -> Connection {
+    /// `pending` holds bytes the control parser already read past the newline.
+    pub fn new_local_init(
+        guest_port: u32,
+        host_port: u32,
+        host: UnixStream,
+        pending: &[u8],
+    ) -> Connection {
+        let mut pending_host = VecDeque::new();
+        pending_host.extend(pending.iter().copied());
         Connection {
             guest_port,
             host_port,
@@ -85,8 +109,13 @@ impl Connection {
             rx_cnt: Wrapping(0),
             fwd_cnt: Wrapping(0),
             txbuf: VecDeque::new(),
+            raw_out: VecDeque::new(),
+            pending_host,
             sent_fwd: 0,
-            peer_shutdown: false,
+            guest_send_closed: false,
+            guest_recv_closed: false,
+            host_send_closed: false,
+            host_shutdown_pending: false,
         }
     }
 
@@ -95,12 +124,37 @@ impl Connection {
         self.peer_buf_alloc = Wrapping(peer_buf_alloc);
         self.peer_fwd_cnt = Wrapping(peer_fwd_cnt);
         self.state = ConnState::Established;
+        self.flush_tx();
     }
 
-    /// Write a raw control line (e.g. `OK <port>\n`) straight to the host stream.
-    /// Not payload: does not touch txbuf or fwd_cnt. Best-effort; the line is tiny.
+    /// Queue a raw control line (e.g. `OK <port>\n`) for the host stream.
+    /// Non-blocking: partial writes are kept in `raw_out` and flushed by the
+    /// reactor; payload cannot overtake it.
     pub fn write_host_raw(&mut self, data: &[u8]) {
-        let _ = self.host.write_all(data);
+        self.raw_out.extend(data.iter().copied());
+        self.flush_raw();
+    }
+
+    fn flush_raw(&mut self) {
+        while !self.raw_out.is_empty() {
+            self.raw_out.make_contiguous();
+            let (front, _) = self.raw_out.as_slices();
+            match self.host.write(front) {
+                Ok(0) => {
+                    self.state = ConnState::Closed;
+                    return;
+                }
+                Ok(n) => {
+                    self.raw_out.drain(..n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.state = ConnState::Closed;
+                    return;
+                }
+            }
+        }
     }
 
     pub fn state(&self) -> ConnState {
@@ -121,9 +175,9 @@ impl Connection {
         (self.fwd_cnt.0 != self.sent_fwd).then_some(self.fwd_cnt.0)
     }
 
-    /// Guest->host bytes still waiting for the host socket to accept them.
+    /// Guest->host (or raw control) bytes still waiting for the host socket.
     pub fn has_tx_pending(&self) -> bool {
-        !self.txbuf.is_empty()
+        !self.txbuf.is_empty() || !self.raw_out.is_empty()
     }
     pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
@@ -143,6 +197,9 @@ impl Connection {
 
     /// Queue guest->host payload and flush as much as the non-blocking socket takes.
     pub fn enqueue_tx(&mut self, data: &[u8]) {
+        if self.state == ConnState::Closed || self.guest_send_closed {
+            return;
+        }
         self.txbuf.extend(data.iter().copied());
         self.flush_tx();
     }
@@ -150,7 +207,11 @@ impl Connection {
     /// Flush buffered guest->host bytes to the host stream (non-blocking). Advances
     /// fwd_cnt by what was written. Stops on WouldBlock; marks Closed on hard error.
     pub fn flush_tx(&mut self) {
-        if self.state != ConnState::Established {
+        if self.state == ConnState::Closed {
+            return;
+        }
+        self.flush_raw();
+        if self.state == ConnState::Closed || self.state != ConnState::Established {
             return;
         }
         while !self.txbuf.is_empty() {
@@ -178,40 +239,91 @@ impl Connection {
                 }
             }
         }
-        // Access to the guest is over, but the host may not have read all of
-        // the last burst yet: only now is it safe to close the host socket.
-        if self.peer_shutdown {
+        if self.guest_send_closed {
+            // Deliver EOF to the host application without discarding any
+            // unread host->guest data (which lives in the other direction).
+            let _ = self.host.shutdown(Shutdown::Write);
+        }
+        if self.txbuf.is_empty()
+            && self.raw_out.is_empty()
+            && self.guest_send_closed
+            && (self.guest_recv_closed || self.host_send_closed)
+        {
             self.state = ConnState::Closed;
         }
     }
 
-    /// The guest closed its end (OP_SHUTDOWN). Flush whatever is still queued
-    /// for the host before the connection goes away, otherwise the tail of a
-    /// large response is lost and the host sees a truncated stream.
-    pub fn shutdown_from_guest(&mut self) {
-        if self.state != ConnState::Established {
+    /// The guest closed its end (OP_SHUTDOWN). `flags` is the virtio-vsock
+    /// shutdown bitmask: bit 0 = RCV, bit 1 = SEND (0 is treated as both for
+    /// older peers). Flush whatever is queued for the host before closing.
+    pub fn shutdown_from_guest(&mut self, flags: u32) {
+        let flags = if flags == 0 { 3 } else { flags };
+        if flags & 1 != 0 {
+            self.guest_recv_closed = true;
+        }
+        if flags & 2 != 0 {
+            self.guest_send_closed = true;
+        }
+        if self.state == ConnState::LocalInit {
             self.state = ConnState::Closed;
             return;
         }
-        self.peer_shutdown = true;
         self.flush_tx();
     }
 
-    /// Read up to `min(peer_free, READ_CHUNK)` bytes of host->guest data. Returns
-    /// `Some(bytes)` (advancing rx_cnt), `None` if nothing available right now, or
-    /// transitions to Closed on EOF/error (returns None).
-    pub fn read_host(&mut self) -> Option<Vec<u8>> {
-        if self.state != ConnState::Established {
+    /// True once the host closed its write side and we still owe the guest an
+    /// OP_SHUTDOWN(SEND) packet.
+    pub fn take_host_shutdown(&mut self) -> bool {
+        std::mem::take(&mut self.host_shutdown_pending)
+    }
+
+    /// Read up to `min(peer_free, READ_CHUNK)` bytes of host->guest data.
+    /// Returns `Some(bytes)` (advancing rx_cnt) or `None` when nothing is
+    /// available / closed. While LocalInit this buffers early host bytes for
+    /// delivery after the guest accepts; host EOF is latched for the service
+    /// loop (which sends OP_SHUTDOWN instead of tearing the connection down).
+    pub fn poll_host(&mut self) -> Option<Vec<u8>> {
+        if self.state == ConnState::Closed {
+            return None;
+        }
+        if self.state == ConnState::LocalInit {
+            let mut buf = [0u8; 4096];
+            loop {
+                match self.host.read(&mut buf) {
+                    Ok(0) => {
+                        // Host vanished before the guest accepted: cancel.
+                        self.state = ConnState::Closed;
+                        return None;
+                    }
+                    Ok(n) => self.pending_host.extend(buf[..n].iter().copied()),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        self.state = ConnState::Closed;
+                        return None;
+                    }
+                }
+            }
+        }
+        if self.guest_recv_closed || self.host_send_closed {
             return None;
         }
         let budget = std::cmp::min(self.peer_free() as usize, READ_CHUNK);
         if budget == 0 {
             return None;
         }
+        if !self.pending_host.is_empty() {
+            let n = budget.min(self.pending_host.len());
+            let data: Vec<u8> = self.pending_host.drain(..n).collect();
+            self.rx_cnt += Wrapping(n as u32);
+            return Some(data);
+        }
         let mut buf = vec![0u8; budget];
         match self.host.read(&mut buf) {
             Ok(0) => {
-                self.state = ConnState::Closed;
+                self.host_send_closed = true;
+                self.host_shutdown_pending = true;
+                self.flush_tx();
                 None
             }
             Ok(n) => {
@@ -258,7 +370,7 @@ mod tests {
     fn host_to_guest_read_returns_bytes() {
         let (mut conn, mut app) = pair();
         app.write_all(b"world").unwrap();
-        let got = conn.read_host().unwrap();
+        let got = conn.poll_host().unwrap();
         assert_eq!(got, b"world");
     }
 
@@ -273,47 +385,58 @@ mod tests {
     }
 
     #[test]
-    fn eof_marks_closed() {
+    fn eof_half_closes_and_latches_shutdown() {
         let (mut conn, app) = pair();
-        drop(app);
-        assert!(conn.read_host().is_none());
-        assert_eq!(conn.state(), ConnState::Closed);
+        app.shutdown(Shutdown::Write).unwrap();
+        assert!(conn.poll_host().is_none());
+        assert_eq!(conn.state(), ConnState::Established);
+        assert!(conn.take_host_shutdown(), "service must send OP_SHUTDOWN");
+        assert!(!conn.take_host_shutdown());
+        // Guest can still send the other direction.
+        conn.enqueue_tx(b"tail");
+        assert_eq!(conn.fwd_cnt(), 4);
     }
 
     #[test]
-    fn local_init_does_not_move_bytes_until_established() {
+    fn local_init_buffers_early_host_bytes_until_established() {
         let (dev, mut app) = UnixStream::pair().unwrap();
         dev.set_nonblocking(true).unwrap();
-        let mut conn = Connection::new_local_init(1024, 1100, dev);
+        let mut conn = Connection::new_local_init(1024, 1100, dev, b"early");
         assert_eq!(conn.state(), ConnState::LocalInit);
-
-        // While LocalInit: queued tx is held, host reads yield nothing.
-        conn.enqueue_tx(b"early");
-        let mut buf = [0u8; 5];
+        app.write_all(b"-more").unwrap();
+        assert!(conn.poll_host().is_none(), "no delivery while LocalInit");
         app.set_nonblocking(true).unwrap();
-        assert!(
-            app.read(&mut buf).is_err(),
-            "no bytes forwarded while LocalInit"
-        );
-        app.write_all(b"hi").unwrap();
-        assert!(
-            conn.read_host().is_none(),
-            "no host->guest read while LocalInit"
-        );
-
-        // After confirmation the buffered tx flushes and reads work.
         conn.confirm_established(64 * 1024, 0);
         assert_eq!(conn.state(), ConnState::Established);
-        conn.flush_tx();
-        let n = app.read(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"early");
+        let mut got = Vec::new();
+        while got.len() < b"early-more".len() {
+            got.extend(conn.poll_host().unwrap());
+        }
+        assert_eq!(got, b"early-more");
+    }
+
+    #[test]
+    fn local_init_host_eof_cancels_stale_connection() {
+        let (dev, app) = UnixStream::pair().unwrap();
+        dev.set_nonblocking(true).unwrap();
+        let mut conn = Connection::new_local_init(1024, 1100, dev, b"");
+        drop(app);
+        // Give the kernel a moment to mark the peer closed, then poll.
+        for _ in 0..50 {
+            conn.poll_host();
+            if conn.state() == ConnState::Closed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(conn.state(), ConnState::Closed);
     }
 
     #[test]
     fn write_host_raw_sends_control_line() {
         let (dev, mut app) = UnixStream::pair().unwrap();
         dev.set_nonblocking(true).unwrap();
-        let mut conn = Connection::new_local_init(1024, 1100, dev);
+        let mut conn = Connection::new_local_init(1024, 1100, dev, b"");
         conn.write_host_raw(b"OK 1100\n");
         let mut buf = [0u8; 8];
         app.read_exact(&mut buf).unwrap();
@@ -321,15 +444,35 @@ mod tests {
     }
 
     #[test]
-    fn guest_shutdown_flushes_before_closing() {
+    fn guest_full_shutdown_flushes_before_closing() {
         let (mut conn, mut app) = pair();
         conn.enqueue_tx(b"tail");
         assert_eq!(conn.state(), ConnState::Established);
-        conn.shutdown_from_guest();
+        conn.shutdown_from_guest(3);
         assert_eq!(conn.state(), ConnState::Closed);
         let mut buf = [0u8; 4];
         app.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"tail");
+    }
+
+    #[test]
+    fn guest_send_half_close_keeps_host_to_guest_open() {
+        let (mut conn, mut app) = pair();
+        conn.enqueue_tx(b"bye");
+        conn.shutdown_from_guest(2); // SEND only
+        assert_eq!(conn.state(), ConnState::Established);
+        let mut buf = [0u8; 3];
+        app.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"bye");
+        // App sees EOF on read, but can still write to the guest direction.
+        let mut eof = [0u8; 1];
+        assert_eq!(app.read(&mut eof).unwrap(), 0);
+        app.write_all(b"still-open").unwrap();
+        let mut got = Vec::new();
+        while got.len() < b"still-open".len() {
+            got.extend(conn.poll_host().unwrap_or_default());
+        }
+        assert_eq!(got, b"still-open");
     }
 
     #[test]

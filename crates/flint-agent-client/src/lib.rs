@@ -462,20 +462,56 @@ impl AgentClient {
         hostname: Option<String>,
         secrets: Option<BTreeMap<String, String>>,
     ) -> io::Result<()> {
+        self.sync_restore(hostname, secrets, None, None, None, None, None)
+    }
+
+    /// `sync` with all optional restore/fork fields (additive; older agents
+    /// ignore the extra JSON fields and newer agents act on them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_restore(
+        &mut self,
+        hostname: Option<String>,
+        secrets: Option<BTreeMap<String, String>>,
+        on_fork: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        fork_index: Option<u32>,
+        parent: Option<String>,
+        fork_name: Option<String>,
+    ) -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| io::Error::other(e.to_string()))?;
         let mut entropy = [0u8; 64];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
-        self.send(&Request::sync_with_hostname_secrets(
+        self.send(&Request::sync_for_fork(
             now.as_nanos() as i64,
             &entropy,
             hostname,
             secrets,
+            on_fork,
+            env,
+            fork_index,
+            parent,
+            fork_name,
         ))?;
         match self.recv()? {
             Event::Synced => Ok(()),
             other => Err(unexpected("synced", &other)),
+        }
+    }
+
+    /// Start argv detached and return its pid (`spawn` op).
+    pub fn spawn_detached(&mut self, argv: Vec<String>, opts: ExecOptions) -> io::Result<u32> {
+        let req = Request::Spawn {
+            argv,
+            env: opts.env,
+            cwd: opts.cwd,
+            user: opts.user,
+        };
+        self.send(&req)?;
+        match self.recv()? {
+            Event::Spawned { pid } => Ok(pid),
+            other => Err(unexpected("spawned", &other)),
         }
     }
 
@@ -563,6 +599,7 @@ fn describe(ev: &Event) -> String {
     match ev {
         Event::Pong { .. } => "pong".into(),
         Event::Started { .. } => "started".into(),
+        Event::Spawned { .. } => "spawned".into(),
         Event::Stdout { .. } => "stdout".into(),
         Event::Stderr { .. } => "stderr".into(),
         Event::Exit { .. } => "exit".into(),

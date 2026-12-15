@@ -527,25 +527,73 @@ async fn exec_vm(
         req.user = row.info.user.clone();
     }
 
+    if req.detach {
+        if req.tty {
+            return Err(DaemonError::bad_request(
+                "--detach cannot be combined with --tty",
+            ));
+        }
+        if req.image_exec {
+            return Err(
+                DaemonError::bad_request("detached exec needs an explicit command")
+                    .with_hint("for example `flint exec -d NAME -- sleep 3600`"),
+            );
+        }
+        let spec = d.spec_for(&row)?;
+        let argv = req.argv.clone();
+        let env = req.env.clone();
+        let cwd = req.cwd.clone();
+        let user = req.user.clone();
+        let image = row.info.image.clone();
+        let pid = tokio::task::spawn_blocking(move || -> std::io::Result<u32> {
+            let mut raw = crate::shell::RawAgent::connect(&spec.vsock_uds)?;
+            raw.spawn_detached(Request::Spawn {
+                argv,
+                env,
+                cwd,
+                user,
+            })
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("detached exec task: {e}")))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("UNSUPPORTED") || msg.contains("invalid request") {
+                DaemonError::unavailable(
+                    format!("the guest agent in image {image} does not support detached exec"),
+                    format!(
+                        "image built by an older flint; rebuild it: `flint pull {image} --refresh` (or re-import an updated disk)"
+                    ),
+                )
+            } else {
+                DaemonError::internal(format!("detached exec failed: {msg}"))
+            }
+        })?;
+        return Ok(Json(DetachedExec { pid }).into_response());
+    }
+
     // stdin is either small base64 in the request or the raw HTTP body.
     let stdin_bytes = req.stdin.clone().and_then(|s| b64_decode(&s).ok());
-    let stdin_rx = stdin_stream.map(|body| {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
-        tokio::spawn(async move {
-            let mut stream = body.into_data_stream();
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(b) if !b.is_empty() => {
-                        if tx.send(b).await.is_err() {
-                            break;
+    let (stdin_rx, stdin_body_task) = match stdin_stream {
+        Some(body) => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+            let task = tokio::spawn(async move {
+                let mut stream = body.into_data_stream();
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(b) if !b.is_empty() => {
+                            if tx.send(b).await.is_err() {
+                                break;
+                            }
                         }
+                        _ => break,
                     }
-                    _ => break,
                 }
-            }
-        });
-        rx
-    });
+            });
+            (Some(rx), Some(task))
+        }
+        None => (None, None),
+    };
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
     let d2 = Arc::clone(&d);
@@ -586,6 +634,7 @@ async fn exec_vm(
             // before reading it cannot turn the close frame into an error.
             let stdin_rx = stdin_rx;
             let stdin_bytes = stdin_bytes.clone();
+            let stdin_body_task = stdin_body_task;
             let writer = std::thread::Builder::new()
                 .name("exec-stdin".into())
                 .spawn(move || {
@@ -633,6 +682,12 @@ async fn exec_vm(
                         break;
                     }
                 }
+            }
+            // Do not let an open client stdin body pin the exec response after
+            // the main process has exited: abort the body pump (dropping its
+            // sender wakes the writer thread) and then join it briefly.
+            if let Some(t) = stdin_body_task {
+                t.abort();
             }
             if let Some(w) = writer {
                 let _ = w.join();
@@ -1172,7 +1227,14 @@ async fn snapshot_vm(
     ApiJson(req): ApiJson<CreateSnapshotRequest>,
 ) -> DResult<Response> {
     let snap = d
-        .snapshot_vm_with_options(&key, req.name, req.labels, req.allow_secrets_in_snapshot)
+        .snapshot_vm_with_fork_options(
+            &key,
+            req.name,
+            req.labels,
+            req.allow_secrets_in_snapshot,
+            req.on_fork,
+            req.env,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(snap)).into_response())
 }

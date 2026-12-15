@@ -12,14 +12,17 @@ use crate::ui::Table;
 
 pub fn snapshot(ctx: &Ctx, args: crate::SnapshotArgs) -> Result<i32, CliError> {
     let labels = crate::parse_kv(&args.labels)?;
+    let env = crate::parse_kv(&args.env)?;
     let t0 = Instant::now();
     let snap = ctx
         .client
-        .snapshot_vm_with_options(
+        .snapshot_vm_with_hooks(
             &args.name,
             args.snapshot_name.as_deref(),
             labels,
             args.allow_secrets_in_snapshot,
+            args.on_fork.clone(),
+            env,
         )
         .map_err(CliError::from_client)?;
     if ctx.json {
@@ -195,6 +198,7 @@ fn list(ctx: &Ctx, vm: Option<&str>, labels: &BTreeMap<String, String>) -> Resul
 pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
     let labels = crate::parse_kv(&args.labels)?;
+    let env = crate::parse_kv(&args.env)?;
     let mem_mib = match &args.mem {
         Some(m) => {
             Some(parse_size_mib(m).map_err(|e| CliError::new(e).hint("examples: 512m, 1g"))?)
@@ -212,6 +216,8 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         start: Some(!args.no_start),
         allow_shared_writes: args.allow_shared_writes.then_some(true),
         idle_secs: args.idle,
+        on_fork: args.on_fork.clone(),
+        env,
         network: args.network.clone(),
         aliases: args.aliases.clone(),
         ports,
@@ -222,6 +228,15 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
     let vms = &resp.vms;
+    if let Some(vm) = vms
+        .iter()
+        .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
+    {
+        ctx.ui.warn(&format!(
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+            vm.image
+        ));
+    }
     if ctx.json {
         return ctx.by_json(vms);
     }

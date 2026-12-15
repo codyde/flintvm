@@ -166,6 +166,31 @@ What scrubbing does and does not remove:
 and logs a warning) and proceeds even though secrets may remain in the
 snapshot. Treat that snapshot as secret-bearing.
 
+## Restored processes keep their old connections (important)
+
+`workspace stop` + `start` and every `workspace fork` restore running processes
+from a memory snapshot. Their open sockets, database connection pools and
+startup-time config are restored **as they were in the source workspace**, so a
+forked app can still be talking to the parent's database or holding the
+parent's session/config. Restart or reconnect the app in each clone, and pass
+new config explicitly:
+
+```sh
+flint workspace fork demo -n 4 --name-prefix task- \
+  --on-fork 'pkill -HUP myapp || (cd /work && ./start.sh &)' \
+  --env DB_HOST=postgres-db.internal
+```
+
+The hook runs `/bin/sh -c CMD` in each clone after the RNG reseed and before it
+reports ready; it sees `FLINT_FORK_INDEX`, `FLINT_VM_NAME`, `FLINT_PARENT`, the
+workspace secrets and the overrides written to `/run/flint/env`. A non-zero
+exit fails the fork and rolls back the clones. `flint snapshot` and `flint fork`
+support the same `--on-fork`/`--env` flags; snapshot records defaults for later
+forks, while fork overrides them for that clone. The hook needs a current guest
+agent (`on-fork` feature) — rebuild old images with `flint pull IMAGE --refresh`.
+Plain forks of an old-agent image (without `--on-fork`/`--env`) still work in
+VMGenID-only mode with a warning; set `FLINT_STRICT_RESEED=1` to reject them.
+
 ## Fork parallel attempts
 
 ```sh

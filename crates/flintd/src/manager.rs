@@ -1024,6 +1024,9 @@ impl Daemon {
                     req.net.clone(),
                     false,
                     req.idle_secs,
+                    Some(0),
+                    None,
+                    BTreeMap::new(),
                     req.network.clone(),
                     req.aliases.clone(),
                     ports,
@@ -1180,11 +1183,15 @@ impl Daemon {
             last_error: None,
             idle_secs: req.idle_secs,
             paused_reason: None,
+            rng_reseed: None,
             timings: None,
         };
         let row = VmRow {
             info,
             cmdline_extra,
+            on_fork: None,
+            fork_env: BTreeMap::new(),
+            fork_index: None,
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
@@ -1247,11 +1254,17 @@ impl Daemon {
         net_override: Option<String>,
         keep_secrets: bool,
         idle_override: Option<u64>,
+        fork_index: Option<u32>,
+        hook_override: Option<String>,
+        env_override: BTreeMap<String, String>,
         network_override: Option<String>,
         aliases: Vec<String>,
         ports: Vec<flint_api::PortMapping>,
     ) -> DResult<(VmInfo, CloneTiming)> {
         let total_start = Instant::now();
+        let effective_on_fork = hook_override.or_else(|| snap.on_fork.clone());
+        let mut effective_fork_env = snap.fork_env.clone();
+        effective_fork_env.extend(env_override);
         let requested_name = match (requested_name, name_prefix) {
             (Some(name), _) => Some(name),
             (None, Some(prefix)) => {
@@ -1404,12 +1417,16 @@ impl Daemon {
             last_error: None,
             idle_secs: idle_override.or(snap.idle_secs),
             paused_reason: None,
+            rng_reseed: None,
             timings: None,
         };
         // Restores take their command line from the snapshot, not from us.
         let row = VmRow {
             info,
             cmdline_extra: String::new(),
+            on_fork: effective_on_fork,
+            fork_env: effective_fork_env,
+            fork_index,
         };
         let db_start = Instant::now();
         self.store.insert_vm(&row)?;
@@ -1551,6 +1568,7 @@ impl Daemon {
         row.info.exit_code = None;
         row.info.boot_ms = None;
         row.info.agent = false;
+        row.info.rng_reseed = None;
         row.info.started_at_ms = Some(now_ms());
         row.info.stopped_at_ms = None;
         self.store.update_vm(&row)?;
@@ -1629,6 +1647,15 @@ impl Daemon {
                 row.info.paused_reason = None;
                 row.info.boot_ms = Some(ready.boot_ms);
                 row.info.agent = ready.agent;
+                row.info.rng_reseed = ready.rng_reseed;
+                if row.info.rng_reseed.as_deref() == Some("vmgenid-only") {
+                    tracing::warn!(
+                        vm = %row.info.name,
+                        image = %row.info.image,
+                        "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                        row.info.image
+                    );
+                }
                 self.store.update_vm(&row)?;
                 self.vm_activity_reset(&id);
                 if let Err(e) = self.start_forwarders(&row, &spec) {
@@ -2066,6 +2093,29 @@ impl Daemon {
         labels: BTreeMap<String, String>,
         allow_secrets_in_snapshot: bool,
     ) -> DResult<SnapshotInfo> {
+        self.snapshot_vm_with_fork_options(
+            key,
+            name,
+            labels,
+            allow_secrets_in_snapshot,
+            None,
+            BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Snapshot with fork defaults (`--on-fork`, `--env`) recorded on the
+    /// snapshot for all later forks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn snapshot_vm_with_fork_options(
+        self: &Arc<Self>,
+        key: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+        allow_secrets_in_snapshot: bool,
+        on_fork: Option<String>,
+        fork_env: BTreeMap<String, String>,
+    ) -> DResult<SnapshotInfo> {
         let request_labels = labels;
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
@@ -2234,6 +2284,8 @@ impl Daemon {
             service_spec: row.info.service_spec.clone(),
             service: row.info.service.clone(),
             idle_secs: self.configured_idle_secs(&row.info),
+            on_fork,
+            fork_env,
         };
         self.store.insert_snapshot(&snap)?;
         self.emit(
@@ -2352,6 +2404,8 @@ impl Daemon {
             let labels = req.labels.clone();
             let start = req.start;
             let idle_secs = req.idle_secs;
+            let hook_override = req.on_fork.clone();
+            let env_override = req.env.clone();
             let network = req.network.clone();
             let aliases = req.aliases.clone();
             let ports = per_clone_ports.get(i as usize).cloned().unwrap_or_default();
@@ -2373,6 +2427,9 @@ impl Daemon {
                     None,
                     keep_secrets,
                     idle_secs,
+                    Some(i),
+                    hook_override,
+                    env_override,
                     network,
                     aliases,
                     ports,
@@ -2906,11 +2963,13 @@ impl Daemon {
         // need the paths and pid, so keep the spec usable either way.
         let mut restore_agent = None;
         let mut restore = None;
+        let mut fork_parent = None;
         if let Some(snap_id) = &info.parent
             && let Some(snap) = self.store.get_snapshot(snap_id)?
         {
             restore_agent = Some(snap.agent);
-            restore = Some(snap.name);
+            restore = Some(snap.name.clone());
+            fork_parent = Some(format!("{}/{}", snap.vm_name, snap.name));
         }
         Ok(StartSpec {
             vm_id: info.id.clone(),
@@ -2937,6 +2996,11 @@ impl Daemon {
             boot_timeout_ms: self.cfg.boot_timeout.as_millis() as u64,
             expect_agent: restore_agent.unwrap_or(true),
             secrets: self.secret_plan_for(info),
+            on_fork: row.on_fork.clone(),
+            fork_env: row.fork_env.clone(),
+            fork_index: row.fork_index,
+            fork_parent,
+            strict_reseed: self.cfg.strict_reseed,
         })
     }
 
@@ -4015,6 +4079,8 @@ impl Daemon {
                 None
             },
             idle_secs: req.idle_secs,
+            on_fork: req.on_fork,
+            env: req.env,
             network: req.network,
             aliases: req.aliases,
             ports: req.ports,

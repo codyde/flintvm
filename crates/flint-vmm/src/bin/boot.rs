@@ -2673,8 +2673,30 @@ fn try_push(uds: &Path, msg: &[u8]) -> bool {
     if !ack.starts_with(b"OK ") {
         return false;
     }
-    // Drop on return closes the stream -> EOF, which the helper reads as end-of-frame.
-    s.write_all(msg).is_ok()
+    if s.write_all(msg).is_err() {
+        return false;
+    }
+    // The agent-side reseed listener replies "OK\n" only after both
+    // RNDADDENTROPY and RNDRESEEDCRNG succeeded; wait for that confirmation
+    // instead of assuming a successful write means the kernel reseeded.
+    let mut reply = Vec::new();
+    let mut b = [0u8; 32];
+    loop {
+        match s.read(&mut b) {
+            Ok(0) => return false,
+            Ok(n) => {
+                reply.extend_from_slice(&b[..n]);
+                if reply.contains(&b'\n') {
+                    break;
+                }
+                if reply.len() > 32 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    reply.starts_with(b"OK")
 }
 
 /// Best-effort: push a fresh CRNG seed to the guest after restore so sibling
@@ -2689,7 +2711,7 @@ fn reseed_guest(uds: &Path) {
 
     for _ in 0..30 {
         if try_push(uds, &msg) {
-            eprintln!("vmid: pushed fresh CRNG seed to guest (vsock port {VMID_PORT})");
+            eprintln!("vmid: pushed fresh CRNG seed to guest (vsock port {VMID_PORT}, confirmed)");
             return;
         }
         std::thread::sleep(Duration::from_millis(100));

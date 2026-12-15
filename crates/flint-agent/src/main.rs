@@ -10,6 +10,7 @@ mod fsops;
 mod init;
 mod net;
 mod ready;
+mod reseed;
 mod secrets;
 mod service;
 mod tcp;
@@ -97,8 +98,44 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "flint-agent {AGENT_VERSION}: flint microVM guest init and vsock agent\n\
-             usage: flint-agent [--version]   (normally run as init=/sbin/flint-agent)"
+             usage: flint-agent [--version] | flint-agent --getrandom [N]   (normally run as init=/sbin/flint-agent)"
         );
+        return;
+    }
+    // Diagnostic helper used by the e2e suite to exercise the guest's
+    // getrandom(2) syscall directly (prints N hex bytes; N defaults to 32).
+    if let Some(i) = args.iter().position(|a| a == "--getrandom") {
+        let n: usize = args
+            .get(i + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+            .clamp(1, 4096);
+        let mut buf = vec![0u8; n];
+        let mut off = 0;
+        while off < n {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_getrandom,
+                    buf[off..].as_mut_ptr() as *mut libc::c_void,
+                    (n - off) as libc::size_t,
+                    0,
+                )
+            };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                eprintln!("getrandom: {e}");
+                std::process::exit(1);
+            }
+            off += rc as usize;
+        }
+        let mut out = String::with_capacity(n * 2);
+        for b in buf {
+            out.push_str(&format!("{b:02x}"));
+        }
+        println!("{out}");
         return;
     }
 
@@ -124,6 +161,7 @@ fn main() {
         }
     };
 
+    reseed::spawn_listener();
     init::announce_readiness();
     ready::announce("boot");
 
@@ -364,16 +402,41 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             entropy,
             hostname,
             secrets,
+            on_fork,
+            env,
+            fork_index,
+            parent,
+            fork_name,
         } => {
-            // A combined restore op: hostname, clock, entropy and the secret
-            // set in one connection (one vsock round trip on fork/resume).
+            // A combined restore op: hostname, env overrides, secrets, clock,
+            // entropy reseed and the optional post-restore hook in one
+            // connection. The reply is only sent after every step succeeds.
             if let Some(h) = hostname.as_deref() {
                 do_configure(Some(h), None)?;
+            }
+            if let Some(map) = env {
+                exec::write_run_env(&map)?;
             }
             if let Some(map) = secrets {
                 crate::secrets::apply(map)?;
             }
             do_sync(unix_time_ns, &entropy)?;
+            if let Some(cmd) = on_fork.as_deref() {
+                let mut hook_env = std::collections::BTreeMap::new();
+                hook_env.insert(
+                    "FLINT_VM_NAME".into(),
+                    fork_name.or(hostname).unwrap_or_default(),
+                );
+                hook_env.insert(
+                    "FLINT_FORK_INDEX".into(),
+                    fork_index.map(|i| i.to_string()).unwrap_or_default(),
+                );
+                hook_env.insert("FLINT_PARENT".into(), parent.unwrap_or_default());
+                exec::run_post_fork_hook(cmd, &hook_env)?;
+            }
+            // `sync` is the host's restore/fork signal: tell it the guest is
+            // ready again only after reseed/hook completed.
+            ready::announce("sync");
             out.send(&Event::Synced);
             Ok(())
         }
@@ -385,6 +448,28 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
         Request::SecretsStatus => {
             let (count, files) = crate::secrets::status()?;
             out.send(&Event::SecretsStatus { count, files });
+            Ok(())
+        }
+        Request::Spawn {
+            argv,
+            env,
+            cwd,
+            user,
+        } => {
+            let mut merged = crate::secrets::env();
+            merged.extend(env);
+            let pid = exec::spawn_detached(
+                argv,
+                ExecOptions {
+                    env: merged,
+                    cwd,
+                    tty: false,
+                    rows: None,
+                    cols: None,
+                    user,
+                },
+            )?;
+            out.send(&Event::Spawned { pid });
             Ok(())
         }
         Request::Configure { hostname, net } => {
@@ -435,44 +520,8 @@ fn do_sync(unix_time_ns: i64, entropy_b64: &str) -> std::io::Result<()> {
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    add_entropy(&entropy)?;
-    // `sync` is the host's restore/fork signal: tell it the guest is ready
-    // again (best-effort, never blocks this reply).
-    ready::announce("sync");
+    reseed::add_entropy(&entropy)?;
     Ok(())
-}
-
-/// `_IOW('R', 3, int[2])`, from linux/random.h. libc does not expose it.
-const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
-
-fn add_entropy(bytes: &[u8]) -> std::io::Result<()> {
-    // struct rand_pool_info { int entropy_count; int buf_size; __u8 buf[]; }
-    let mut info = vec![0u8; 8 + bytes.len()];
-    let credit = (bytes.len() as i32).saturating_mul(8);
-    info[0..4].copy_from_slice(&credit.to_ne_bytes());
-    info[4..8].copy_from_slice(&(bytes.len() as i32).to_ne_bytes());
-    info[8..].copy_from_slice(bytes);
-
-    let mut last: Option<std::io::Error> = None;
-    for dev in ["/dev/urandom", "/dev/random"] {
-        match std::fs::OpenOptions::new().write(true).open(dev) {
-            Ok(f) => {
-                let rc = unsafe {
-                    libc::ioctl(
-                        f.as_raw_fd(),
-                        RNDADDENTROPY as _,
-                        info.as_ptr() as *const libc::c_void,
-                    )
-                };
-                if rc == 0 {
-                    return Ok(());
-                }
-                last = Some(std::io::Error::last_os_error());
-            }
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::EIO)))
 }
 
 // ---------------------------------------------------------------------------
@@ -507,8 +556,9 @@ mod tests {
 
     #[test]
     fn rndaddentropy_matches_linux_encoding() {
-        // _IOW('R', 3, int[2]) == 0x40085203
-        assert_eq!(RNDADDENTROPY, 0x4008_5203);
+        // `_IOW('R', 3, int[2])` and `_IO('R', 7)` from linux/random.h.
+        assert_eq!(crate::reseed::RNDADDENTROPY, 0x4008_5203);
+        assert_eq!(crate::reseed::RNDRESEEDCRNG, 0x0000_5207);
     }
 }
 
@@ -599,8 +649,10 @@ mod loopback_tests {
         assert_eq!(out.stdout, b"yes\n/\n");
 
         // Resolving a bogus user fails before the child starts.
-        let mut opts = ExecOptions::default();
-        opts.user = Some("definitely-no-such-user".into());
+        let opts = ExecOptions {
+            user: Some("definitely-no-such-user".into()),
+            ..Default::default()
+        };
         assert!(c.run(vec!["true".into()], opts).is_err());
     }
 
@@ -618,10 +670,12 @@ mod loopback_tests {
     #[test]
     fn pty_exec_has_a_terminal_and_no_stderr() {
         let mut c = connect();
-        let mut opts = ExecOptions::default();
-        opts.tty = true;
-        opts.rows = Some(30);
-        opts.cols = Some(100);
+        let opts = ExecOptions {
+            tty: true,
+            rows: Some(30),
+            cols: Some(100),
+            ..Default::default()
+        };
         // `tty` prints the terminal path; on a PTY that is /dev/pts/N.
         let out = c.run(vec!["tty".into()], opts).unwrap();
         assert_eq!(out.code, Some(0));
@@ -633,10 +687,12 @@ mod loopback_tests {
     #[test]
     fn pty_reports_its_size() {
         let mut c = connect();
-        let mut opts = ExecOptions::default();
-        opts.tty = true;
-        opts.rows = Some(31);
-        opts.cols = Some(101);
+        let opts = ExecOptions {
+            tty: true,
+            rows: Some(31),
+            cols: Some(101),
+            ..Default::default()
+        };
         let out = c
             .run(vec!["sh".into(), "-c".into(), "stty size".into()], opts)
             .unwrap();
@@ -708,6 +764,139 @@ mod loopback_tests {
                 "unexpected sync error: {e}"
             ),
         }
+    }
+
+    #[test]
+    fn exec_streams_stdin_before_eof() {
+        let mut c = connect();
+        c.set_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut session = c
+            .start_exec(vec!["cat".into()], ExecOptions::default())
+            .unwrap();
+        session.write_stdin(b"first\n").unwrap();
+        let ev = session.next_event().unwrap().expect("stdout event");
+        match ev {
+            Event::Stdout { data } => {
+                assert_eq!(flint_proto::b64_decode(&data).unwrap(), b"first\n")
+            }
+            other => panic!("expected stdout before stdin close, got {other:?}"),
+        }
+        // EOF semantics still end cat and produce the exit frame.
+        session.write_stdin(b"second\n").unwrap();
+        session.close_stdin().unwrap();
+        let rest = session.collect().unwrap();
+        assert_eq!(rest.code, Some(0));
+        assert_eq!(rest.stdout, b"first\nsecond\n");
+    }
+
+    #[test]
+    fn exec_drains_buffered_output_and_ignores_inherited_stdio() {
+        let mut c = connect();
+        let t = Instant::now();
+        let out = c
+            .run(
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf buffered; (sleep 5) &".into(),
+                ],
+                ExecOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, b"buffered");
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "exec waited for inherited stdout: {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn tcp_connect_sequential_and_concurrent_echo_are_byte_exact() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut conn) = incoming else { break };
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match conn.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if conn.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        // 50 sequential sessions.
+        for i in 0..50u32 {
+            let mut c = connect();
+            c.connect_tcp(port).unwrap();
+            let pipe = c.into_pipe();
+            assert!(pipe.pending.is_empty());
+            let mut s = pipe.stream;
+            let msg = format!("sequential-{i}-payload\n");
+            s.write_all(msg.as_bytes()).unwrap();
+            let mut got = vec![0u8; msg.len()];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(got, msg.as_bytes());
+        }
+        // 10 concurrent sessions, each with a distinct payload.
+        let mut clients = Vec::new();
+        for i in 0..10u32 {
+            clients.push(thread::spawn(move || {
+                let mut c = connect();
+                c.connect_tcp(port).unwrap();
+                let pipe = c.into_pipe();
+                let mut s = pipe.stream;
+                let msg = format!("concurrent-{i}-{}", "x".repeat(1024));
+                s.write_all(msg.as_bytes()).unwrap();
+                let mut got = vec![0u8; msg.len()];
+                s.read_exact(&mut got).unwrap();
+                assert_eq!(got, msg.as_bytes());
+            }));
+        }
+        for cl in clients {
+            cl.join().unwrap();
+        }
+        drop(server);
+    }
+
+    #[test]
+    fn post_fork_hook_receives_env_and_fails_closed_on_nonzero() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-agent-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("FLINT_VM_NAME".to_string(), "clone-3".to_string());
+        env.insert("FLINT_FORK_INDEX".to_string(), "3".to_string());
+        env.insert("FLINT_PARENT".to_string(), "base/snap".to_string());
+        env.insert("HOOK_EXTRA".to_string(), "yes".to_string());
+        let cmd = format!(
+            "printf '%s|%s|%s|%s' \"$FLINT_VM_NAME\" \"$FLINT_FORK_INDEX\" \"$FLINT_PARENT\" \"$HOOK_EXTRA\" > {}",
+            marker.display()
+        );
+        exec::run_post_fork_hook(&cmd, &env).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "clone-3|3|base/snap|yes"
+        );
+        assert!(exec::run_post_fork_hook("exit 7", &env).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

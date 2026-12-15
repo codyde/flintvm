@@ -8,6 +8,49 @@ All notable changes to flint are documented here. The format follows
 
 ### Added
 
+- **Post-restore hooks and env overrides.** `flint snapshot`, `flint fork` and
+  `flint workspace fork` accept `--on-fork CMD` and repeatable `--env K=V`.
+  `snapshot` records defaults for later forks; fork flags override them per
+  clone. The guest agent runs `/bin/sh -c CMD` in each clone after the RNG
+  reseed and `/run/flint/env` write, before replying `synced`/reporting ready,
+  with `FLINT_FORK_INDEX`, `FLINT_VM_NAME` and `FLINT_PARENT` plus image
+  defaults/secrets/overrides. A non-zero hook fails the restore/fork closed.
+  `--env` overrides are written to `/run/flint/env` and merged into later exec
+  defaults. The agent advertises `on-fork`/`fork-env`; old images get a clear
+  `flint pull IMAGE --refresh` hint.
+- **`flint exec -d/--detach`** starts a process detached (`setsid`, stdin
+  `/dev/null`, stdout/stderr to the VM console log) and prints its PID. Added
+  the additive agent `spawn` op / `spawned` event (`exec-detach` feature) and
+  `ExecRequest.detach` (`POST /v1/vms/{key}/exec` returns `{"pid":N}`).
+- **Exec stdin streaming and docker-like exit semantics.** `flint exec` (and
+  `flint run` with piped stdin) now streams stdin as an HTTP chunked request
+  body instead of reading it to EOF first, preserving EOF/half-close semantics.
+  The agent drains output already buffered when the main child exits and
+  returns immediately without waiting for inherited stdio; flintd aborts an
+  open stdin body pump when the command exits, so background children holding
+  stdio cannot hang the CLI.
+- **Reliable `flint connect`.** Upgraded streams preserve bytes buffered with
+  the HTTP 101 response, stdin EOF half-closes the write side while replies
+  continue, and the VMM vsock muxer preserves pipelined `CONNECT` bytes,
+  supports virtio-vsock half-close (`OP_SHUTDOWN` flags), and drops stale
+  LocalInit connections when the host disappears. Covered by 50 sequential +
+  10 concurrent echo sessions.
+- **Post-restore RNG reseed is confirmed; old images fall back to VMGenID-only
+  with a warning.** The guest agent now forces an immediate CRNG reseed
+  (`RNDADDENTROPY` + `RNDRESEEDCRNG`) and only replies `synced` on success, and
+  listens on vsock port 9000 for the VMM's 37-byte VMID entropy push
+  (acknowledged with `OK`). VMGenID's fresh 16-byte generation ID and edge
+  interrupt remain the pre-resume in-kernel reseed. Restored/forked VMs report
+  `rng_reseed: "confirmed"` in inspect/JSON. Images with an older agent lack
+  `rng-reseed`: measured 20 repetitions × 8 clones gave 16/16 unique
+  `getrandom` + `/dev/urandom` outputs every rep from VMGenID alone, so they
+  are allowed by default with a one-line warning and
+  `rng_reseed: "vmgenid-only"`; `FLINT_STRICT_RESEED=1` / config
+  `strict_reseed` keeps the previous fail-closed behavior (`flint pull IMAGE
+  --refresh` hint). Requested `--on-fork`/`--env` features still fail closed
+  when missing, and fail only when actually requested. Documented in
+  `SECURITY.md`.
+
 - **Named networks: VM-to-VM by name.** `flint network create NAME` / `ls` /
   `rm` manage private `10.89.N.0/24` overlay networks; `run`, `fork`,
   `workspace create` and `workspace fork` accept `--network NAME` and repeatable
@@ -38,6 +81,35 @@ All notable changes to flint are documented here. The format follows
   `docs/NETWORKING.md` — publish a guest port with `-p HOST:GUEST` and dial
   `10.0.2.2:<HOST>` from any other VM, with the port namespace, egress-policy
   and security caveats spelled out.
+
+### Fixed
+
+- `flint connect` no longer discards bytes that arrive together with the HTTP
+  upgrade response (`ShellSession` now retains the reader buffer), and
+  sequential/concurrent connections no longer lose pipelined data or tear down
+  half-closed streams.
+- `flint exec` no longer buffers piped stdin until EOF, returns promptly when
+  a child leaves a background process holding stdout/stderr, and no longer
+  joins a writer blocked on an open client stdin after the command exits.
+- Fork/restore clones no longer warn that the vmid reseed listener never
+  answered: the agent now actually binds the reseed port and acks only after
+  reseeding, and flintd's `sync` forces an immediate `RNDRESEEDCRNG`.
+- The VMM vsock muxer no longer resets the whole stream on host EOF (breaking
+  half-closed clients), no longer leaks stale LocalInit connections, and no
+  longer drops bytes pipelined after `CONNECT <port>`.
+
+### Tests
+
+- Agent Linux tests for streaming stdin before EOF, background-child exit with
+  buffered output, 50 sequential + 10 concurrent `tcp_connect` echo sessions,
+  post-restore hook env/failure, and VMID/reseed framing. Client upgrade-buffer
+  test. CLI tests for streaming stdin, open-stdin exit, `exec -d`, 50+10
+  connect echo, and snapshot/fork `--on-fork`/`--env` (fake backend). New
+  real-HVF e2e steps cover each field report including 20 repetitions of
+  8-clone `/dev/urandom` + `getrandom` divergence. Old-agent VMGenID-only
+  divergence was measured separately on the M1 (20 × 8 clones, 16/16 unique
+  every rep).
+
 - **`flint run -d IMAGE` runs the image's ENTRYPOINT + CMD as a supervised main
   service, like `docker run -d`.** The guest agent (PID 1) starts and supervises
   the process; output goes to the guest console (`flint logs`); `flint inspect`

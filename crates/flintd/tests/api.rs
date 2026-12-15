@@ -1082,6 +1082,120 @@ fn api_accepts_service_request_fields_and_nested_image_config() {
 }
 
 #[test]
+fn api_accepts_fork_hook_env_ports_and_detach_request_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    c.create_vm(&CreateVmRequest {
+        name: Some("hooksrc".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Snapshot defaults on_fork/env pass strict ApiJson and are recorded.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hooksrc/snapshots",
+        r#"{"name":"hookbase","labels":{},"allow_secrets_in_snapshot":false,"on_fork":"echo base","env":{"DB_HOST":"base-db"}}"#,
+    );
+    assert!((200..300).contains(&status), "{status}: {body}");
+    let snap: SnapshotInfo = serde_json::from_str(&body).unwrap();
+    assert_eq!(snap.on_fork.as_deref(), Some("echo base"));
+    assert_eq!(snap.fork_env["DB_HOST"], "base-db");
+
+    // Fork combines lane/agent's on_fork/env with lane/cli's ports + stride.
+    let p = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hookbase/fork",
+        &format!(
+            r#"{{"count":2,"name_prefix":"hk-","on_fork":"echo clone","env":{{"DB_HOST":"fork-db"}},"ports":[{{"host":{p},"guest":80,"stride":1}}]}}"#
+        ),
+    );
+    assert!((200..300).contains(&status), "{status}: {body}");
+    let resp: ForkResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.vms.len(), 2);
+    for (i, vm) in resp.vms.iter().enumerate() {
+        assert_eq!(vm.ports.len(), 1, "{:?}", vm.ports);
+        assert_eq!(vm.ports[0].guest, 80);
+        let log = std::fs::read_to_string(Path::new(&vm.vm_dir).join("fork-hook.log")).unwrap();
+        let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(rec["command"], "echo clone");
+        assert_eq!(rec["env"]["DB_HOST"], "fork-db");
+        assert!(rec["index"].as_u64().unwrap() < 2, "clone {i}: {rec}");
+    }
+    let mut hosts: Vec<u16> = resp.vms.iter().map(|v| v.ports[0].host).collect();
+    hosts.sort();
+    assert_eq!(hosts, vec![p, p + 1]);
+
+    // Workspace fork accepts the same trio.
+    c.create_workspace(&WorkspaceCreateRequest {
+        name: "hookws".into(),
+        mem_mib: Some(256),
+        ..Default::default()
+    })
+    .unwrap();
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/workspaces/hookws/fork",
+        &format!(
+            r#"{{"count":1,"name":"hookws-1","on_fork":"echo ws","env":{{"DB_HOST":"ws-db"}},"ports":[{{"host":{},"guest":3000}}]}}"#,
+            p + 10
+        ),
+    );
+    assert!((200..300).contains(&status), "{status}: {body}");
+    let resp: ForkResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.vms[0].ports[0].host, p + 10);
+    let log =
+        std::fs::read_to_string(Path::new(&resp.vms[0].vm_dir).join("fork-hook.log")).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(rec["command"], "echo ws");
+    assert_eq!(rec["env"]["DB_HOST"], "ws-db");
+
+    // exec detach is accepted by the strict ExecRequest and returns a pid.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hooksrc/exec",
+        r#"{"argv":["sleep","60"],"detach":true}"#,
+    );
+    assert_eq!(status, 200, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["pid"].as_u64().is_some(), "{body}");
+
+    // Typos next to the new fields are still rejected.
+    for (path, json, field) in [
+        (
+            "/v1/vms/hookbase/fork",
+            r#"{"count":1,"on_fork_cmd":"x"}"#,
+            "on_fork_cmd",
+        ),
+        (
+            "/v1/vms/hooksrc/snapshots",
+            r#"{"name":"x","fork_envs":{}}"#,
+            "fork_envs",
+        ),
+        (
+            "/v1/workspaces/nope/fork",
+            r#"{"count":1,"on_fork":"x","envv":{}}"#,
+            "envv",
+        ),
+    ] {
+        let (status, body) = raw_http(&socket, "POST", path, json);
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(body.contains(field), "{path}: {body}");
+    }
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
 fn unknown_request_fields_return_400_with_the_field_name() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);

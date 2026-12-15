@@ -120,14 +120,12 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     let result: Result<i32, CliError> = if tty {
         attach(ctx, &vm, &argv, image_mode, args.keep)
     } else {
-        let piped = if !std::io::stdin().is_terminal() {
-            let mut buf = Vec::new();
-            let _ = std::io::stdin().read_to_end(&mut buf);
-            Some(buf)
-        } else {
+        let stdin: Option<Box<dyn Read + Send>> = if std::io::stdin().is_terminal() {
             None
+        } else {
+            Some(Box::new(std::io::stdin()))
         };
-        exec_stream(ctx, &vm, &argv, piped, image_mode, args.keep)
+        exec_stream(ctx, &vm, &argv, stdin, image_mode, args.keep)
     };
 
     let exec_ms = exec_start.elapsed().as_millis() as u64;
@@ -272,7 +270,7 @@ fn exec_stream(
     ctx: &Ctx,
     vm: &VmInfo,
     argv: &[String],
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Box<dyn Read + Send>>,
     image_mode: bool,
     keep: bool,
 ) -> Result<i32, CliError> {
@@ -294,20 +292,21 @@ fn exec_stream(
             if !broken_pipe && out.write_all(&data).is_err() {
                 broken_pipe = true;
             }
+            let _ = out.flush();
         }
         flint_api::ExecEvent::Stderr(data) => {
             if !broken_pipe && err.write_all(&data).is_err() {
                 broken_pipe = true;
             }
+            let _ = err.flush();
         }
         flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
         flint_api::ExecEvent::Exit { .. } => {}
     };
-    let status = match stdin.as_deref() {
-        Some(bytes) => ctx.client.exec_with_stdin(&vm.name, &req, bytes, &mut on),
-        None => ctx.client.exec(&vm.name, &req, &mut on),
-    }
-    .map_err(CliError::from_client)?;
+    let status = ctx
+        .client
+        .exec_streaming(&vm.name, &req, stdin, &mut on)
+        .map_err(CliError::from_client)?;
     let _ = out.flush();
     let _ = err.flush();
     if let Some(msg) = agent_error {

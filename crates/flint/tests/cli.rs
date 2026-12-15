@@ -648,6 +648,235 @@ fn daemon_lifecycle_without_launchd() {
     assert!(Client::new(&f.socket).info().is_err());
 }
 
+#[test]
+fn exec_streams_stdin_and_returns_despite_open_stdin_and_background_stdio() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let f = Fixture::new();
+    let out = f.flint(&["run", "-d", "--name", "vm", "alpine"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    // Streaming stdin: the first line must be echoed before stdin closes.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+        .args(["exec", "vm", "--", "cat"])
+        .env("FLINT_DATA_DIR", f.dir.path())
+        .env("FLINT_SOCKET", &f.socket)
+        .env("FLINT_FAKE_VMM", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    stdin.write_all(b"alpha\n").unwrap();
+    stdin.flush().unwrap();
+    let first = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("stdin was buffered until EOF");
+    assert_eq!(first, b"alpha\n");
+    stdin.write_all(b"beta\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let mut rest = Vec::new();
+    while let Ok(chunk) = rx.recv() {
+        rest.extend_from_slice(&chunk);
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(status.success());
+    assert_eq!(rest, b"beta\n");
+
+    // A command that exits without draining an open stdin must still finish.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+        .args(["exec", "vm", "--", "flint-fake-stream"])
+        .env("FLINT_DATA_DIR", f.dir.path())
+        .env("FLINT_SOCKET", &f.socket)
+        .env("FLINT_FAKE_VMM", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _open_stdin = child.stdin.take().unwrap(); // keep the pipe open
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("one") && text.contains("two"), "{text}");
+}
+
+#[test]
+fn exec_detach_prints_pid() {
+    let f = Fixture::new();
+    let out = f.flint(&["run", "-d", "--name", "vm", "alpine"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = f.flint(&["exec", "-d", "vm", "--", "sleep", "30"]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out).trim(), "4242");
+}
+
+#[test]
+fn connect_sequential_and_concurrent_echo_is_byte_exact() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    let f = Fixture::new();
+    let out = f.flint(&["run", "-d", "--name", "vm", "alpine"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let echo_once = |payload: Vec<u8>| -> Vec<u8> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+            .args(["connect", "vm", "7000"])
+            .env("FLINT_DATA_DIR", f.dir.path())
+            .env("FLINT_SOCKET", &f.socket)
+            .env("FLINT_FAKE_VMM", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&payload).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    for i in 0..50u32 {
+        let payload = format!("sequential-{i}-{}-payload", "a".repeat(64)).into_bytes();
+        assert_eq!(echo_once(payload.clone()), payload, "seq {i}");
+    }
+    let mut threads = Vec::new();
+    for i in 0..10u32 {
+        let payload = format!("concurrent-{i}-{}-payload", "b".repeat(256)).into_bytes();
+        let data_dir = f.dir.path().to_path_buf();
+        let socket = f.socket.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+                .args(["connect", "vm", "7000"])
+                .env("FLINT_DATA_DIR", &data_dir)
+                .env("FLINT_SOCKET", &socket)
+                .env("FLINT_FAKE_VMM", "1")
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&payload).unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout, payload, "concurrent {i}");
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    let _ = std::io::stdin().read(&mut [0u8; 0]);
+}
+
+#[test]
+fn fork_on_fork_hook_and_env_overrides() {
+    let f = Fixture::new();
+    let out = f.flint(&["run", "-d", "--name", "base", "alpine"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = f.flint(&[
+        "snapshot",
+        "base",
+        "--name",
+        "snap",
+        "--on-fork",
+        "echo restart",
+        "--env",
+        "DB_HOST=snapshot-db",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    // Fork uses the snapshot default and writes the env override.
+    let out = f.flint(&["fork", "snap", "-n", "2", "--name-prefix", "c-"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let ls = f.flint(&["--json", "ls"]);
+    let vms: serde_json::Value = serde_json::from_str(&stdout(&ls)).unwrap();
+    let clones: Vec<&serde_json::Value> = vms
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"].as_str().unwrap_or("").starts_with("c-"))
+        .collect();
+    assert_eq!(clones.len(), 2, "{vms}");
+    let mut indices = Vec::new();
+    for v in &clones {
+        let name = v["name"].as_str().unwrap();
+        let dir = PathBuf::from(v["vm_dir"].as_str().unwrap());
+        let log = std::fs::read_to_string(dir.join("fork-hook.log")).unwrap();
+        let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(rec["command"], "echo restart");
+        assert_eq!(rec["parent"], "base/snap");
+        assert_eq!(rec["vm_name"], name);
+        assert_eq!(rec["env"]["DB_HOST"], "snapshot-db");
+        indices.push(rec["index"].as_u64().unwrap());
+        let out = f.flint(&["exec", name, "--", "printenv", "DB_HOST"]);
+        assert_eq!(stdout(&out), "snapshot-db\n");
+    }
+    indices.sort();
+    assert_eq!(indices, vec![0, 1]);
+
+    // Per-fork override wins over the snapshot default.
+    let out = f.flint(&[
+        "fork",
+        "snap",
+        "--name",
+        "override",
+        "--on-fork",
+        "echo custom",
+        "--env",
+        "DB_HOST=fork-db",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let insp = f.flint(&["--json", "inspect", "override"]);
+    let info: serde_json::Value = serde_json::from_str(&stdout(&insp)).unwrap();
+    let dir = PathBuf::from(info["vm_dir"].as_str().unwrap());
+    let log = std::fs::read_to_string(dir.join("fork-hook.log")).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(rec["command"], "echo custom");
+    assert_eq!(rec["env"]["DB_HOST"], "fork-db");
+    assert_eq!(rec["index"], 0);
+    let out = f.flint(&["exec", "override", "--", "printenv", "DB_HOST"]);
+    assert_eq!(stdout(&out), "fork-db\n");
+}
+
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let p = l.local_addr().unwrap().port();
