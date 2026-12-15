@@ -119,6 +119,7 @@ max_total_mem_mib = 4096
 images = ["runner"]
 egress = ["dev", "none"]
 max_disk_gib = 32
+host_ports = [11435]
 
 [flintvmd.defaults]
 image = "runner"

@@ -177,6 +177,7 @@ fn grants(sha: &str) -> PluginGrants {
         default_env: BTreeMap::from([("CI".to_string(), "1".to_string())]),
         max_disk_gib: None,
         default_disk_gib: None,
+        host_ports: Vec::new(),
     }
 }
 
@@ -1141,6 +1142,85 @@ fn plugin_disks_have_a_default_and_a_cap() {
     let mut bad = grants(&sha);
     bad.default_disk_gib = Some(8);
     bad.max_disk_gib = Some(4);
+    assert!(
+        lab.main()
+            .plugin_session(&PluginSessionRequest {
+                installation: A.into(),
+                plugin: "p".into(),
+                release: 1,
+                service: "s".into(),
+                grants: bad,
+                ttl_secs: None,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn declared_host_ports_ride_on_the_egress_policy() {
+    let lab = Lab::start();
+    let sha = lab.register(A, 2);
+    let mut g = grants(&sha);
+    g.host_ports = vec![11435];
+    let a = lab.plugin(A, g.clone(), None);
+    // The gateway gets the egress plus exactly the declared host ports.
+    let vm = create(&a, json!({"name": "box", "mem_mib": 256}));
+    assert_eq!(vm.net.as_deref(), Some("dev,host:11435"));
+    let vm = create(&a, json!({"name": "quiet", "mem_mib": 256, "net": "none"}));
+    assert_eq!(vm.net.as_deref(), Some("none,host:11435"));
+    // A plugin can't name host ports itself, declared or not.
+    for net in ["dev,host:22", "dev,host:11435", "allow:host:22", "full"] {
+        let (st, v) = a.raw("POST", "/v1/vms", Some(&json!({"name": "x", "net": net})));
+        assert_eq!(st, 403, "{net}: {v}");
+    }
+    // Without the grant, boxes keep the plain preset.
+    let b = lab.plugin(B, grants(&lab.register(B, 3)), None);
+    assert_eq!(
+        create(&b, json!({"name": "y", "mem_mib": 256}))
+            .net
+            .as_deref(),
+        Some("dev")
+    );
+    // Local VMs are unchanged.
+    let local = lab
+        .main()
+        .create_vm(&CreateVmRequest {
+            name: Some("local".into()),
+            image: Some(lab.main().list_images().unwrap()[0].reference.clone()),
+            mem_mib: Some(256),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!local.net.unwrap_or_default().contains("host:"));
+
+    // An upgrade that drops the port: boxes and snapshots that carry it are
+    // refused instead of keeping the host open.
+    let (st, _) = a.raw("POST", "/v1/vms/box/stop", None);
+    assert_eq!(st, 200);
+    snapshot(&a, "quiet", "s");
+    g.host_ports.clear();
+    let a2 = lab.plugin(A, g, None);
+    let (st, v) = a2.raw("POST", "/v1/vms/box/start", None);
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("host port 11435, which this plugin no longer declares"),
+        "{v}"
+    );
+    let (st, v) = a2.raw("POST", "/v1/vms/quiet/fork", Some(&json!({})));
+    assert_eq!(st, 403, "{v}");
+    // New boxes follow the new grant.
+    assert_eq!(
+        create(&a2, json!({"name": "fresh", "mem_mib": 256}))
+            .net
+            .as_deref(),
+        Some("dev")
+    );
+    // Bad grants never reach a session.
+    let mut bad = grants(&sha);
+    bad.host_ports = vec![0];
     assert!(
         lab.main()
             .plugin_session(&PluginSessionRequest {

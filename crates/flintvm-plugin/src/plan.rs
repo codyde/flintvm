@@ -186,6 +186,9 @@ pub struct PlanVms {
     pub max_disk_gib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_disk_gib: Option<u64>,
+    /// Host-loopback TCP ports boxes may reach (`10.0.2.2:PORT`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -886,6 +889,7 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
                     .max_disk_gib
                     .or(d.defaults.as_ref().and_then(|x| x.disk_gib)),
                 default_disk_gib: d.defaults.as_ref().and_then(|x| x.disk_gib),
+                host_ports: d.host_ports.clone(),
             })
         }
         None => None,
@@ -1105,6 +1109,9 @@ pub fn grants(p: &Plan) -> std::collections::BTreeSet<String> {
         }
         for f in &v.forward {
             g.insert(format!("forward {f}"));
+        }
+        for p in &v.host_ports {
+            g.insert(format!("boxes can reach host port {p} on this Mac"));
         }
         for i in &v.images {
             g.insert(format!("guest image {}", i.id));

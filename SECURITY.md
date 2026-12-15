@@ -82,6 +82,16 @@ private keys or personal data; redact logs.
   VM's egress policy for `10.0.2.2`. A plain `--net none` VM has no NIC and
   cannot dial host ports at all (host→guest published forwards still work via
   the agent vsock).
+- Plugin host ports: a plugin manifest may declare `[flintvmd] host_ports`,
+  host-loopback TCP ports its boxes may dial at `10.0.2.2` whatever their
+  egress preset (shown at consent; a new port asks again). The gateway
+  allows TCP to exactly those ports on the gateway address; other host ports,
+  UDP/ICMP to the host and the LAN stay blocked. Whatever listens there is
+  reachable from every box of that plugin, so it is part of the plugin's
+  attack surface: it should treat boxes as untrusted clients. The grant is
+  stored in each box's policy (`dev,host:11435`); the scoped daemon refuses to
+  start or fork a box whose ports the plugin no longer declares. Local VMs
+  are not affected (`full` already maps `10.0.2.2` to host loopback).
 - Snapshot confidentiality: `memory.bin` and `disk.img` are plaintext and can
   contain credentials. There is no encryption at rest yet. Flip-side of the
   threat model: managed-secret scrubbing before snapshots is fail-closed for

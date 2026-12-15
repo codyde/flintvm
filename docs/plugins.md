@@ -206,6 +206,16 @@ files, so they only use the space the guest writes. A manifest using these
 fields needs flintvm 0.3.1 or newer (`min_flintvm = "0.3.1"`); older versions
 refuse it as an unknown field.
 
+A plugin that runs a service for its boxes on the Mac (a model gateway on
+`127.0.0.1:11435`, say) declares `host_ports = [11435]` under `[flintvmd]`.
+Its boxes can then open TCP connections to `10.0.2.2:11435`, on top of their
+egress preset (also with `none`); every other port on the host stays closed
+to them, and UDP to the host stays blocked. Your own VMs are unaffected. The
+plan says "boxes can reach host port 11435 on this Mac", and an upgrade that
+adds or changes a port asks again. If an upgrade drops a port, boxes and
+snapshots created with it are refused at start and fork until the plugin
+recreates them. Needs flintvm 0.3.2 or newer (`min_flintvm = "0.3.2"`).
+
 * `flintvm plugin rm NAME` ends the plugin's daemon access at once and lists
   the VMs it leaves behind; they stay until you remove them.
 * `flintvm plugin adopt NAME VM...` moves existing VMs of yours (and their
@@ -386,7 +396,7 @@ uses every table. The rules:
 | `[auth]` | `kind = "delegated-device-v1"`, `artifact`, `login_args`, `revoke_args`, `origin` (bare https origin, also listed in `host_outbound`), `scopes`, `timeout_seconds` (30-1800), `outputs` (`slug` or `sha256-list`) |
 | `[[credentials]]` | `id`, `writer` (`"auth"` or a service), `readers` (services; `[]` means stored only) |
 | `[permissions]` | `host_outbound` (`host:port`), `inbound` (`127.0.0.1:PORT` only), `reports`, `remote_config`, `reload` (services) |
-| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (integer or `"${config.KEY}"`), `max_cpus_per_vm`, `max_total_mem_mib`, optional `max_disk_gib` (1-4096: the largest disk a create may ask for), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
+| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (integer or `"${config.KEY}"`), `max_cpus_per_vm`, `max_total_mem_mib`, optional `max_disk_gib` (1-4096: the largest disk a create may ask for), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
 | `[[files]]` | `path` under `config/` (no `..`, hidden or empty segments), `format` (`toml` or `json`), `mode` (`0600` default; no execute or group/other write), `data` (a table; flintvm serializes it) |
 | `[[services]]` | `id`, `artifact` (an executable), `after`, `args` (≤64), `env` (≤32 uppercase keys), `restart`, `throttle_seconds`, `health` |
 | `[upgrade]` | `strategy` (`drain-and-replace` or `stop-and-replace`), `drain_seconds`, `retain_previous` (0-3), `state_schema` |

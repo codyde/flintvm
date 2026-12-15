@@ -289,6 +289,14 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
             "--net-policy".into(),
             m.into(),
         ]),
+        // A mode with host ports (`dev,host:11435`, `none,host:11435`): the
+        // userspace gateway enforces both.
+        m if m.contains(",host:") => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            m.into(),
+        ]),
         // A JSON policy object (or @file) passes straight through to the VMM.
         m if m.starts_with('{') || (m.starts_with('@') && m.len() > 1) => Ok(vec![
             "--net".into(),
@@ -971,6 +979,11 @@ mod tests {
         assert_eq!(args("none"), vec!["--net", "none"]);
         assert_eq!(args("dev"), vec!["--net", "user", "--net-policy", "dev"]);
         assert_eq!(args("llm"), vec!["--net", "user", "--net-policy", "llm"]);
+        assert_eq!(
+            args("none,host:11435"),
+            vec!["--net", "user", "--net-policy", "none,host:11435"],
+            "host ports need the userspace gateway even without egress"
+        );
         assert_eq!(
             args("allow:github.com,pypi.org"),
             vec!["--net", "user", "--net-policy", "allow:github.com,pypi.org"]

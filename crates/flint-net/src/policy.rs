@@ -11,6 +11,9 @@
 //!   whose answer IPs become allowed for a TTL), explicit CIDRs, and optionally
 //!   a port set.
 //!
+//! Any mode can also carry `host_ports` (`dev,host:11435`): TCP to the gateway
+//! (`10.0.2.2`, the host's loopback) on exactly those ports, on top of the mode.
+//!
 //! The allowed set is evaluated per connection (and re-evaluated when the policy
 //! changes: `PolicyHandle::generation` bumps and the stack drops what is no
 //! longer allowed).
@@ -219,6 +222,9 @@ pub struct Policy {
     pub allow_lan: bool,
     /// Upper bound on how long a DNS answer keeps its IPs allowed.
     pub max_ttl_s: u32,
+    /// Host-loopback TCP ports reachable at the gateway in any mode (a plugin's
+    /// declared `host_ports`). Nothing else on the host is opened by them.
+    pub host_ports: Vec<u16>,
 }
 
 impl Default for Policy {
@@ -236,6 +242,7 @@ impl Policy {
             ports: Vec::new(),
             allow_lan: false,
             max_ttl_s: DEFAULT_MAX_TTL_S,
+            host_ports: Vec::new(),
         }
     }
 
@@ -255,9 +262,25 @@ impl Policy {
 
     /// Parse `full`, `none`, `dev`, `llm` or `allow:<item>,<item>...` where an
     /// item is a domain (`github.com`, `*.github.com`), a preset name, a CIDR
-    /// (`10.0.2.2/32`, `1.2.3.4`), `cidr:...`, or `port:443`.
+    /// (`10.0.2.2/32`, `1.2.3.4`), `cidr:...`, `port:443`, or `host:11435` (a
+    /// host-loopback TCP port). A mode may be followed by host ports only:
+    /// `dev,host:11435`, `none,host:11435`.
     pub fn from_spec(spec: &str) -> Result<Self, String> {
         let s = spec.trim().to_ascii_lowercase();
+        if !s.starts_with("allow:")
+            && let Some((mode, rest)) = s.split_once(',')
+        {
+            let mut p = Self::from_spec(mode)?;
+            for item in rest.split(',').map(str::trim) {
+                if !item.starts_with("host:") {
+                    return Err(format!(
+                        "bad network policy {s:?}: after a mode only host:PORT items may follow"
+                    ));
+                }
+                p.apply_item(item)?;
+            }
+            return Ok(p.finish());
+        }
         match s.as_str() {
             "" | "full" | "user" => Ok(Self::full()),
             "none" => Ok(Self::none()),
@@ -345,13 +368,15 @@ impl Policy {
                     p.cidrs.push(Cidr::parse(s)?);
                 }
             }
-            if let Some(arr) = src.get("ports").and_then(|a| a.as_array()) {
-                for n in arr {
-                    let n = n
-                        .as_u64()
-                        .filter(|n| (1..=65_535).contains(n))
-                        .ok_or_else(|| "ports must be integers 1..=65535".to_string())?;
-                    p.ports.push(n as u16);
+            for (key, out) in [("ports", &mut p.ports), ("host_ports", &mut p.host_ports)] {
+                if let Some(arr) = src.get(key).and_then(|a| a.as_array()) {
+                    for n in arr {
+                        let n = n
+                            .as_u64()
+                            .filter(|n| (1..=65_535).contains(n))
+                            .ok_or_else(|| format!("{key} must be integers 1..=65535"))?;
+                        out.push(n as u16);
+                    }
                 }
             }
         }
@@ -360,7 +385,7 @@ impl Policy {
 
     /// Canonical JSON form (the schema documented in docs/NETWORKING.md).
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "mode": self.mode.as_str(),
             "allow": {
                 "domains": self.domains,
@@ -369,7 +394,11 @@ impl Policy {
             },
             "allow_lan": self.allow_lan,
             "max_ttl_s": self.max_ttl_s,
-        })
+        });
+        if !self.host_ports.is_empty() {
+            v["host_ports"] = json!(self.host_ports);
+        }
+        v
     }
 
     fn apply_item(&mut self, item: &str) -> Result<(), String> {
@@ -384,6 +413,15 @@ impl Policy {
                 .filter(|p| *p != 0)
                 .ok_or_else(|| format!("bad port in network policy: {item:?}"))?;
             self.ports.push(p);
+            return Ok(());
+        }
+        if let Some(port) = item.strip_prefix("host:") {
+            let p: u16 = port
+                .parse()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("bad host port in network policy: {item:?}"))?;
+            self.host_ports.push(p);
             return Ok(());
         }
         if let Some(c) = item.strip_prefix("cidr:") {
@@ -418,6 +456,8 @@ impl Policy {
         self.domains.dedup();
         self.ports.sort_unstable();
         self.ports.dedup();
+        self.host_ports.sort_unstable();
+        self.host_ports.dedup();
         self.cidrs.sort_by_key(|c| (c.net, c.prefix));
         self.cidrs.dedup();
         self.max_ttl_s = self.max_ttl_s.clamp(1, 86_400);
@@ -426,6 +466,15 @@ impl Policy {
 
     /// One-line description for banners and `flintvm ls`-style output.
     pub fn summary(&self) -> String {
+        let base = self.mode_summary();
+        if self.host_ports.is_empty() {
+            return base;
+        }
+        let ports: Vec<String> = self.host_ports.iter().map(u16::to_string).collect();
+        format!("{base} + host port {}", ports.join(","))
+    }
+
+    fn mode_summary(&self) -> String {
         match self.mode {
             Mode::Full => {
                 if self.allow_lan {
@@ -596,6 +645,7 @@ pub struct PolicyState {
 pub struct PolicyHandle {
     inner: Arc<Mutex<PolicyState>>,
     virtual_net: Cidr,
+    gateway: Ipv4Addr,
 }
 
 impl PolicyHandle {
@@ -608,6 +658,7 @@ impl PolicyHandle {
                 audit: AuditLog::default(),
             })),
             virtual_net: Cidr::from_ip(gateway_ip, prefix_len),
+            gateway: gateway_ip,
         }
     }
 
@@ -659,9 +710,19 @@ impl PolicyHandle {
         v
     }
 
-    /// Check an IP + port (port 0 = any-port probe, e.g. ICMP).
+    /// Check a UDP/ICMP destination (port 0 = any-port probe, e.g. ICMP).
     pub fn check_ip_port(&self, ip: Ipv4Addr, port: u16, now_ms: u64) -> Decision {
         let st = self.inner.lock().unwrap();
+        st.check(&self.virtual_net, ip, port, now_ms)
+    }
+
+    /// Check a TCP destination: like `check_ip_port`, plus the policy's
+    /// `host_ports` at the gateway (host loopback), whatever the mode.
+    pub fn check_tcp(&self, ip: Ipv4Addr, port: u16, now_ms: u64) -> Decision {
+        let st = self.inner.lock().unwrap();
+        if ip == self.gateway && port != 0 && st.policy.host_ports.contains(&port) {
+            return Decision::allow("host port");
+        }
         st.check(&self.virtual_net, ip, port, now_ms)
     }
 
@@ -846,6 +907,84 @@ mod tests {
         // Non-canonical network bits are masked.
         let m = Cidr::parse("10.1.3.3/8").unwrap();
         assert_eq!(m.to_string(), "10.0.0.0/8");
+    }
+
+    #[test]
+    fn host_ports_open_only_declared_tcp_ports_at_the_gateway() {
+        let gw = v4("10.0.2.2");
+        for spec in [
+            "dev,host:11435",
+            "llm, host:11435",
+            "none,host:11435",
+            "allow:host:11435",
+        ] {
+            let p = Policy::from_spec(spec).unwrap();
+            assert_eq!(p.host_ports, vec![11435], "{spec}");
+            let h = PolicyHandle::new(p, gw, 24);
+            assert!(h.check_tcp(gw, 11435, 0).allow, "{spec}: declared port");
+            assert_eq!(h.check_tcp(gw, 11435, 0).reason, "host port");
+            assert!(!h.check_tcp(gw, 11436, 0).allow, "{spec}: undeclared port");
+            assert!(!h.check_tcp(gw, 22, 0).allow, "{spec}: host ssh");
+            // TCP only: not UDP, not ICMP.
+            assert!(!h.check_ip_port(gw, 11435, 0).allow, "{spec}: udp");
+            assert!(!h.check_ip_port(gw, 0, 0).allow, "{spec}: icmp");
+            // Only the gateway: not the LAN or the DNS alias on that port.
+            assert!(
+                !h.check_tcp(v4("192.168.1.10"), 11435, 0).allow,
+                "{spec}: lan"
+            );
+            assert!(
+                !h.check_tcp(v4("10.0.2.3"), 11435, 0).allow,
+                "{spec}: dns alias"
+            );
+        }
+        // Without host ports, dev keeps the host closed.
+        let h = PolicyHandle::new(Policy::from_spec("dev").unwrap(), gw, 24);
+        assert!(!h.check_tcp(gw, 11435, 0).allow);
+        // A port: filter elsewhere doesn't hide a declared host port.
+        let h = PolicyHandle::new(
+            Policy::from_spec("allow:github.com,port:443,host:11435").unwrap(),
+            gw,
+            24,
+        );
+        assert!(h.check_tcp(gw, 11435, 0).allow);
+        assert!(
+            !h.check_tcp(gw, 443, 0).allow,
+            "port:443 is not a host grant"
+        );
+        // Spec, JSON and summary forms.
+        let p = Policy::from_spec("dev,host:8080,host:11435,host:8080").unwrap();
+        assert_eq!(p.host_ports, vec![8080, 11435]);
+        assert!(
+            p.summary().ends_with("+ host port 8080,11435"),
+            "{}",
+            p.summary()
+        );
+        let back = Policy::from_json(&p.to_json()).unwrap();
+        assert_eq!(
+            (back.mode, back.host_ports),
+            (Mode::Allow, vec![8080, 11435])
+        );
+        assert!(
+            Policy::from_json(&json!({"mode": "none", "host_ports": [11435]}))
+                .unwrap()
+                .host_ports
+                == [11435]
+        );
+        assert!(
+            Policy::to_json(&Policy::from_spec("dev").unwrap())
+                .get("host_ports")
+                .is_none()
+        );
+        for bad in [
+            "dev,github.com",
+            "dev,host:0",
+            "dev,host:x",
+            "none,port:22",
+            "bogus,host:1",
+        ] {
+            assert!(Policy::from_spec(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
