@@ -1,6 +1,5 @@
 crate	version	license	repository
 adler2	2.0.1	0BSD OR MIT OR Apache-2.0	https://github.com/oyvindln/adler2
-ahash	0.8.17	MIT OR Apache-2.0	https://github.com/tkaitchuck/ahash
 aho-corasick	1.1.5	Unlicense OR MIT	https://github.com/BurntSushi/aho-corasick
 anstream	1.0.1	MIT OR Apache-2.0	https://github.com/rust-cli/anstyle.git
 anstyle	1.0.15	MIT OR Apache-2.0	https://github.com/rust-cli/anstyle.git
@@ -18,7 +17,6 @@ base64	0.23.1	MIT OR Apache-2.0	https://github.com/marshallpierce/rust-base64
 bitflags	1.3.2	MIT/Apache-2.0	https://github.com/bitflags/bitflags
 bitflags	2.13.2	MIT OR Apache-2.0	https://github.com/bitflags/bitflags
 block-buffer	0.10.4	MIT OR Apache-2.0	https://github.com/RustCrypto/utils
-bumpalo	3.20.4	MIT OR Apache-2.0	https://github.com/fitzgen/bumpalo
 byteorder	1.5.1	Unlicense OR MIT	https://github.com/BurntSushi/byteorder
 bytes	1.12.2	MIT	https://github.com/tokio-rs/bytes
 cc	1.14.0	MIT OR Apache-2.0	https://github.com/rust-lang/cc-rs
@@ -49,6 +47,7 @@ fdt	0.1.5	MPL-2.0	https://github.com/repnop/fdt
 filetime	0.2.30	MIT/Apache-2.0	https://github.com/alexcrichton/filetime
 find-msvc-tools	0.1.18	MIT OR Apache-2.0	https://github.com/rust-lang/cc-rs
 flate2	1.1.11	MIT OR Apache-2.0	https://github.com/rust-lang/flate2-rs
+foldhash	0.2.0	Zlib	https://github.com/orlp/foldhash
 form_urlencoded	1.2.3	MIT OR Apache-2.0	https://github.com/servo/rust-url
 futures-core	0.3.34	MIT OR Apache-2.0	https://github.com/rust-lang/futures-rs
 futures-macro	0.3.34	MIT OR Apache-2.0	https://github.com/rust-lang/futures-rs
@@ -59,8 +58,8 @@ getrandom	0.2.17	MIT OR Apache-2.0	https://github.com/rust-random/getrandom
 getrandom	0.3.4	MIT OR Apache-2.0	https://github.com/rust-random/getrandom
 getrandom	0.4.4	MIT OR Apache-2.0	https://github.com/rust-random/getrandom
 hash32	0.3.1	MIT OR Apache-2.0	https://github.com/japaric/hash32
-hashbrown	0.14.5	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown
-hashlink	0.9.1	MIT OR Apache-2.0	https://github.com/kyren/hashlink
+hashbrown	0.17.2	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown
+hashlink	0.12.3	MIT OR Apache-2.0	https://github.com/djc/hashlink
 heapless	0.8.0	MIT OR Apache-2.0	https://github.com/rust-embedded/heapless
 heck	0.5.0	MIT OR Apache-2.0	https://github.com/withoutboats/heck
 hex	0.4.3	MIT OR Apache-2.0	https://github.com/KokaKiwi/rust-hex
@@ -77,17 +76,15 @@ jiff	1.1.1	Unlicense OR MIT	https://github.com/BurntSushi/jiff
 jiff-core	1.1.1	Unlicense OR MIT	https://github.com/BurntSushi/jiff
 jiff-static	1.1.1	Unlicense OR MIT	https://github.com/BurntSushi/jiff
 jobserver	0.1.35	MIT OR Apache-2.0	https://github.com/rust-lang/jobserver-rs
-js-sys	0.3.107	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys
 lazy_static	1.5.1	MIT OR Apache-2.0	https://github.com/rust-lang-nursery/lazy-static.rs
 libc	0.2.191	MIT OR Apache-2.0	https://github.com/rust-lang/libc
-libsqlite3-sys	0.30.1	MIT	https://github.com/rusqlite/rusqlite
+libsqlite3-sys	0.39.1	MIT	https://github.com/rusqlite/rusqlite
 linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://github.com/sunfishcode/linux-raw-sys
 lock_api	0.4.14	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot
 log	0.4.35	MIT OR Apache-2.0	https://github.com/rust-lang/log
 managed	0.8.0	0BSD	https://github.com/m-labs/rust-managed.git
 matchers	0.2.0	MIT	https://github.com/hawkw/matchers
 matchit	0.8.4	MIT AND BSD-3-Clause	https://github.com/ibraheemdev/matchit
-memchr	2.8.3	Unlicense OR MIT	https://github.com/BurntSushi/memchr
 memchr	2.8.4	Unlicense OR MIT	https://github.com/BurntSushi/memchr
 mime	0.3.18	MIT OR Apache-2.0	https://github.com/hyperium/mime
 miniz_oxide	0.9.1	MIT OR Zlib OR Apache-2.0	https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
@@ -115,21 +112,17 @@ regex	1.13.2	MIT OR Apache-2.0	https://github.com/rust-lang/regex
 regex-automata	0.4.19	MIT OR Apache-2.0	https://github.com/rust-lang/regex
 regex-syntax	0.8.12	MIT OR Apache-2.0	https://github.com/rust-lang/regex
 ring	0.17.14	Apache-2.0 AND ISC	https://github.com/briansmith/ring
-rusqlite	0.32.1	MIT	https://github.com/rusqlite/rusqlite
+rsqlite-vfs	0.2.0	MIT	https://github.com/Spxg/sqlite-wasm-rs
+rusqlite	0.41.1	MIT	https://github.com/rusqlite/rusqlite
 rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://github.com/bytecodealliance/rustix
 rustls	0.23.49	Apache-2.0 OR ISC OR MIT	https://github.com/rustls/rustls
 rustls-pki-types	1.16.0	MIT OR Apache-2.0	https://github.com/rustls/pki-types
 rustls-webpki	0.103.17	ISC	https://github.com/rustls/webpki
-rustversion	1.0.23	MIT OR Apache-2.0	https://github.com/dtolnay/rustversion
 ryu	1.0.23	Apache-2.0 OR BSL-1.0	https://github.com/dtolnay/ryu
 scopeguard	1.2.0	MIT OR Apache-2.0	https://github.com/bluss/scopeguard
-serde	1.0.228	MIT OR Apache-2.0	https://github.com/serde-rs/serde
 serde	1.0.230	MIT OR Apache-2.0	https://github.com/serde-rs/serde
-serde_core	1.0.228	MIT OR Apache-2.0	https://github.com/serde-rs/serde
 serde_core	1.0.230	MIT OR Apache-2.0	https://github.com/serde-rs/serde
-serde_derive	1.0.228	MIT OR Apache-2.0	https://github.com/serde-rs/serde
 serde_derive	1.0.230	MIT OR Apache-2.0	https://github.com/serde-rs/serde
-serde_json	1.0.154	MIT OR Apache-2.0	https://github.com/serde-rs/json
 serde_json	1.0.157	MIT OR Apache-2.0	https://github.com/serde-rs/json
 serde_path_to_error	0.1.20	MIT OR Apache-2.0	https://github.com/dtolnay/path-to-error
 serde_urlencoded	0.7.1	MIT/Apache-2.0	https://github.com/nox/serde_urlencoded
@@ -142,6 +135,7 @@ slab	0.4.12	MIT	https://github.com/tokio-rs/slab
 smallvec	1.16.6	MIT OR Apache-2.0	https://github.com/smallvec/smallvec
 smoltcp	0.12.0	0BSD	https://github.com/smoltcp-rs/smoltcp.git
 socket2	0.6.7	MIT OR Apache-2.0	https://github.com/rust-lang/socket2
+sqlite-wasm-rs	0.6.3	MIT	https://github.com/Spxg/sqlite-wasm-rs
 stable_deref_trait	1.2.1	MIT OR Apache-2.0	https://github.com/storyyeller/stable_deref_trait
 strsim	0.11.1	MIT	https://github.com/rapidfuzz/strsim-rs
 subtle	2.6.1	BSD-3-Clause	https://github.com/dalek-cryptography/subtle
@@ -178,10 +172,6 @@ vm-fdt	0.3.0	Apache-2.0 OR BSD-3-Clause	https://github.com/rust-vmm/vm-fdt
 vm-superio	0.8.2	Apache-2.0 OR BSD-3-Clause	https://github.com/rust-vmm/vm-superio
 wasi	0.11.1+wasi-snapshot-preview1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://github.com/bytecodealliance/wasi
 wasip2	1.0.4+wasi-0.2.12	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://github.com/bytecodealliance/wasi-rs
-wasm-bindgen	0.2.130	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen
-wasm-bindgen-macro	0.2.130	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro
-wasm-bindgen-macro-support	0.2.130	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support
-wasm-bindgen-shared	0.2.130	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared
 webpki-roots	1.0.12	CDLA-Permissive-2.0	https://github.com/rustls/webpki-roots
 windows-link	0.101.0	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs
 windows-link	0.2.1	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs

@@ -34,7 +34,7 @@ attached separately) and as standalone assets next to the binary tarball
 ## Rust dependencies (linked into the binaries)
 
 The Rust dependency graphs of the main workspace and the guest-agent workspace
-contain 208 third-party crates. Every license expression is composed of
+contain 198 third-party crates. Every license expression is composed of
 permissive or notice-preserving licenses; there is no GPL/AGPL dependency in the
 shipped Rust binaries. The complete list (crate, version, license expression,
 repository) is in [third_party/dependency-licenses.tsv](third_party/dependency-licenses.tsv);

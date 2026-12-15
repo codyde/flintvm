@@ -3271,6 +3271,7 @@ mod control_tests {
                 clone_id: None,
             },
             stop_requested: Arc::new(AtomicBool::new(false)),
+            net_policy: None,
         }
     }
     #[test]

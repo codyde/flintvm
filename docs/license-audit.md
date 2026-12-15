@@ -9,9 +9,10 @@ This is an engineering license-metadata audit, not legal advice.
 
 - **cargo-about 0.9.3** with [about.toml](../about.toml) (accepted-license list)
   and `cargo about generate --format json` — exited 0 with no unresolved
-  licenses after adding the accepted list below. (`cargo-deny` is not installed
-  in the build environment; its license check is equivalent for this purpose
-  and `cargo-about` was already available.)
+  licenses after adding the accepted list below.
+- **cargo-deny 0.22.3** with [deny.toml](../deny.toml): `cargo deny check`
+  (advisories, bans, licenses, sources) passes for the root workspace and for
+  `crates/flint-agent`. CI runs it on Linux.
 - **cargo metadata --locked --format-version 1** for the root workspace and
   `crates/flint-agent`; local workspace members were dropped and the remaining
   packages deduplicated by `name@version` into
@@ -36,7 +37,7 @@ Accepted license identifiers in `about.toml`:
 
 ## Results
 
-- **208 third-party crates** across the two workspaces (deduplicated). Full
+- **198 third-party crates** across the two workspaces (deduplicated). Full
   list: [third_party/dependency-licenses.tsv](../third_party/dependency-licenses.tsv).
 - **No GPL, AGPL or LGPL-only crate is linked.** Every dual/triple-licensed
   crate offers a permissive option that flint relies on.
@@ -44,13 +45,14 @@ Accepted license identifiers in `about.toml`:
 
 | Crates | Expression |
 |---:|---|
-| 124 | MIT OR Apache-2.0 |
-| 30 | MIT |
-| 7 | Unlicense OR MIT |
+| 112 | MIT OR Apache-2.0 |
+| 32 | MIT |
 | 7 | Apache-2.0 OR MIT |
 | 7 | MIT/Apache-2.0 (legacy SPDX form) |
+| 6 | Unlicense OR MIT |
 | 5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | 3 | BSD-3-Clause |
+| 2 | Zlib |
 | 2 | 0BSD |
 | 2 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | 2 | ISC |
@@ -70,6 +72,25 @@ Accepted license identifiers in `about.toml`:
 | `r-efi` | 5.3.0, 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | We rely on the MIT/Apache option; no LGPL code is linked under LGPL terms. |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode data license notice required (preserved in crate sources). |
 | `zlib-rs`, `miniz_oxide`, `ryu`, `dunce`, `zstd-sys` | — | Zlib / BSL-1.0 / CC0-1.0 / BSD-2-Clause / BSD-3-Clause | Permissive, attribution preserved in `third_party/dependency-licenses.tsv` and crate sources. |
+
+### cargo-deny findings and fixes (2026-12-14)
+
+`cargo deny check` initially failed on advisories and bans; both were fixed
+rather than ignored:
+
+| Finding | Resolution |
+|---|---|
+| **RUSTSEC-2026-0459** — `libsqlite3-sys` 0.30.1 (via `rusqlite` 0.32.1) bundles SQLite < 3.54.0, which can return uninitialized page-cache memory for a crafted database + WAL pair | Upgraded `rusqlite` 0.32 → **0.41.1** / `libsqlite3-sys` 0.30.1 → **0.39.1** (SQLite 3.54.1). Requires Rust 1.89+ (flint builds with stable ≥1.98); two `u64` bind parameters in `crates/flintd/src/store.rs` were cast to `i64`. `flintd` tests pass. |
+| **RUSTSEC-2026-0649 / -0650 / related serde_json advisories** — `serde_json` 1.0.154 in the guest-agent workspace lockfile (RawValue validation, stack-overflow depth bypass, bool map-key message) | `cargo update` in `crates/flint-agent`: `serde_json` 1.0.154 → **1.0.157**, serde 1.0.230. The root workspace already used 1.0.157. |
+| **Wildcard path dependencies** (`wildcards = "deny"`) — workspace crates are publishable, so cargo-deny flags `path = "…"` without a version | Added `publish = false` to all workspace crates (never published to crates.io); `allow-wildcard-paths` then applies. |
+| Duplicate crate versions (`base64`, `bitflags`, `getrandom`, `r-efi`, `syn` 2/3, `windows-*`) | Allowed as warnings (`multiple-versions = "warn"`); each duplicate is a transitive dependency pinned by different upstreams. |
+
+`deny.toml` policy: advisories `yanked = "warn"` with no ignores; licenses
+allow-list identical to `about.toml`; bans deny wildcards, multiple versions
+warn; sources allow only the crates.io registry and no git sources. Results:
+`advisories ok, bans ok, licenses ok, sources ok` for both workspaces.
+`cargo-about` also emits no unresolved-license errors (one benign warning that
+the dev-only `fdt` MPL-2.0 allowance was not encountered in a non-dev graph).
 
 ## Non-Cargo components in a release
 

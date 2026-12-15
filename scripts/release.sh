@@ -235,13 +235,23 @@ esac
 TARBALL="$OUT/$NAME.tar.gz"
 note "writing $TARBALL"
 rm -f "$TARBALL" "$TARBALL.sha256"
-# COPYFILE_DISABLE stops bsdtar from adding AppleDouble ._ entries.
-COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$OUT" "$NAME"
+# Strip macOS metadata: no AppleDouble ._ files, no .DS_Store, no xattrs or
+# com.apple.* metadata PAX headers (LIBARCHIVE.xattr.*) in the archive.
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata \
+  --exclude '._*' --exclude '.DS_Store' \
+  -czf "$TARBALL" -C "$OUT" "$NAME"
 (
   cd "$OUT"
   shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
 )
 SHA="$(cut -d' ' -f1 "$TARBALL.sha256")"
+note "verifying the archive carries no macOS metadata"
+if tar -tzf "$TARBALL" | grep -Eq '(^|/)\._|(^|/)\.DS_Store'; then
+  die "release tarball contains AppleDouble/._ or .DS_Store entries"
+fi
+if gzip -dc "$TARBALL" | LC_ALL=C grep -a -E 'LIBARCHIVE\.xattr|com\.apple\.(provenance|quarantine|metadata)' >/dev/null; then
+  die "release tarball contains macOS xattr/metadata headers (LIBARCHIVE.xattr/com.apple.*)"
+fi
 
 # --- corresponding-source assets beside the tarball -----------------------
 

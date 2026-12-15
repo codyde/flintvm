@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Guest networking: socket_vmnet daemon client backend (no sudo)"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_vmnet"

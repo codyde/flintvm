@@ -42,10 +42,20 @@ jobs:
       - name: Dependency license audit (cargo-about)
         run: |
           if ! command -v cargo-about >/dev/null 2>&1; then
-            cargo install cargo-about --locked --version 0.9.3
+            cargo install cargo-about --locked --version 0.9.3 --features cli
           fi
           cargo about generate --format json -o "$RUNNER_TEMP/licenses.json"
           test -s "$RUNNER_TEMP/licenses.json"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: cargo-deny (advisories, bans, licenses, sources)
+        run: |
+          cargo deny check
+          (cd crates/flint-agent && cargo deny check)
 
       # Clippy on the newest stable surfaces real lints in the CLI/daemon
       # (e.g. clippy::never_loop is deny-by-default). Report them, don't gate

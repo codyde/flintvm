@@ -3,6 +3,7 @@ name = "flint-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Rust client for the flint daemon API"
 
 [dependencies]
