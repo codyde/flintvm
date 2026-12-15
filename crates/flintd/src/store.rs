@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS vms (
     env TEXT NOT NULL DEFAULT '{}',
     ports TEXT NOT NULL DEFAULT '[]',
     cmd TEXT NOT NULL DEFAULT '[]',
+    exposed_ports TEXT NOT NULL DEFAULT '[]',
+    service_spec TEXT,
+    service TEXT,
     kernel TEXT NOT NULL,
     rootfs TEXT NOT NULL,
     vm_dir TEXT NOT NULL,
@@ -118,6 +121,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     workdir TEXT,
     user TEXT,
     cmd TEXT NOT NULL DEFAULT '[]',
+    exposed_ports TEXT NOT NULL DEFAULT '[]',
+    service_spec TEXT,
+    service TEXT,
     labels TEXT NOT NULL DEFAULT '{}',
     agent INTEGER NOT NULL DEFAULT 0,
     volumes TEXT NOT NULL DEFAULT '[]',
@@ -188,6 +194,12 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN idle_secs INTEGER",
             "ALTER TABLE vms ADD COLUMN paused_reason TEXT",
             "ALTER TABLE snapshots ADD COLUMN idle_secs INTEGER",
+            "ALTER TABLE vms ADD COLUMN exposed_ports TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE vms ADD COLUMN service_spec TEXT",
+            "ALTER TABLE vms ADD COLUMN service TEXT",
+            "ALTER TABLE snapshots ADD COLUMN exposed_ports TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE snapshots ADD COLUMN service_spec TEXT",
+            "ALTER TABLE snapshots ADD COLUMN service TEXT",
             "ALTER TABLE vms ADD COLUMN network TEXT",
             "ALTER TABLE vms ADD COLUMN network_ip TEXT",
             "ALTER TABLE vms ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'",
@@ -213,19 +225,48 @@ impl StateStore {
         let i = &row.info;
         self.conn.lock().unwrap().execute(
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
-                stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
+                stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,exposed_ports,
+                service_spec,service,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
                 idle_secs,paused_reason,lineage,network,network_ip,aliases)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38)",
             params![
-                i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
-                i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
+                i.id,
+                i.name,
+                i.image,
+                i.state.as_str(),
+                i.cpus,
+                i.mem_mib,
+                i.created_at_ms,
+                i.started_at_ms,
+                i.stopped_at_ms,
+                i.pid,
+                i.exit_code,
+                i.boot_ms,
+                i.parent,
                 serde_json::to_string(&i.labels).unwrap_or_else(|_| "{}".into()),
                 serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
                 serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
-                i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
-                i.agent as i64, i.last_error, row.cmdline_extra,
+                serde_json::to_string(&i.exposed_ports).unwrap_or_else(|_| "[]".into()),
+                i.service_spec
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap_or_default()),
+                i.service
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap_or_default()),
+                i.kernel,
+                i.rootfs,
+                i.vm_dir,
+                i.console_log,
+                i.vmm_log,
+                i.workdir,
+                i.user,
+                i.net,
+                i.agent as i64,
+                i.last_error,
+                row.cmdline_extra,
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
@@ -243,10 +284,11 @@ impl StateStore {
         self.conn.lock().unwrap().execute(
             "UPDATE vms SET name=?2,image=?3,state=?4,cpus=?5,mem_mib=?6,started_at_ms=?7,
                 stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
-                ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
-                workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27,
-                volumes=?28,idle_secs=?29,paused_reason=?30,lineage=?31,network=?32,
-                network_ip=?33,aliases=?34 WHERE id=?1",
+                ports=?15,cmd=?16,exposed_ports=?17,service_spec=?18,service=?19,kernel=?20,
+                rootfs=?21,vm_dir=?22,console_log=?23,vmm_log=?24,
+                workdir=?25,user=?26,net=?27,agent=?28,last_error=?29,cmdline_extra=?30,
+                volumes=?31,idle_secs=?32,paused_reason=?33,lineage=?34,network=?35,
+                network_ip=?36,aliases=?37 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -264,6 +306,13 @@ impl StateStore {
                 serde_json::to_string(&i.env).unwrap_or_else(|_| "{}".into()),
                 serde_json::to_string(&i.ports).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&i.cmd).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&i.exposed_ports).unwrap_or_else(|_| "[]".into()),
+                i.service_spec
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap_or_default()),
+                i.service
+                    .as_ref()
+                    .map(|v| serde_json::to_string(v).unwrap_or_default()),
                 i.kernel,
                 i.rootfs,
                 i.vm_dir,
@@ -460,18 +509,24 @@ impl StateStore {
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image,net,network,env,workdir,user,cmd,labels,agent,volumes,idle_secs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                mem_mib,cpus,image,net,env,workdir,user,cmd,exposed_ports,service_spec,service,
+                labels,agent,volumes,idle_secs,network)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                ?21,?22,?23,?24,?25)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
-                s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net, s.network,
+                s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
                 serde_json::to_string(&s.env).unwrap_or_else(|_| "{}".into()),
                 s.workdir, s.user,
                 serde_json::to_string(&s.cmd).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&s.exposed_ports).unwrap_or_else(|_| "[]".into()),
+                s.service_spec.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
+                s.service.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
                 serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
                 s.agent as i64,
                 serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
-                s.idle_secs.map(|v| v as i64)
+                s.idle_secs.map(|v| v as i64),
+                s.network
             ],
         )?;
         Ok(())
@@ -678,6 +733,18 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
             env: json_map(r.get("env")?),
             ports: serde_json::from_str(&ports).unwrap_or_default(),
             cmd: serde_json::from_str(&cmd).unwrap_or_default(),
+            exposed_ports: serde_json::from_str(
+                &r.get::<_, String>("exposed_ports").unwrap_or_default(),
+            )
+            .unwrap_or_default(),
+            service_spec: r
+                .get::<_, Option<String>>("service_spec")
+                .unwrap_or(None)
+                .and_then(|s| serde_json::from_str(&s).ok()),
+            service: r
+                .get::<_, Option<String>>("service")
+                .unwrap_or(None)
+                .and_then(|s| serde_json::from_str(&s).ok()),
             kernel: r.get("kernel")?,
             rootfs: r.get("rootfs")?,
             vm_dir: r.get("vm_dir")?,
@@ -729,6 +796,18 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
         user: r.get("user")?,
         cmd: serde_json::from_str(&r.get::<_, String>("cmd").unwrap_or_default())
             .unwrap_or_default(),
+        exposed_ports: serde_json::from_str(
+            &r.get::<_, String>("exposed_ports").unwrap_or_default(),
+        )
+        .unwrap_or_default(),
+        service_spec: r
+            .get::<_, Option<String>>("service_spec")
+            .unwrap_or(None)
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        service: r
+            .get::<_, Option<String>>("service")
+            .unwrap_or(None)
+            .and_then(|s| serde_json::from_str(&s).ok()),
         labels: json_map(r.get::<_, String>("labels").unwrap_or_default()),
         agent: r.get::<_, i64>("agent").unwrap_or(0) != 0,
         idle_secs: r
@@ -768,6 +847,9 @@ mod tests {
                     stride: None,
                 }],
                 cmd: vec!["echo".into(), "hi".into()],
+                exposed_ports: vec![],
+                service_spec: None,
+                service: None,
                 workdir: Some("/".into()),
                 user: None,
                 net: Some("user".into()),
@@ -811,6 +893,91 @@ mod tests {
     }
 
     #[test]
+    fn vm_lineage_service_and_pause_fields_round_trip() {
+        let s = StateStore::open_memory().unwrap();
+        let mut r = row("fields", 512, VmState::Paused);
+        r.info.lineage = Some("snap:app-base".into());
+        r.info.exposed_ports = vec!["8080/tcp".into(), "9090/tcp".into()];
+        r.info.service_spec = Some(ServiceSpec {
+            argv: vec!["postgres".into(), "-c".into(), "fsync=off".into()],
+            env: [("POSTGRES_PASSWORD".into(), "flint".into())].into(),
+            cwd: Some("/tmp".into()),
+            user: Some("postgres".into()),
+            restart: RestartPolicy::OnFailure,
+            stop_signal: Some("SIGTERM".into()),
+        });
+        r.info.service = Some(ServiceStatus {
+            state: ServiceState::Running,
+            pid: Some(112),
+            exit_code: None,
+            signal: None,
+            restarts: 3,
+            error: None,
+        });
+        r.info.idle_secs = Some(42);
+        r.info.paused_reason = Some("idle".into());
+        r.info.network = Some("backend".into());
+        r.info.network_ip = Some("10.89.3.7".into());
+        r.info.aliases = vec!["db".into(), "postgres".into()];
+        s.insert_vm(&r).unwrap();
+
+        let got = s.get_vm("fields").unwrap().unwrap().info;
+        assert_eq!(got.lineage.as_deref(), Some("snap:app-base"));
+        assert_eq!(got.exposed_ports, vec!["8080/tcp", "9090/tcp"]);
+        let spec = got.service_spec.clone().expect("service_spec");
+        assert_eq!(spec.argv, vec!["postgres", "-c", "fsync=off"]);
+        assert_eq!(spec.restart, RestartPolicy::OnFailure);
+        assert_eq!(spec.stop_signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(
+            spec.env.get("POSTGRES_PASSWORD").map(String::as_str),
+            Some("flint")
+        );
+        let svc = got.service.clone().expect("service");
+        assert_eq!(svc.state, ServiceState::Running);
+        assert_eq!(svc.pid, Some(112));
+        assert_eq!(svc.restarts, 3);
+        assert_eq!(got.idle_secs, Some(42));
+        assert_eq!(got.paused_reason.as_deref(), Some("idle"));
+        assert_eq!(got.network.as_deref(), Some("backend"));
+        assert_eq!(got.network_ip.as_deref(), Some("10.89.3.7"));
+        assert_eq!(got.aliases, vec!["db", "postgres"]);
+
+        // Exercise the UPDATE path/placeholder numbering too.
+        let mut updated = s.get_vm("fields").unwrap().unwrap();
+        updated.info.lineage = Some("ws:blog".into());
+        updated.info.exposed_ports = vec!["443/tcp".into()];
+        updated.info.service_spec.as_mut().unwrap().restart = RestartPolicy::Always;
+        updated.info.service = Some(ServiceStatus {
+            state: ServiceState::Exited,
+            pid: None,
+            exit_code: Some(7),
+            signal: None,
+            restarts: 4,
+            error: Some("boom".into()),
+        });
+        updated.info.idle_secs = Some(0);
+        updated.info.paused_reason = None;
+        updated.info.network = Some("frontend".into());
+        updated.info.network_ip = Some("10.89.4.2".into());
+        updated.info.aliases = vec!["web".into()];
+        s.update_vm(&updated).unwrap();
+        let got = s.get_vm("fields").unwrap().unwrap().info;
+        assert_eq!(got.lineage.as_deref(), Some("ws:blog"));
+        assert_eq!(got.exposed_ports, vec!["443/tcp"]);
+        assert_eq!(got.service_spec.unwrap().restart, RestartPolicy::Always);
+        let svc = got.service.unwrap();
+        assert_eq!(svc.state, ServiceState::Exited);
+        assert_eq!(svc.exit_code, Some(7));
+        assert_eq!(svc.restarts, 4);
+        assert_eq!(svc.error.as_deref(), Some("boom"));
+        assert_eq!(got.idle_secs, Some(0));
+        assert_eq!(got.paused_reason, None);
+        assert_eq!(got.network.as_deref(), Some("frontend"));
+        assert_eq!(got.network_ip.as_deref(), Some("10.89.4.2"));
+        assert_eq!(got.aliases, vec!["web"]);
+    }
+
+    #[test]
     fn snapshot_uniqueness_per_vm() {
         let s = StateStore::open_memory().unwrap();
         let snap = SnapshotInfo {
@@ -834,6 +1001,9 @@ mod tests {
             workdir: Some("/".into()),
             user: None,
             cmd: vec!["/bin/sh".into()],
+            exposed_ports: vec![],
+            service_spec: None,
+            service: None,
             labels: [("suite".into(), "test".into())].into(),
             idle_secs: None,
         };
@@ -847,5 +1017,52 @@ mod tests {
             s.get_snapshot_by_name("vm1", "base").unwrap().unwrap().id,
             "s1"
         );
+    }
+
+    #[test]
+    fn snapshot_network_and_service_fields_round_trip() {
+        let s = StateStore::open_memory().unwrap();
+        let snap = SnapshotInfo {
+            id: "s2".into(),
+            name: "net-base".into(),
+            vm_id: "vm2".into(),
+            vm_name: "two".into(),
+            created_at_ms: 6,
+            path: "/p2".into(),
+            kind: "full".into(),
+            parent: None,
+            size_bytes: 20,
+            mem_mib: 256,
+            cpus: 1,
+            image: "postgres".into(),
+            net: Some("none".into()),
+            network: Some("backend".into()),
+            volumes: vec![],
+            agent: true,
+            env: Default::default(),
+            workdir: None,
+            user: Some("postgres".into()),
+            cmd: vec!["postgres".into()],
+            exposed_ports: vec!["5432/tcp".into()],
+            service_spec: Some(ServiceSpec {
+                argv: vec!["postgres".into()],
+                env: Default::default(),
+                cwd: None,
+                user: Some("postgres".into()),
+                restart: RestartPolicy::Always,
+                stop_signal: Some("SIGINT".into()),
+            }),
+            service: None,
+            labels: Default::default(),
+            idle_secs: Some(30),
+        };
+        s.insert_snapshot(&snap).unwrap();
+        let got = s.get_snapshot("s2").unwrap().unwrap();
+        assert_eq!(got.network.as_deref(), Some("backend"));
+        assert_eq!(got.net.as_deref(), Some("none"));
+        assert_eq!(got.exposed_ports, vec!["5432/tcp"]);
+        assert_eq!(got.service_spec.unwrap().restart, RestartPolicy::Always);
+        assert_eq!(got.user.as_deref(), Some("postgres"));
+        assert_eq!(got.idle_secs, Some(30));
     }
 }

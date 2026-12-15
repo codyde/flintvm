@@ -296,6 +296,14 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     if let Some(code) = vm.exit_code {
         lines.push(("exit", code.to_string()));
     }
+    if let Some(svc) = &vm.service {
+        lines.push(("service", svc.status_text()));
+    } else if let Some(spec) = &vm.service_spec {
+        lines.push(("service", format!("starting ({})", spec.argv.join(" "))));
+    }
+    if !vm.cmd.is_empty() {
+        lines.push(("cmd", format!("[{}]", vm.cmd.join(", "))));
+    }
     if let Some(secs) = vm.idle_secs {
         lines.push((
             "idle",

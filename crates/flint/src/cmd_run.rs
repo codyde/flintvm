@@ -23,10 +23,13 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     let labels = crate::parse_kv(&args.labels)?;
     let volumes = parse_volumes(&args.volumes)?;
 
-    if args.detach && !args.cmd.is_empty() {
-        return Err(CliError::new("--detach cannot run a command")
-            .hint("use `flint run -d` to boot, then `flint exec NAME -- CMD`"));
-    }
+    let entrypoint = args.entrypoint.as_ref().map(|s| {
+        if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.clone()]
+        }
+    });
     let req = CreateVmRequest {
         image: args.image.clone(),
         name: args.name.clone(),
@@ -36,6 +39,11 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         ports,
         labels,
         cmd: args.cmd.clone(),
+        entrypoint,
+        // Foreground `flint run` stays as today (it execs the command itself);
+        // the supervised service is a detached `-d` feature unless disabled.
+        no_cmd: args.no_cmd || !args.detach,
+        restart: args.restart,
         start: Some(true),
         parent: None,
         net: args.net.clone(),
@@ -81,6 +89,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         if args.timings {
             print_create_timings(ctx, &vm);
         }
+        print_expose_hint(ctx, &vm);
         if !ctx.quiet && !ctx.json {
             println!("{}", vm.name);
         }
@@ -164,6 +173,37 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         )));
     }
     Ok(exit)
+}
+
+/// Informational OCI ExposedPorts hint: suggest `--publish` for ports the VM
+/// did not map to the host.
+fn print_expose_hint(ctx: &Ctx, vm: &VmInfo) {
+    if ctx.quiet || ctx.json || vm.exposed_ports.is_empty() {
+        return;
+    }
+    let mapped: std::collections::HashSet<u16> = vm.ports.iter().map(|p| p.guest).collect();
+    let unmapped: Vec<String> = vm
+        .exposed_ports
+        .iter()
+        .filter(|ep| {
+            ep.split('/')
+                .next()
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| !mapped.contains(&p))
+        })
+        .cloned()
+        .collect();
+    if unmapped.is_empty() {
+        return;
+    }
+    let first = unmapped[0].split('/').next().unwrap_or("80");
+    eprintln!(
+        "{} image exposes {}; publish it with `--publish HOST:{}` (e.g. `-p 8080:{}`)",
+        ctx.ui.dim("hint:"),
+        unmapped.join(", "),
+        first,
+        first
+    );
 }
 
 fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {

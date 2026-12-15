@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -172,7 +172,7 @@ struct Vm {
 }
 
 fn vm(
-    dir: &PathBuf,
+    dir: &Path,
     tag: &str,
     ip: Ipv4Addr,
     name: &str,
@@ -214,7 +214,7 @@ fn vm(
     }
 }
 
-fn network(dir: &PathBuf) -> (Vm, Vm) {
+fn network(dir: &Path) -> (Vm, Vm) {
     let a_ip = Ipv4Addr::new(10, 89, 1, 2);
     let b_ip = Ipv4Addr::new(10, 89, 1, 3);
     let a_member = NetMember {
@@ -266,7 +266,7 @@ fn dns_resolves_peer_names_aliases_and_self() {
                 .guest
                 .sockets
                 .get_mut::<smoltcp::socket::udp::Socket>(q_udp);
-            let _ = s.send_slice(&query(name), (smol(DNS_IP), 53)).unwrap();
+            s.send_slice(&query(name), (smol(DNS_IP), 53)).unwrap();
         }
         let mut got: Option<Ipv4Addr> = None;
         let ok = spin(

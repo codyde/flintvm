@@ -1034,6 +1034,54 @@ fn strict_bodies_accept_network_fields_for_vm_fork_workspace_and_networks() {
 }
 
 #[test]
+fn api_accepts_service_request_fields_and_nested_image_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    // New create fields: entrypoint, cmd, no_cmd and restart are accepted by
+    // strict ApiJson and reflected in the created VM.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"svc-api","image":"alpine","entrypoint":["/bin/sh"],"cmd":["-c","echo hi"],"no_cmd":false,"restart":"on-failure","start":false}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let vm: VmInfo = serde_json::from_str(&body).unwrap();
+    assert_eq!(vm.cmd, vec!["/bin/sh", "-c", "echo hi"]);
+    let svc = vm.service_spec.expect("service_spec");
+    assert_eq!(svc.argv, vec!["/bin/sh", "-c", "echo hi"]);
+    assert_eq!(svc.restart, RestartPolicy::OnFailure);
+    assert!(vm.service.is_none());
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"svc-nocmd","image":"alpine","cmd":["/bin/true"],"no_cmd":true,"restart":"always"}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let vm: VmInfo = serde_json::from_str(&body).unwrap();
+    assert!(vm.service_spec.is_none(), "--no-cmd must skip the service");
+    assert_eq!(vm.cmd, vec!["/bin/true"]);
+
+    // Nested image config now includes our OCI StopSignal/ExposedPorts fields;
+    // they must pass RequestFields validation (the dev image store may reject
+    // the import itself, but never as an unknown field / invalid body).
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/images/import",
+        r#"{"name":"svc-cfg","path":"/nonexistent.ext4","config":{"entrypoint":["/bin/sh"],"cmd":["-c","true"],"env":["A=1"],"working_dir":"/tmp","user":"nobody","labels":{"k":"v"},"stop_signal":"SIGTERM","exposed_ports":["8080/tcp"]}}"#,
+    );
+    assert_ne!(status, 400, "nested config fields must be allowed: {body}");
+    assert!(!body.contains("unknown field"), "{body}");
+    assert!(!body.contains("invalid request body"), "{body}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
 fn unknown_request_fields_return_400_with_the_field_name() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);

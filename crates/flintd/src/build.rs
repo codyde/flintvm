@@ -138,6 +138,8 @@ impl Daemon {
             env: base.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             working_dir: base.workdir.clone(),
             user: base.user.clone(),
+            stop_signal: base.stop_signal.clone(),
+            exposed_ports: base.exposed_ports.clone(),
             ..flint_image::ImageConfig::default()
         };
         let mut env = base.env.clone();
@@ -175,6 +177,7 @@ impl Daemon {
                 labels: BTreeMap::from([("flint.build".into(), req.tag.clone())]),
                 net: Some("user".into()),
                 start: Some(true),
+                no_cmd: true,
                 ..CreateVmRequest::default()
             })
             .await?;
@@ -288,6 +291,8 @@ impl Daemon {
             working_dir: config.working_dir.clone(),
             user: config.user.clone(),
             labels: config.labels.clone(),
+            stop_signal: config.stop_signal.clone(),
+            exposed_ports: config.exposed_ports.clone(),
         };
         let imported = self
             .images

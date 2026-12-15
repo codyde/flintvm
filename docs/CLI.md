@@ -32,12 +32,50 @@ clone, DB insert, VMM spawn, VM running event, agent ready, finalize) and the ex
 time. A non-`--keep` run removes the VM in the daemon after the exec stream ends,
 so the exit code comes back before VMM shutdown.
 
-`flint run IMAGE` with no command runs the image's default command (Entrypoint +
-Cmd) — `alpine` drops you into `/bin/sh`, `python:3.12-slim` into a Python REPL —
-or a shell when the image defines no command. `flint run -d IMAGE` only boots; use
-`flint exec`/`flint shell` afterwards. VMs are removed when the command exits
-unless `--keep` is passed. A failed exec or shell keeps the VM so its console can be
-inspected.
+`flint run IMAGE` with no command stays foreground: it runs the image's default
+command (Entrypoint + Cmd) attached — `alpine` drops you into `/bin/sh`,
+`python:3.12-slim` into a Python REPL — or a shell when the image defines no
+command. VMs are removed when the command exits unless `--keep` is passed. A
+failed exec or shell keeps the VM so its console can be inspected.
+
+`flint run -d IMAGE` is the service path, like `docker run -d`: the agent (PID 1)
+starts the image's OCI `Entrypoint` + `Cmd` as the VM's supervised main service.
+It honours `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` (name or `uid:gid`
+via the image's `/etc/passwd` and `/etc/group`) and `StopSignal`, and sends the
+service's stdout/stderr to the guest console (`flint logs NAME`). `ExposedPorts`
+is informational: if an exposed port is not mapped with `-p/--publish`, `run -d`
+prints a hint. `flint inspect NAME` reports `service  running` or
+`service  exited(CODE)` (JSON `service.state`, `exit_code`, `restarts`).
+`flint stop` sends `StopSignal` (default `SIGTERM`) to the service process group
+before powering off.
+
+```sh
+flint run -d --name pg -e POSTGRES_PASSWORD=flint postgres:17-alpine
+flint exec pg -- psql -U postgres -tAc 'select version()'
+flint logs pg --tail 20
+flint inspect pg                     # service  running
+flint stop pg                        # StopSignal -> sync -> poweroff
+```
+
+Overrides follow Docker semantics:
+- Trailing args replace the image `CMD` and keep `ENTRYPOINT`:
+  `flint run -d postgres:17-alpine -- postgres -c fsync=off`.
+- `--entrypoint CMD` replaces `ENTRYPOINT` (pass `--entrypoint ""` to clear it).
+- `--restart no|on-failure|always` sets the service restart policy (default `no`;
+  restarts back off from 100 ms to 1 s).
+- `--no-cmd` disables the main service and boots an exec-driven VM.
+
+Which images get a service: if the effective command is a single interactive
+shell (`/bin/sh`, `/bin/bash`, `sh`, `bash`, `ash`, `dash`, `zsh`, `fish`) —
+`alpine`, `ubuntu`, the built-in `agent` image — `-d` treats it as "no service"
+and boots idle for `flint exec`/`flint shell`, like before. Explicit
+`--entrypoint` or trailing args always run. `flint build` build VMs and workspace
+VMs never start a service.
+
+Snapshots and forks include the supervised service: snapshot a running Postgres
+VM and `flint fork` yields clones whose Postgres is already running and still
+supervised. Images built by an older flint carry an older guest agent; `run -d`
+then fails with a hint to rebuild: `flint pull IMAGE --refresh`.
 
 ## Building images: `flint build`
 
@@ -91,7 +129,7 @@ never written into the image; they are runtime secrets.
 
 | Command | Notes |
 |---|---|
-| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p [ADDR:]HOST:GUEST` (default binds 127.0.0.1; non-loopback prints a warning), `--net full\|none\|dev\|llm\|allow:<…>`, `--network NETWORK`, `--alias NAME` (repeatable), `--label`, `--idle SECS` (0/off disables, 30m/1h accepted; default off), `-t`, `-d`, `--keep` |
+| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p/--publish [ADDR:]HOST:GUEST` (default binds 127.0.0.1; non-loopback prints a warning), `--net full\|none\|dev\|llm\|allow:<…>`, `--network NETWORK`, `--alias NAME` (repeatable), `--label`, `--idle SECS` (0/off disables, 30m/1h accepted; default off), `-t`, `-d`, `--keep`, `--entrypoint CMD`, `--no-cmd`, `--restart no\|on-failure\|always`. `-d` runs the image ENTRYPOINT+CMD as a supervised service (single-shell CMDs are treated as no service); override CMD with trailing args, ENTRYPOINT with `--entrypoint`, status via `inspect` and output via `logs` |
 | `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error` or `--filter label=k=v`, `--tree` (nest forks under their source VM), `--json` (array). `FROM` shows fork lineage (`snap:<snapshot>` / `ws:<workspace>`; JSON `lineage`). Idle-paused VMs show `paused (idle)` and JSON `paused_reason: "idle"`; `idle_secs` is the per-VM override |
 | `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` cwd, `-u` user |
 | `shell NAME [-- SHELL]` | interactive PTY, resize forwarded (Ctrl-] detaches) |
@@ -116,7 +154,7 @@ never written into the image; they are runtime secrets.
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops, resumes a paused VM and keeps it awake while followed; `--vmm` shows VMM events/diagnostics |
 | `build -f Flintfile -t NAME` | build an image from a Flintfile in a throwaway VM (see below); `--no-cache`, `--cpus`, `-m`, `--disk`, `--label` |
 | `pull IMAGE [--refresh]` / `images` | OCI → ext4 with progress bars; `--refresh` deletes the cached build first (e.g. to pick up a newer guest agent); images are shared read-only bases, cloned per VM. `flint pull agent` builds/returns the bundled agent image |
-| `inspect NAME` | full details, `--json` |
+| `inspect NAME` | full details including `service running` / `service exited(CODE)`, `cmd`, `--json` |
 | `info` | versions, host, backend, budget, capabilities, `--json` |
 | `events` | SSE stream of state changes, one line per event, `--json`; includes `net.denied` for blocked egress |
 | `net log NAME [--since N] [--limit N]` | recent egress decisions (action, protocol, destination, domain, reason, bytes) |
@@ -193,9 +231,9 @@ userspace NIC. `--alias` requires `--network`.
 ```
 GET  /v1/info                      host, versions, capabilities, budget
 GET  /v1/vms                       {"vms": [...]}; `?label=k=v` filters (repeatable)
-POST /v1/vms                       create (and boot unless start=false); optional idle_secs, network, aliases[]
 GET/POST /v1/networks              list {"networks":[...]} / create {"name": "..."} (subnet 10.89.N.0/24)
 GET/DELETE /v1/networks/{name}     inspect (members in vms[]) / remove (409 while VMs or snapshots use it)
+POST /v1/vms                       create (and boot unless start=false); optional idle_secs, network, aliases[], entrypoint, no_cmd, restart ("no"|"on-failure"|"always"); response includes service_spec/service status
 GET/DELETE /v1/vms/{key}           ?force=1 to remove a running VM
 POST /v1/vms/{key}/start|stop|pause|resume
 POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}; body may set env/cwd/user/stdin/image_exec
