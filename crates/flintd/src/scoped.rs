@@ -182,6 +182,15 @@ pub fn validate_grants(g: &PluginGrants) -> DResult<()> {
     for f in &g.forward {
         parse_forward(f).map_err(DaemonError::bad_request)?;
     }
+    let max_disk = crate::manager::MAX_DISK_GIB;
+    if g.max_disk_gib.is_some_and(|d| d == 0 || d > max_disk)
+        || g.default_disk_gib.is_some_and(|d| d == 0 || d > max_disk)
+        || matches!((g.default_disk_gib, g.max_disk_gib), (Some(d), Some(m)) if d > m)
+    {
+        return Err(DaemonError::bad_request(format!(
+            "disk grants must be 1-{max_disk} GiB, the default no larger than the maximum"
+        )));
+    }
     if g.max_vms == 0 || g.max_vms > 64 || g.max_cpus_per_vm == 0 || g.max_total_mem_mib == 0 {
         return Err(DaemonError::bad_request(
             "quotas must be positive (max_vms at most 64)",
@@ -468,6 +477,23 @@ fn not_found_snapshot(key: &str) -> DaemonError {
 }
 
 impl Scope {
+    /// The disk a create gets: what it asked for, else the manifest's
+    /// default; never above `max_disk_gib` (else the default) per VM.
+    fn disk(&self, asked: Option<u64>) -> DResult<Option<u64>> {
+        let g = &self.s.grants;
+        let cap = g.max_disk_gib.or(g.default_disk_gib);
+        match (asked.or(g.default_disk_gib), cap) {
+            (None, _) => Ok(None),
+            (Some(d), Some(c)) if d <= c => Ok(Some(d)),
+            (Some(d), Some(c)) => Err(quota(format!(
+                "a {d} GiB disk is over this plugin's limit of {c} GiB per VM"
+            ))),
+            (Some(_), None) => Err(forbidden(
+                "this plugin is not granted larger disks ([flintvmd] max_disk_gib)",
+            )),
+        }
+    }
+
     fn require(&self, op: &str) -> DResult<()> {
         if !self.s.alive() {
             return Err(DaemonError::new(
@@ -818,6 +844,7 @@ async fn create_vm(
         cpus = snap.cpus;
         req.parent = Some(snap.id);
     } else {
+        req.disk_gib = sc.disk(req.disk_gib)?;
         let alias = req
             .image
             .clone()

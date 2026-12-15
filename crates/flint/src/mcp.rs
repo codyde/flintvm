@@ -230,6 +230,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 },
             };
             let req = WorkspaceCreateRequest {
+                disk_gib: None,
                 name,
                 image: s("image"),
                 repo: s("repo"),

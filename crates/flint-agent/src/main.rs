@@ -7,6 +7,7 @@
 
 mod exec;
 mod fsops;
+mod growfs;
 mod init;
 mod net;
 mod ready;
@@ -302,10 +303,13 @@ fn serve_stream(stream: UnixStream) {
 fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std::io::Result<()> {
     match req {
         Request::Ping => {
+            let (root_bytes, root_error) = growfs::report();
             out.send(&Event::Pong {
                 version: AGENT_VERSION.to_string(),
                 uptime_ms: init::uptime_ms(),
                 features: AGENT_FEATURES.iter().map(|s| s.to_string()).collect(),
+                root_bytes,
+                root_error,
             });
             Ok(())
         }

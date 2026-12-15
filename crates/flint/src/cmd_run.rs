@@ -31,6 +31,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         }
     });
     let req = CreateVmRequest {
+        disk_gib: args.disk,
         image: args.image.clone(),
         name: args.name.clone(),
         cpus: args.cpus,

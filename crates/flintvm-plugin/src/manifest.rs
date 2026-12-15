@@ -18,6 +18,8 @@ pub const SCHEMA: i64 = 1;
 pub const PLUGIN_API: u32 = 1;
 /// Largest manifest accepted, before parsing.
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+/// Largest VM disk a manifest may grant (as flintvmd allows).
+pub const MAX_DISK_GIB: u64 = 4096;
 
 const MAX_LIST: usize = 16;
 const MAX_ARGS: usize = 64;
@@ -235,6 +237,9 @@ pub struct Flintvmd {
     pub images: Vec<String>,
     #[serde(default)]
     pub egress: Vec<String>,
+    /// Largest disk (GiB) a create may ask for; VM disks grow to it at boot.
+    #[serde(default)]
+    pub max_disk_gib: Option<u64>,
     pub defaults: Option<FlintvmdDefaults>,
 }
 
@@ -243,6 +248,9 @@ pub struct Flintvmd {
 pub struct FlintvmdDefaults {
     pub image: Option<String>,
     pub egress: Option<String>,
+    /// Disk size (GiB) for creates that don't ask for one.
+    #[serde(default)]
+    pub disk_gib: Option<u64>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -1305,6 +1313,28 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
             "must be 128-1048576",
         ));
     }
+    if let Some(g) = d.max_disk_gib
+        && !(1..=MAX_DISK_GIB).contains(&g)
+    {
+        return Err(Error::field(
+            "flintvmd.max_disk_gib",
+            format!("must be 1-{MAX_DISK_GIB}"),
+        ));
+    }
+    if let Some(g) = d.defaults.as_ref().and_then(|x| x.disk_gib) {
+        if !(1..=MAX_DISK_GIB).contains(&g) {
+            return Err(Error::field(
+                "flintvmd.defaults.disk_gib",
+                format!("must be 1-{MAX_DISK_GIB}"),
+            ));
+        }
+        if d.max_disk_gib.is_some_and(|max| g > max) {
+            return Err(Error::field(
+                "flintvmd.defaults.disk_gib",
+                "must not exceed flintvmd.max_disk_gib",
+            ));
+        }
+    }
     for (i, img) in d.images.iter().enumerate() {
         match m.artifact(img) {
             Some(a) if a.kind == ArtifactKind::GuestExt4 => {}
@@ -1489,6 +1519,35 @@ mod tests {
         assert_eq!(
             check_compat(&m, "0.1.9").unwrap_err().code,
             code::FLINTVM_TOO_OLD
+        );
+    }
+
+    #[test]
+    fn disk_grants() {
+        let m = check(HATCHWAY).unwrap();
+        let d = m.flintvmd.as_ref().unwrap();
+        assert_eq!(d.max_disk_gib, Some(32));
+        assert_eq!(d.defaults.as_ref().unwrap().disk_gib, Some(16));
+        let e = err(&HATCHWAY.replace("disk_gib = 16", "disk_gib = 64"));
+        assert!(
+            e.message.contains("must not exceed flintvmd.max_disk_gib"),
+            "{e}"
+        );
+        let e = err(&HATCHWAY.replace("max_disk_gib = 32", "max_disk_gib = 0"));
+        assert!(e.message.contains("flintvmd.max_disk_gib"), "{e}");
+        let e = err(&HATCHWAY.replace("max_disk_gib = 32", "max_disk_gib = 5000"));
+        assert!(e.message.contains("1-4096"), "{e}");
+        // Both are optional: without them disks keep the image's size.
+        check(
+            &HATCHWAY
+                .replace("max_disk_gib = 32\n", "")
+                .replace("disk_gib = 16\n", ""),
+        )
+        .unwrap();
+        let e = err(&HATCHWAY.replace("max_disk_gib = 32", "max_disk = 32"));
+        assert!(
+            e.message.contains("max_disk"),
+            "unknown fields stay refused: {e}"
         );
     }
 

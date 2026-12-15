@@ -181,6 +181,11 @@ pub struct PlanVms {
     pub guest_vsock_ports: Vec<u32>,
     pub guest_tcp_ports: Vec<u16>,
     pub forward: Vec<String>,
+    /// Largest disk per VM (GiB): `max_disk_gib`, else the default size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_gib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_disk_gib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -877,6 +882,10 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
                 guest_vsock_ports: d.guest_vsock_ports.clone(),
                 guest_tcp_ports: d.guest_tcp_ports.clone(),
                 forward: d.forward.clone(),
+                max_disk_gib: d
+                    .max_disk_gib
+                    .or(d.defaults.as_ref().and_then(|x| x.disk_gib)),
+                default_disk_gib: d.defaults.as_ref().and_then(|x| x.disk_gib),
             })
         }
         None => None,
@@ -1103,6 +1112,9 @@ pub fn grants(p: &Plan) -> std::collections::BTreeSet<String> {
         g.insert(format!("up to {} VMs", v.max_vms));
         g.insert(format!("up to {} CPUs per VM", v.max_cpus_per_vm));
         g.insert(format!("up to {} MiB of VM memory", v.max_total_mem_mib));
+        if let Some(d) = v.max_disk_gib {
+            g.insert(format!("up to {d} GiB of disk per VM"));
+        }
     }
     g
 }
@@ -1136,6 +1148,16 @@ pub fn new_grants(old: &Plan, new: &Plan) -> Vec<String> {
                 "up to {} MiB of VM memory (was {omem})",
                 nv.max_total_mem_mib
             ));
+        }
+        let odisk = old.vms.as_ref().and_then(|v| v.max_disk_gib).unwrap_or(0);
+        if let Some(d) = nv.max_disk_gib
+            && d > odisk
+        {
+            out.push(if odisk == 0 {
+                format!("disks up to {d} GiB each")
+            } else {
+                format!("disks up to {d} GiB each (was {odisk})")
+            });
         }
     }
     out

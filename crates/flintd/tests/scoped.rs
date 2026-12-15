@@ -175,6 +175,8 @@ fn grants(sha: &str) -> PluginGrants {
         default_image: Some("runner".into()),
         default_egress: Some("dev".into()),
         default_env: BTreeMap::from([("CI".to_string(), "1".to_string())]),
+        max_disk_gib: None,
+        default_disk_gib: None,
     }
 }
 
@@ -1095,4 +1097,60 @@ fn hatchway_vmd_flint_conformance() {
     for want in ["GET /v1/health", "GET /v1/events", "GET /v1/vms"] {
         assert!(seen.iter().any(|l| l.starts_with(want)), "{want}: {seen:?}");
     }
+}
+
+#[test]
+fn plugin_disks_have_a_default_and_a_cap() {
+    let lab = Lab::start();
+    let sha = lab.register(A, 2);
+    let mut g = grants(&sha);
+    g.max_disk_gib = Some(4);
+    g.default_disk_gib = Some(2);
+    let a = lab.plugin(A, g, None);
+    let vm = create(&a, json!({"name": "d1", "mem_mib": 256}));
+    assert_eq!(vm.disk_gib, Some(2), "the manifest default");
+    let vm = create(&a, json!({"name": "d2", "mem_mib": 256, "disk_gib": 4}));
+    assert_eq!(vm.disk_gib, Some(4));
+    let (st, v) = a.raw(
+        "POST",
+        "/v1/vms",
+        Some(&json!({"name": "d3", "disk_gib": 5})),
+    );
+    assert_eq!(
+        (st, v["code"].as_str()),
+        (409, Some("quota_exceeded")),
+        "{v}"
+    );
+    assert!(
+        v["error"].as_str().unwrap().contains("limit of 4 GiB"),
+        "{v}"
+    );
+    // A plugin without a disk grant keeps image-sized disks.
+    let b = lab.plugin(B, grants(&lab.register(B, 3)), None);
+    let (st, v) = b.raw(
+        "POST",
+        "/v1/vms",
+        Some(&json!({"name": "x", "disk_gib": 2})),
+    );
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(
+        create(&b, json!({"name": "y", "mem_mib": 256})).disk_gib,
+        None
+    );
+    // Bad grants never reach a session.
+    let mut bad = grants(&sha);
+    bad.default_disk_gib = Some(8);
+    bad.max_disk_gib = Some(4);
+    assert!(
+        lab.main()
+            .plugin_session(&PluginSessionRequest {
+                installation: A.into(),
+                plugin: "p".into(),
+                release: 1,
+                service: "s".into(),
+                grants: bad,
+                ttl_secs: None,
+            })
+            .is_err()
+    );
 }

@@ -167,6 +167,10 @@ pub struct RunArgs {
     /// Memory, e.g. 512m or 1g (default 512m).
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub mem: Option<String>,
+    /// Grow the VM's disk, e.g. 20g (default: the image's size). The
+    /// filesystem grows with it at boot; never smaller than the image.
+    #[arg(long, value_name = "SIZE", value_parser = flint_api::parse_disk_gib)]
+    pub disk: Option<u64>,
     /// Environment variable for the VM (repeatable; KEY inherits from your shell).
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
@@ -490,6 +494,9 @@ pub struct ForkArgs {
     /// Must match the snapshot's memory.
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub mem: Option<String>,
+    /// Must match the snapshot's disk (clones keep it).
+    #[arg(long, value_name = "SIZE", value_parser = flint_api::parse_disk_gib)]
+    pub disk: Option<u64>,
     /// Auto-pause each clone after N idle seconds (0 disables; default:
     /// inherit the snapshot/source VM's setting; omit uses daemon default).
     #[arg(long, value_name = "SECS", value_parser = parse_idle_secs)]

@@ -1022,6 +1022,7 @@ impl Daemon {
     pub async fn create_vm(self: &Arc<Self>, req: CreateVmRequest) -> DResult<VmInfo> {
         if let Some(parent) = &req.parent {
             let snap = self.resolve_snapshot(parent)?;
+            check_fork_disk(&snap, req.disk_gib)?;
             let per_clone = self.expand_fork_ports(&req.ports, 1)?;
             self.validate_ports_up_front(&per_clone)?;
             let ports = per_clone.into_iter().next().unwrap_or_default();
@@ -1119,6 +1120,13 @@ impl Daemon {
             image.stop_signal.as_deref(),
         );
 
+        // Refuse a bad size before paying for a clone.
+        if let Some(gib) = req.disk_gib {
+            let have = std::fs::metadata(&image.disk)
+                .map(|m| m.len())
+                .map_err(|e| DaemonError::internal(format!("{}: {e}", image.disk.display())))?;
+            check_disk_size(gib, have, &image.info.reference)?;
+        }
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
         std::fs::create_dir_all(dir.join("snapshots"))?;
@@ -1145,6 +1153,9 @@ impl Daemon {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| DaemonError::internal(format!("chmod {}: {e}", disk.display())))?;
+        }
+        if let Some(gib) = req.disk_gib {
+            grow_disk(&disk, gib, &image.info.reference)?;
         }
         let disk_clone_ms = disk_start.elapsed().as_millis() as u64;
 
@@ -1198,6 +1209,7 @@ impl Daemon {
             paused_reason: None,
             rng_reseed: None,
             timings: None,
+            disk_gib: req.disk_gib,
         };
         let row = VmRow {
             info,
@@ -1441,6 +1453,7 @@ impl Daemon {
             paused_reason: None,
             rng_reseed: None,
             timings: None,
+            disk_gib: snap.disk_gib,
         };
         // Restores take their command line from the snapshot, not from us.
         let row = VmRow {
@@ -1589,6 +1602,52 @@ impl Daemon {
         Ok(())
     }
 
+    /// After a cold boot of a VM created with `disk_gib`: its agent must have
+    /// grown the root filesystem to the disk. Never a silent tiny disk.
+    async fn check_disk_grown(self: &Arc<Self>, row: &VmRow, agent: bool, gib: u64) -> DResult<()> {
+        let (name, image) = (row.info.name.clone(), row.info.image.clone());
+        if !agent {
+            return Err(DaemonError::unavailable(
+                format!(
+                    "{name} has a {gib} GiB disk, but image {image} has no flint agent to grow its filesystem"
+                ),
+                "use an image with the flint agent, or leave the disk size out",
+            ));
+        }
+        let d = Arc::clone(self);
+        let r = row.clone();
+        let pong = tokio::task::spawn_blocking(move || {
+            d.connect_agent(&r)?
+                .ping()
+                .map_err(|e| DaemonError::internal(format!("agent ping: {e}")))
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("disk check task: {e}")))??;
+        if !pong.features.iter().any(|f| f == "grow-root") {
+            return Err(DaemonError::unavailable(
+                format!(
+                    "the guest agent in image {image} predates disk growing; {name}'s filesystem would stay at the image's size"
+                ),
+                format!(
+                    "rebuild the image (`flintvm pull {image} --refresh`, or re-import an updated disk), or leave the disk size out"
+                ),
+            ));
+        }
+        let want = gib << 30;
+        match pong.root_bytes {
+            Some(b) if b + (64 << 20) >= want => Ok(()),
+            got => Err(DaemonError::internal(format!(
+                "{name}'s filesystem did not grow to {gib} GiB ({}){}",
+                got.map(gib_text)
+                    .unwrap_or_else(|| "no size reported".into()),
+                pong.root_error
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            ))
+            .with_hint(format!("`flintvm logs {name}` shows the guest's console"))),
+        }
+    }
+
     fn check_agent_mount_support(features: &[String], image: &str) -> DResult<()> {
         if features.iter().any(|f| f == "virtiofs-mounts") {
             return Ok(());
@@ -1681,10 +1740,19 @@ impl Daemon {
 
         match self.backend.wait_ready(&spec, pid).await {
             Ok(ready) => {
-                if !row.info.volumes.is_empty()
-                    && let Err(e) =
+                let disk_check = match row.info.disk_gib {
+                    Some(gib) if spec.restore.is_none() => {
+                        self.check_disk_grown(&row, ready.agent, gib).await
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(e) = disk_check.and_then(|()| {
+                    if row.info.volumes.is_empty() {
+                        Ok(())
+                    } else {
                         Self::check_agent_mount_support(&ready.features, &row.info.image)
-                {
+                    }
+                }) {
                     let _ = self.backend.stop(&spec, pid).await;
                     row.info.state = VmState::Error;
                     row.info.pid = None;
@@ -2339,6 +2407,7 @@ impl Daemon {
         let outcome = outcome?;
         let size = fsutil::dir_size(&outcome.path);
         let snap = SnapshotInfo {
+            disk_gib: row.info.disk_gib,
             id: names::new_id(),
             name: snap_name,
             vm_id: id.clone(),
@@ -2429,6 +2498,7 @@ impl Daemon {
             }
             Err(e) => return Err(e),
         };
+        check_fork_disk(&snap, req.disk_gib)?;
         // Resources are fixed by the snapshot; accept the flags only
         // when they match so scripts can be explicit without silently differing.
         if let Some(cpus) = req.cpus
@@ -3771,6 +3841,7 @@ impl Daemon {
         let vm_req = CreateVmRequest {
             image: Some(image.clone()),
             name: Some(name.clone()),
+            disk_gib: req.disk_gib,
             cpus: req.cpus,
             mem_mib: req.mem_mib,
             env: req.env.clone(),
@@ -4159,6 +4230,7 @@ impl Daemon {
             .await?;
         let fork_req = ForkRequest {
             count: Some(count),
+            disk_gib: None,
             name: req.name,
             name_prefix: req.name_prefix,
             labels: BTreeMap::new(),
@@ -4821,8 +4893,97 @@ impl Daemon {
     }
 }
 
+/// Largest disk a VM may ask for (GiB).
+pub const MAX_DISK_GIB: u64 = 4096;
+
+fn gib_text(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Extend a VM's cloned disk to `gib` (sparse; the agent grows the ext4).
+fn grow_disk(disk: &Path, gib: u64, image: &str) -> DResult<()> {
+    let want = gib << 30;
+    let have = std::fs::metadata(disk)?.len();
+    check_disk_size(gib, have, image)?;
+    if want > have {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(disk)
+            .and_then(|f| f.set_len(want))
+            .map_err(|e| DaemonError::internal(format!("growing {}: {e}", disk.display())))?;
+    }
+    Ok(())
+}
+
+/// `gib` must be in range and at least the image disk's `have` bytes.
+fn check_disk_size(gib: u64, have: u64, image: &str) -> DResult<()> {
+    if gib == 0 || gib > MAX_DISK_GIB {
+        return Err(DaemonError::bad_request(format!(
+            "a disk size must be 1-{MAX_DISK_GIB} GiB"
+        )));
+    }
+    if gib << 30 < have {
+        return Err(DaemonError::bad_request(format!(
+            "image {image}'s disk is {}; a VM's disk can grow but never shrink",
+            gib_text(have)
+        ))
+        .with_hint(format!(
+            "ask for at least {} GiB, or leave the size out",
+            have.div_ceil(1 << 30)
+        )));
+    }
+    Ok(())
+}
+
+/// Clones keep their snapshot's disk: a memory snapshot can't see a new size.
+fn check_fork_disk(snap: &SnapshotInfo, want: Option<u64>) -> DResult<()> {
+    match want {
+        Some(gib) if Some(gib) != snap.disk_gib => Err(DaemonError::bad_request(format!(
+            "clones keep their snapshot's disk ({}); {gib} GiB would need a new VM",
+            snap.disk_gib
+                .map(|g| format!("{g} GiB"))
+                .unwrap_or_else(|| "the image's size".into())
+        ))
+        .with_hint("create a VM from the image with the size you want, or leave the size out")),
+        _ => Ok(()),
+    }
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disks_grow_sparsely_and_never_shrink() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.img");
+        std::fs::write(&disk, vec![1u8; 4096]).unwrap();
+        // A 2.1 GiB image disk (sparse): 2 GiB would shrink it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .set_len((2 << 30) + (100 << 20))
+            .unwrap();
+        let err = super::grow_disk(&disk, 2, "wide").unwrap_err();
+        assert!(
+            err.body.error.contains("can grow but never shrink"),
+            "{}",
+            err.body.error
+        );
+        assert!(err.body.hint.unwrap().contains("at least 3 GiB"));
+        super::grow_disk(&disk, 3, "wide").unwrap();
+        assert_eq!(std::fs::metadata(&disk).unwrap().len(), 3 << 30);
+        use std::os::unix::fs::MetadataExt;
+        assert!(
+            std::fs::metadata(&disk).unwrap().blocks() * 512 < 16 << 20,
+            "sparse"
+        );
+        assert!(super::check_disk_size(0, 1, "x").is_err());
+        assert!(super::check_disk_size(super::MAX_DISK_GIB + 1, 1, "x").is_err());
+        assert!(
+            super::check_disk_size(3, 3 << 30, "x").is_ok(),
+            "equal is fine"
+        );
+    }
+
     use super::*;
 
     #[test]

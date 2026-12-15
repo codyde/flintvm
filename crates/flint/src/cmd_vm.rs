@@ -307,6 +307,9 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
             format!("{} ago", format_age(vm.created_at_ms, now)),
         ),
     ];
+    if let Some(gib) = vm.disk_gib {
+        lines.push(("disk", format!("{gib} GiB")));
+    }
     if let Some(boot) = vm.boot_ms {
         lines.push(("boot", format_ms(boot)));
     }

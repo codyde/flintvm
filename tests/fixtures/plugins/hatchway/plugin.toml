@@ -118,10 +118,12 @@ max_cpus_per_vm = 2
 max_total_mem_mib = 4096
 images = ["runner"]
 egress = ["dev", "none"]
+max_disk_gib = 32
 
 [flintvmd.defaults]
 image = "runner"
 egress = "dev"
+disk_gib = 16
 env = { CI = "1" }
 
 [[files]]

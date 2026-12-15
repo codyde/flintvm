@@ -704,6 +704,9 @@ pub struct VmInfo {
     /// response to `POST /v1/vms` and `flintvm run --timings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<VmTimings>,
+    /// The disk size asked for at create (GiB), if it was grown; forks keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u64>,
 }
 
 /// Where a started VM's boot time went (milliseconds).
@@ -833,6 +836,10 @@ pub struct WorkspaceInfo {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceCreateRequest {
     pub name: String,
+    /// Grow the VM's disk to this many GiB (the guest's ext4 grows with it
+    /// at boot). Never shrinks: smaller than the image's disk is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Host git repo path (copied into `/work`) or git URL (cloned in guest).
@@ -1012,6 +1019,10 @@ impl Volume {
 pub struct CreateVmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Grow the VM's disk to this many GiB (the guest's ext4 grows with it
+    /// at boot). Never shrinks: smaller than the image's disk is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1085,6 +1096,10 @@ impl VmInfo {
 pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    /// Clones keep their snapshot's disk; this only confirms the size (a
+    /// different value is refused: a memory snapshot can't see a new disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u64>,
     /// Explicit name; requires `count <= 1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1129,6 +1144,9 @@ pub struct ForkRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotInfo {
+    /// The source VM's grown disk size (GiB), if any; clones keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u64>,
     pub id: String,
     pub name: String,
     pub vm_id: String,
@@ -1627,6 +1645,30 @@ impl fmt::Display for ApiErrorBody {
 // ---------------------------------------------------------------------------
 
 /// Parse a human memory size (`512`, `512m`, `1g`, `1.5g`) into MiB.
+/// A VM disk size in whole GiB: `20g`, `20GiB`, `1t`, or a bare number of
+/// GiB. Disks are sized in GiB.
+pub fn parse_disk_gib(s: &str) -> Result<u64, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let t = if let Some(v) = t.strip_suffix("tib").or_else(|| t.strip_suffix('t')) {
+        let n: u64 = v
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad disk size {s:?}: expected something like 20g"))?;
+        format!("{}g", n.saturating_mul(1024))
+    } else if t.chars().all(|c| c.is_ascii_digit()) {
+        format!("{t}g")
+    } else {
+        t
+    };
+    let mib = parse_size_mib(&t)?;
+    if mib % 1024 != 0 {
+        return Err(format!(
+            "bad disk size {s:?}: disks are sized in whole GiB (e.g. 20g)"
+        ));
+    }
+    Ok(mib / 1024)
+}
+
 pub fn parse_size_mib(s: &str) -> Result<u64, String> {
     let t = s.trim().to_ascii_lowercase();
     if t.is_empty() {
@@ -1766,6 +1808,12 @@ pub struct PluginGrants {
     pub default_egress: Option<String>,
     #[serde(default)]
     pub default_env: BTreeMap<String, String>,
+    /// Largest `disk_gib` a create may ask for (`[flintvmd] max_disk_gib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_gib: Option<u64>,
+    /// `disk_gib` for creates that don't say (`[flintvmd.defaults] disk_gib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_disk_gib: Option<u64>,
 }
 
 /// `POST /v1/plugins/sessions` (main socket only): mint a capability for one
@@ -1920,6 +1968,14 @@ mod tests {
 
     #[test]
     fn parse_sizes() {
+        assert_eq!(parse_disk_gib("20g").unwrap(), 20);
+        assert_eq!(parse_disk_gib("20GiB").unwrap(), 20);
+        assert_eq!(parse_disk_gib("16").unwrap(), 16, "bare numbers are GiB");
+        assert_eq!(parse_disk_gib("1t").unwrap(), 1024);
+        assert_eq!(parse_disk_gib("2048m").unwrap(), 2);
+        assert!(parse_disk_gib("1.5g").unwrap_err().contains("whole GiB"));
+        assert!(parse_disk_gib("512m").is_err());
+        assert!(parse_disk_gib("big").is_err());
         assert_eq!(parse_size_mib("512").unwrap(), 512);
         assert_eq!(parse_size_mib("512m").unwrap(), 512);
         assert_eq!(parse_size_mib("1g").unwrap(), 1024);

@@ -39,6 +39,8 @@ pub fn grants_from_plan(v: &PlanVms) -> PluginGrants {
         max_vms: v.max_vms.clamp(0, u32::MAX as i64) as u32,
         max_cpus_per_vm: v.max_cpus_per_vm,
         max_total_mem_mib: v.max_total_mem_mib as u64,
+        max_disk_gib: v.max_disk_gib,
+        default_disk_gib: v.default_disk_gib,
         images: v
             .images
             .iter()

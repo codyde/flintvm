@@ -198,6 +198,14 @@ can't see your VMs, workspaces or another plugin's. Its guest images are
 registered with flintvmd by digest at install and upgrade, so flintvmd must
 be running (`flintvm daemon start`).
 
+Guest images can stay small to download: a plugin that declares
+`max_disk_gib` (and a default `disk_gib`) gets VM disks grown to that size,
+and the guest's filesystem grows with them at boot. The plan says "disks up
+to N GiB each"; a larger cap in an upgrade asks again. Disks are sparse
+files, so they only use the space the guest writes. A manifest using these
+fields needs flintvm 0.3.1 or newer (`min_flintvm = "0.3.1"`); older versions
+refuse it as an unknown field.
+
 * `flintvm plugin rm NAME` ends the plugin's daemon access at once and lists
   the VMs it leaves behind; they stay until you remove them.
 * `flintvm plugin adopt NAME VM...` moves existing VMs of yours (and their
@@ -378,7 +386,7 @@ uses every table. The rules:
 | `[auth]` | `kind = "delegated-device-v1"`, `artifact`, `login_args`, `revoke_args`, `origin` (bare https origin, also listed in `host_outbound`), `scopes`, `timeout_seconds` (30-1800), `outputs` (`slug` or `sha256-list`) |
 | `[[credentials]]` | `id`, `writer` (`"auth"` or a service), `readers` (services; `[]` means stored only) |
 | `[permissions]` | `host_outbound` (`host:port`), `inbound` (`127.0.0.1:PORT` only), `reports`, `remote_config`, `reload` (services) |
-| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (integer or `"${config.KEY}"`), `max_cpus_per_vm`, `max_total_mem_mib`, `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`) |
+| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (integer or `"${config.KEY}"`), `max_cpus_per_vm`, `max_total_mem_mib`, optional `max_disk_gib` (1-4096: the largest disk a create may ask for), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
 | `[[files]]` | `path` under `config/` (no `..`, hidden or empty segments), `format` (`toml` or `json`), `mode` (`0600` default; no execute or group/other write), `data` (a table; flintvm serializes it) |
 | `[[services]]` | `id`, `artifact` (an executable), `after`, `args` (≤64), `env` (≤32 uppercase keys), `restart`, `throttle_seconds`, `health` |
 | `[upgrade]` | `strategy` (`drain-and-replace` or `stop-and-replace`), `drain_seconds`, `retain_previous` (0-3), `state_schema` |

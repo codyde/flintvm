@@ -143,6 +143,12 @@ fn vm_summary(p: &Plan) -> Vec<String> {
             images
         }
     )];
+    if let Some(d) = v.max_disk_gib {
+        lines.push(match v.default_disk_gib {
+            Some(def) => format!("disks up to {d} GiB each (default {def} GiB)"),
+            None => format!("disks up to {d} GiB each"),
+        });
+    }
     lines.push(format!("operations: {}", list(&v.operations)));
     let mut extra = Vec::new();
     if !v.egress.is_empty() {

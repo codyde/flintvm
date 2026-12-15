@@ -259,6 +259,8 @@ pub fn boot(is_init: bool) {
 
     if is_init {
         mount_basics();
+        // Before anything writes much: fill the disk the host gave us.
+        crate::growfs::grow_root();
     }
 
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();

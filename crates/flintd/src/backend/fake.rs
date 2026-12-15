@@ -122,6 +122,8 @@ struct GuestCtx {
     secrets: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
     service: std::sync::Arc<Mutex<Option<FakeService>>>,
     fs: PathBuf,
+    /// The VM's disk: a capable fake agent "fills" it (`grow-root`).
+    rootfs: PathBuf,
 }
 
 fn append_log(path: &Path, line: &str) {
@@ -203,6 +205,7 @@ impl VmmBackend for FakeBackend {
             secrets,
             service: std::sync::Arc::new(Mutex::new(None)),
             fs: spec.vm_dir.join("fs"),
+            rootfs: spec.rootfs.clone(),
         };
         std::fs::create_dir_all(&ctx.fs)?;
         std::thread::Builder::new()
@@ -505,17 +508,24 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                 }
             }
             Request::Ping => {
-                if write_message(
-                    &mut wr,
-                    &Event::Pong {
+                if write_message(&mut wr, &{
+                    // Images named `old-agent*` play an agent from before
+                    // `grow-root` (tests of the refusal).
+                    let old = ctx.image.starts_with("old-agent");
+                    Event::Pong {
                         version: flint_proto::AGENT_VERSION.into(),
                         uptime_ms: started.elapsed().as_millis() as u64,
                         features: flint_proto::AGENT_FEATURES
                             .iter()
+                            .filter(|f| !(old && **f == "grow-root"))
                             .map(|s| s.to_string())
                             .collect(),
-                    },
-                )
+                        root_bytes: (!old)
+                            .then(|| std::fs::metadata(&ctx.rootfs).map(|m| m.len()).ok())
+                            .flatten(),
+                        root_error: None,
+                    }
+                })
                 .is_err()
                 {
                     return;
