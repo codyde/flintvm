@@ -171,7 +171,7 @@ def env_kv(env):
     items = [
         ("chip", env.get("chip")), ("macOS", env.get("os")), ("host", f"{env.get('ncpu')} cpu / {env.get('mem_gib')} GiB"),
         ("load (1/5/15)", " / ".join(nice(x, 2) for x in env.get("loadavg", []))),
-        ("other flint-vmm", env.get("other_vmms")), ("pressure", env.get("pressure")),
+        ("other flintvm-vmm", env.get("other_vmms")), ("pressure", env.get("pressure")),
         ("free", f"{env.get('mem', {}).get('free_mib')} MiB"),
         ("VMM", (env.get("vmm_sha") or "—")), ("run at", env.get("date")),
     ]
@@ -376,7 +376,7 @@ def section_net(doc):
 <tr><td>50 MiB download</td><td>{nice(r.get('throughput_mib_s'))} MiB/s</td></tr>
 <tr><td>host → guest forward</td><td>{'ok' if r.get('forward_ok') else 'failed'}</td></tr>
 </table>
-<p class="note">load {nice(r.get('loadavg', [0])[0], 2)} during the run; {r.get('other_vmms')} other flint-vmm processes.</p></div>"""
+<p class="note">load {nice(r.get('loadavg', [0])[0], 2)} during the run; {r.get('other_vmms')} other flintvm-vmm processes.</p></div>"""
 
 
 def failures_html(doc):
@@ -421,7 +421,7 @@ def page(doc, title, only=None, compact=False):
 <h1>{esc(title)}</h1>
 <p class="sub">flint microVM performance — measured on Apple silicon with the real
 guest agent; every boot/restore is a full Hypervisor.framework VM driven through
-flint-vmm. Shared testbed: load and competing VMs are recorded for each run.</p>
+flintvm-vmm. Shared testbed: load and competing VMs are recorded for each run.</p>
 <div class="card">{env_kv(env)}</div>
 {dirty_html}
 {body}
@@ -448,7 +448,7 @@ def main():
     (stem.parent / "card-boot.html").write_text(
         page(doc, "flint cold boot & restore", only={"cold", "restore", "net"}, compact=True))
     (stem.parent / "card-scale.html").write_text(
-        page(doc, "flint fork, density & soak", only={"fork", "density", "soak", "soak4"}, compact=True))
+        page(doc, "flintvm fork, density & soak", only={"fork", "density", "soak", "soak4"}, compact=True))
     print(f"wrote {stem.with_suffix('.html')}")
     print(f"wrote {stem.parent / 'card-boot.html'}")
     print(f"wrote {stem.parent / 'card-scale.html'}")

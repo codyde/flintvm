@@ -18,14 +18,14 @@ fn write_assets(dir: &Path) {
     std::fs::write(assets.join("alpine.ext4"), vec![0u8; 16 * 1024]).unwrap();
 }
 
-/// Start flintd on a background thread. Returns (socket, join handle).
+/// Start flintvmd on a background thread. Returns (socket, join handle).
 fn start_daemon(dir: &Path, budget_mib: Option<u64>) -> (PathBuf, JoinHandle<()>) {
     write_assets(dir);
     let mut cfg = flintd::Config::resolve(true, Some(dir.to_path_buf()));
-    cfg.socket = dir.join("flintd.sock");
+    cfg.socket = dir.join("flintvmd.sock");
     cfg.fake_boot_ms = 5;
     cfg.boot_timeout = Duration::from_secs(5);
-    // The production default; make the API-default test independent of FLINT_NET.
+    // The production default; make the API-default test independent of FLINTVM_NET.
     cfg.net = "user".into();
     if let Some(b) = budget_mib {
         cfg.budget_mib = b;
@@ -79,7 +79,7 @@ fn api_create_defaults_to_net_user_like_the_cli() {
     assert_eq!(
         vm.net.as_deref(),
         Some("user"),
-        "an API create without `net` must get the same default as `flint run`"
+        "an API create without `net` must get the same default as `flintvm run`"
     );
     let off = c
         .create_vm(&CreateVmRequest {
@@ -129,7 +129,7 @@ fn named_networks_attach_alias_fork_and_isolation() {
     assert!(
         err.hint()
             .unwrap_or("")
-            .contains("flint network create nope")
+            .contains("flintvm network create nope")
     );
 
     let db = c
@@ -603,7 +603,7 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
     // Unknown endpoints and VMs have actionable errors.
     let missing = c.get_vm("nope").unwrap_err();
     assert_eq!(missing.status(), Some(404));
-    assert!(missing.hint().unwrap().contains("flint ls"));
+    assert!(missing.hint().unwrap().contains("flintvm ls"));
 
     stop_daemon(&socket, handle);
 }
@@ -727,8 +727,10 @@ fn events_stream_reports_state_changes() {
     // Subscribe before creating anything.
     let mut raw = UnixStream::connect(&socket).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    raw.write_all(b"GET /v1/events HTTP/1.1\r\nHost: flintd\r\nAccept: text/event-stream\r\n\r\n")
-        .unwrap();
+    raw.write_all(
+        b"GET /v1/events HTTP/1.1\r\nHost: flintvmd\r\nAccept: text/event-stream\r\n\r\n",
+    )
+    .unwrap();
     let mut reader = BufReader::new(raw);
     let mut line = String::new();
     loop {
@@ -942,7 +944,7 @@ fn raw_connect_reaches_the_guest_agent() {
 fn raw_http(socket: &Path, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut raw = UnixStream::connect(socket).unwrap();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         body
     );
@@ -1397,7 +1399,7 @@ fn http_shape_and_health() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n")
+    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     raw.read_to_string(&mut response).unwrap();
@@ -1405,7 +1407,7 @@ fn http_shape_and_health() {
     assert!(response.contains("\"ok\":true"));
 
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n")
+    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     raw.read_to_string(&mut response).unwrap();

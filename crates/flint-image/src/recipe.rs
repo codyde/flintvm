@@ -1,10 +1,10 @@
-//! Flintfile: the tiny build recipe format for `flint build`.
+//! Flintfile: the tiny build recipe format for `flintvm build`.
 //!
 //! Supported instructions (one per line, `\` continues a line, `#` comments):
 //!
 //! ```text
-//! FROM <oci reference or flint image>
-//! DISK <size>                 (flint extension, e.g. 12G; default 8 GiB)
+//! FROM <oci reference or flintvm image>
+//! DISK <size>                 (flintvm extension, e.g. 12G; default 8 GiB)
 //! RUN <shell command>         (runs in the build VM via flint-agent)
 //! COPY <host path> <guest path>
 //! ENV <KEY>=<VALUE> ...

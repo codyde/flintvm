@@ -533,6 +533,7 @@ name = "flint-image"
 version = "0.1.3"
 dependencies = [
  "flate2",
+ "flint-api",
  "hex",
  "libc",
  "serde",
@@ -549,6 +550,7 @@ dependencies = [
 name = "flint-net"
 version = "0.1.3"
 dependencies = [
+ "flint-api",
  "flint-devices",
  "libc",
  "log",

@@ -1,4 +1,4 @@
-//! `flint port add|rm|ls`: live per-VM published port management.
+//! `flintvm port add|rm|ls`: live per-VM published port management.
 
 use flint_api::PortList;
 

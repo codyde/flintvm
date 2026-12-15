@@ -1,7 +1,14 @@
-# flint protocols (v1 contract)
+# flintvm protocols (v1 contract)
 
 Changing anything here needs the lead's approval. Additive changes (new optional
 fields, new ops) are fine; renames and removals are not.
+
+flint was renamed to flintvm in 0.2.0 (binaries `flintvm`, `flintvmd`,
+`flintvm-vmm`; socket `~/.flintvm/flintvmd.sock`). The protocols did not change:
+the guest agent keeps its name (`flint-agent`, `/sbin/flint-agent`), guest paths
+(`/run/flint/…`, `/run/secrets`), the `FLINT_AGENT_READY` console marker, the
+`flint-connect`/`flint-shell` upgrade tokens and the `flint.*` label keys stay
+as they are.
 
 ## 1. Guest agent protocol (flint-agent, vsock port 5252)
 
@@ -22,7 +29,7 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
 | `service_start` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `user?: str`, `restart?: "no"\|"on-failure"\|"always"` (default `no`), `stop_signal?: str` | `{"kind":"service_started","pid":N}` (pid omitted if the initial start failed; `service_status` then reports `exited(127)` with `error`) |
 | `service_status` | – | `{"kind":"service_status","state":"none"\|"running"\|"exited","pid"?:N,"exit_code"?:N,"signal"?:N,"restarts":N,"error"?:str}` |
-| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str`, `secrets?: {NAME: value}`, `on_fork?: str`, `env?: {K: V}`, `fork_index?: n`, `parent?: str`, `fork_name?: str` | `{"kind":"synced"}` — sets the guest clock, adds entropy with `RNDADDENTROPY` and forces a CRNG reseed with `RNDRESEEDCRNG` (the reply is only sent after both succeed). `hostname`/`secrets` apply in the same op. Optional fork fields: `env` replaces `/run/flint/env`; `on_fork` runs `/bin/sh -c CMD` after reseed with `FLINT_FORK_INDEX`, `FLINT_VM_NAME` (from `fork_name` or `hostname`) and `FLINT_PARENT` in its environment, plus image defaults, secrets and `/run/flint/env`; a non-zero exit is an error frame (fail-closed restore). Older agents ignore the extra fields — daemons gate on `features`. |
+| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str`, `secrets?: {NAME: value}`, `on_fork?: str`, `env?: {K: V}`, `fork_index?: n`, `parent?: str`, `fork_name?: str` | `{"kind":"synced"}` — sets the guest clock, adds entropy with `RNDADDENTROPY` and forces a CRNG reseed with `RNDRESEEDCRNG` (the reply is only sent after both succeed). `hostname`/`secrets` apply in the same op. Optional fork fields: `env` replaces `/run/flint/env`; `on_fork` runs `/bin/sh -c CMD` after reseed with `FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` (from `fork_name` or `hostname`) and `FLINTVM_PARENT` in its environment (also under the `FLINT_*` names until 0.3.0), plus image defaults, secrets and `/run/flint/env`; a non-zero exit is an error frame (fail-closed restore). Older agents ignore the extra fields — daemons gate on `features`. |
 | `configure` | `hostname?: str`, `net?: {ip, gateway, dns: [str]}` (CIDR `ip`) | `{"kind":"configured"}` |
 | `shutdown` | `reboot?: bool` | `{"kind":"ok"}` then powers off |
 | `spawn` | `argv: [str]`, `env?`, `cwd?`, `user?` | `{"kind":"spawned","pid":N}` — starts argv detached with `setsid`, stdin `/dev/null`, stdout/stderr to `/dev/console` (or `/dev/null` fallback) and closes; no output/exit stream follows. Feature `exec-detach`. |
@@ -34,15 +41,15 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 **Agent features.** `ping` (and the readiness frame) carries an additive
 `features: [str]` list. Current names: `virtiofs-mounts`, `secrets`,
 `secrets-status`, `image_exec`, `files`, `tcp_connect`, `rng-reseed`,
-`fork-env`, `on-fork`, `exec-detach`. Older agents omit the field; flintd
+`fork-env`, `on-fork`, `exec-detach`. Older agents omit the field; flintvmd
 treats a missing feature as unsupported, fails closed where required, and
-hints `flint pull IMAGE --refresh`. During `exec`, the agent streams stdin
+hints `flintvm pull IMAGE --refresh`. During `exec`, the agent streams stdin
 frames as they arrive, returns when the main child exits, drains output already
 buffered in the pipes, and does not wait for background descendants that
 inherited stdout/stderr.
 
 **Raw RNG reseed listener (vsock port 9000, guest → host is 5253).** Newer
-agents listen on VSOCK port **9000** for `flint-vmm`'s post-restore push. The
+agents listen on VSOCK port **9000** for `flintvm-vmm`'s post-restore push. The
 VMM sends exactly 37 bytes: `"VMID"` + version byte `0x01` + 32-byte seed, then
 waits for `OK\n`. The agent applies `RNDADDENTROPY` + `RNDRESEEDCRNG` before
 acking; old agents have no listener, which is harmless because `sync` on 5252
@@ -66,7 +73,7 @@ listener is bound) and again after every successful `sync`, the agent connects t
 host CID 2, port **5253**, sends exactly one frame and closes:
 `{"kind":"ready","version":"0.1.3","uptime_ms":N,"boot_id":"<uuid>"}`.
 Best effort: up to 5 retries with 100–800 ms backoff; never blocks init. With
-`flint-vmm --vsock-uds V` the host listens on `V_5253`. `sync` stays the
+`flintvm-vmm --vsock-uds V` the host listens on `V_5253`. `sync` stays the
 authoritative restore/fork signal and `ping` the liveness check. After a restore
 the host sends one `sync` with `hostname` instead of a separate `configure`.
 
@@ -74,9 +81,9 @@ the host sends one `sync` with `hostname` instead of a separate `configure`.
 `127.0.0.1:<port>` in the guest, replies `{"kind":"connected"}`, and the vsock
 connection becomes a raw bidirectional byte pipe (half-close supported).
 
-Live host port changes (`flint port add/rm` and the API `POST
+Live host port changes (`flintvm port add/rm` and the API `POST
 /v1/vms/{key}/ports` / `DELETE /v1/vms/{key}/ports/{host}`) are daemon-managed:
-flintd opens or closes its host listener and uses this same `tcp_connect` op
+flintvmd opens or closes its host listener and uses this same `tcp_connect` op
 for each accepted connection, so no new guest-agent or VMM control op is
 required. The host listener binds `127.0.0.1` unless the API/CLI supplies an
 explicit IPv4 bind address; fork `HOST+:GUEST` expansion is CLI/daemon API
@@ -97,17 +104,17 @@ leaves the agent's secret set unchanged, present replaces it (empty clears); app
 before the `synced` reply. `secrets` with `secrets: {NAME: value}` replaces the set
 outside a restore and replies `{"kind":"secrets_applied"}`. The agent keeps secrets
 in memory as default `exec`/`image_exec` env (request env wins) and mirrors them as
-0600 files under `/run/secrets/<NAME>` (tmpfs). flintd clears them before snapshots
+0600 files under `/run/secrets/<NAME>` (tmpfs). flintvmd clears them before snapshots
 and re-injects them on resume; forks get an empty set unless kept explicitly.
 
 **`secrets_status`** (no fields) → `{"kind":"secrets_status","count":N,"files":N}`: the
 number of managed secrets the agent holds and the number of entries under
-`/run/secrets`. flintd clears secrets and then requires `count == 0 && files == 0`
+`/run/secrets`. flintvmd clears secrets and then requires `count == 0 && files == 0`
 before snapshotting a VM that has managed secrets (fail closed); agents advertise the
 op as the `secrets-status` feature.
 
 **`service_start` / `service_status`** supervise the VM's main service (the image
-`ENTRYPOINT` + `CMD` for `flint run -d`). `service_start` runs `argv` as a child of
+`ENTRYPOINT` + `CMD` for `flintvm run -d`). `service_start` runs `argv` as a child of
 PID 1 with the image defaults (`/etc/flint/{env,workdir,user}`, overridden by the
 request fields), redirects stdout/stderr to the guest console, and resolves `user`
 via `/etc/passwd` and `/etc/group`. `restart` controls supervision: `no` (default)
@@ -122,11 +129,11 @@ supervisor. `service_status` returns `state: "none"` before any start, or
 the `service` feature (alongside `virtiofs-mounts`, `secrets`,
 `secrets-status`, `image_exec`, `files`, `tcp_connect`); hosts must check the
 feature from `ping` and tell the user to rebuild older images
-(`flint pull IMAGE --refresh`).
+(`flintvm pull IMAGE --refresh`).
 
 ## 2. VMM vsock UDS (Firecracker hybrid vsock)
 
-`flint-vmm` exposes guest vsock through a unix socket path `V`:
+`flintvm-vmm` exposes guest vsock through a unix socket path `V`:
 
 - **Host → guest port P:** connect to `V`, write `CONNECT P\n`, read `OK <n>\n`, then
   the connection is a raw byte stream to the guest's listener on P. If nothing
@@ -156,8 +163,8 @@ The existing named-network-related control ops `{"op":"net_policy"}` /
 
 ## 4. VMM `--net-config` (named-network membership, additive)
 
-`flint-vmm` accepts an optional `--net-config <path>` JSON file (also accepted
-as `"net_config"` in a `--config` file) written by flintd before each
+`flintvm-vmm` accepts an optional `--net-config <path>` JSON file (also accepted
+as `"net_config"` in a `--config` file) written by flintvmd before each
 boot/restore when the VM is attached to a named network:
 
 ```json
@@ -205,7 +212,7 @@ Semantics:
 
 ## 5. Daemon API additions (v1, additive)
 
-Named networks add these HTTP endpoints over the existing `~/.flint/flintd.sock`:
+Named networks add these HTTP endpoints over the existing `~/.flintvm/flintvmd.sock`:
 
 | endpoint | body / response |
 |---|---|

@@ -1,5 +1,5 @@
 //! flint-agent: the guest agent that runs as PID 1 (`init=/sbin/flint-agent`)
-//! in every flint microVM and serves the host on vsock port 5252.
+//! in every flintvm microVM and serves the host on vsock port 5252.
 //!
 //! Contract: docs/PROTOCOL.md §1. One operation per connection; framed JSON
 //! (see `flint-proto`). PID 1 duties live in [`init`], exec in [`exec`], file
@@ -97,7 +97,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "flint-agent {AGENT_VERSION}: flint microVM guest init and vsock agent\n\
+            "flint-agent {AGENT_VERSION}: flintvm microVM guest init and vsock agent\n\
              usage: flint-agent [--version] | flint-agent --getrandom [N]   (normally run as init=/sbin/flint-agent)"
         );
         return;
@@ -422,16 +422,11 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
             }
             do_sync(unix_time_ns, &entropy)?;
             if let Some(cmd) = on_fork.as_deref() {
-                let mut hook_env = std::collections::BTreeMap::new();
-                hook_env.insert(
-                    "FLINT_VM_NAME".into(),
+                let hook_env = fork_hook_env(
                     fork_name.or(hostname).unwrap_or_default(),
-                );
-                hook_env.insert(
-                    "FLINT_FORK_INDEX".into(),
                     fork_index.map(|i| i.to_string()).unwrap_or_default(),
+                    parent.unwrap_or_default(),
                 );
-                hook_env.insert("FLINT_PARENT".into(), parent.unwrap_or_default());
                 exec::run_post_fork_hook(cmd, &hook_env)?;
             }
             // `sync` is the host's restore/fork signal: tell it the guest is
@@ -503,6 +498,22 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
 // ---------------------------------------------------------------------------
 // sync: clock + entropy (used after snapshot restore and fork)
 // ---------------------------------------------------------------------------
+
+/// Environment for the `on_fork` hook. `FLINTVM_*` are the documented names;
+/// the `FLINT_*` spellings are kept until hooks written for them are updated.
+fn fork_hook_env(
+    vm_name: String,
+    fork_index: String,
+    parent: String,
+) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    for prefix in ["FLINTVM", "FLINT"] {
+        env.insert(format!("{prefix}_VM_NAME"), vm_name.clone());
+        env.insert(format!("{prefix}_FORK_INDEX"), fork_index.clone());
+        env.insert(format!("{prefix}_PARENT"), parent.clone());
+    }
+    env
+}
 
 fn do_sync(unix_time_ns: i64, entropy_b64: &str) -> std::io::Result<()> {
     let entropy =
@@ -881,19 +892,16 @@ mod loopback_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("marker");
-        let mut env = std::collections::BTreeMap::new();
-        env.insert("FLINT_VM_NAME".to_string(), "clone-3".to_string());
-        env.insert("FLINT_FORK_INDEX".to_string(), "3".to_string());
-        env.insert("FLINT_PARENT".to_string(), "base/snap".to_string());
+        let mut env = fork_hook_env("clone-3".into(), "3".into(), "base/snap".into());
         env.insert("HOOK_EXTRA".to_string(), "yes".to_string());
         let cmd = format!(
-            "printf '%s|%s|%s|%s' \"$FLINT_VM_NAME\" \"$FLINT_FORK_INDEX\" \"$FLINT_PARENT\" \"$HOOK_EXTRA\" > {}",
+            "printf '%s|%s|%s|%s|%s' \"$FLINTVM_VM_NAME\" \"$FLINTVM_FORK_INDEX\" \"$FLINTVM_PARENT\" \"$FLINT_FORK_INDEX\" \"$HOOK_EXTRA\" > {}",
             marker.display()
         );
         exec::run_post_fork_hook(&cmd, &env).unwrap();
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap(),
-            "clone-3|3|base/snap|yes"
+            "clone-3|3|base/snap|3|yes"
         );
         assert!(exec::run_post_fork_hook("exit 7", &env).is_err());
         let _ = std::fs::remove_dir_all(&dir);

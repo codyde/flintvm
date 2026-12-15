@@ -1,4 +1,4 @@
-//! SQLite state. One file, `~/.flint/state.db`, holding VM records, snapshots
+//! SQLite state. One file, `~/.flintvm/state.db`, holding VM records, snapshots
 //! and images. All access is synchronous under a mutex; the daemon never awaits
 //! while holding it.
 

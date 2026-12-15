@@ -1,4 +1,4 @@
-//! Network egress policy and audit log (`flint net log|policy`).
+//! Network egress policy and audit log (`flintvm net log|policy`).
 
 use flint_api::format_age;
 

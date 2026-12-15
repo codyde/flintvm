@@ -1,4 +1,4 @@
-//! A small blocking HTTP/1.1 client for flintd's unix-socket API.
+//! A small blocking HTTP/1.1 client for flintvmd's unix-socket API.
 //!
 //! The API is deliberately simple (JSON in, JSON out, a few streaming
 //! endpoints), so this speaks HTTP itself instead of pulling in an async
@@ -51,10 +51,10 @@ impl Error {
         match self {
             Error::Io(e) => match e.kind() {
                 std::io::ErrorKind::NotFound => {
-                    Some("flintd is not running — run `flint daemon start`")
+                    Some("flintvmd is not running — run `flintvm daemon start`")
                 }
                 std::io::ErrorKind::ConnectionRefused => {
-                    Some("flintd is not accepting connections — run `flint daemon status`")
+                    Some("flintvmd is not accepting connections — run `flintvm daemon status`")
                 }
                 _ => None,
             },
@@ -273,7 +273,7 @@ impl Client {
         }
     }
 
-    /// Default socket: `$FLINT_SOCKET`, else `~/.flint/flintd.sock`.
+    /// Default socket: `$FLINTVM_SOCKET`, else `~/.flintvm/flintvmd.sock`.
     pub fn from_env() -> Self {
         Self::new(default_socket_path())
     }
@@ -297,7 +297,7 @@ impl Client {
     ) -> Result<(ResponseHead, BufReader<UnixStream>)> {
         let mut s = self.connect()?;
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: flintd\r\nUser-Agent: flint-client/{}\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: flintvmd\r\nUser-Agent: flint-client/{}\r\nConnection: close\r\n",
             env!("CARGO_PKG_VERSION")
         );
         if let Some((ct, body)) = &body {
@@ -329,7 +329,7 @@ impl Client {
         let raw = self.raw(method, path)?;
         serde_json::from_slice(&raw).map_err(|e| {
             Error::Protocol(format!(
-                "bad JSON from flintd: {e}: {}",
+                "bad JSON from flintvmd: {e}: {}",
                 String::from_utf8_lossy(&raw)
             ))
         })
@@ -346,7 +346,7 @@ impl Client {
         let raw = ResponseBody::new(&head, reader).collect(&head)?;
         serde_json::from_slice(&raw).map_err(|e| {
             Error::Protocol(format!(
-                "bad JSON from flintd: {e}: {}",
+                "bad JSON from flintvmd: {e}: {}",
                 String::from_utf8_lossy(&raw)
             ))
         })
@@ -931,7 +931,7 @@ impl Client {
 
     /// Run argv with stdin streamed as an HTTP chunked request body. The
     /// writer thread forwards local stdin chunks as they arrive (no read-to-EOF
-    /// buffering), so interactive pipes and `flint exec` streams stay low
+    /// buffering), so interactive pipes and `flintvm exec` streams stay low
     /// latency; closing `stdin` ends the HTTP body and sends `stdin_close`.
     pub fn exec_streaming(
         &self,
@@ -945,7 +945,7 @@ impl Client {
             let meta = flint_api::b64_encode(&meta);
             let mut s = self.connect()?;
             let req_head = format!(
-                "POST /v1/vms/{}/exec?stdin=raw HTTP/1.1\r\nHost: flintd\r\nUser-Agent: flint-client/{}\r\nConnection: close\r\nAccept: application/x-ndjson\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nX-Flint-Exec: {meta}\r\n\r\n",
+                "POST /v1/vms/{}/exec?stdin=raw HTTP/1.1\r\nHost: flintvmd\r\nUser-Agent: flint-client/{}\r\nConnection: close\r\nAccept: application/x-ndjson\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nX-Flint-Exec: {meta}\r\n\r\n",
                 percent(id),
                 env!("CARGO_PKG_VERSION")
             );
@@ -1131,7 +1131,7 @@ impl Client {
         Ok(())
     }
 
-    /// Ask the daemon to exit (used by `flint daemon stop` and tests).
+    /// Ask the daemon to exit (used by `flintvm daemon stop` and tests).
     pub fn shutdown(&self) -> Result<()> {
         self.request_no_body("POST", "/v1/shutdown")
     }
@@ -1244,7 +1244,7 @@ fn read_head(reader: &mut BufReader<UnixStream>) -> Result<ResponseHead> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Err(Error::Protocol(
-            "flintd closed the connection without a response".into(),
+            "flintvmd closed the connection without a response".into(),
         ));
     }
     let mut parts = line.trim_end().splitn(3, ' ');
@@ -1292,25 +1292,17 @@ fn read_line_bytes(reader: &mut dyn Read, out: &mut Vec<u8>) -> Result<usize> {
     }
 }
 
-/// `~/.flint/flintd.sock`, overridable with `FLINT_SOCKET`.
+/// `~/.flintvm/flintvmd.sock`, overridable with `FLINTVM_SOCKET`.
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_SOCKET")
-        && !p.is_empty()
-    {
+    if let Some(p) = flint_api::env::non_empty("SOCKET") {
         return PathBuf::from(p);
     }
-    data_dir().join("flintd.sock")
+    data_dir().join(flint_api::SOCKET_NAME)
 }
 
-/// `~/.flint`, overridable with `FLINT_DATA_DIR`.
+/// `~/.flintvm`, overridable with `FLINTVM_DATA_DIR`.
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_DATA_DIR")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".flint")
+    flint_api::data_dir()
 }
 
 /// Wait for a daemon socket to answer, up to `timeout`.
@@ -1329,7 +1321,7 @@ pub fn wait_for_daemon(socket: &Path, timeout: Duration) -> Result<Info> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(last.unwrap_or_else(|| Error::Protocol("timed out waiting for flintd to start".into())))
+    Err(last.unwrap_or_else(|| Error::Protocol("timed out waiting for flintvmd to start".into())))
 }
 
 #[cfg(test)]
@@ -1382,7 +1374,7 @@ mod tests {
     #[test]
     fn default_socket_respects_env() {
         // Only checks the shape; env mutation would race other tests.
-        assert!(default_socket_path().ends_with("flintd.sock"));
+        assert!(default_socket_path().ends_with("flintvmd.sock"));
     }
 }
 

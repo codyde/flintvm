@@ -22,7 +22,7 @@ CONFIG=${CONFIG:-0}       # 1: boot through --config <vm.json> instead of flags
 DHCP=${DHCP:-1}           # 0: static-only guest + --no-net-dhcp
 RUST_LOG=${RUST_LOG:-flint_vmm=info}
 MKE2FS=/opt/homebrew/opt/e2fsprogs/sbin/mke2fs
-VM=$ROOT/target/release/flint-vmm
+VM=$ROOT/target/release/flintvm-vmm
 KERNEL=${KERNEL:-$ASSETS/vmlinux-flint}
 [ -f "$KERNEL" ] || KERNEL=$ASSETS/vmlinux
 WORK=$(mktemp -d /tmp/flint-net-smoke.XXXXXX)

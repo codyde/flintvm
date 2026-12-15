@@ -11,6 +11,7 @@ name = "flint_net"
 path = "src/lib.rs"
 
 [dependencies]
+flint-api = { path = "../flint-api" }
 flint-devices = { package = "flint-devices", path = "../devices" }
 libc = "0.2"
 log = "0.4"

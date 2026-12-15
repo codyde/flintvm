@@ -1,4 +1,4 @@
-//! Host fingerprint for `GET /v1/info` and `flint doctor`.
+//! Host fingerprint for `GET /v1/info` and `flintvm doctor`.
 //!
 //! Read through `libc`/sysctl rather than spawning `sw_vers`/`sysctl`: these
 //! values are needed at daemon startup, and a launched daemon must not depend on

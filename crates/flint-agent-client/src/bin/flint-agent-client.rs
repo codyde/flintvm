@@ -2,7 +2,7 @@
 //! configure, shutdown, and an exec round-trip latency bench.
 //!
 //! The library it wraps (`flint_agent_client`) is what the flint CLI should use
-//! for `flint exec`, `flint shell` and `flint cp`; this binary is the
+//! for `flintvm exec`, `flintvm shell` and `flintvm cp`; this binary is the
 //! human-facing test tool.
 
 use std::fs::File;

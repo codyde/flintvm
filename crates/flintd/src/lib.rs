@@ -1,7 +1,7 @@
-//! flintd: the flint daemon.
+//! flintd: the flintvm daemon (`flintvmd`).
 //!
 //! One process per host. Owns VM lifecycle, SQLite state, the image store and the
-//! HTTP API on `~/.flint/flintd.sock`.
+//! HTTP API on `~/.flintvm/flintvmd.sock`.
 
 pub mod api;
 pub mod backend;
@@ -13,6 +13,7 @@ pub mod fsutil;
 pub mod host;
 pub mod images;
 pub mod manager;
+pub mod migrate;
 pub mod names;
 pub mod server;
 pub mod shell;

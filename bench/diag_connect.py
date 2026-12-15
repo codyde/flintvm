@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-VMM = REPO / "target" / "release" / "flint-vmm"
+VMM = REPO / "target" / "release" / "flintvm-vmm"
 ASSETS = Path.home() / "flint" / "assets"
 BENCH = Path.home() / "flint" / "work" / "bench"
 STORE = BENCH / "store"

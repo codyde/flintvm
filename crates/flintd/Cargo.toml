@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "flint daemon: VM lifecycle, state and HTTP API on a unix socket"
+description = "flintvm daemon (flintvmd): VM lifecycle, state and HTTP API on a unix socket"
 
 [lib]
 name = "flintd"
 path = "src/lib.rs"
 
 [[bin]]
-name = "flintd"
+name = "flintvmd"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,6 +19,7 @@ flint-api = { path = "../flint-api" }
 flint-image = { path = "../flint-image" }
 flint-proto = { path = "../flint-proto" }
 flint-agent-client = { path = "../flint-agent-client" }
+flint-client = { path = "../flint-client" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "query", "tokio", "http1"] }
 base64 = "0.22"
@@ -38,5 +39,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-flint-client = { path = "../flint-client" }
 tempfile = "3"

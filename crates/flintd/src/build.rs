@@ -1,5 +1,5 @@
 //! `POST /v1/images/build`: execute a Flintfile in a throwaway microVM and
-//! register the resulting disk as a flint image.
+//! register the resulting disk as a flintvm image.
 //!
 //! The build VM boots from the FROM image with userspace networking, runs the
 //! steps through flint-agent, writes the final `/etc/flint` config defaults,
@@ -31,8 +31,8 @@ const DEFAULT_BUILD_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const BUILTIN_AGENT: &str = "agent";
 const AGENT_FLINTFILE: &str = include_str!("../../../images/agent/Flintfile");
 
-/// The bundled `agent` Flintfile: prefer `<exe>/../share/flint/Flintfile`
-/// (release tarball layout, `FLINT_ASSETS` or `~/.flint/assets`), falling back
+/// The bundled `agent` Flintfile: prefer `<exe>/../share/flintvm/Flintfile`
+/// (release tarball layout, `FLINTVM_ASSETS` or `~/.flintvm/assets`), falling back
 /// to the copy compiled into the daemon.
 fn agent_flintfile() -> String {
     flint_api::find_asset("Flintfile")

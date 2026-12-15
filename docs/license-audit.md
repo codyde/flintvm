@@ -1,6 +1,6 @@
 # Dependency license audit
 
-Audit date: 2026-12-14. Scope: every third-party crate linked into the flint
+Audit date: 2026-12-14. Scope: every third-party crate linked into the flintvm
 CLI, daemon, VMM, image builder, network stack and guest agent (main workspace
 plus `crates/flint-agent`), and the non-Cargo components bundled in a release.
 This is an engineering license-metadata audit, not legal advice.
@@ -40,7 +40,7 @@ Accepted license identifiers in `about.toml`:
 - **198 third-party crates** across the two workspaces (deduplicated). Full
   list: [third_party/dependency-licenses.tsv](../third_party/dependency-licenses.tsv).
 - **No GPL, AGPL or LGPL-only crate is linked.** Every dual/triple-licensed
-  crate offers a permissive option that flint relies on.
+  crate offers a permissive option that flintvm relies on.
 - License expression distribution (unique expressions):
 
 | Crates | Expression |
@@ -80,7 +80,7 @@ rather than ignored:
 
 | Finding | Resolution |
 |---|---|
-| **RUSTSEC-2026-0459** — `libsqlite3-sys` 0.30.1 (via `rusqlite` 0.32.1) bundles SQLite < 3.54.0, which can return uninitialized page-cache memory for a crafted database + WAL pair | Upgraded `rusqlite` 0.32 → **0.41.1** / `libsqlite3-sys` 0.30.1 → **0.39.1** (SQLite 3.54.1). Requires Rust 1.89+ (flint builds with stable ≥1.98); two `u64` bind parameters in `crates/flintd/src/store.rs` were cast to `i64`. `flintd` tests pass. |
+| **RUSTSEC-2026-0459** — `libsqlite3-sys` 0.30.1 (via `rusqlite` 0.32.1) bundles SQLite < 3.54.0, which can return uninitialized page-cache memory for a crafted database + WAL pair | Upgraded `rusqlite` 0.32 → **0.41.1** / `libsqlite3-sys` 0.30.1 → **0.39.1** (SQLite 3.54.1). Requires Rust 1.89+ (flintvm builds with stable ≥1.98); two `u64` bind parameters in `crates/flintd/src/store.rs` were cast to `i64`. `flintvmd` tests pass. |
 | **RUSTSEC-2026-0649 / -0650 / related serde_json advisories** — `serde_json` 1.0.154 in the guest-agent workspace lockfile (RawValue validation, stack-overflow depth bypass, bool map-key message) | `cargo update` in `crates/flint-agent`: `serde_json` 1.0.154 → **1.0.157**, serde 1.0.230. The root workspace already used 1.0.157. |
 | **Wildcard path dependencies** (`wildcards = "deny"`) — workspace crates are publishable, so cargo-deny flags `path = "…"` without a version | Added `publish = false` to all workspace crates (never published to crates.io); `allow-wildcard-paths` then applies. |
 | Duplicate crate versions (`base64`, `bitflags`, `getrandom`, `r-efi`, `syn` 2/3, `windows-*`) | Allowed as warnings (`multiple-versions = "warn"`); each duplicate is a transitive dependency pinned by different upstreams. |
@@ -121,4 +121,4 @@ checks the notices and file headers.
   this manifest. A full `cargo-about` HTML attribution bundle (license texts
   for every crate) can be generated from `about.toml` for a release if desired.
 - OCI guest images and the built-in `agent` image's Ubuntu packages are
-  third-party works fetched at runtime, not redistributed by flint.
+  third-party works fetched at runtime, not redistributed by flintvm.

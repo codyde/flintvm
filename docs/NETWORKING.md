@@ -1,15 +1,15 @@
 # Guest networking
 
-flint guests get outbound IPv4 networking — TCP, UDP, DNS, ICMP echo — and
+flintvm guests get outbound IPv4 networking — TCP, UDP, DNS, ICMP echo — and
 host→guest port forwarding **with no sudo and no helper daemons**. Booting a VM
 with `--net` is all it takes:
 
 ```
-flint run alpine -- sh -c 'wget -qO- https://example.com | head -3'
-flint run -p 8080:80 nginx        # host curl http://127.0.0.1:8080
+flintvm run alpine -- sh -c 'wget -qO- https://example.com | head -3'
+flintvm run -p 8080:80 nginx        # host curl http://127.0.0.1:8080
 ```
 
-Under the hood the per-VM `flint-vmm` process runs a small user-space NAT
+Under the hood the per-VM `flintvm-vmm` process runs a small user-space NAT
 gateway (`crates/flint-net`) in a thread next to the virtio-net device. This is
 the same model as qemu's slirp and gvproxy/gvisor-tap-vsock: the guest sees a
 normal Ethernet NIC, and the host sees ordinary sockets owned by the VMM
@@ -26,17 +26,17 @@ LAN. There are two ways to connect one VM to another:
 
 ## Reaching one VM from another via the host
 
-This path needs no named network and works in every flint version with the
+This path needs no named network and works in every flintvm version with the
 default userspace backend. Because each guest's `10.0.2.2` is its gateway and
 maps to the **host's loopback**, a port published on the host is reachable from
 any other VM as `10.0.2.2:<published host port>`:
 
 ```
 # VM "db": publish guest port 5432 as host loopback port 15432
-flint run -d --name db -p 15432:5432 postgres
+flintvm run -d --name db -p 15432:5432 postgres
 
 # VM "web" (with a userspace NIC, e.g. default user): connect to 10.0.2.2:15432
-flint run -- sh -c 'nc -zv 10.0.2.2 15432'
+flintvm run -- sh -c 'nc -zv 10.0.2.2 15432'
 ```
 
 `-p HOST:GUEST` binds `127.0.0.1:HOST` on the Mac by default and forwards to
@@ -51,14 +51,14 @@ Properties and limits of the host-mediated path:
   gateway address) and the published host port; it cannot use the VM name. If a
   port is not published, there is no inbound path.
 * **Host port namespace is global.** Two VMs cannot publish the same host port
-  at once (`flint` refuses the conflict). Forks start without forwards.
+  at once (`flintvm` refuses the conflict). Forks start without forwards.
 * **Traffic goes through the host.** The connection is guest → VMM gateway →
-  host loopback → `flintd` forwarder → guest agent vsock → guest service, which
+  host loopback → `flintvmd` forwarder → guest agent vsock → guest service, which
   adds a copy and two userspace round trips compared with a named network.
 * **Egress policy still applies to `10.0.2.2`.** In `full` mode the gateway maps
   `10.0.2.2` to host loopback by design; in `allow` mode add
   `10.0.2.2/32` (or the published path via CIDR) to reach it; with policy
-  `none` (for example `--net none --network NAME`, or `flint net policy NAME
+  `none` (for example `--net none --network NAME`, or `flintvm net policy NAME
   none`) guest→`10.0.2.2` is blocked, although host→guest published forwards
   still work. A VM booted with plain `--net none` (no `--network`) has **no
   network device at all**, so it cannot dial host ports or anything else;
@@ -77,21 +77,21 @@ members resolve each other by VM name or alias through the existing userspace
 DNS at `10.0.2.3`:
 
 ```
-flint network create app
-flint network ls                            # NAME SUBNET VMS AGE
+flintvm network create app
+flintvm network ls                            # NAME SUBNET VMS AGE
 
-flint run -d --name db --network app --alias database postgres
-flint run -d --name web --network app nginx
-flint exec web -- psql -h database ...      # resolves db/database -> direct TCP
-flint exec web -- nslookup db               # -> 10.89.1.2
+flintvm run -d --name db --network app --alias database postgres
+flintvm run -d --name web --network app nginx
+flintvm exec web -- psql -h database ...      # resolves db/database -> direct TCP
+flintvm exec web -- nslookup db               # -> 10.89.1.2
 
 # Workspaces and forks inherit/join network membership too
-flint workspace create dev --network app --alias devbox
-flint fork db -n 2 --name-prefix replica-   # joins app unless --network overrides
-flint fork db --network other --alias standby   # move a fork to another network
+flintvm workspace create dev --network app --alias devbox
+flintvm fork db -n 2 --name-prefix replica-   # joins app unless --network overrides
+flintvm fork db --network other --alias standby   # move a fork to another network
 ```
 
-* `flint network create NAME` allocates the next private overlay subnet
+* `flintvm network create NAME` allocates the next private overlay subnet
   `10.89.N.0/24` (`N = 1..254`); `rm NAME` refuses while any VM or snapshot still
   references it.
 * `--network NAME` and repeatable `--alias NAME` are accepted by `run`, `fork`,
@@ -109,7 +109,7 @@ flint fork db --network other --alias standby   # move a fork to another network
   For a running same-network peer it opens a direct unix-socket connection to
   that peer VMM's `peer.sock` (TCP) or sends a framed unix datagram to its
   `udp.sock` (UDP) and the target VMM connects/delivers into its own guest with
-  the peer's overlay IP/port preserved. There is no `flintd` relay and no host
+  the peer's overlay IP/port preserved. There is no `flintvmd` relay and no host
   IP socket in the data path.
 * **Isolation:** any `10.89.0.0/16` address that is not a live member of *this*
   VM's network is denied before the egress policy is consulted (TCP reset, UDP
@@ -126,9 +126,9 @@ flint fork db --network other --alias standby   # move a fork to another network
   with **no network device at all** (only loopback exists), so there is no NIC
   to route peers or anything else; `--net none --network NAME` is the case that
   keeps the userspace NIC with policy `none` for peer-only traffic. Live policy
-  `none` (`flint net policy NAME none` / JSON `{"mode":"none"}`) likewise keeps
+  `none` (`flintvm net policy NAME none` / JSON `{"mode":"none"}`) likewise keeps
   an existing userspace NIC and blocks all egress.
-* **Live membership:** flintd writes `vm_dir/net.json` (`--net-config`) before
+* **Live membership:** flintvmd writes `vm_dir/net.json` (`--net-config`) before
   each start/restore and pushes the current running-member directory over the
   additive VMM control op `{"op":"net_directory","members":[...]}` whenever a VM
   starts, stops, exits or is removed. A stopped/removed VM's name stops resolving
@@ -140,7 +140,7 @@ flint fork db --network other --alias standby   # move a fork to another network
 **Recommendation: flintd-owned directory + per-network overlay IPs, with a
 direct VMM-to-VMM unix-socket data path.** Concretely:
 
-* flintd is the control plane: network records (name, `10.89.N.0/24` subnet),
+* flintvmd is the control plane: network records (name, `10.89.N.0/24` subnet),
   VM membership/aliases, persisted overlay IPs, and the live member directory.
   It also owns the 10.89/16 address space so a VM cannot accidentally pick a
   conflicting IP; guests keep their slirp-compatible `10.0.2.15/24` + gateway
@@ -148,13 +148,13 @@ direct VMM-to-VMM unix-socket data path.** Concretely:
 * Each VMM's `flint-net` stack is the data plane: a local DNS responder for the
   directory, and a relay between its guest's smoltcp sockets and the peer VMM's
   unix sockets (`peer.sock` for TCP, `udp.sock` for UDP) under the per-user
-  `FLINT_RUN_DIR` (0700). No root, no helper daemon, no TUN/TAP, no kernel
+  `FLINTVM_RUN_DIR` (0700). No root, no helper daemon, no TUN/TAP, no kernel
   extension; it fits inside the existing Seatbelt `--net user` profile.
 * **Alternatives considered:**
   * *flintd-hosted virtual switch/router relaying every frame/stream*: one easy
     enforcement point, but every byte would take two extra UDS copies through
-    the daemon and `flintd` would become the throughput bottleneck and a crash
-    domain for all VM networking. We kept flintd control-plane-only.
+    the daemon and `flintvmd` would become the throughput bottleneck and a crash
+    domain for all VM networking. We kept flintvmd control-plane-only.
   * *L2 bridge / real LAN addresses (vmnet.framework/socket_vmnet)*: needs root
     or a restricted Apple entitlement, contrary to the zero-setup rule.
   * *Per-guest interface IPs (`10.89.N.x` on `eth0`)*: makes fork/restore
@@ -169,9 +169,9 @@ The "restored clone wakes with the parent's IP" problem is designed out:
 
 * A VM's **guest NIC address is always `10.0.2.15/24`** in its own private
   VMM subnet; it is never shared on a wire with another VM. The VM's network
-  identity (overlay IP `10.89.N.x`, name and aliases) lives in flintd's records
+  identity (overlay IP `10.89.N.x`, name and aliases) lives in flintvmd's records
   and the per-VM `net.json`/directory, not in the guest.
-* On fork/restore, `flintd` allocates a fresh overlay IP for the clone, writes a
+* On fork/restore, `flintvmd` allocates a fresh overlay IP for the clone, writes a
   new `net.json`, starts a fresh `flint-net` stack (fresh smoltcp state, new
   `peer.sock`/`udp.sock`) and the existing post-restore `sync` updates the
   guest hostname, clock and CRNG. No guest address or agent protocol change is
@@ -222,7 +222,7 @@ loopback). With `--network NAME` it instead compiles to `--net user
 
 | `--net` | What happens |
 |---|---|
-| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flint run`.** Same as `full`. |
+| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flintvm run`.** Same as `full`. |
 | `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. No policy engine. |
 | `none` | No NIC at all (guest has only `lo`; no `eth0`). With `--network NAME`, a userspace NIC is kept with policy `none`: same-network peers work, all other egress is blocked (see [Egress policy](#egress-policy)). Live policy `none` on an existing userspace NIC also blocks all egress. |
 | `full`, `dev`, `llm`, `allow:<…>` | Userspace gateway with that egress policy (see below). |
@@ -238,7 +238,7 @@ policy is enforced in the userspace gateway, per VM, with no daemon:
 | `--net` / policy | Egress |
 |---|---|
 | `full` (default) | All public destinations. Host LAN, link-local, loopback and cloud-metadata ranges are blocked. |
-| `none` (policy) | No egress at all on a userspace NIC: DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. This applies to live `flint net policy NAME none` / JSON `{"mode":"none"}`, and to `--net none --network NAME` (same-network peers are exempt). Plain `--net none` without `--network` has no NIC at all instead. Host→guest port forwards keep working. |
+| `none` (policy) | No egress at all on a userspace NIC: DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. This applies to live `flintvm net policy NAME none` / JSON `{"mode":"none"}`, and to `--net none --network NAME` (same-network peers are exempt). Plain `--net none` without `--network` has no NIC at all instead. Host→guest port forwards keep working. |
 | `dev` | Allowlist preset for development: package registries (PyPI, npm, crates.io, Go, Maven, Docker Hub), git hosts (GitHub, GitLab, Bitbucket, Codeberg) and the hosts they redirect to. |
 | `llm` | `dev` plus model APIs (Anthropic, OpenAI, Google Gemini, Mistral, Groq, OpenRouter, Hugging Face, Ollama). |
 | `allow:<item>,...` | Explicit allowlist, see below. |
@@ -254,11 +254,11 @@ An item is one of:
 * `dev` / `llm` — expand a preset inline, e.g. `allow:dev,internal.corp`.
 
 ```
-flint run --net allow:github.com,pypi.org -- pip install -r requirements.txt
-flint run --net dev
-flint run --net none -- sh -c 'ls /sys/class/net'  # only lo: no network device
-flint run --net none --network app -- ...          # userspace NIC, peers only
-flint run --net full                               # today's behaviour
+flintvm run --net allow:github.com,pypi.org -- pip install -r requirements.txt
+flintvm run --net dev
+flintvm run --net none -- sh -c 'ls /sys/class/net'  # only lo: no network device
+flintvm run --net none --network app -- ...          # userspace NIC, peers only
+flintvm run --net full                               # today's behaviour
 ```
 
 **How `allow` decides.** On every TCP connect and UDP flow the gateway checks,
@@ -312,8 +312,8 @@ The CLI passes a JSON object (or `@file`) through unchanged, which is the way to
 set the knobs the one-line grammar does not cover:
 
 ```
-flint run --net '{"mode":"full","allow_lan":true}'      # LAN + internet
-flint run --net @policy.json
+flintvm run --net '{"mode":"full","allow_lan":true}'      # LAN + internet
+flintvm run --net @policy.json
 ```
 
 ### Live updates and the audit log
@@ -321,14 +321,14 @@ flint run --net @policy.json
 The policy lives in the running gateway, so changing it needs no reboot:
 
 ```
-flint net policy NAME                      # current mode, allowlist, generation
-flint net policy NAME allow:github.com     # switch live; revoked sockets get RST
-flint net log NAME                         # recent allow/deny decisions
-flint net log NAME --since 128 --limit 200 # follow the log
+flintvm net policy NAME                      # current mode, allowlist, generation
+flintvm net policy NAME allow:github.com     # switch live; revoked sockets get RST
+flintvm net log NAME                         # recent allow/deny decisions
+flintvm net log NAME --since 128 --limit 200 # follow the log
 ```
 
 Denials are also emitted on the daemon event stream as `net.denied`
-(`flint events`), and the last 512 decisions are kept in memory per VM: sequence
+(`flintvm events`), and the last 512 decisions are kept in memory per VM: sequence
 number, time, action, protocol, destination, domain (when known), reason and
 byte counts. `/v1/vms/{key}/net/log` and `/v1/vms/{key}/net` expose the same
 data over HTTP. A policy change bumps a generation counter; the gateway then
@@ -340,7 +340,7 @@ finishes".
 
 The `dev` and `llm` lists are compiled in from
 [`crates/flint-net/presets.json`](../crates/flint-net/presets.json). Point
-`FLINT_NET_PRESETS=/path/to/presets.json` at your own file to change what the
+`FLINTVM_NET_PRESETS=/path/to/presets.json` at your own file to change what the
 names mean without rebuilding (same `{"dev": [...], "llm": [...]}` shape; `llm`
 is `dev` plus the llm list).
 
@@ -377,7 +377,7 @@ privileges. Verified on the M1 (macOS 27.2.1):
   (SIGKILL) because the entitlement is restricted.
 
 So vmnet needs either root (a daemon, socket_vmnet's approach) or an Apple-granted
-entitlement. Neither is compatible with "install flint and run a VM".
+entitlement. Neither is compatible with "install flintvm and run a VM".
 
 ## Address plan (slirp-compatible)
 
@@ -388,7 +388,7 @@ entitlement. Neither is compatible with "install flint and run a VM".
 | DNS (this stack, forwarded) | `10.0.2.3` |
 | Host loopback alias | `10.0.2.2:<port>` → host `127.0.0.1:<port>` |
 | Named-network subnet | `10.89.N.0/24` (one per created network; `N` = 1..254) |
-| Named-network member IP | `10.89.N.x` (x = 2..254), allocated by flintd per VM |
+| Named-network member IP | `10.89.N.x` (x = 2..254), allocated by flintvmd per VM |
 
 `10.0.2.2` also makes the host's own loopback reachable from the guest, which is
 handy for local services and for tests. Named-network overlay addresses are
@@ -475,7 +475,7 @@ router, DNS and lease time. No lease database, no relay agents, no INFORM.
 `--port` requires the userspace backend; socket_vmnet configures forwards on the
 daemon instead.
 
-The CLI lane maps `flint run -p 8080:80` to `--net --port 8080:80` and should
+The CLI lane maps `flintvm run -p 8080:80` to `--net --port 8080:80` and should
 keep `user` as the default (pass `--net socket_vmnet` only on explicit request).
 
 ## Measured performance
@@ -517,7 +517,7 @@ those denies are omitted and `(allow network-outbound network-inbound
 network-bind)` is granted instead. Note the order matters in a non-obvious way:
 SBPL does *not* let a later allow override the filtered network deny — verified
 with `sandbox-exec` on macOS 27 — so the deny must be absent, not overridden.
-`FLINT_SANDBOX_DEBUG=1` prints the generated profile.
+`FLINTVM_SANDBOX_DEBUG=1` prints the generated profile.
 
 Named networks use host AF_UNIX sockets in the per-user run directory (0700):
 the VMM's `peer.sock`/`udp.sock` listeners and outbound connections to peer
@@ -600,7 +600,7 @@ cargo test -p flint-net -p flint-sandbox          # anywhere (Linux included)
 cargo test -p flintd --test api named_networks     # daemon/API network lifecycle
 tools/net-smoke.sh                                # on the M1, real VM
 python3 bench/net_policy_e2e.py                   # on the M1, policy acceptance
-sh bench/net_policy_cli.sh                        # on the M1, via flintd + CLI
+sh bench/net_policy_cli.sh                        # on the M1, via flintvmd + CLI
 tests/net-vm-e2e.sh                               # on the M1: named networks, postgres, forks, perf
 ```
 
@@ -638,7 +638,7 @@ python3 bench/net_overhead.py --wait-quiet 600
 
 The model — terminate the guest's TCP in a user-space stack, NAT its UDP, forward
 DNS, and proxy port forwards — is libslirp's (qemu) and gvisor-tap-vsock's
-(gvproxy). flint's implementation is original Rust on top of
+(gvproxy). flintvm's implementation is original Rust on top of
 [smoltcp](https://github.com/smoltcp-rs/smoltcp) (0BSD); no libslirp or gvproxy
 code is linked or vendored. The DHCP server is a small, purpose-built BOOTP
 implementation.

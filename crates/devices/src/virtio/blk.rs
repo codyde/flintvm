@@ -43,7 +43,7 @@ pub struct VirtioBlk {
 
 impl Drop for VirtioBlk {
     fn drop(&mut self) {
-        // Guests rely on FLUSH for ordering, but a clean `flint stop` should not
+        // Guests rely on FLUSH for ordering, but a clean `flintvm stop` should not
         // leave the last writes only in the host page cache: fsync before the
         // device (and VMM process) goes away.
         let _ = self.file.sync_all();

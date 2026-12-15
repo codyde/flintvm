@@ -29,7 +29,7 @@ pub fn generate_mac() -> std::io::Result<[u8; 6]> {
 
 /// Deterministic locally-administered unicast MAC for clone `id`
 /// (`02:46:4c:xx:yy:zz`; "FL" after the LAA prefix). Used so a `--clone-id`
-/// selects a stable, distinct NIC identity; ids are 24-bit (flintd assigns small
+/// selects a stable, distinct NIC identity; ids are 24-bit (flintvmd assigns small
 /// integers).
 pub fn mac_for_clone(id: u64) -> [u8; 6] {
     [

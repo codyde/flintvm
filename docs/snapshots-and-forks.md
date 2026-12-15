@@ -1,8 +1,8 @@
 # Snapshots and forks
 
-Snapshots are why flint exists. A container runtime can checkpoint a process
+Snapshots are why flintvm exists. A container runtime can checkpoint a process
 tree, but it cannot save a kernel's CPU state, and most macOS VM tools cannot
-save a VM while the screen is locked. flint saves the whole machine — vCPUs,
+save a VM while the screen is locked. flintvm saves the whole machine — vCPUs,
 GIC, guest RAM and disk — to plain files, and restores it without booting
 Linux.
 
@@ -18,7 +18,7 @@ places snapshots are most useful:
 - **a laptop with the lid closed or the screen locked**, where a background job
   should still be able to restore a warm VM.
 
-flint drives Hypervisor.framework directly instead. We capture the vCPU
+flintvm drives Hypervisor.framework directly instead. We capture the vCPU
 registers, GIC state and guest RAM ourselves and write them as ordinary files
 that the VMM can map back. No Secure Enclave involvement, no unlocked-screen
 requirement, and snapshots can be copied, diffed and garbage-collected like any
@@ -29,7 +29,7 @@ other data.
 A snapshot is a directory:
 
 ```
-~/.flint/vms/<id>/snapshots/clean/
+~/.flintvm/vms/<id>/snapshots/clean/
   vmstate.json    magic "ignition-snapshot-v3", version, vCPU checkpoints, devices
   memory.bin      guest RAM (full snapshot) or packed dirty pages (diff layer)
   dirty.idx       page indices for a diff layer (absent on the base)
@@ -78,11 +78,11 @@ starts and tight readiness retries.
 
 ## Forking
 
-`flint fork SOURCE -n N`:
+`flintvm fork SOURCE -n N`:
 
 - takes a snapshot (if `SOURCE` is a running VM) or reuses a named snapshot,
 - creates N VM records with their own ids, names and writable disks,
-- boots each `flint-vmm --restore …` against the same snapshot directory.
+- boots each `flintvm-vmm --restore …` against the same snapshot directory.
 
 Guest RAM is shared copy-on-write through the `MAP_PRIVATE` mapping. A clone
 only consumes memory for pages it writes; the rest point at the same physical
@@ -122,37 +122,39 @@ reseed and before the clone reports ready, and `--env KEY=VALUE` (repeatable)
 to write overrides to `/run/flint/env` so apps/hooks can re-read them:
 
 ```sh
-flint snapshot base --name clean \
+flintvm snapshot base --name clean \
   --on-fork 'killall -HUP myapp || start-myapp' \
   --env DB_HOST=postgres-db.internal
-flint fork clean -n 4
+flintvm fork clean -n 4
 # or override per fork:
-flint fork clean --name clone-1 \
+flintvm fork clean --name clone-1 \
   --on-fork 'exec /usr/local/bin/myapp --reconnect' --env DB_HOST=other-db
 ```
 
 The hook runs as `/bin/sh -c CMD` with the image defaults, secrets and
-`/run/flint/env` in its environment plus `FLINT_FORK_INDEX` (0-based clone
-index), `FLINT_VM_NAME` (clone name) and `FLINT_PARENT` (`VM/SNAPSHOT`). Its
+`/run/flint/env` in its environment plus `FLINTVM_FORK_INDEX` (0-based clone
+index), `FLINTVM_VM_NAME` (clone name) and `FLINTVM_PARENT` (`VM/SNAPSHOT`); the
+same values are also set as `FLINT_FORK_INDEX`, `FLINT_VM_NAME` and
+`FLINT_PARENT` until 0.3.0. Its
 stdout/stderr go to the VM console log; a non-zero exit fails the restore and
-removes the clone. `flint fork` and `flint workspace fork` accept the same
+removes the clone. `flintvm fork` and `flintvm workspace fork` accept the same
 flags; `snapshot` records them as defaults for later forks. The hook needs a
 current guest agent (feature `on-fork`); rebuild old images with
-`flint pull IMAGE --refresh`.
+`flintvm pull IMAGE --refresh`.
 
 ## Using it
 
 ```sh
-flint run -d --name base -m 256m alpine   # keep a warm VM
-flint snapshot base --name clean          # 37–100 ms, at most 4 vCPU
-flint snapshots ls                        # VM NAME KIND MEM SIZE AGE ID
-flint fork clean -n 8                     # 8 running clones, ~110–130 ms
-flint exec <clone> -- make test
-flint rm -f <clone>
-flint snapshots rm base/clean
+flintvm run -d --name base -m 256m alpine   # keep a warm VM
+flintvm snapshot base --name clean          # 37–100 ms, at most 4 vCPU
+flintvm snapshots ls                        # VM NAME KIND MEM SIZE AGE ID
+flintvm fork clean -n 8                     # 8 running clones, ~110–130 ms
+flintvm exec <clone> -- make test
+flintvm rm -f <clone>
+flintvm snapshots rm base/clean
 ```
 
-`flint fork SOURCE --no-start` creates clones without booting them. A clone can
+`flintvm fork SOURCE --no-start` creates clones without booting them. A clone can
 itself be snapshotted, producing a diff layer whose parent is the snapshot it
 was restored from (as long as that parent is immutable).
 
@@ -171,10 +173,10 @@ was restored from (as long as that parent is immutable).
 - **Size is RAM + disk, logical.** A 512 MiB VM with a 2 GiB root disk reports
   ~2.5 GiB logical because the disk is cloned alongside guest RAM. APFS clones
   share blocks until something writes, so the allocated size is much smaller;
-  `flint snapshots ls` reports logical size. A snapshot pins its disk until it
+  `flintvm snapshots ls` reports logical size. A snapshot pins its disk until it
   is deleted.
 - **Snapshots are plaintext.** `memory.bin` can contain keys, tokens and
-  customer data; `disk.img` contains the guest filesystem. Protect `~/.flint`
+  customer data; `disk.img` contains the guest filesystem. Protect `~/.flintvm`
   like you protect a VM disk. There is no encryption at rest yet.
 - **Restore outliers.** Sparse snapshot memory extents are prefetched on restore
   (see Restore path), so with snapshot files evicted by the rootless `msync`
@@ -186,14 +188,14 @@ was restored from (as long as that parent is immutable).
 - **Entropy and time.** Every restore gets fresh entropy through three paths:
   the VMGenID interrupt (a new 16-byte random generation ID injected before
   vCPUs resume; Linux reseeds its CRNG in the interrupt handler), the VMM's
-  acknowledged raw seed push to the agent (vsock 9000), and flintd's `sync`
+  acknowledged raw seed push to the agent (vsock 9000), and flintvmd's `sync`
   op (64 host bytes with `RNDADDENTROPY` + `RNDRESEEDCRNG`). `sync` replies
   only after the kernel accepts both ioctls, and the VM reports
   `rng_reseed: "confirmed"`. Images with an older agent keep working via
   VMGenID-only with a one-line warning and `rng_reseed: "vmgenid-only"`
-  (measured 20 × 8-clone forks all divergent); `FLINT_STRICT_RESEED=1` or
+  (measured 20 × 8-clone forks all divergent); `FLINTVM_STRICT_RESEED=1` or
   config `strict_reseed: true` makes that fail closed with a
-  `flint pull IMAGE --refresh` hint. Requested `--on-fork`/`--env` always fail
+  `flintvm pull IMAGE --refresh` hint. Requested `--on-fork`/`--env` always fail
   closed when the old agent lacks those features. `--no-reseed` disables only
   the VMM push. See [SECURITY.md](SECURITY.md).
 - **Identity.** Each clone gets its own hostname and a distinct MAC address, but

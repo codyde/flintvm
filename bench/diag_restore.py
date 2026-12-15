@@ -22,7 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-VMM = REPO / "target" / "release" / "flint-vmm"
+VMM = REPO / "target" / "release" / "flintvm-vmm"
 STORE = Path.home() / "flint" / "work" / "bench" / "store"
 WORK = Path("/tmp/flint-restore-diag")
 PING = struct.pack(">I", len(b'{"op":"ping"}')) + b'{"op":"ping"}'

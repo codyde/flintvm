@@ -9,7 +9,7 @@ use crate::daemon;
 use crate::error::CliError;
 use crate::ui::Table;
 
-/// Bundled and linked third-party components shown by `flint licenses`.
+/// Bundled and linked third-party components shown by `flintvm licenses`.
 struct Component {
     name: &'static str,
     license: &'static str,
@@ -19,7 +19,7 @@ struct Component {
 
 const COMPONENTS: &[Component] = &[
     Component {
-        name: "flint",
+        name: "flintvm",
         license: "Apache-2.0",
         source: "https://flint.hatchway.run/",
         note: "CLI, daemon, API client, image pipeline, guest agent, workspaces, MCP server",
@@ -28,13 +28,13 @@ const COMPONENTS: &[Component] = &[
         name: "ignition (commit 0282ea0f317e6fc8992acc330af797d857422888)",
         license: "Apache-2.0 (Copyright 2026 Vadim Likholetov)",
         source: "https://github.com/vadika/ignition/tree/0282ea0f317e6fc8992acc330af797d857422888",
-        note: "Most VMM crate code derives from ignition (arch, hvf, devices, vmm, vmnet, sandbox, flint-vmm launcher); modified by flint",
+        note: "Most VMM crate code derives from ignition (arch, hvf, devices, vmm, vmnet, sandbox, flintvm-vmm launcher); modified by flintvm",
     },
     Component {
         name: "libkrun (commit 5b6dc943c3534649b98721cbf9ce241280d817b0)",
         license: "Apache-2.0 (Copyright the libkrun authors)",
         source: "https://github.com/containers/libkrun/tree/5b6dc943c3534649b98721cbf9ce241280d817b0",
-        note: "HVF backend (via ignition); virtio-fs device and macOS passthrough FUSE server; modified by flint",
+        note: "HVF backend (via ignition); virtio-fs device and macOS passthrough FUSE server; modified by flintvm",
     },
     Component {
         name: "crosvm",
@@ -70,11 +70,11 @@ const COMPONENTS: &[Component] = &[
         name: "e2fsprogs 1.47.3 (mke2fs, debugfs)",
         license: "GPL-2.0 with library exceptions",
         source: "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.3/",
-        note: "Separate host programs invoked by the image builder; source, NOTICE and build script ship in share/flint and as e2fsprogs-1.47.3.tar.xz",
+        note: "Separate host programs invoked by the image builder; source, NOTICE and build script ship in share/flintvm and as e2fsprogs-1.47.3.tar.xz",
     },
 ];
 
-/// `flint licenses`: bundled components, licenses and corresponding-source locations.
+/// `flintvm licenses`: bundled components, licenses and corresponding-source locations.
 pub fn licenses(ctx: &Ctx) -> Result<i32, CliError> {
     if ctx.json {
         let items: Vec<serde_json::Value> = COMPONENTS
@@ -89,7 +89,7 @@ pub fn licenses(ctx: &Ctx) -> Result<i32, CliError> {
             })
             .collect();
         return ctx.by_json(&serde_json::json!({
-            "flint": {
+            "flintvm": {
                 "version": env!("CARGO_PKG_VERSION"),
                 "license": "Apache-2.0",
             },
@@ -98,8 +98,8 @@ pub fn licenses(ctx: &Ctx) -> Result<i32, CliError> {
         }));
     }
     let ui = &ctx.ui;
-    println!("{} {}", ui.bold("flint"), env!("CARGO_PKG_VERSION"));
-    println!("flint is licensed under Apache-2.0 (see LICENSE).");
+    println!("{} {}", ui.bold("flintvm"), env!("CARGO_PKG_VERSION"));
+    println!("flintvm is licensed under Apache-2.0 (see LICENSE).");
     println!();
     println!("{}", ui.bold("Bundled and linked components"));
     for c in COMPONENTS {
@@ -148,7 +148,7 @@ pub fn info(ctx: &Ctx) -> Result<i32, CliError> {
     };
     let mut lines: Vec<(&str, String)> = vec![
         (
-            "flint",
+            "flintvm",
             format!("{} (api {})", info.version, info.api_version),
         ),
         (
@@ -237,7 +237,7 @@ pub fn images(ctx: &Ctx, args: crate::ImagesArgs) -> Result<i32, CliError> {
                 ));
                 ctx.ui.status(
                     &ctx.ui
-                        .dim(&format!("run it with `flint run {}`", info.reference)),
+                        .dim(&format!("run it with `flintvm run {}`", info.reference)),
                 );
             }
             Ok(0)
@@ -266,8 +266,9 @@ fn list_images(ctx: &Ctx) -> Result<i32, CliError> {
     }
     if images.is_empty() {
         ctx.ui.say(
-            &ctx.ui
-                .dim("no images — `flint pull alpine` or `flint images import NAME ./disk.ext4`"),
+            &ctx.ui.dim(
+                "no images — `flintvm pull alpine` or `flintvm images import NAME ./disk.ext4`",
+            ),
         );
         return Ok(0);
     }
@@ -349,7 +350,7 @@ pub fn pull_missing(ctx: &Ctx, image: Option<&str>) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Pull with live progress (used by `flint pull` and by `flint run` auto-pull).
+/// Pull with live progress (used by `flintvm pull` and by `flintvm run` auto-pull).
 pub fn pull_into(ctx: &Ctx, image: &str) -> Result<flint_api::PullImageResponse, CliError> {
     use std::io::IsTerminal;
     let agent = image == "agent";
@@ -526,7 +527,7 @@ fn status(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 return ctx.by_json(&info);
             }
             ctx.ui.say(&format!(
-                "{} flintd {}  pid {} · up {} · {}",
+                "{} flintvmd {}  pid {} · up {} · {}",
                 ctx.ui.green("●"),
                 ctx.ui.dim(&info.version),
                 info.pid,
@@ -553,13 +554,13 @@ fn status(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 );
             } else {
                 ctx.ui.say(&format!(
-                    "{} flintd is not running ({})",
+                    "{} flintvmd is not running ({})",
                     ctx.ui.dim("○"),
                     crate::cmd_vm::shorten(&socket.display().to_string())
                 ));
                 ctx.ui.status(
                     &ctx.ui
-                        .dim("start it with `flint daemon start` (or any flint command)"),
+                        .dim("start it with `flintvm daemon start` (or any flintvm command)"),
                 );
             }
             Ok(1)
@@ -572,7 +573,7 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
         let info = client.info().map_err(CliError::from_client)?;
         if !ctx.quiet {
             ctx.ui.say(&format!(
-                "{} flintd already running (pid {})",
+                "{} flintvmd already running (pid {})",
                 ctx.ui.dim("●"),
                 info.pid
             ));
@@ -585,7 +586,7 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
             .map_err(CliError::from_client)?;
         if !ctx.quiet {
             ctx.ui.say(&format!(
-                "{} flintd started by launchd  pid {} · {}",
+                "{} flintvmd started by launchd  pid {} · {}",
                 ctx.ui.green("✓"),
                 info.pid,
                 crate::cmd_vm::shorten(&info.socket)
@@ -606,7 +607,7 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
             }
             if !ctx.quiet {
                 ctx.ui.say(&format!(
-                    "{} flintd started  pid {} · {} · {}",
+                    "{} flintvmd started  pid {} · {} · {}",
                     ctx.ui.green("✓"),
                     pid,
                     crate::cmd_vm::shorten(&info.socket),
@@ -619,7 +620,7 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
             Ok(0)
         }
         Err(e) => Err(
-            CliError::new(format!("flintd did not start (pid {pid})")).hint(format!(
+            CliError::new(format!("flintvmd did not start (pid {pid})")).hint(format!(
                 "{} — see {}",
                 e.hint().unwrap_or("check the daemon log"),
                 crate::cmd_vm::shorten(&daemon::log_path().display().to_string())
@@ -632,7 +633,11 @@ fn try_launchd_start(socket: &std::path::Path) -> bool {
     let uid = unsafe { libc::getuid() };
     let _ = socket;
     let _ = std::process::Command::new("launchctl")
-        .args(["kickstart", "-k", &format!("gui/{uid}/com.flint.flintd")])
+        .args([
+            "kickstart",
+            "-k",
+            &format!("gui/{uid}/com.flintvm.flintvmd"),
+        ])
         .output();
     flint_client::wait_for_daemon(socket, Duration::from_secs(8)).is_ok()
 }
@@ -641,13 +646,14 @@ fn stop(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
     match stop_inner(socket)? {
         true => {
             if !ctx.quiet {
-                ctx.ui.say(&format!("{} flintd stopped", ctx.ui.green("✓")));
+                ctx.ui
+                    .say(&format!("{} flintvmd stopped", ctx.ui.green("✓")));
             }
             Ok(0)
         }
         false => {
             if !ctx.quiet {
-                ctx.ui.say(&ctx.ui.dim("flintd is not running"));
+                ctx.ui.say(&ctx.ui.dim("flintvmd is not running"));
             }
             Ok(0)
         }
@@ -662,7 +668,7 @@ fn stop_inner(socket: &std::path::Path) -> Result<bool, CliError> {
     let stopped = daemon::wait_down(socket, Duration::from_secs(5));
     if !stopped {
         // Fall back to the pid file.
-        if let Ok(text) = std::fs::read_to_string(daemon::data_dir().join("flintd.pid"))
+        if let Ok(text) = std::fs::read_to_string(daemon::data_dir().join("flintvmd.pid"))
             && let Ok(pid) = text.trim().parse::<i32>()
         {
             unsafe {
@@ -691,7 +697,7 @@ fn install(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                         .dim(&crate::cmd_vm::shorten(&path.display().to_string()))
                 ));
                 ctx.ui.say(&format!(
-                    "  flintd pid {} will start at login · socket {}",
+                    "  flintvmd pid {} will start at login · socket {}",
                     info.pid,
                     crate::cmd_vm::shorten(&info.socket)
                 ));
@@ -699,8 +705,8 @@ fn install(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
             Ok(0)
         }
         Err(e) => Err(
-            CliError::new("launchd agent installed, but flintd did not answer").hint(format!(
-                "{} — check `launchctl print gui/$UID/com.flint.flintd`",
+            CliError::new("launchd agent installed, but flintvmd did not answer").hint(format!(
+                "{} — check `launchctl print gui/$UID/com.flintvm.flintvmd`",
                 e.hint().unwrap_or("see the daemon log")
             )),
         ),
@@ -728,7 +734,7 @@ fn config(ctx: &Ctx, args: crate::ConfigArgs) -> Result<i32, CliError> {
                     Ok(0)
                 }
                 None => Err(CliError::new(format!("{key} is not set"))
-                    .hint("`flint daemon config ls` shows the file")),
+                    .hint("`flintvm daemon config ls` shows the file")),
             }
         }
         crate::ConfigCmd::Set { key, value } => {
@@ -738,7 +744,7 @@ fn config(ctx: &Ctx, args: crate::ConfigArgs) -> Result<i32, CliError> {
                     .say(&format!("{} {key} = {rendered}", ctx.ui.green("✓")));
                 ctx.ui.status(
                     &ctx.ui
-                        .dim("restart flintd for this to take effect: `flint daemon restart`"),
+                        .dim("restart flintvmd for this to take effect: `flintvm daemon restart`"),
                 );
             }
             Ok(0)

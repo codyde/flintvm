@@ -1,6 +1,6 @@
 # Host directory sharing (virtio-fs)
 
-`flint run -v HOST:GUEST[:ro] IMAGE` gives the guest a live, writable view of a
+`flintvm run -v HOST:GUEST[:ro] IMAGE` gives the guest a live, writable view of a
 host directory. The guest mounts it with `mount -t virtiofs TAG GUEST` (done at
 boot by `flint-agent` from the `flint.mounts=` kernel cmdline token).
 
@@ -43,7 +43,7 @@ boot by `flint-agent` from the `flint.mounts=` kernel cmdline token).
 
 ## Flags and configuration
 
-`flint-vmm`:
+`flintvm-vmm`:
 
 ```
 --share TAG=/host/path[:ro]     # repeatable
@@ -63,12 +63,12 @@ Relative paths in `--config` resolve against the config file's directory;
 relative paths on the CLI resolve against the current directory. Tags are
 1–36 bytes without `:` or `/` and are exposed to the guest as the mount source.
 
-`flintd` / CLI minimally expose the same feature as volumes:
+`flintvmd` / CLI minimally expose the same feature as volumes:
 
 ```
-flint run -v ./repo:/work alpine
-flint run -v ./repo:/work:ro -v ./assets:/assets:ro alpine
-flint fork SNAPSHOT --allow-shared-writes
+flintvm run -v ./repo:/work alpine
+flintvm run -v ./repo:/work:ro -v ./assets:/assets:ro alpine
+flintvm fork SNAPSHOT --allow-shared-writes
 ```
 
 `CreateVmRequest.volumes` (`host`, `guest`, `read_only`) is the wire shape;
@@ -109,7 +109,7 @@ clones would write the same host directory
 ```
 
 `--allow-shared-writes` (`ForkRequest.allow_shared_writes = true`) explicitly
-permits it. Read-only shares fork without restriction. Direct `flint-vmm
+permits it. Read-only shares fork without restriction. Direct `flintvm-vmm
 --restore` has no fork switch: the caller must pass the same `--share` flags.
 
 ## Tests
@@ -118,7 +118,7 @@ permits it. Read-only shares fork without restriction. Direct `flint-vmm
   temp dir (`create`/`write`/`read`/`getattr`/`setattr`/`symlink`/`readlink`/
   `mkdir`/`rename`/`readdir`/`statfs`/xattr/unlink), read-only `EROFS`, FUSE
   state export/import, device identity/config/snapshot validation, bad tags.
-- E2E (`tests/e2e-virtiofs.sh` on M1): `flint run -v` + guest/host mutations,
+- E2E (`tests/e2e-virtiofs.sh` on M1): `flintvm run -v` + guest/host mutations,
   read-only share, `git init && git status` in the guest, snapshot/fork
   semantics, and the optional benchmark.
 
@@ -127,7 +127,7 @@ permits it. Read-only shares fork without restriction. Direct `flint-vmm
 `tests/e2e-virtiofs.sh --bench` runs inside a 2-vCPU, 512 MiB Alpine guest
 (6.18.67-flint kernel, guest has git) and compares a shared host directory
 (`-v HOST:/work`, macOS APFS via virtio-fs) with the guest's own ext4 root disk.
-The repo tree is the flint worktree at `HEAD` (200 tracked files). Timings are
+The repo tree is the flintvm worktree at `HEAD` (200 tracked files). Timings are
 from the guest; `create10k` is a serial shell loop creating 10,000 2-byte files,
 `du` is `du -sk`, sequential write is 3 × 64 MiB `dd conv=fsync`, sequential
 read is 5 × 64 MiB `dd iflag=direct` (bypasses the guest page cache), and

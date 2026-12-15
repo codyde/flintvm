@@ -1,23 +1,23 @@
 #!/bin/bash
-# Real-HVF end-to-end test for flint on an Apple silicon Mac.
+# Real-HVF end-to-end test for flintvm on an Apple silicon Mac.
 #
 #   tests/e2e-mac.sh
 #
-# Runs entirely in an isolated FLINT_DATA_DIR / FLINT_SOCKET / image store and
+# Runs entirely in an isolated FLINTVM_DATA_DIR / FLINTVM_SOCKET / image store and
 # cleans up every VMM it started, even on failure. Prints a PASS/FAIL table.
-# Requires a signed flint-vmm and a guest kernel; see README/doctor.
+# Requires a signed flintvm-vmm and a guest kernel; see README/doctor.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
-FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintd}
+FLINT=${FLINTVM_BIN:-$ROOT/target/release/flintvm}
+FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintvmd}
 BASE=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${BASE%/}/flint-e2e.XXXXXX")
 
-export FLINT_DATA_DIR="$TMP/data"
-export FLINT_SOCKET="$TMP/data/flintd.sock"
-export FLINT_IMAGE_STORE="$TMP/images"
-export FLINTD
+export FLINTVM_DATA_DIR="$TMP/data"
+export FLINTVM_SOCKET="$TMP/data/flintvmd.sock"
+export FLINTVM_IMAGE_STORE="$TMP/images"
+export FLINTVMD="$FLINTD"
 
 die() { echo "e2e: $*" >&2; exit 2; }
 
@@ -26,25 +26,25 @@ die() { echo "e2e: $*" >&2; exit 2; }
 [ "$(uname -s)" = Darwin ] || die "this test needs macOS"
 [ "$(uname -m)" = arm64 ] || die "this test needs Apple silicon"
 
-if [ -z "${FLINT_KERNEL:-}" ]; then
+if [ -z "${FLINTVM_KERNEL:-}" ]; then
   for candidate in \
-    "$(ls -1 "$HOME"/.flint/kernels/flint-kernel-*-arm64 2>/dev/null | tail -1)" \
+    "$(ls -1 "$HOME"/.flintvm/kernels/flint-kernel-*-arm64 2>/dev/null | tail -1)" \
     "$HOME/flint/assets/vmlinux-flint" \
-    "$HOME/.flint/assets/vmlinux" \
+    "$HOME/.flintvm/assets/vmlinux" \
     "$HOME/flint/assets/vmlinux"; do
-    if [ -n "$candidate" ] && [ -f "$candidate" ]; then FLINT_KERNEL=$candidate; break; fi
+    if [ -n "$candidate" ] && [ -f "$candidate" ]; then FLINTVM_KERNEL=$candidate; break; fi
   done
 fi
-[ -n "${FLINT_KERNEL:-}" ] && [ -f "$FLINT_KERNEL" ] || die "no guest kernel; set FLINT_KERNEL"
-export FLINT_KERNEL
+[ -n "${FLINTVM_KERNEL:-}" ] && [ -f "$FLINTVM_KERNEL" ] || die "no guest kernel; set FLINTVM_KERNEL"
+export FLINTVM_KERNEL
 
-if [ -z "${FLINT_AGENT:-}" ]; then
-  for candidate in "$ROOT/dist/flint-agent-aarch64" "$HOME/.flint/assets/flint-agent"; do
-    if [ -f "$candidate" ]; then FLINT_AGENT=$candidate; break; fi
+if [ -z "${FLINTVM_AGENT:-}" ]; then
+  for candidate in "$ROOT/dist/flint-agent-aarch64" "$HOME/.flintvm/assets/flint-agent"; do
+    if [ -f "$candidate" ]; then FLINTVM_AGENT=$candidate; break; fi
   done
 fi
-[ -n "${FLINT_AGENT:-}" ] && [ -f "$FLINT_AGENT" ] || die "no flint-agent; run crates/flint-agent/scripts/build-agent.sh"
-export FLINT_AGENT
+[ -n "${FLINTVM_AGENT:-}" ] && [ -f "$FLINTVM_AGENT" ] || die "no flint-agent; run crates/flint-agent/scripts/build-agent.sh"
+export FLINTVM_AGENT
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1
@@ -54,7 +54,7 @@ cleanup() {
   for pf in "$TMP"/data/vms/*/pid; do
     [ -f "$pf" ] && pids="$pids $(cat "$pf" 2>/dev/null)"
   done
-  pids="$pids $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null)"
+  pids="$pids $(pgrep -f "flintvm-vmm .*--store $TMP/data/vms" 2>/dev/null)"
   for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
   sleep 0.3
   for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done
@@ -82,9 +82,9 @@ fail() {
 }
 begin() { LINE_MS=$(NOW_MS); printf '→ %s\n' "$1"; }
 
-echo "flint e2e: data=$FLINT_DATA_DIR"
-echo "kernel: $FLINT_KERNEL"
-echo "agent:  $FLINT_AGENT"
+echo "flintvm e2e: data=$FLINTVM_DATA_DIR"
+echo "kernel: $FLINTVM_KERNEL"
+echo "agent:  $FLINTVM_AGENT"
 
 # 1. pull ------------------------------------------------------------------
 begin "pull alpine"
@@ -287,7 +287,7 @@ else fail "fork RNG divergence"; fi
 
 # 10. import a prebuilt disk (round-trip through the store) ----------------
 begin "images import"
-MKE2FS="$(dirname "$FLINT")/../share/flint/mke2fs"
+MKE2FS="$(dirname "$FLINT")/../share/flintvm/mke2fs"
 [ -x "$MKE2FS" ] || MKE2FS=$(command -v mke2fs 2>/dev/null || true)
 [ -n "$MKE2FS" ] || MKE2FS=$(ls /opt/homebrew/opt/e2fsprogs/sbin/mke2fs 2>/dev/null || true)
 truncate -s 16m "$TMP/import.ext4"
@@ -433,12 +433,12 @@ else
 fi
 
 begin "unknown request field -> 400"
-if python3 - "$FLINT_SOCKET" <<'PY'
+if python3 - "$FLINTVM_SOCKET" <<'PY'
 import json, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sys.argv[1])
 body = json.dumps({"name": "bad", "bogus_field": 1}).encode()
-req = (b"POST /v1/vms HTTP/1.1\r\nHost: flintd\r\nContent-Type: application/json\r\n"
+req = (b"POST /v1/vms HTTP/1.1\r\nHost: flintvmd\r\nContent-Type: application/json\r\n"
        b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
 s.sendall(req)
 data = b""
@@ -777,7 +777,7 @@ else
 fi
 "$FLINT" rm -f fwdidle >/dev/null 2>&1
 
-begin "flint mcp workspace tools"
+begin "flintvm mcp workspace tools"
 mcp_out=$(python3 - "$FLINT" <<'PY'
 import json, subprocess, sys
 p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE,
@@ -791,7 +791,7 @@ def call(i, method, params=None):
     return json.loads(p.stdout.readline())
 r = call(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                            "clientInfo": {"name": "e2e", "version": "1"}})
-assert r["result"]["serverInfo"]["name"] == "flint", r
+assert r["result"]["serverInfo"]["name"] == "flintvm", r
 tools = [t["name"] for t in call(2, "tools/list")["result"]["tools"]]
 for want in ("workspace_create", "workspace_exec", "workspace_pull", "workspace_fork"):
     assert want in tools, tools
@@ -812,7 +812,7 @@ p.wait(timeout=5)
 print("ok")
 PY
 )
-if [ "$mcp_out" = "ok" ]; then pass "flint mcp workspace exec + 3 MiB write_file"; else fail "flint mcp" "$mcp_out"; fi
+if [ "$mcp_out" = "ok" ]; then pass "flintvm mcp workspace exec + 3 MiB write_file"; else fail "flintvm mcp" "$mcp_out"; fi
 
 begin "workspace gc + list --size"
 gc_ok=0
@@ -936,7 +936,7 @@ begin "snapshot/fork --on-fork + --env"
 hook_ok=0
 names=
 if "$FLINT" snapshot e2e-hook --name hooksnap \
-      --on-fork 'printf "%s|%s|%s|%s\n" "$FLINT_FORK_INDEX" "$FLINT_VM_NAME" "$FLINT_PARENT" "$DB_HOST" > /tmp/hook.txt; cat /run/flint/env >> /tmp/hook.txt' \
+      --on-fork 'printf "%s|%s|%s|%s\n" "$FLINTVM_FORK_INDEX" "$FLINTVM_VM_NAME" "$FLINTVM_PARENT" "$DB_HOST" > /tmp/hook.txt; cat /run/flint/env >> /tmp/hook.txt' \
       --env DB_HOST=snap-db >/dev/null 2>&1 &&
    "$FLINT" fork hooksnap -n 2 --name-prefix hook- >/dev/null 2>&1; then
   names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin) if v["name"].startswith("hook-") and v["name"] != "hook-over"))')
@@ -965,7 +965,7 @@ if [ "$hook_ok" = "1" ]; then pass "snapshot default + per-fork --on-fork hook a
 
 begin "workspace fork --on-fork + --env"
 if "$FLINT" workspace fork e2ews --clone-name wshook \
-      --on-fork 'printf "%s|%s|%s\n" "$FLINT_FORK_INDEX" "$FLINT_VM_NAME" "$DB_HOST" > /work/wshook.txt' \
+      --on-fork 'printf "%s|%s|%s\n" "$FLINTVM_FORK_INDEX" "$FLINTVM_VM_NAME" "$DB_HOST" > /work/wshook.txt' \
       --env DB_HOST=ws-db >/dev/null 2>&1 &&
    [ "$("$FLINT" workspace exec wshook -- cat /work/wshook.txt 2>/dev/null)" = "0|wshook|ws-db" ] &&
    [ "$("$FLINT" workspace exec wshook -- printenv DB_HOST 2>/dev/null)" = "ws-db" ]; then
@@ -1087,7 +1087,7 @@ if "$FLINT" stop e2e-pg >/dev/null 2>&1 && "$FLINT" start e2e-pg >/dev/null 2>&1
   [ "$cold_state" = "running" ] || restart_cold_ok=0
 fi
 if [ "$restart_cold_ok" = "1" ]; then
-  pass "flint stop + start cold-boots the service again"
+  pass "flintvm stop + start cold-boots the service again"
 else
   fail "stop + start service" "row=$cold_row state=${cold_state:-none}"
 fi

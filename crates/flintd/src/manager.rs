@@ -83,7 +83,7 @@ struct VmActivity {
 const IDLE_CPU_BUSY_PERCENT: u64 = 5;
 
 /// Interactive shells used as an image's sole CMD (`alpine` -> `/bin/sh`,
-/// `ubuntu` -> `bash`) are a "no service" signal for `flint run -d`: boot the
+/// `ubuntu` -> `bash`) are a "no service" signal for `flintvm run -d`: boot the
 /// VM idle and let `exec`/`shell` drive it, like before.
 fn is_interactive_shell(argv: &[String]) -> bool {
     if argv.len() != 1 {
@@ -93,7 +93,7 @@ fn is_interactive_shell(argv: &[String]) -> bool {
     matches!(base, "sh" | "bash" | "ash" | "dash" | "zsh" | "fish")
 }
 
-/// Compute the effective command and, for `flint run -d`, the supervised
+/// Compute the effective command and, for `flintvm run -d`, the supervised
 /// service configuration. Trailing args replace the image CMD (keeping
 /// ENTRYPOINT); `--entrypoint` replaces ENTRYPOINT. Explicit overrides always
 /// run as a service (even if they are a shell); the shell rule only skips an
@@ -332,9 +332,7 @@ impl Daemon {
             }
         };
         let images: Arc<dyn ImageStore> = if cfg.backend == crate::config::BackendKind::Fake
-            && std::env::var("FLINT_DEV_IMAGES")
-                .map(|v| v != "1")
-                .unwrap_or(true)
+            && flint_api::env::var("DEV_IMAGES").is_none_or(|v| v != "1")
         {
             Arc::new(LocalImageStore::new(&cfg))
         } else {
@@ -418,11 +416,11 @@ impl Daemon {
             1 => Ok(matches.into_iter().next().unwrap()),
             0 => Err(DaemonError::not_found(
                 format!("no VM matching {key:?}"),
-                "run `flint ls` to see VMs (`flint run` creates one)",
+                "run `flintvm ls` to see VMs (`flintvm run` creates one)",
             )),
             n => Err(
                 DaemonError::conflict(format!("{key:?} matches {n} VMs; be more specific"))
-                    .with_hint("use the full name or id from `flint ls`"),
+                    .with_hint("use the full name or id from `flintvm ls`"),
             ),
         }
     }
@@ -446,7 +444,7 @@ impl Daemon {
             1 => Ok(matches.into_iter().next().unwrap()),
             0 => Err(DaemonError::not_found(
                 format!("no snapshot matching {key:?}"),
-                "run `flint snapshots ls` (or `flint snapshot NAME`) to create one",
+                "run `flintvm snapshots ls` (or `flintvm snapshot NAME`) to create one",
             )),
             n => Err(DaemonError::conflict(format!(
                 "{key:?} matches {n} snapshots; use VM_NAME/SNAP_NAME"
@@ -474,7 +472,7 @@ impl Daemon {
             if self.store.get_vm_by_name(&name)?.is_some() || reserved.contains(&name) {
                 return Err(
                     DaemonError::conflict(format!("a VM named {name:?} already exists")).with_hint(
-                        format!("choose another name or remove it: `flint rm {name}`"),
+                        format!("choose another name or remove it: `flintvm rm {name}`"),
                     ),
                 );
             }
@@ -520,7 +518,7 @@ impl Daemon {
                 format_mib(self.cfg.budget_mib)
             ))
             .with_hint(
-                "stop a VM (`flint ls`, `flint stop NAME`) or raise the budget: `flint daemon config set vm_budget 12g`",
+                "stop a VM (`flintvm ls`, `flintvm stop NAME`) or raise the budget: `flintvm daemon config set vm_budget 12g`",
             ));
         }
         Ok(())
@@ -598,12 +596,12 @@ impl Daemon {
             return Err(DaemonError::bad_request(format!(
                 "invalid network name {name:?}: use lowercase letters, digits, '.', '_' or '-' (max 63 chars)"
             ))
-            .with_hint("for example `flint network create app`"));
+            .with_hint("for example `flintvm network create app`"));
         }
         if self.store.get_network(name)?.is_some() {
             return Err(
                 DaemonError::conflict(format!("network {name:?} already exists"))
-                    .with_hint("run `flint network ls` to see existing networks"),
+                    .with_hint("run `flintvm network ls` to see existing networks"),
             );
         }
         let Some(octet) = self.store.next_network_octet()? else {
@@ -645,7 +643,7 @@ impl Daemon {
         if self.store.get_network(name)?.is_none() {
             return Err(DaemonError::not_found(
                 format!("no network named {name:?}"),
-                "run `flint network ls` to see networks",
+                "run `flintvm network ls` to see networks",
             ));
         }
         let vms: Vec<String> = self
@@ -678,7 +676,7 @@ impl Daemon {
                 if snaps.len() == 1 { "" } else { "s" },
                 snaps.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
             ))
-            .with_hint("remove those snapshots first (`flint snapshots rm`)"));
+            .with_hint("remove those snapshots first (`flintvm snapshots rm`)"));
         }
         self.store.delete_network(name)?;
         self.emit_network("network.removed", name, None);
@@ -715,7 +713,7 @@ impl Daemon {
                 return Err(DaemonError::bad_request(
                     "--alias needs a named network (--network NAME)",
                 )
-                .with_hint("create one with `flint network create app`, then pass `--network app --alias NAME`"));
+                .with_hint("create one with `flintvm network create app`, then pass `--network app --alias NAME`"));
             }
             return Ok((None, None, Vec::new()));
         };
@@ -724,7 +722,7 @@ impl Daemon {
             return Err(
                 DaemonError::bad_request(format!("no network named {network:?}")).with_hint(
                     format!(
-                        "create it first: `flint network create {network}` (or `flint network ls`)"
+                        "create it first: `flintvm network create {network}` (or `flintvm network ls`)"
                     ),
                 ),
             );
@@ -1037,8 +1035,8 @@ impl Daemon {
         let image_start = Instant::now();
         let image_ref = req.image.clone().unwrap_or_else(|| self.cfg.image.clone());
         // `agent` is a bundled image: materialise it on first use so
-        // `flint workspace create --image agent` works even if the caller never
-        // ran `flint build` explicitly.
+        // `flintvm workspace create --image agent` works even if the caller never
+        // ran `flintvm build` explicitly.
         if image_ref == "agent"
             && self.images.kind() == "oci"
             && let Err(e) = self.images.resolve(&image_ref).await
@@ -1070,7 +1068,7 @@ impl Daemon {
         }
         if req.cpus.unwrap_or(DEFAULT_CPUS) > 8 {
             return Err(DaemonError::bad_request(
-                "flint VMs support at most 8 vCPUs",
+                "flintvm VMs support at most 8 vCPUs",
             ));
         }
         let net = self.normalize_net(req.net.clone())?;
@@ -1124,7 +1122,7 @@ impl Daemon {
                 "could not clone the image disk {}: {e}",
                 image.disk.display()
             ))
-            .with_hint("check free disk space with `flint doctor`")
+            .with_hint("check free disk space with `flintvm doctor`")
         })?;
         // Base images are 0444; APFS clones inherit that mode. The guest needs a
         // writable disk.
@@ -1459,7 +1457,7 @@ impl Daemon {
                 }
                 Err(e) => {
                     // A failed restore never produced a usable VM; keep the error
-                    // text (with the VMM tail) but don't litter `flint ls`.
+                    // text (with the VMM tail) but don't litter `flintvm ls`.
                     let _ = self.remove_vm(&id, true).await;
                     return Err(e);
                 }
@@ -1516,7 +1514,7 @@ impl Daemon {
         Err(DaemonError::unavailable(
             format!("the guest agent in image {image} does not support virtio-fs mounts"),
             format!(
-                "image built by an older flint; rebuild it: `flint pull {image} --refresh` (or re-import an updated disk)"
+                "image built by an older flintvm; rebuild it: `flintvm pull {image} --refresh` (or re-import an updated disk)"
             ),
         ))
     }
@@ -1530,13 +1528,13 @@ impl Daemon {
         let mut row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flintvm ls`"))?;
         match row.info.state {
             VmState::Running => return Ok((row.info, StartTimings::default())),
             VmState::Paused => {
                 return Err(
                     DaemonError::conflict(format!("VM {} is paused", row.info.name))
-                        .with_hint(format!("resume it: `flint resume {}`", row.info.name)),
+                        .with_hint(format!("resume it: `flintvm resume {}`", row.info.name)),
                 );
             }
             VmState::Starting | VmState::Creating => {
@@ -1559,7 +1557,7 @@ impl Daemon {
                 "VM {} was forked from a snapshot that no longer exists, so it cannot be started",
                 row.info.name
             ))
-            .with_hint("remove it (`flint rm -f NAME`) and fork again from a fresh snapshot"));
+            .with_hint("remove it (`flintvm rm -f NAME`) and fork again from a fresh snapshot"));
         }
         row.info.state = VmState::Starting;
         row.info.last_error = None;
@@ -1652,7 +1650,7 @@ impl Daemon {
                     tracing::warn!(
                         vm = %row.info.name,
                         image = %row.info.image,
-                        "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                        "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
                         row.info.image
                     );
                 }
@@ -1779,11 +1777,11 @@ impl Daemon {
             && self.store.get_workspace_by_vm(&row.info.id)?.is_some()
         {
             return Err(DaemonError::conflict(format!(
-                "{} is a workspace; stop it with `flint workspace stop {}`",
+                "{} is a workspace; stop it with `flintvm workspace stop {}`",
                 row.info.name, row.info.name
             ))
             .with_hint(format!(
-                "`flint workspace stop {}` snapshots memory+disk for a fast resume; add `--cold` for a full stop",
+                "`flintvm workspace stop {}` snapshots memory+disk for a fast resume; add `--cold` for a full stop",
                 row.info.name
             )));
         }
@@ -1798,7 +1796,7 @@ impl Daemon {
         let mut row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flintvm ls`"))?;
         if !row.info.state.is_active() {
             self.stop_forwarders(&id).await;
             return Ok(row.info);
@@ -1848,13 +1846,13 @@ impl Daemon {
         let mut row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+            .ok_or_else(|| DaemonError::not_found("no VM", "flintvm ls"))?;
         match row.info.state {
             VmState::Running => {}
             VmState::Paused => return Ok(row.info),
             other => {
                 return Err(DaemonError::conflict(format!("cannot pause a {other} VM"))
-                    .with_hint(format!("start it first: `flint start {}`", row.info.name)));
+                    .with_hint(format!("start it first: `flintvm start {}`", row.info.name)));
             }
         }
         let spec = self.spec_for(&row)?;
@@ -1896,13 +1894,13 @@ impl Daemon {
         let mut row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+            .ok_or_else(|| DaemonError::not_found("no VM", "flintvm ls"))?;
         match row.info.state {
             VmState::Paused => {}
             VmState::Running => return Ok(row.info),
             other => {
                 return Err(DaemonError::conflict(format!("cannot resume a {other} VM"))
-                    .with_hint(format!("start it: `flint start {}`", row.info.name)));
+                    .with_hint(format!("start it: `flintvm start {}`", row.info.name)));
             }
         }
         let was_idle = row.info.paused_reason.as_deref() == Some("idle");
@@ -1944,7 +1942,7 @@ impl Daemon {
         let row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flintvm ls`"))?;
         if row.info.state.is_active() {
             if !force {
                 return Err(DaemonError::conflict(format!(
@@ -1952,7 +1950,7 @@ impl Daemon {
                     row.info.name, row.info.state
                 ))
                 .with_hint(format!(
-                    "run `flint stop {}` first, or force it: `flint rm -f {}`",
+                    "run `flintvm stop {}` first, or force it: `flintvm rm -f {}`",
                     row.info.name, row.info.name
                 )));
             }
@@ -2015,7 +2013,7 @@ impl Daemon {
                     row.info.image
                 ),
                 format!(
-                    "image built by an older flint; rebuild it: `flint pull {} --refresh`",
+                    "image built by an older flintvm; rebuild it: `flintvm pull {} --refresh`",
                     row.info.image
                 ),
             )),
@@ -2025,7 +2023,7 @@ impl Daemon {
                     row.info.name
                 ),
                 format!(
-                    "check `flint logs {}`; the guest agent may be unresponsive",
+                    "check `flintvm logs {}`; the guest agent may be unresponsive",
                     row.info.name
                 ),
             )),
@@ -2050,12 +2048,12 @@ impl Daemon {
                     "could not query the main service in VM {}: {e}",
                     row.info.name
                 ),
-                format!("check `flint logs {}`", row.info.name),
+                format!("check `flintvm logs {}`", row.info.name),
             )),
         }
     }
 
-    /// Refresh and cache the main service status for `flint inspect`. Best
+    /// Refresh and cache the main service status for `flintvm inspect`. Best
     /// effort: a stopped or unreachable VM keeps its last cached status.
     pub async fn inspect_vm(&self, key: &str) -> DResult<VmInfo> {
         let mut row = self.resolve_vm(key)?;
@@ -2124,13 +2122,13 @@ impl Daemon {
         let row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flint ls`"))?;
+            .ok_or_else(|| DaemonError::not_found("VM disappeared", "run `flintvm ls`"))?;
         if row.info.state != VmState::Running {
             return Err(DaemonError::conflict(format!(
                 "VM {} is {}; snapshots need a running VM",
                 row.info.name, row.info.state
             ))
-            .with_hint(format!("start it: `flint start {}`", row.info.name)));
+            .with_hint(format!("start it: `flintvm start {}`", row.info.name)));
         }
         if row.info.cpus > MAX_SNAPSHOT_VCPUS {
             return Err(DaemonError::conflict(format!(
@@ -2236,7 +2234,7 @@ impl Daemon {
                         tracing::warn!(vm = %row.info.name, "could not restore secrets after refused snapshot: {}", e.body.error);
                     }
                     let hint = format!(
-                        "make sure the guest agent is reachable and supports secrets_status (`flint logs {}`); rebuild old images with `flint pull {} --refresh`. To snapshot anyway with secrets still in guest memory (the snapshot will contain them), pass --allow-secrets-in-snapshot",
+                        "make sure the guest agent is reachable and supports secrets_status (`flintvm logs {}`); rebuild old images with `flintvm pull {} --refresh`. To snapshot anyway with secrets still in guest memory (the snapshot will contain them), pass --allow-secrets-in-snapshot",
                         row.info.name, row.info.image
                     );
                     return Err(DaemonError::new(
@@ -2341,7 +2339,7 @@ impl Daemon {
                             row.info.name
                         ))
                         .with_hint(format!(
-                            "take one first: `flint snapshot {}`",
+                            "take one first: `flintvm snapshot {}`",
                             row.info.name
                         )));
                     }
@@ -2472,7 +2470,7 @@ impl Daemon {
         let snap = self.resolve_snapshot(key).map_err(|e| {
             if e.status == axum::http::StatusCode::NOT_FOUND {
                 e.with_hint(
-                    "snapshots go with their VM: `flint rm VM` removes its snapshots, and `flint snapshots ls` lists current ones",
+                    "snapshots go with their VM: `flintvm rm VM` removes its snapshots, and `flintvm snapshots ls` lists current ones",
                 )
             } else {
                 e
@@ -2497,7 +2495,7 @@ impl Daemon {
                 if forks.len() > 3 { ", …" } else { "" }
             ))
             .with_hint(format!(
-                "remove those VMs first, or force it: `flint snapshots rm {} --force` (running forks keep running but cannot be restarted)",
+                "remove those VMs first, or force it: `flintvm snapshots rm {} --force` (running forks keep running but cannot be restarted)",
                 snap.id
             )));
         }
@@ -2733,14 +2731,14 @@ impl Daemon {
         let mut row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+            .ok_or_else(|| DaemonError::not_found("no VM", "flintvm ls"))?;
         if row.info.ports.iter().any(|p| p.host == port.host) {
             return Err(DaemonError::conflict(format!(
                 "VM {} already publishes host port {}",
                 row.info.name, port.host
             ))
             .with_hint(format!(
-                "remove it first: `flint port rm {} {}`",
+                "remove it first: `flintvm port rm {} {}`",
                 row.info.name, port.host
             )));
         }
@@ -2804,11 +2802,11 @@ impl Daemon {
         let mut row = self
             .store
             .get_vm(&id)?
-            .ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+            .ok_or_else(|| DaemonError::not_found("no VM", "flintvm ls"))?;
         let Some(idx) = row.info.ports.iter().position(|p| p.host == host) else {
             return Err(DaemonError::not_found(
                 format!("VM {} has no published port {}", row.info.name, host),
-                format!("run `flint port ls {}`", row.info.name),
+                format!("run `flintvm port ls {}`", row.info.name),
             ));
         };
         row.info.ports.remove(idx);
@@ -2891,7 +2889,7 @@ impl Daemon {
         if row.info.state != VmState::Running {
             return Err(
                 DaemonError::conflict(format!("VM {} is not running", row.info.name))
-                    .with_hint(format!("start it first: `flint start {}`", row.info.name)),
+                    .with_hint(format!("start it first: `flintvm start {}`", row.info.name)),
             );
         }
         self.spec_for(&row)
@@ -2971,11 +2969,25 @@ impl Daemon {
             restore = Some(snap.name.clone());
             fork_parent = Some(format!("{}/{}", snap.vm_name, snap.name));
         }
+        // The recorded kernel can disappear (a Homebrew upgrade removes the old
+        // keg; the 0.2 rename moved ~/.flint): cold-boot with the current one.
+        let mut kernel = PathBuf::from(&info.kernel);
+        if !kernel.is_file()
+            && let Some(current) = self.cfg.kernel.as_ref().filter(|k| k.is_file())
+        {
+            tracing::warn!(
+                vm = %info.name,
+                missing = %kernel.display(),
+                using = %current.display(),
+                "recorded kernel is gone; using the current kernel"
+            );
+            kernel = current.clone();
+        }
         Ok(StartSpec {
             vm_id: info.id.clone(),
             name: info.name.clone(),
             image: info.image.clone(),
-            kernel: PathBuf::from(&info.kernel),
+            kernel,
             rootfs: PathBuf::from(&info.rootfs),
             cpus: info.cpus,
             mem_mib: info.mem_mib,
@@ -3011,12 +3023,12 @@ impl Daemon {
                 "VM {} is paused",
                 row.info.name
             ))
-            .with_hint(format!("resume it: `flint resume {}`", row.info.name))),
+            .with_hint(format!("resume it: `flintvm resume {}`", row.info.name))),
             other => Err(DaemonError::conflict(format!(
                 "VM {} is {other}, not running",
                 row.info.name
             ))
-            .with_hint(format!("start it: `flint start {}`", row.info.name))),
+            .with_hint(format!("start it: `flintvm start {}`", row.info.name))),
         }
     }
 
@@ -3026,7 +3038,7 @@ impl Daemon {
         AgentClient::connect_timeout(&spec.vsock_uds, Duration::from_secs(5)).map_err(|e| {
             DaemonError::unavailable(
                 format!("cannot reach the guest agent: {e}"),
-                "is the VM still booting? `flint logs NAME` shows the console",
+                "is the VM still booting? `flintvm logs NAME` shows the console",
             )
         })
     }
@@ -3159,7 +3171,7 @@ impl Daemon {
         }
 
         // Orphan sweep A: processes. A crash or a wiped state directory can leave
-        // flint-vmm processes running with no record. Only touch processes whose
+        // flintvm-vmm processes running with no record. Only touch processes whose
         // --store lives under *our* data dir.
         let records = self.store.list_vms()?;
         for (pid, vm_id) in parse_vmm_procs(&ps_table(), &self.cfg.data_dir) {
@@ -3170,7 +3182,7 @@ impl Daemon {
             if keep {
                 continue;
             }
-            tracing::warn!(pid, vm = %vm_id, "killing orphaned flint-vmm");
+            tracing::warn!(pid, vm = %vm_id, "killing orphaned flintvm-vmm");
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
@@ -3189,7 +3201,7 @@ impl Daemon {
         }
 
         // Orphan sweep B: VM directories without a state record, e.g. after a crash
-        // between spawn and commit. Kill a live flint-vmm, keep the directory.
+        // between spawn and commit. Kill a live flintvm-vmm, keep the directory.
         if let Ok(entries) = std::fs::read_dir(&self.cfg.vms_dir) {
             for entry in entries.flatten() {
                 let id = entry.file_name().to_string_lossy().to_string();
@@ -3203,7 +3215,7 @@ impl Daemon {
                     && crate::backend::process::pid_alive(pid)
                     && crate::backend::process::pid_is_flint_vmm(pid)
                 {
-                    tracing::warn!(pid, "killing orphaned flint-vmm from a removed VM");
+                    tracing::warn!(pid, "killing orphaned flintvm-vmm from a removed VM");
                     unsafe {
                         libc::kill(pid as libc::pid_t, libc::SIGTERM);
                     }
@@ -3256,12 +3268,12 @@ fn ps_table() -> String {
     }
 }
 
-/// Extract (pid, vm id) for flint-vmm processes whose `--store` is under `data_dir`.
+/// Extract (pid, vm id) for flintvm-vmm processes whose `--store` is under `data_dir`.
 fn parse_vmm_procs(table: &str, data_dir: &Path) -> Vec<(u32, String)> {
     let needle = format!("{}/vms/", data_dir.display());
     let mut out = Vec::new();
     for line in table.lines() {
-        if !line.contains("flint-vmm") || !line.contains(&needle) {
+        if !crate::backend::process::is_vmm_command(line) || !line.contains(&needle) {
             continue;
         }
         let mut tokens = line.split_whitespace();
@@ -3303,7 +3315,7 @@ impl Daemon {
         self.store.get_workspace(name)?.ok_or_else(|| {
             DaemonError::not_found(
                 format!("no workspace named {name:?}"),
-                "run `flint workspace ls` to see workspaces",
+                "run `flintvm workspace ls` to see workspaces",
             )
         })
     }
@@ -3582,7 +3594,7 @@ impl Daemon {
             return Err(DaemonError::bad_request(format!(
                 "invalid workspace name {name:?}: use lowercase letters, digits, '.', '_' or '-' (max 63 chars)"
             ))
-            .with_hint("for example `flint workspace create demo`"));
+            .with_hint("for example `flintvm workspace create demo`"));
         }
         if self.store.get_workspace(&name)?.is_some() || self.store.get_vm_by_name(&name)?.is_some()
         {
@@ -4305,14 +4317,14 @@ impl Daemon {
             }
         }
         let row = self.store.get_vm(&row.info.id)?.ok_or_else(|| {
-            DaemonError::not_found(format!("VM {key} disappeared"), "run `flint ls`")
+            DaemonError::not_found(format!("VM {key} disappeared"), "run `flintvm ls`")
         })?;
         if row.info.state != VmState::Running {
             return Err(DaemonError::conflict(format!(
                 "VM {} is {}, not running",
                 row.info.name, row.info.state
             ))
-            .with_hint(format!("start it first: `flint start {}`", row.info.name)));
+            .with_hint(format!("start it first: `flintvm start {}`", row.info.name)));
         }
         self.vm_touch(&row.info.id);
         Ok(row)
@@ -4500,7 +4512,7 @@ impl Daemon {
                         "commit".into(),
                         "-q".into(),
                         "-m".into(),
-                        "flint workspace snapshot".into(),
+                        "flintvm workspace snapshot".into(),
                     ],
                 ] {
                     let mut full = vec!["git".into(), "-C".into(), workdir2.clone()];
@@ -4768,7 +4780,7 @@ mod tests {
         std::fs::write(assets.join("vmlinux"), b"fake-kernel").unwrap();
         std::fs::write(assets.join("alpine.ext4"), vec![0u8; 16 * 1024]).unwrap();
         let mut cfg = Config::resolve(true, Some(dir.to_path_buf()));
-        cfg.socket = dir.join("flintd.sock");
+        cfg.socket = dir.join("flintvmd.sock");
         cfg.fake_boot_ms = 1;
         cfg.kernel = Some(assets.join("vmlinux"));
         cfg.rootfs = Some(assets.join("alpine.ext4"));
@@ -4793,7 +4805,7 @@ mod tests {
             err.body.error
         );
         let hint = err.body.hint.unwrap_or_default();
-        assert!(hint.contains("flint pull old-image --refresh"), "{hint}");
+        assert!(hint.contains("flintvm pull old-image --refresh"), "{hint}");
         assert!(hint.contains("re-import"), "{hint}");
     }
 
@@ -5455,7 +5467,7 @@ mod tests {
                 .body
                 .hint
                 .unwrap_or_default()
-                .contains("flint port ls")
+                .contains("flintvm port ls")
         );
         // Stopped VMs can queue a port for their next start.
         let stopped = d
@@ -5503,7 +5515,7 @@ mod tests {
             err.body
                 .hint
                 .unwrap_or_default()
-                .contains("flint rm -f web-test"),
+                .contains("flintvm rm -f web-test"),
             "hint must name the exact command"
         );
         let err = d.delete_snapshot("missing-name", false).await.unwrap_err();
@@ -5677,7 +5689,7 @@ mod tests {
 
     #[test]
     fn parses_only_our_vmm_processes() {
-        let table = "  101 /usr/local/bin/flint-vmm --store /tmp/other/vms/abc --name x\n  202 /Users/me/flint/work/cli/target/release/flint-vmm --store /Users/me/.flint/vms/deadbeef --name y /k /r\n  303 /usr/bin/sleep 10\n";
+        let table = "  101 /usr/local/bin/flint-vmm --store /tmp/other/vms/abc --name x\n  202 /Users/me/flint/work/cli/target/release/flintvm-vmm --store /Users/me/.flint/vms/deadbeef --name y /k /r\n  303 /usr/bin/sleep 10\n";
         let got = parse_vmm_procs(table, Path::new("/Users/me/.flint"));
         assert_eq!(got, vec![(202, "deadbeef".to_string())]);
     }

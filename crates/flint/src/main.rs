@@ -1,4 +1,4 @@
-//! flint — microVMs on Apple silicon that feel like `docker run`.
+//! flintvm — microVMs on Apple silicon that feel like `docker run`.
 
 mod cmd_build;
 mod cmd_exec;
@@ -14,6 +14,7 @@ mod daemon;
 mod doctor;
 mod error;
 mod mcp;
+mod migrate;
 mod publish;
 mod term;
 mod ui;
@@ -30,27 +31,27 @@ pub const ABOUT: &str = "MicroVMs on Apple silicon, fast enough to feel local";
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "flint",
+    name = "flintvm",
     version,
     about = ABOUT,
-    long_about = "flint runs Linux microVMs on Apple silicon in well under a second.\n\n\
-                  Get started with `flint run` — it boots the default image and drops you\n\
-                  into a shell. Run a command instead with `flint run alpine -- uname -a`.",
+    long_about = "flintvm runs Linux microVMs on Apple silicon in well under a second.\n\n\
+                  Get started with `flintvm run` — it boots the default image and drops you\n\
+                  into a shell. Run a command instead with `flintvm run alpine -- uname -a`.",
 
     after_help = "Docs: https://flint.hatchway.run/\n\
                   Examples:\n  \
-                  flint run\n  \
-                  flint run alpine -- uname -a\n  \
-                  flint run --name web -p 8080:80\n  \
-                  flint ls\n  \
-                  flint snapshot web --name clean\n  \
-                  flint fork clean -n 3"
+                  flintvm run\n  \
+                  flintvm run alpine -- uname -a\n  \
+                  flintvm run --name web -p 8080:80\n  \
+                  flintvm ls\n  \
+                  flintvm snapshot web --name clean\n  \
+                  flintvm fork clean -n 3"
 )]
 pub struct Cli {
     /// Print machine-readable JSON (read commands).
     #[arg(long, global = true)]
     pub json: bool,
-    /// Daemon socket path (default ~/.flint/flintd.sock).
+    /// Daemon socket path (default ~/.flintvm/flintvmd.sock).
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
     /// Disable colour.
@@ -80,8 +81,8 @@ pub enum Cmd {
     Cp(CpArgs),
     /// Add, remove or list a running VM's published ports.
     Port(PortArgs),
-    /// Stop a VM.
-    Stop(NamesArgs),
+    /// Stop a VM (or every VM with --all).
+    Stop(StopArgs),
     /// Start a stopped VM.
     Start(NamesArgs),
     /// Pause a running VM.
@@ -115,7 +116,7 @@ pub enum Cmd {
     Inspect(NamesArgs),
     /// Show daemon, host and version information.
     Info,
-    /// Check that this Mac can run flint; print fixes for anything missing.
+    /// Check that this Mac can run flintvm; print fixes for anything missing.
     Doctor,
     /// Stream daemon events (state changes, snapshots).
     Events,
@@ -123,7 +124,7 @@ pub enum Cmd {
     Net(NetArgs),
     /// Manage named userspace networks (VM-to-VM by name).
     Network(NetworkArgs),
-    /// Manage the flintd daemon.
+    /// Manage the flintvmd daemon.
     Daemon(DaemonArgs),
     /// Print shell completions.
     Completions(CompletionsArgs),
@@ -131,6 +132,9 @@ pub enum Cmd {
     Version,
     /// Print bundled components, licenses and corresponding-source locations.
     Licenses,
+    /// Move a pre-0.2 ~/.flint store to ~/.flintvm (runs automatically).
+    #[command(hide = true)]
+    Migrate,
 }
 
 #[derive(Args, Debug)]
@@ -374,6 +378,16 @@ pub struct NamesArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct StopArgs {
+    /// VM name(s) or id(s).
+    #[arg(value_name = "NAME", required_unless_present = "all")]
+    pub names: Vec<String>,
+    /// Stop every running or paused VM.
+    #[arg(long, conflicts_with = "names")]
+    pub all: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct RmArgs {
     /// VM name(s) or id(s).
     #[arg(value_name = "NAME", required = true)]
@@ -574,7 +588,7 @@ pub enum ImagesCmd {
     Ls,
     /// Register a prebuilt arm64 ext4 disk as an image.
     Import {
-        /// Name to register (usable with `flint run NAME`).
+        /// Name to register (usable with `flintvm run NAME`).
         #[arg(value_name = "NAME")]
         name: String,
         /// Path to a prebuilt ext4 disk.
@@ -595,22 +609,22 @@ pub enum ImagesCmd {
 pub struct DaemonArgs {
     #[command(subcommand)]
     pub cmd: Option<DaemonCmd>,
-    /// Write the daemon log here (default ~/.flint/logs/flintd.log).
+    /// Write the daemon log here (default ~/.flintvm/logs/flintvmd.log).
     #[arg(long, global = true, value_name = "PATH")]
     pub log: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum DaemonCmd {
-    /// Show whether flintd is running.
+    /// Show whether flintvmd is running.
     Status,
-    /// Start flintd in the background.
+    /// Start flintvmd in the background.
     Start,
-    /// Stop flintd.
+    /// Stop flintvmd.
     Stop,
-    /// Restart flintd.
+    /// Restart flintvmd.
     Restart,
-    /// Install a launchd agent so flintd starts at login.
+    /// Install a launchd agent so flintvmd starts at login.
     Install,
     /// Remove the launchd agent.
     Uninstall,
@@ -661,14 +675,14 @@ impl Ctx {
 fn main() {
     if std::env::args_os().len() == 1 {
         println!(
-            "Get started with flint
+            "Get started with flintvm
 
-  flint doctor                       Check this Mac
-  flint run                          Open a Linux shell (exit to leave)
-  flint workspace create demo --image agent --repo .
+  flintvm doctor                       Check this Mac
+  flintvm run                          Open a Linux shell (exit to leave)
+  flintvm workspace create demo --image agent --repo .
                                      Copy the current Git repo into a workspace
 
-For all commands: flint --help"
+For all commands: flintvm --help"
         );
         return;
     }
@@ -706,6 +720,44 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         })
     };
 
+    // flint 0.1 kept its data in ~/.flint: move it before the first command
+    // that touches the store. While old VMs still run, `stop` talks to the
+    // old daemon so `flint stop --all` can unblock the move.
+    let migrates = !matches!(
+        cli.cmd,
+        Cmd::Completions(_) | Cmd::Version | Cmd::Licenses | Cmd::Migrate
+    );
+    if migrates && migrate::uses_default_store(cli.socket.is_some()) {
+        match migrate::ensure(&ui) {
+            Ok(_) => {}
+            Err(flint_api::legacy::MigrateError::VmsRunning { .. })
+                if matches!(cli.cmd, Cmd::Stop(_)) =>
+            {
+                let Cmd::Stop(args) = cli.cmd else {
+                    unreachable!()
+                };
+                let legacy = flint_api::legacy::Paths::default_for_user().legacy_socket();
+                let code = cmd_vm::stop(
+                    &Ctx {
+                        client: Client::new(legacy),
+                        ui,
+                        json,
+                        quiet,
+                    },
+                    args,
+                )?;
+                if let Err(e) = migrate::ensure(&ui) {
+                    let e = migrate::cli_error(&e);
+                    eprintln!("{} {}", ui.yellow("note:"), e.message);
+                }
+                return Ok(code);
+            }
+            // doctor reports a blocked migration as a check instead.
+            Err(_) if matches!(cli.cmd, Cmd::Doctor) => {}
+            Err(e) => return Err(migrate::cli_error(&e)),
+        }
+    }
+
     match cli.cmd {
         Cmd::Run(args) => cmd_run::run(&ctx(true)?, args),
         Cmd::Ls(args) => cmd_vm::ls(&ctx(true)?, args),
@@ -734,17 +786,28 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
         Cmd::Network(args) => cmd_network::network(&ctx(true)?, args),
         Cmd::Licenses => cmd_system::licenses(&ctx(false)?),
+        Cmd::Migrate => {
+            if !migrate::uses_default_store(cli.socket.is_some()) {
+                ui.say("custom data directory or socket set; nothing to migrate");
+                return Ok(0);
+            }
+            match migrate::ensure(&ui).map_err(|e| migrate::cli_error(&e))? {
+                Some(_) => {}
+                None => ui.say("nothing to migrate"),
+            }
+            Ok(0)
+        }
         Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
         Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),
         Cmd::Completions(args) => {
             use clap::CommandFactory as _;
             let mut cmd = Cli::command();
-            clap_complete::generate(args.shell, &mut cmd, "flint", &mut std::io::stdout());
+            clap_complete::generate(args.shell, &mut cmd, "flintvm", &mut std::io::stdout());
             Ok(0)
         }
         Cmd::Version => {
             println!(
-                "flint {} (api {})",
+                "flintvm {} (api {})",
                 env!("CARGO_PKG_VERSION"),
                 flint_api::API_VERSION
             );

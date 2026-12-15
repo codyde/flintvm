@@ -139,7 +139,7 @@ pub struct NetConfig {
     /// the default LAN/metadata block (see `policy.rs`).
     pub policy: Policy,
     /// Emit one JSON `{"event":"net.denied",...}` line to stderr per denial, so
-    /// flintd can forward it on its event stream.
+    /// flintvmd can forward it on its event stream.
     pub emit_denial_events: bool,
     /// Named-network overlay membership (None for an isolated VM).
     pub overlay: Option<OverlayConfig>,
@@ -586,7 +586,7 @@ impl NetStack {
     }
 
     /// Shared named-network overlay directory (clone into the VMM control
-    /// handler so flintd can push membership updates).
+    /// handler so flintvmd can push membership updates).
     pub fn overlay_directory(&self) -> Option<overlay::PeerDirectoryHandle> {
         self.cfg.overlay.as_ref().map(|ov| ov.directory.clone())
     }
@@ -615,7 +615,7 @@ impl NetStack {
     }
 
     /// Append an audit entry; emit a `net.denied` event for denials when the
-    /// config asks for it (flintd forwards those to its event stream).
+    /// config asks for it (flintvmd forwards those to its event stream).
     fn audit(
         &mut self,
         action: &str,

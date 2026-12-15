@@ -2,16 +2,16 @@
 //!
 //! Two paths feed fresh host entropy into the restored guest CRNG:
 //!
-//! 1. `sync` (vsock port 5252, JSON framed) — used by flintd after every
+//! 1. `sync` (vsock port 5252, JSON framed) — used by flintvmd after every
 //!    snapshot restore/fork. `RNDADDENTROPY` mixes the bytes into the kernel
 //!    input pool, then `RNDRESEEDCRNG` forces an immediate CRNG reseed. Both
 //!    ioctls must succeed before the agent replies `synced`; otherwise the
-//!    request errors and flintd fails the fork/restore closed.
+//!    request errors and flintvmd fails the fork/restore closed.
 //! 2. The VMM's raw push (vsock port [`RESEED_PORT`]) — a 37-byte `VMID`
-//!    frame sent directly by `flint-vmm` right after restore, before/alongside
+//!    frame sent directly by `flintvm-vmm` right after restore, before/alongside
 //!    the agent sync. The agent credits the entropy, forces a CRNG reseed and
 //!    replies `OK\n`; the VMM only logs a successful push after the ack.
-//!    Older images have no listener on this port, which is why flintd's
+//!    Older images have no listener on this port, which is why flintvmd's
 //!    feature-gated `sync` (plus the VMGenID interrupt) is the authoritative
 //!    path.
 

@@ -22,21 +22,18 @@ use crate::progress::{Phase, Progress, ProgressSink};
 use crate::reference::Reference;
 use crate::registry::{RegistryClient, sha256_file};
 
-/// Default content-addressed store: `~/.flint/images`.
+/// Default content-addressed store: `~/.flintvm/images`.
 pub fn default_store_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FLINT_IMAGE_STORE") {
+    if let Some(dir) = flint_api::env::var_os("IMAGE_STORE") {
         return PathBuf::from(dir);
     }
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".flint").join("images"),
-        None => PathBuf::from(".flint/images"),
-    }
+    flint_api::default_data_dir().join("images")
 }
 
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
-    /// Agent binary injected at `/sbin/flint-agent`. When `None`, $FLINT_AGENT
-    /// or `~/.flint/assets/flint-agent` is used.
+    /// Agent binary injected at `/sbin/flint-agent`. When `None`, $FLINTVM_AGENT
+    /// or `~/.flintvm/assets/flint-agent` is used.
     pub agent: Option<PathBuf>,
     /// Destination path inside the image.
     pub agent_dest: PathBuf,
@@ -51,7 +48,7 @@ pub struct BuildOptions {
     /// Parallel layer downloads.
     pub layer_threads: usize,
     /// How long a cached tag resolution stays valid (default 10 minutes;
-    /// `FLINT_MANIFEST_TTL_SECS` overrides). 0 disables the cache.
+    /// `FLINTVM_MANIFEST_TTL_SECS` overrides). 0 disables the cache.
     pub manifest_ttl_secs: u64,
     /// Ignore cached resolutions and contact the registry.
     pub refresh: bool,
@@ -74,16 +71,15 @@ impl Default for BuildOptions {
 }
 
 /// Default tag-resolution cache lifetime: 10 minutes, or
-/// `$FLINT_MANIFEST_TTL_SECS`. 0 disables caching.
+/// `$FLINTVM_MANIFEST_TTL_SECS`. 0 disables caching.
 pub fn default_manifest_ttl_secs() -> u64 {
-    std::env::var("FLINT_MANIFEST_TTL_SECS")
-        .ok()
+    flint_api::env::var("MANIFEST_TTL_SECS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(600)
 }
 
 /// The image `flint-image pull` uses when no reference is given. It is the
-/// smallest common base and makes `flint run alpine` fast on the second run.
+/// smallest common base and makes `flintvm run alpine` fast on the second run.
 pub const DEFAULT_IMAGE: &str = "alpine";
 
 /// A built image: metadata plus the base disk and flattened tar paths.
@@ -873,12 +869,10 @@ fn resolve_agent(opts: &BuildOptions) -> Result<PathBuf> {
         vec![path.clone()]
     } else {
         let mut candidates = Vec::new();
-        if let Some(env) = std::env::var_os("FLINT_AGENT") {
+        if let Some(env) = flint_api::env::var_os("AGENT") {
             candidates.push(PathBuf::from(env));
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(PathBuf::from(home).join(".flint/assets/flint-agent"));
-        }
+        candidates.push(flint_api::default_data_dir().join("assets/flint-agent"));
         candidates
     };
     for candidate in &candidates {
@@ -1050,7 +1044,7 @@ fn inject_flint_bits(
 }
 
 /// Public view of the files flint writes under `/etc/flint` (used by the
-/// daemon's `flint build` to write the same bytes into a built image).
+/// daemon's `flintvm build` to write the same bytes into a built image).
 pub fn config_files(config: &ImageConfig) -> Vec<(String, Vec<u8>)> {
     flint_config_files(config)
 }

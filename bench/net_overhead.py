@@ -75,7 +75,7 @@ def main():
 
     load, vmms = loadavg(), foreign_vmms()
     clean = load < 8 and vmms == 0
-    print(f"environment: load {load:.2f}, {vmms} flint-vmm processes -> "
+    print(f"environment: load {load:.2f}, {vmms} flintvm-vmm processes -> "
           f"{'CLEAN' if clean else 'DIRTY'}")
 
     vm = Vm("overhead", policy="allow:10.0.2.2/32")

@@ -20,7 +20,7 @@
 //! empty ext4 and populate it entirely through `debugfs` (`mkdir`, `write`,
 //! `symlink`, `ln`, `mknod`, `sif`, `ea_set`). Names never touch the host
 //! filesystem, so case collisions and other APFS name restrictions disappear.
-//! `FLINT_DEBUGFS_POPULATE=1` forces this backend for testing.
+//! `FLINTVM_DEBUGFS_POPULATE=1` forces this backend for testing.
 
 use std::collections::HashSet;
 #[cfg(target_os = "macos")]
@@ -47,13 +47,13 @@ impl ToolPaths {
     /// Explicit overrides win. Release installs use their own tools; only
     /// source builds and older layouts should need system discovery.
     pub fn discover() -> Result<Self> {
-        let mke2fs = std::env::var_os("FLINT_MKE2FS")
+        let mke2fs = flint_api::env::var_os("MKE2FS")
             .map(PathBuf::from)
             .or_else(|| {
-                let exe = std::env::current_exe().ok()?;
-                let dir = exe.parent()?.parent()?.join("share/flint");
-                let tool = dir.join("mke2fs");
-                is_executable(&tool).then_some(tool)
+                flint_api::share_dirs()
+                    .into_iter()
+                    .map(|dir| dir.join("mke2fs"))
+                    .find(|tool| is_executable(tool))
             })
             .or_else(|| {
                 [
@@ -71,7 +71,7 @@ impl ToolPaths {
             })
             .or_else(|| find_in_path("mke2fs"))
             .ok_or_else(|| {
-                Error::Other("mke2fs not found. Reinstall flint or set FLINT_MKE2FS".into())
+                Error::Other("mke2fs not found. Reinstall flintvm or set FLINTVM_MKE2FS".into())
             })?;
 
         if !is_executable(&mke2fs) {
@@ -80,7 +80,7 @@ impl ToolPaths {
                 mke2fs.display()
             )));
         }
-        let debugfs = std::env::var_os("FLINT_DEBUGFS")
+        let debugfs = flint_api::env::var_os("DEBUGFS")
             .map(PathBuf::from)
             .or_else(|| {
                 let sibling = mke2fs.with_file_name("debugfs");
@@ -89,7 +89,7 @@ impl ToolPaths {
             .or_else(|| find_in_path("debugfs"))
             .ok_or_else(|| {
                 Error::Other(format!(
-                    "debugfs not found next to {}; install e2fsprogs or set FLINT_DEBUGFS",
+                    "debugfs not found next to {}; install e2fsprogs or set FLINTVM_DEBUGFS",
                     mke2fs.display()
                 ))
             })?;
@@ -156,7 +156,7 @@ pub fn build_ext4(
         file.sync_all().ok();
     }
 
-    let force_debugfs = std::env::var_os("FLINT_DEBUGFS_POPULATE").is_some();
+    let force_debugfs = flint_api::env::var_os("DEBUGFS_POPULATE").is_some();
     let use_debugfs = force_debugfs || (cfg!(target_os = "macos") && has_case_collisions(tar)?);
 
     if use_debugfs {
@@ -277,7 +277,7 @@ fn has_case_collisions(tar_path: &Path) -> Result<bool> {
 
 /// Populate an empty ext4 entirely with `debugfs`, so image paths never touch
 /// the host filesystem. Used when staging would collide on case-insensitive
-/// APFS (and forced by `FLINT_DEBUGFS_POPULATE=1`).
+/// APFS (and forced by `FLINTVM_DEBUGFS_POPULATE=1`).
 fn populate_with_debugfs(
     tar_path: &Path,
     disk: &Path,
@@ -499,7 +499,7 @@ fn extract_flattened(
     let mut seen_case_folded: HashSet<String> = HashSet::new();
     let mut xattr_counter = 0usize;
     let mut entries = 0usize;
-    let case_sensitive_fs = std::env::var_os("FLINT_CASE_SENSITIVE_STORE").is_some();
+    let case_sensitive_fs = flint_api::env::var_os("CASE_SENSITIVE_STORE").is_some();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -687,7 +687,7 @@ fn shell_quote_path(path: &Path) -> String {
 }
 
 /// Pick the image size: content plus a little filesystem overhead and the
-/// configured headroom, but never below the default (2 GiB for flint).
+/// configured headroom, but never below the default (2 GiB for flintvm).
 pub fn choose_disk_size(
     content_bytes: u64,
     requested: Option<u64>,

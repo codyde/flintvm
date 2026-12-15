@@ -13,7 +13,7 @@ use crate::term;
 pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
     if args.cmd.is_empty() && !args.tty {
         return Err(CliError::new("exec needs a command").hint(
-            "for example `flint exec NAME -- uname -a`, or `flint exec -t NAME` for a shell",
+            "for example `flintvm exec NAME -- uname -a`, or `flintvm exec -t NAME` for a shell",
         ));
     }
     let vm = ctx
@@ -23,13 +23,13 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
     if !vm.agent {
         return Err(
             CliError::new(format!("VM {} has no reachable guest agent", vm.name))
-                .hint(format!("`flint logs {}` shows the console", vm.name)),
+                .hint(format!("`flintvm logs {}` shows the console", vm.name)),
         );
     }
 
     if args.tty {
         let argv = if args.cmd.is_empty() {
-            vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())]
+            vec![flint_api::env::var("SHELL").unwrap_or_else(|| "/bin/sh".into())]
         } else {
             args.cmd
         };
@@ -109,14 +109,14 @@ pub fn exec(ctx: &Ctx, args: crate::ExecArgs) -> Result<i32, CliError> {
     let _ = out.flush();
     let _ = err.flush();
     if let Some(m) = agent_error {
-        return Err(CliError::new(m).hint("`flint logs` shows the guest console"));
+        return Err(CliError::new(m).hint("`flintvm logs` shows the guest console"));
     }
     Ok(if broken_pipe { 0 } else { status.code() })
 }
 
 pub fn shell(ctx: &Ctx, args: crate::ShellArgs) -> Result<i32, CliError> {
     let argv = if args.cmd.is_empty() {
-        vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())]
+        vec![flint_api::env::var("SHELL").unwrap_or_else(|| "/bin/sh".into())]
     } else {
         args.cmd
     };
@@ -197,7 +197,7 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
                             "cannot copy {vm}:{guest}: {}",
                             String::from_utf8_lossy(&tar.stderr).trim()
                         ))
-                        .hint("flint cp copies files and directories; the guest needs tar"));
+                        .hint("flintvm cp copies files and directories; the guest needs tar"));
                     }
                     extract_tar(&dst, &tar.stdout)?;
                     if !ctx.quiet {
@@ -281,10 +281,10 @@ pub fn cp(ctx: &Ctx, args: crate::CpArgs) -> Result<i32, CliError> {
         }
         (Some(_), Some(_)) => Err(
             CliError::new("copying between two VMs is not supported yet")
-                .hint("copy through the host: `flint cp a:/x .` then `flint cp ./x b:/x`"),
+                .hint("copy through the host: `flintvm cp a:/x .` then `flintvm cp ./x b:/x`"),
         ),
         (None, None) => Err(CliError::new("one side of cp must be NAME:/path")
-            .hint("for example `flint cp ./file.txt web:/tmp/file.txt`")),
+            .hint("for example `flintvm cp ./file.txt web:/tmp/file.txt`")),
     }
 }
 
@@ -388,7 +388,7 @@ fn remote_side(arg: &str) -> Option<(String, String)> {
     Some((name.to_string(), path.to_string()))
 }
 
-/// `flint connect NAME PORT`: raw stdio ↔ guest vsock port, like `nc`.
+/// `flintvm connect NAME PORT`: raw stdio ↔ guest vsock port, like `nc`.
 pub fn connect(ctx: &Ctx, args: crate::ConnectArgs) -> Result<i32, CliError> {
     let session = ctx
         .client

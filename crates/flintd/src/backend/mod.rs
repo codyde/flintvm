@@ -1,7 +1,7 @@
 //! VM backends. The daemon owns lifecycle and state; a backend owns the thing
 //! that actually runs a guest. Two implementations:
 //!
-//! - [`process::ProcessBackend`] spawns one `flint-vmm` process per VM (HVF
+//! - [`process::ProcessBackend`] spawns one `flintvm-vmm` process per VM (HVF
 //!   permits one VM per process).
 //! - [`fake::FakeBackend`] simulates VMs, consoles and the guest agent
 //!   in-process so the daemon, client and CLI can be tested anywhere, including
@@ -83,7 +83,7 @@ pub struct StartSpec {
     pub store: PathBuf,
     pub vsock_uds: PathBuf,
     pub control_sock: PathBuf,
-    /// Guest console (what `flint logs` shows).
+    /// Guest console (what `flintvm logs` shows).
     pub console_log: PathBuf,
     /// VMM diagnostics + machine-readable events.
     pub vmm_log: PathBuf,
@@ -95,7 +95,7 @@ pub struct StartSpec {
     pub ports: Vec<flint_api::PortMapping>,
     /// "user", "socket_vmnet" or "none".
     pub net: Option<String>,
-    /// Named-network membership file (`--net-config`), written by flintd.
+    /// Named-network membership file (`--net-config`), written by flintvmd.
     pub network_config: Option<PathBuf>,
     /// Host directory shares passed as `--share volN=HOST[:ro]`.
     pub volumes: Vec<flint_api::Volume>,
@@ -111,9 +111,9 @@ pub struct StartSpec {
     pub on_fork: Option<String>,
     /// `/run/flint/env` overrides for a fork (cleared when empty on forks).
     pub fork_env: BTreeMap<String, String>,
-    /// 0-based fork index exported as FLINT_FORK_INDEX.
+    /// 0-based fork index exported as FLINTVM_FORK_INDEX.
     pub fork_index: Option<u32>,
-    /// Parent identifier (`vm/snapshot`) exported as FLINT_PARENT.
+    /// Parent identifier (`vm/snapshot`) exported as FLINTVM_PARENT.
     pub fork_parent: Option<String>,
     /// Reject restores when the guest agent cannot confirm an immediate CRNG
     /// reseed (old images fall back to VMGenID-only otherwise).

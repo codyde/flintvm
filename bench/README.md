@@ -1,6 +1,6 @@
 # bench/
 
-Performance and soak benchmarks for flint. See [docs/benchmarks.md](../docs/benchmarks.md)
+Performance and soak benchmarks for flintvm. See [docs/benchmarks.md](../docs/benchmarks.md)
 for the methodology and results.
 
 ```sh
@@ -18,7 +18,7 @@ zero resident `memory.bin` pages with `mincore`.
 
 `bench.py` is Python-3-stdlib only and must run on the Mac (HVF). It builds the
 static aarch64-musl guest agent and a throwaway Alpine rootfs with
-`/sbin/flint-agent`, drives `flint-vmm` directly with absolute paths, and measures
+`/sbin/flint-agent`, drives `flintvm-vmm` directly with absolute paths, and measures
 to the first agent `pong` on vsock 5252. Results are JSON in `results/`
 (mirrored to `~/flint/work/bench/results/` so a worktree sync cannot lose them);
 `report.py` turns them into self-contained HTML with inline SVG charts, plus two

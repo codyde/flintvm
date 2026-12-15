@@ -3,7 +3,7 @@
 #
 #   bench/wait-quiet.sh            # on the Mac; detached use: nohup ... &
 #
-# A window is: 1-min load average < MAX_LOAD and zero flint-vmm processes this
+# A window is: 1-min load average < MAX_LOAD and zero flintvm-vmm processes this
 # script did not start (checked before each run; bench.py re-checks per section).
 # Writes to LOG and exits 2 if no window appears within MAX_WAIT_H hours.
 set -uo pipefail
@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 end=$((SECONDS + MAX_WAIT_H * 3600))
 while [ "$SECONDS" -lt "$end" ]; do
   l=$(sysctl -n vm.loadavg | awk '{print $2}')
-  f=$(pgrep -f flint-vmm | wc -l | tr -d ' ')
+  f=$(pgrep -f "flint(vm)?-vmm" | wc -l | tr -d ' ')
   if awk -v l="$l" -v m="$MAX_LOAD" 'BEGIN{exit !(l < m)}' && [ "$f" -eq 0 ]; then
     echo "[$(date '+%F %T')] gate open: load=$l foreign=$f; starting suite" >>"$LOG"
     python3 bench/bench.py all \

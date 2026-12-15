@@ -41,7 +41,7 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
     }
     if vms.is_empty() {
         ctx.ui
-            .say(&ctx.ui.dim("no VMs — create one with `flint run alpine`"));
+            .say(&ctx.ui.dim("no VMs — create one with `flintvm run alpine`"));
         return Ok(0);
     }
     if args.tree {
@@ -163,7 +163,7 @@ pub fn start(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
         let vm = ctx.client.start_vm(name).map_err(CliError::from_client)?;
         if vm.rng_reseed.as_deref() == Some("vmgenid-only") {
             ctx.ui.warn(&format!(
-                "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
                 vm.image
             ));
         }
@@ -186,9 +186,23 @@ pub fn start(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     Ok(0)
 }
 
-pub fn stop(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
+pub fn stop(ctx: &Ctx, args: crate::StopArgs) -> Result<i32, CliError> {
+    let names = if args.all {
+        let vms = ctx.client.list_vms().map_err(CliError::from_client)?;
+        let live: Vec<String> = vms
+            .into_iter()
+            .filter(|vm| !matches!(vm.state, VmState::Stopped | VmState::Error))
+            .map(|vm| vm.name)
+            .collect();
+        if live.is_empty() && !ctx.quiet && !ctx.json {
+            ctx.ui.say(&ctx.ui.dim("no running VMs"));
+        }
+        live
+    } else {
+        args.names
+    };
     let mut out = Vec::new();
-    for name in &args.names {
+    for name in &names {
         let vm = ctx.client.stop_vm(name).map_err(CliError::from_client)?;
         if !ctx.quiet {
             ctx.ui.say(&format!(
