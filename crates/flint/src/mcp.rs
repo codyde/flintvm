@@ -235,6 +235,17 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 mounts,
                 ports,
                 net: s("net"),
+                network: s("network"),
+                aliases: args
+                    .get("aliases")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 env,
                 secrets,
                 host_repo: s("host_repo"),
@@ -341,6 +352,17 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .map(|m| {
                         m.iter()
                             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                network: s("network"),
+                aliases: args
+                    .get("aliases")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
                             .collect()
                     })
                     .unwrap_or_default(),

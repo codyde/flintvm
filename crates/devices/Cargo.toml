@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Device models for ignition: serial, virtio-blk/net/vsock, GIC (WIP)"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_devices"

@@ -1051,6 +1051,7 @@ mod tests {
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
             net: Some("none".into()),
+            network_config: None,
             volumes: vec![],
             boot_timeout_ms: 5_000,
             expect_agent: true,

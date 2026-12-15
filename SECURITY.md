@@ -57,6 +57,31 @@ private keys or personal data; redact logs.
   snapshots and talk to the daemon).
 - Port forwards reachable from your LAN: the userspace NAT binds local
   interfaces by design. Do not publish ports you would not expose.
+- Named-network peers are mutually trusting. VMs attached to the same named
+  network can reach each other by name/alias and raw overlay IP over TCP/UDP
+  **regardless of each VM's `--net` egress policy** (including
+  `--net none --network NAME` or an `allow:<...>` allowlist); attaching both is
+  the explicit opt-in. A plain `--net none` without `--network` is the stronger
+  boundary: the VM boots with **no network device at all** (only loopback), not
+  a policy-blocked NIC. There is no per-connection authentication, encryption or
+  ACL inside a network beyond membership, and the data path is a same-user host
+  unix socket under the 0700 run directory. Treat a network as a trust group and
+  keep mutually untrusted VMs on different networks or no network.
+  Cross-network traffic is denied in the gateway (all `10.89.0.0/16` addresses
+  not in this VM's live directory are reset/prohibited/audited as `isolated`).
+  `flintd` owns the directory and may push membership updates over each VMM's
+  control socket; a compromised VMM or local same-user process could spoof a
+  peer handshake source address (same-user processes are already in scope for
+  the API/socket and snapshots). See `docs/NETWORKING.md` and
+  `docs/SECURITY.md`.
+- Cross-VM access via the host loopback (`10.0.2.2:<published port>`) is
+  available from any VM with a userspace NIC whenever a target VM publishes a
+  port; the guest-side target is reachable to any such VM (and, with
+  `0.0.0.0:HOST:GUEST`, the LAN). Publishing is deliberate; unpublished services
+  have no inbound path. Host-mediated guest→host traffic still obeys the calling
+  VM's egress policy for `10.0.2.2`. A plain `--net none` VM has no NIC and
+  cannot dial host ports at all (host→guest published forwards still work via
+  the agent vsock).
 - Snapshot confidentiality: `memory.bin` and `disk.img` are plaintext and can
   contain credentials. There is no encryption at rest yet. Flip-side of the
   threat model: managed-secret scrubbing before snapshots is fail-closed for
@@ -88,6 +113,12 @@ private keys or personal data; redact logs.
   `strict_reseed` to fail closed instead. Requested `--on-fork`/`--env`
   features always fail closed when the agent lacks them. See
   `docs/SECURITY.md` for guarantees and residual window.
+- Named networks keep isolation in `flint-net` (no flintd data-plane relay):
+  the gateway answers local DNS only from the flintd-pushed directory and only
+  opens TCP/UDP to live same-network peer VMMs (`peer.sock`/`udp.sock` under the
+  0700 run directory); all other `10.89.0.0/16` destinations are refused before
+  egress policy checks. `flintd` runs a best-effort directory push over each
+  VMM's authenticated-by-0700-dir control socket.
 
 ## If you are unsure
 

@@ -47,7 +47,12 @@ fi
 
 echo "==> configuring linux-$KERNEL_VERSION (arm64, LLVM=$LLVM)"
 cp "$here/config-flint-aarch64" "$SRC/.config"
-make -C "$SRC" ARCH=arm64 LLVM="$LLVM" olddefconfig >/dev/null
+# Kbuild assigns RUSTC = rustc unconditionally (the environment is ignored),
+# so a host rustc leaks into CONFIG_RUSTC_VERSION / CONFIG_RUSTC_HAS_* probes,
+# and with CONFIG_IKCONFIG those changes alter the Image. Pass the override on
+# the make command line so the build does not depend on whether rustc exists.
+RUST_OFF=(RUSTC=/bin/false HOSTRUSTC=/bin/false)
+make -C "$SRC" ARCH=arm64 LLVM="$LLVM" "${RUST_OFF[@]}" olddefconfig >/dev/null
 
 # The checked-in config is the resolved, dependency-correct one. A new compiler
 # legitimately changes probes such as CONFIG_CLANG_VERSION or RUSTC_HAS_*; those
@@ -82,7 +87,7 @@ export KBUILD_BUILD_USER=flint
 export KBUILD_BUILD_HOST=flint
 export KBUILD_BUILD_VERSION=1
 export SOURCE_DATE_EPOCH=1704067200
-make -C "$SRC" ARCH=arm64 LLVM="$LLVM" -j"$JOBS" Image
+make -C "$SRC" ARCH=arm64 LLVM="$LLVM" "${RUST_OFF[@]}" -j"$JOBS" Image
 
 cp "$SRC/arch/arm64/boot/Image" "$ASSET.part"
 mv "$ASSET.part" "$ASSET"

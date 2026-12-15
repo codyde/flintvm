@@ -51,6 +51,37 @@ All notable changes to flint are documented here. The format follows
   when missing, and fail only when actually requested. Documented in
   `SECURITY.md`.
 
+- **Named networks: VM-to-VM by name.** `flint network create NAME` / `ls` /
+  `rm` manage private `10.89.N.0/24` overlay networks; `run`, `fork`,
+  `workspace create` and `workspace fork` accept `--network NAME` and repeatable
+  `--alias NAME` (plus additive API fields `network`/`aliases` on create/fork
+  requests and `network`/`network_ip`/`aliases` on `VmInfo`). Running members
+  resolve each other by VM name or alias through the existing userspace DNS
+  (`10.0.2.3`); the VM's own name resolves to `127.0.0.1`. TCP goes directly
+  between VMMs over a per-member `peer.sock` (unix stream, peer overlay IP/port
+  preserved) and UDP over `udp.sock` (framed unix datagrams, ≤1472-byte payload);
+  flintd owns the address plan and pushes live membership over the additive
+  `net_directory` VMM control op. No sudo, no new daemon/helper, no flintd data
+  path. Different networks and network-less VMs stay isolated (all non-directory
+  `10.89.0.0/16` traffic is refused before egress policy). Same-network peers
+  are allowed even under `--net none --network NAME`/allowlists (documented as
+  a trust group); all other egress still obeys `--net`. Plain `--net none`
+  without `--network` keeps the stronger old behavior: **no network device at
+  all** (only loopback); `--net none --network NAME` is the case that gets a
+  userspace NIC with policy `none` for peer-only traffic. Forks/restores
+  inherit the network and get their own name/overlay IP and fresh gateway stack
+  while the guest keeps its private `10.0.2.15/24`, so a clone never wakes with
+  the parent's overlay identity or needs guest network reconfiguration. Docs:
+  `docs/NETWORKING.md` (architecture,
+  isolation, egress semantics, measured M1 throughput/latency),
+  `docs/SECURITY.md`, `SECURITY.md`, `docs/CLI.md`; tests:
+  `crates/flint-net/tests/overlay.rs`, `tests/net-vm-e2e.sh` (postgres +
+  `psql -h db`, isolation, 2 forks, workspace, perf).
+- **Reaching one VM from another via the host (works today):** documented in
+  `docs/NETWORKING.md` — publish a guest port with `-p HOST:GUEST` and dial
+  `10.0.2.2:<HOST>` from any other VM, with the port namespace, egress-policy
+  and security caveats spelled out.
+
 ### Fixed
 
 - `flint connect` no longer discards bytes that arrive together with the HTTP
@@ -169,6 +200,15 @@ All notable changes to flint are documented here. The format follows
 
 ### Performance
 
+- **Named-network VM-to-VM performance (M1, 2 vCPU/512 MiB Alpine VMs, release):**
+  TCP round-trip latency median 0.102–0.141 ms (p95 0.16–0.18 ms, 2000 round
+  trips, 3 runs; earlier same-code set 0.133–0.163 ms); 64 MiB one-way TCP
+  throughput 199.9–203.0 MiB/s (median 200.4; earlier set 174–191 MiB/s);
+  `psql -h db` query round trip median 0.233 ms (earlier set 0.186 ms).
+  Conditions and method are in `docs/NETWORKING.md`; measured on the shared
+  testbed with `bench/netprobe.rs`. Host AF_UNIX default buffers on macOS are 8 KiB per
+  direction, which capped the same path at ~18 MiB/s; peer sockets are widened
+  to 1 MiB and TCP socket buffers raised from 64 KiB to 128 KiB per direction.
 - **Cold-cache snapshot restore: 49–53 ms → 25–34 ms p50 with snapshot files
   evicted** (rootless `msync(MS_INVALIDATE)` method, `mincore`-verified; see
   `docs/benchmarks.md`). Restore maps the sparse `memory.bin` `MAP_PRIVATE` and previously paid one

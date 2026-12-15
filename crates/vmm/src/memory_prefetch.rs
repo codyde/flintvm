@@ -1,3 +1,5 @@
+// Copyright 2026 the flint authors. Licensed under Apache-2.0.
+// Original flint code (not derived from ignition).
 //! Prefetch a snapshot's allocated guest-RAM extents before the vCPUs run.
 //!
 //! Snapshot `memory.bin` files are sparse: only pages with non-zero bytes are

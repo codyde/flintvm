@@ -15,16 +15,216 @@ the same model as qemu's slirp and gvproxy/gvisor-tap-vsock: the guest sees a
 normal Ethernet NIC, and the host sees ordinary sockets owned by the VMM
 process.
 
+Every VM's guest interface stays `10.0.2.15/24` on its own private synthetic
+LAN. There are two ways to connect one VM to another:
+
+* **Named networks** (preferred): join both VMs to the same network and talk by
+  VM name (or `--alias`) over direct TCP/UDP — see [Named networks](#named-networks-vm-to-vm-by-name).
+* **Through the host** (works with no extra setup, one VM publishes a port and
+  the other dials `10.0.2.2:<host port>`) — see [Reaching one VM from another
+  via the host](#reaching-one-vm-from-another-via-the-host).
+
+## Reaching one VM from another via the host
+
+This path needs no named network and works in every flint version with the
+default userspace backend. Because each guest's `10.0.2.2` is its gateway and
+maps to the **host's loopback**, a port published on the host is reachable from
+any other VM as `10.0.2.2:<published host port>`:
+
+```
+# VM "db": publish guest port 5432 as host loopback port 15432
+flint run -d --name db -p 15432:5432 postgres
+
+# VM "web" (with a userspace NIC, e.g. default user): connect to 10.0.2.2:15432
+flint run -- sh -c 'nc -zv 10.0.2.2 15432'
+```
+
+`-p HOST:GUEST` binds `127.0.0.1:HOST` on the Mac by default and forwards to
+`10.0.2.15:GUEST` through the resident guest-agent forwarder. `0.0.0.0:HOST:GUEST`
+exposes it to the host's LAN (think twice). The guest-side target should listen
+on `0.0.0.0` in the guest; the agent's `tcp_connect` connects to `127.0.0.1:GUEST`
+inside that VM.
+
+Properties and limits of the host-mediated path:
+
+* **Works today, no name resolution.** The other VM dials `10.0.2.2` (or its own
+  gateway address) and the published host port; it cannot use the VM name. If a
+  port is not published, there is no inbound path.
+* **Host port namespace is global.** Two VMs cannot publish the same host port
+  at once (`flint` refuses the conflict). Forks start without forwards.
+* **Traffic goes through the host.** The connection is guest → VMM gateway →
+  host loopback → `flintd` forwarder → guest agent vsock → guest service, which
+  adds a copy and two userspace round trips compared with a named network.
+* **Egress policy still applies to `10.0.2.2`.** In `full` mode the gateway maps
+  `10.0.2.2` to host loopback by design; in `allow` mode add
+  `10.0.2.2/32` (or the published path via CIDR) to reach it; with policy
+  `none` (for example `--net none --network NAME`, or `flint net policy NAME
+  none`) guest→`10.0.2.2` is blocked, although host→guest published forwards
+  still work. A VM booted with plain `--net none` (no `--network`) has **no
+  network device at all**, so it cannot dial host ports or anything else;
+  host→guest published forwards still work because they use the agent vsock.
+  Named networks are the right tool when one VM must call another under an
+  allowlist or `--net none --network NAME`.
+* **Host-security note:** publishing a port opens it on the Mac's loopback
+  (every local process/VM can reach it); `0.0.0.0:HOST:GUEST` opens it to the
+  LAN. See [docs/SECURITY.md](SECURITY.md).
+
+## Named networks: VM-to-VM by name
+
+A named network is an explicit trust group of VMs. Create it once, attach VMs
+with `--network NAME` (and optionally one or more DNS aliases), and running
+members resolve each other by VM name or alias through the existing userspace
+DNS at `10.0.2.3`:
+
+```
+flint network create app
+flint network ls                            # NAME SUBNET VMS AGE
+
+flint run -d --name db --network app --alias database postgres
+flint run -d --name web --network app nginx
+flint exec web -- psql -h database ...      # resolves db/database -> direct TCP
+flint exec web -- nslookup db               # -> 10.89.1.2
+
+# Workspaces and forks inherit/join network membership too
+flint workspace create dev --network app --alias devbox
+flint fork db -n 2 --name-prefix replica-   # joins app unless --network overrides
+flint fork db --network other --alias standby   # move a fork to another network
+```
+
+* `flint network create NAME` allocates the next private overlay subnet
+  `10.89.N.0/24` (`N = 1..254`); `rm NAME` refuses while any VM or snapshot still
+  references it.
+* `--network NAME` and repeatable `--alias NAME` are accepted by `run`, `fork`,
+  `workspace create` and `workspace fork`. Aliases are lowercase VM-name syntax,
+  unique within the network (against both VM names and other aliases); a VM's own
+  name resolves to `127.0.0.1` inside itself. Forks inherit the snapshot's
+  network by default, get a fresh overlay IP and their own name; `--alias` on a
+  fork is single-clone only.
+* **DNS:** each VM's gateway answers a query whose name/alias matches a running
+  member of its own network with an `A` record (`TTL 5s`) and `NOERROR`/no
+  answers for non-`A` types; local network names win over host DNS. Unknown names
+  are handled by the normal egress policy/DNS filtering. Other networks' names
+  are not in the directory, so they never resolve (or fall through to host DNS).
+* **TCP and UDP:** the source gateway intercepts destinations in `10.89.0.0/16`.
+  For a running same-network peer it opens a direct unix-socket connection to
+  that peer VMM's `peer.sock` (TCP) or sends a framed unix datagram to its
+  `udp.sock` (UDP) and the target VMM connects/delivers into its own guest with
+  the peer's overlay IP/port preserved. There is no `flintd` relay and no host
+  IP socket in the data path.
+* **Isolation:** any `10.89.0.0/16` address that is not a live member of *this*
+  VM's network is denied before the egress policy is consulted (TCP reset, UDP
+  ICMP administratively prohibited, audited as `isolated: address is not a peer
+  on this VM's network`). A VM with no `--network` is isolated the same way. Two
+  VMs on different networks cannot reach each other by name or raw overlay IP.
+* **Egress policy:** same-network peer traffic is **allowed even under
+  `--net none --network NAME` or an `allow:<...>` allowlist** — attaching to a
+  network is the explicit opt-in, and the network is a trust boundary. All
+  non-peer traffic (internet, host `10.0.2.2`, other overlay addresses) still
+  obeys the VM's `--net` policy; DNS for peer names is answered locally before
+  policy filtering. `socket_vmnet` has no policy/directory engine and cannot be
+  combined with `--network`. A plain `--net none` without `--network` boots
+  with **no network device at all** (only loopback exists), so there is no NIC
+  to route peers or anything else; `--net none --network NAME` is the case that
+  keeps the userspace NIC with policy `none` for peer-only traffic. Live policy
+  `none` (`flint net policy NAME none` / JSON `{"mode":"none"}`) likewise keeps
+  an existing userspace NIC and blocks all egress.
+* **Live membership:** flintd writes `vm_dir/net.json` (`--net-config`) before
+  each start/restore and pushes the current running-member directory over the
+  additive VMM control op `{"op":"net_directory","members":[...]}` whenever a VM
+  starts, stops, exits or is removed. A stopped/removed VM's name stops resolving
+  and its overlay IP is refused; a restarted VM keeps its persisted overlay IP,
+  and forks/restarts receive the live directory at boot.
+
+### Architecture and why this design
+
+**Recommendation: flintd-owned directory + per-network overlay IPs, with a
+direct VMM-to-VMM unix-socket data path.** Concretely:
+
+* flintd is the control plane: network records (name, `10.89.N.0/24` subnet),
+  VM membership/aliases, persisted overlay IPs, and the live member directory.
+  It also owns the 10.89/16 address space so a VM cannot accidentally pick a
+  conflicting IP; guests keep their slirp-compatible `10.0.2.15/24` + gateway
+  `10.0.2.2` + DNS `10.0.2.3`, so existing images/init scripts need no changes.
+* Each VMM's `flint-net` stack is the data plane: a local DNS responder for the
+  directory, and a relay between its guest's smoltcp sockets and the peer VMM's
+  unix sockets (`peer.sock` for TCP, `udp.sock` for UDP) under the per-user
+  `FLINT_RUN_DIR` (0700). No root, no helper daemon, no TUN/TAP, no kernel
+  extension; it fits inside the existing Seatbelt `--net user` profile.
+* **Alternatives considered:**
+  * *flintd-hosted virtual switch/router relaying every frame/stream*: one easy
+    enforcement point, but every byte would take two extra UDS copies through
+    the daemon and `flintd` would become the throughput bottleneck and a crash
+    domain for all VM networking. We kept flintd control-plane-only.
+  * *L2 bridge / real LAN addresses (vmnet.framework/socket_vmnet)*: needs root
+    or a restricted Apple entitlement, contrary to the zero-setup rule.
+  * *Per-guest interface IPs (`10.89.N.x` on `eth0`)*: makes fork/restore
+    require guest network reconfiguration (and risks the clone waking with the
+    parent's interface address). Keeping the guest IP private and placing the
+    overlay IP in the gateway removes that problem; DNS gives peers a stable
+    address without touching guest config.
+
+### Restored clones, forks and snapshots
+
+The "restored clone wakes with the parent's IP" problem is designed out:
+
+* A VM's **guest NIC address is always `10.0.2.15/24`** in its own private
+  VMM subnet; it is never shared on a wire with another VM. The VM's network
+  identity (overlay IP `10.89.N.x`, name and aliases) lives in flintd's records
+  and the per-VM `net.json`/directory, not in the guest.
+* On fork/restore, `flintd` allocates a fresh overlay IP for the clone, writes a
+  new `net.json`, starts a fresh `flint-net` stack (fresh smoltcp state, new
+  `peer.sock`/`udp.sock`) and the existing post-restore `sync` updates the
+  guest hostname, clock and CRNG. No guest address or agent protocol change is
+  needed for network identity; this composes with lane/agent's reseed/post-restore
+  work without extra hooks.
+* The parent keeps its IP/name; the clone gets its own name/IP and appears in
+  peers' directories immediately after restore. Connections that existed inside
+  the snapshot are gone (as with every restore: the new stack has no sockets),
+  so stale guest connections reset on the next packet and reconnect by name;
+  servers listening in the guest resume and are reachable at the clone's new
+  overlay address. DNS answers in the clone for its own new name resolve to
+  `127.0.0.1`; other peers resolve from the fresh directory.
+
+### Measured performance (M1)
+
+Conditions: M1 Pro, macOS 27.2.1, two 2-vCPU / 512 MiB Alpine 21 VMs on the same
+named network, release build, direct VMM-to-VMM unix-socket path, 128 KiB
+smoltcp TCP socket buffers (`TCP_BUF`), 1 MiB host AF_UNIX stream buffers, static
+musl `bench/netprobe` binary inside the guests (compiled by
+`tests/net-vm-e2e.sh`), 64 MiB one-way transfers and 2000 one-byte round trips;
+shared testbed, not a quiet-host benchmark:
+
+| Measurement | Result |
+|---|---|
+| TCP round-trip latency (2000 × 1-byte echo, 3 runs) | median **0.102–0.141 ms**, p95 0.16–0.18 ms, min 0.071–0.080 ms (an earlier same-code set: 0.133–0.163 ms median) |
+| TCP throughput (64 MiB one-way, 3 runs, `client -> db`) | **199.9–203.0 MiB/s** (median 200.4 MiB/s; earlier same-code set 174–191 MiB/s) |
+| `psql -h db` query round-trip (100 × `select 1`, one connection) | median **0.233 ms**, min 0.112 ms (earlier set: 0.186 / 0.120 ms) |
+| DNS by name/alias | local answer, < 1 ms (busybox `nslookup`) |
+| same-network TCP under `--net none --network` | works; internet egress still blocked (RST/refused) |
+
+The host AF_UNIX default on macOS is only 8 KiB per direction, which capped the
+same test at ~18 MiB/s before widening the peer socket buffers; the 128 KiB TCP
+buffers also lift guest→host upload throughput. Throughput/latency are host-load
+sensitive (shared testbed): two 3-run sets on the same code measured 174–203
+MiB/s throughput and 0.10–0.16 ms median latency; 17–19 MiB/s was the
+pre-buffer-width baseline. Compare the host-mediated
+path: two VMM stacks + host loopback has extra process hops and is not used for
+same-network traffic.
+
 ## Modes
 
 At the VMM level `--net` selects the *backend*; the CLI's `--net` selects a
 policy or a backend and compiles the policy down to `--net user --net-policy …`.
+The one exception is `--net none`: without a named network the CLI passes
+`--net none` straight through, so the VM has **no network device at all** (only
+loopback). With `--network NAME` it instead compiles to `--net user
+--net-policy none` so same-network peers work while all other egress is blocked.
 
 | `--net` | What happens |
 |---|---|
 | `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flint run`.** Same as `full`. |
 | `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. No policy engine. |
-| `none` | No NIC when used as a backend; `--net none` on the CLI keeps the NIC and blocks all egress (see [Egress policy](#egress-policy)). |
+| `none` | No NIC at all (guest has only `lo`; no `eth0`). With `--network NAME`, a userspace NIC is kept with policy `none`: same-network peers work, all other egress is blocked (see [Egress policy](#egress-policy)). Live policy `none` on an existing userspace NIC also blocks all egress. |
 | `full`, `dev`, `llm`, `allow:<…>` | Userspace gateway with that egress policy (see below). |
 
 `socket_vmnet` and a policy are mutually exclusive: there is no place to enforce
@@ -35,10 +235,10 @@ the policy in that path.
 `--net` selects *where* the guest can go as well as how it gets there. The
 policy is enforced in the userspace gateway, per VM, with no daemon:
 
-| `--net` | Egress |
+| `--net` / policy | Egress |
 |---|---|
 | `full` (default) | All public destinations. Host LAN, link-local, loopback and cloud-metadata ranges are blocked. |
-| `none` | No egress at all. DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. Host→guest port forwards keep working. |
+| `none` (policy) | No egress at all on a userspace NIC: DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. This applies to live `flint net policy NAME none` / JSON `{"mode":"none"}`, and to `--net none --network NAME` (same-network peers are exempt). Plain `--net none` without `--network` has no NIC at all instead. Host→guest port forwards keep working. |
 | `dev` | Allowlist preset for development: package registries (PyPI, npm, crates.io, Go, Maven, Docker Hub), git hosts (GitHub, GitLab, Bitbucket, Codeberg) and the hosts they redirect to. |
 | `llm` | `dev` plus model APIs (Anthropic, OpenAI, Google Gemini, Mistral, Groq, OpenRouter, Hugging Face, Ollama). |
 | `allow:<item>,...` | Explicit allowlist, see below. |
@@ -56,8 +256,9 @@ An item is one of:
 ```
 flint run --net allow:github.com,pypi.org -- pip install -r requirements.txt
 flint run --net dev
-flint run --net none -- sh -c 'ip addr'      # air-gapped guest
-flint run --net full                          # today's behaviour
+flint run --net none -- sh -c 'ls /sys/class/net'  # only lo: no network device
+flint run --net none --network app -- ...          # userspace NIC, peers only
+flint run --net full                               # today's behaviour
 ```
 
 **How `allow` decides.** On every TCP connect and UDP flow the gateway checks,
@@ -186,9 +387,13 @@ entitlement. Neither is compatible with "install flint and run a VM".
 | Gateway (this stack) | `10.0.2.2` |
 | DNS (this stack, forwarded) | `10.0.2.3` |
 | Host loopback alias | `10.0.2.2:<port>` → host `127.0.0.1:<port>` |
+| Named-network subnet | `10.89.N.0/24` (one per created network; `N` = 1..254) |
+| Named-network member IP | `10.89.N.x` (x = 2..254), allocated by flintd per VM |
 
 `10.0.2.2` also makes the host's own loopback reachable from the guest, which is
-handy for local services and for tests.
+handy for local services and for tests. Named-network overlay addresses are
+gateway-side only: the guest's own interface remains `10.0.2.15/24`, and the
+gateway routes `10.89.0.0/16` to same-network peer VMMs (or resets it).
 
 ## Guest configuration
 
@@ -314,6 +519,15 @@ SBPL does *not* let a later allow override the filtered network deny — verifie
 with `sandbox-exec` on macOS 27 — so the deny must be absent, not overridden.
 `FLINT_SANDBOX_DEBUG=1` prints the generated profile.
 
+Named networks use host AF_UNIX sockets in the per-user run directory (0700):
+the VMM's `peer.sock`/`udp.sock` listeners and outbound connections to peer
+sockets. The `--net user` profile already allows `network-outbound`
+(which covers AF_UNIX) and each VMM's run-directory subdirectory is already in
+its writable paths via its vsock/control parent; outbound connects to a peer's
+socket passed the sandbox on the M1 (verified by `tests/net-vm-e2e.sh`). The guest
+itself cannot name or connect to another network's sockets; isolation is
+enforced in `flint-net` from the flintd-provided directory.
+
 Threat-model consequence: a compromised VMM in userspace-net mode can reach
 whatever the host can reach, exactly like a compromised qemu+slirp. That is
 inherent to doing NAT in the VMM process. The alternative — a separate
@@ -328,7 +542,17 @@ it behind a unix socket is plumbing rather than a rewrite.
 * **IPv4 only.** The guest gets no IPv6; `flint.ip` is IPv4.
 * **No IP fragmentation.** Guest fragments are dropped (Linux guests emit
   MTU-sized segments, and jumbo UDP datagrams are rare; DNS over TCP covers big
-  answers).
+  answers). Named-network UDP therefore carries at most one unfragmented IPv4
+  UDP payload: **1472 bytes** (also bounded by macOS's 2048-byte AF_UNIX
+  datagram default). TCP is the bulk path.
+* **Named networks:** membership is flat (no network-to-network routing, no
+  per-service ACLs or encryption — a network is a trust group of the same Mac
+  user); local DNS names are single-label/exact-match name or alias entries, no
+  wildcard/custom search domains; a paused VM stays advertised and connections
+  to it wait while it is paused; membership/alias changes require recreating the
+  VM; `socket_vmnet` is not supported with `--network`. Ping to a peer address is
+  the gateway's synthetic ICMP reply, not an end-to-end probe (use a TCP/UDP
+  service to verify a peer).
 * **No multicast/broadcast forwarding.** mDNS, SSDP and LAN discovery do not
   cross the gateway. DHCP broadcast is answered locally.
 * **No inbound connections except configured forwards.** There is no UPnP/NAT-PMP.
@@ -373,10 +597,21 @@ forwarded request from the restored guest.
 
 ```
 cargo test -p flint-net -p flint-sandbox          # anywhere (Linux included)
+cargo test -p flintd --test api named_networks     # daemon/API network lifecycle
 tools/net-smoke.sh                                # on the M1, real VM
 python3 bench/net_policy_e2e.py                   # on the M1, policy acceptance
 sh bench/net_policy_cli.sh                        # on the M1, via flintd + CLI
+tests/net-vm-e2e.sh                               # on the M1: named networks, postgres, forks, perf
 ```
+
+`crates/flint-net/tests/overlay.rs` drives two smoltcp guest stacks through two
+flint-net stacks joined to one named network over real host unix sockets (DNS,
+TCP, UDP and isolation). `tests/net-vm-e2e.sh` is the real-HVF acceptance test:
+network lifecycle, DNS by name/alias, TCP/UDP, cross-network isolation and raw
+overlay-IP denial, `--net none --network` peers + blocked egress, postgres in one VM with
+`psql -h db` from another, two postgres forks joining with new names/IPs and
+working `psql`, workspace network create/fork, and throughput/latency measured
+with `bench/netprobe.rs`.
 
 `crates/flint-net/tests/guest.rs` drives a second smoltcp stack as the guest
 over in-memory Ethernet wires and checks ARP, TCP NAT, UDP NAT, port forwarding,

@@ -145,7 +145,93 @@ Line-delimited JSON, one reply line per request line:
 | `{"op":"info"}` | `{"ok":true,"state":"running"|"paused","vcpus":N,"mem_mib":N,"pid":N,"restored_from":str?}` |
 | `{"op":"pause"}` / `{"op":"resume"}` | `{"ok":true}` |
 | `{"op":"stats"}` | `{"ok":true,"net_rx_bytes":N,"net_tx_bytes":N,"net_open_conns":N,"net_open_flows":N}` (additive; zeros when the NIC is not `--net user`; used by idle detection) |
+| `{"op":"net_directory","members":[{"name":str,"aliases":[str],"ip":str,"peer_sock":str,"udp_sock":str}]}` | `{"ok":true,"members":N}` — replaces the live named-network peer directory (additive; requires `--net-config`; other agents/old VMMs may reply `{"ok":false,"error":...}`) |
 | `{"op":"snapshot","name":str}` | `{"ok":true,"path":str,"ms":N}` (guest is paused during capture, resumed after) |
 | `{"op":"stop"}` | `{"ok":true}`, then the process exits |
 
 ignition's legacy form `{"action":"snapshot"}` stays accepted.
+
+The existing named-network-related control ops `{"op":"net_policy"}` /
+`{"op":"net_log"}` are unchanged (see `docs/NETWORKING.md`).
+
+## 4. VMM `--net-config` (named-network membership, additive)
+
+`flint-vmm` accepts an optional `--net-config <path>` JSON file (also accepted
+as `"net_config"` in a `--config` file) written by flintd before each
+boot/restore when the VM is attached to a named network:
+
+```json
+{
+  "network": "app",
+  "name": "db",
+  "aliases": ["database"],
+  "ip": "10.89.1.2",
+  "prefix_len": 24,
+  "peer_sock": "/path/to/run/<vm-id>/peer.sock",
+  "udp_sock": "/path/to/run/<vm-id>/udp.sock",
+  "members": [
+    {"name": "web", "aliases": [], "ip": "10.89.1.3",
+     "peer_sock": "/path/to/run/<other-id>/peer.sock",
+     "udp_sock": "/path/to/run/<other-id>/udp.sock"}
+  ]
+}
+```
+
+Semantics:
+
+- The guest NIC stays on its private `10.0.2.15/24` (gateway `10.0.2.2`, DNS
+  `10.0.2.3`); `ip` is this VMM's gateway-side overlay address in
+  `10.89.0.0/16`. The VMM answers DNS for its own name/aliases (`127.0.0.1`)
+  and live `members` with local `A` records, and replaces the directory on each
+  `net_directory` control op. `members` lists the other running members of the
+  same network.
+- Same-network TCP: on a guest connect to a member overlay `ip:port`, the source
+  VMM connects to that member's `peer_sock` AF_UNIX stream and writes one JSON
+  line `{"src_ip":str,"src_port":n,"dst_ip":str,"dst_port":n}\n`; the target
+  validates `dst_ip` is itself and `src_ip` is a live member of its network,
+  replies `{"ok":true}\n` (or `{"ok":false,"error":str}\n`), connects into its
+  own guest from the peer overlay IP/port, and the socket becomes a raw
+  bidirectional byte pipe.
+- Same-network UDP: an AF_UNIX datagram to the member's `udp_sock` has a
+  16-byte header `FLNU` + big-endian src IPv4 + dst IPv4 + src port u16 + dst
+  port u16 followed by the payload (≤1472 bytes, unfragmented IPv4 UDP).
+- Any `10.89.0.0/16` destination not present in the VM's directory is refused
+  before egress policy (TCP RST, UDP ICMP administratively prohibited); peer
+  destinations are exempt from the egress policy. Peers are allowed even when
+  the CLI policy is `none`/an allowlist; plain `--net none` without a named
+  network keeps the VMM `--net none` (no NIC) behavior.
+- Without `--net-config`, the VMM behaves exactly as before (private
+  `10.0.2.0/24` only, no overlay).
+
+## 5. Daemon API additions (v1, additive)
+
+Named networks add these HTTP endpoints over the existing `~/.flint/flintd.sock`:
+
+| endpoint | body / response |
+|---|---|
+| `GET /v1/networks` | `{"networks":[{name, subnet, created_at_ms, vms:[str]}]}` |
+| `POST /v1/networks` | request `{"name": str}` (strict body; unknown fields → 400 `bad_request`) → 201 `NetworkInfo` |
+| `GET /v1/networks/{name}` | `NetworkInfo` (409/404 semantics: 404 if missing) |
+| `DELETE /v1/networks/{name}` | 204; 409 while any VM or snapshot references it |
+
+Additive fields (all optional on requests; omitted = old behavior; request
+bodies are strict and reject unknown fields via `ApiJson` / `deny_unknown_fields`,
+including nested `ports`, `volumes`, `mounts`, `config` objects):
+
+| type | new fields |
+|---|---|
+| `CreateVmRequest` | `network?: str`, `aliases?: [str]` |
+| `ForkRequest` | `network?: str`, `aliases?: [str]` |
+| `WorkspaceCreateRequest` | `network?: str`, `aliases?: [str]` |
+| `WorkspaceForkRequest` | `network?: str`, `aliases?: [str]` |
+| `VmInfo` | `network?: str`, `network_ip?: str` (`10.89.N.x`), `aliases: [str]` (default `[]`) |
+| `SnapshotInfo` | `network?: str` (the source VM's network; forks inherit it) |
+| `WorkspaceInfo` | `network?: str` |
+
+`--alias`/`aliases` require a named network and are unique within the network
+(against VM names and other aliases); a fork inherits the snapshot/workspace
+network unless `network` is supplied. Response types stay lenient on unknown
+fields for forward-compatible clients; request-only and nested request types are
+validated strictly. `--net none` without `network` remains "no NIC"; with
+`network` it is accepted as policy `none` on the userspace NIC (same-network
+peers only).

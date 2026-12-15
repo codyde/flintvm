@@ -218,6 +218,8 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         idle_secs: args.idle,
         on_fork: args.on_fork.clone(),
         env,
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
         ports,
     };
     let resp = ctx

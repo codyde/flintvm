@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use flint_devices::virtio::net::NetBackend;
 
+use crate::overlay::PeerDirectoryHandle;
 use crate::policy::PolicyHandle;
 use crate::stack::{NetConfig, NetStack, NetStats, StatsSnapshot, write_wake};
 
@@ -29,6 +30,7 @@ pub struct UserNet {
     stop: Arc<AtomicBool>,
     wake: RawFd,
     resolvers: Vec<std::net::SocketAddrV4>,
+    overlay_dir: Option<PeerDirectoryHandle>,
 }
 
 impl UserNet {
@@ -58,6 +60,12 @@ impl UserNet {
     /// for live updates (`net_policy`) and log queries (`net_log`).
     pub fn policy(&self) -> PolicyHandle {
         self.policy.clone()
+    }
+
+    /// Shared named-network peer directory (clone into the VMM control handler
+    /// for live membership pushes).
+    pub fn overlay_directory(&self) -> Option<PeerDirectoryHandle> {
+        self.overlay_dir.clone()
     }
 }
 
@@ -101,6 +109,7 @@ pub fn start(cfg: NetConfig) -> io::Result<(UserNet, UserNetBackend, Receiver<Ve
 
     let resolvers = stack.resolvers().to_vec();
     let policy = stack.policy();
+    let overlay_dir = stack.overlay_directory();
     log::info!(
         "flint-net: guest {} gw {} dns {} (resolver {}) forwards {:?}",
         cfg.guest_ip,
@@ -157,6 +166,7 @@ pub fn start(cfg: NetConfig) -> io::Result<(UserNet, UserNetBackend, Receiver<Ve
             stop,
             wake,
             resolvers,
+            overlay_dir,
         },
         backend,
         rx,

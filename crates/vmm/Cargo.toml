@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "ignition VMM core: HVF-backed vstate, device manager, machine config (WIP)"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_vmm"

@@ -48,8 +48,10 @@ for crate in arch hvf devices vmm vmnet sandbox flint-vmm; do
   [ -d "crates/$crate" ] || continue
   # shellcheck disable=SC2044
   for f in $(find "crates/$crate" -name '*.rs' -type f); do
-    head -n 12 "$f" | grep -q 'Modified by the flint authors' \
-      || missing "$f lacks a modification notice (Modified by the flint authors)"
+    # Derived files carry a modification notice; files flint wrote from scratch
+    # inside these crates say so explicitly instead of claiming a derivation.
+    head -n 12 "$f" | grep -q -E 'Modified by the flint authors|Original flint code \(not derived from ignition\)' \
+      || missing "$f lacks a modification notice (Modified by the flint authors) or an original-code header (Original flint code (not derived from ignition))"
   done
 done
 [ -d crates/devices/src/virtio/fs ] || missing "crates/devices/src/virtio/fs is missing"
