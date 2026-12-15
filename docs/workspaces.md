@@ -296,8 +296,8 @@ unless `--idle` overrides it. The default stays off for plain VMs because a
 `run -d` service waiting for requests looks idle; a fleet of throwaway forks is
 the case to set `--idle` (or the global default).
 
-"Idle" means no explicit guest use (exec, shell, `attach`/console, connect, file
-ops, workspace ops, MCP calls), no attached console or active port-forward
+"Idle" means no explicit guest use (exec, shell, `logs -f`, connect, file
+ops, workspace ops, MCP calls), no followed console or active port-forward
 client, no guest CPU above the 5% threshold, and no guest network bytes/open
 connections. Paused VMs show `paused (idle)` in `flint ls` / `inspect` and
 resume transparently on the next guest request or forwarded connection. Idle

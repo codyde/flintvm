@@ -17,13 +17,13 @@ All notable changes to flint are documented here. The format follows
   services look idle while waiting for requests. `--idle 0` opts out even with
   a global default.
 - **Idle definition and transparent wake.** A VM is idle only with no in-flight
-  guest operation (exec/shell/connect/cp/files/workspace ops/MCP), no attached
-  console (`logs -f`, `attach`/`console`, PTY), no active port-forward client
+  guest operation (exec/shell/connect/cp/files/workspace ops/MCP), no followed
+  console (`logs -f`, PTY/shell), no active port-forward client
   connection, guest CPU below 5% of one core (sampled from the VMM process), and
   no guest network bytes/open connections (additive VMM control `stats` op).
   Idle-paused VMs show `paused (idle)` in `ls`/`inspect` (JSON `paused_reason:
   "idle"`, plus persisted `idle_secs`), emit `vm.state` with message `paused
-  (idle)`, and resume transparently on exec, shell, `attach`/console, connect,
+  (idle)`, and resume transparently on exec, shell, `logs -f`, connect,
   file access, port-forward connection, workspace ops, MCP calls and API guest
   requests, emitting `vm.ready` with `resumed (idle)`.
 - **Pause semantics:** idle pause is a VMM vCPU park (no snapshot), so fork

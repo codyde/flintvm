@@ -32,7 +32,7 @@ so the exit code comes back before VMM shutdown.
 Cmd) — `alpine` drops you into `/bin/sh`, `python:3.12-slim` into a Python REPL —
 or a shell when the image defines no command. `flint run -d IMAGE` only boots; use
 `flint exec`/`flint shell` afterwards. VMs are removed when the command exits
-unless `--keep` is passed. A failed exec/attach keeps the VM so its console can be
+unless `--keep` is passed. A failed exec or shell keeps the VM so its console can be
 inspected.
 
 ## Building images: `flint build`
@@ -108,7 +108,7 @@ never written into the image; they are runtime secrets.
 | `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
 | `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
-| `logs NAME [-f] [--tail N] [--vmm]` / `attach NAME` (alias `console`) | guest console; `-f` follows until the VM stops and resumes a paused VM (attached console stays awake); `attach` is `logs -f`; `--vmm` shows VMM events/diagnostics |
+| `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops, resumes a paused VM and keeps it awake while followed; `--vmm` shows VMM events/diagnostics |
 | `build -f Flintfile -t NAME` | build an image from a Flintfile in a throwaway VM (see below); `--no-cache`, `--cpus`, `-m`, `--disk`, `--label` |
 | `pull IMAGE [--refresh]` / `images` | OCI → ext4 with progress bars; `--refresh` deletes the cached build first (e.g. to pick up a newer guest agent); images are shared read-only bases, cloned per VM. `flint pull agent` builds/returns the bundled agent image |
 | `inspect NAME` | full details, `--json` |
@@ -323,14 +323,14 @@ flint workspace rm demo
   (web servers, databases) look idle while waiting for requests, so auto-pause
   is opt-in per VM or globally; `--idle 0` opts a VM out even when a global
   default is set. A VM is idle only when it has no in-flight guest operation
-  (exec/shell/connect/cp/files/workspace ops), no attached console (`logs -f`/
-  `attach`/shell/PTY), no active port-forward client connection, no guest CPU
+  (exec/shell/connect/cp/files/workspace ops), no followed console (`logs -f`,
+  shell/PTY), no active port-forward client connection, no guest CPU
   above 5% of one core (sampled from the VMM process), and no guest network
   bytes/open connections in the last tick. Idle pause is a VMM vCPU park
   (control `pause`, no snapshot and no state loss; <1 ms), safe for forks
   sharing copy-on-write snapshot memory and for agent-held secrets (memory is
   untouched, so the fail-closed scrub rules for snapshots/warm stops do not
-  apply). The next `exec`, `shell`, `attach`/console, `connect`, file op,
+  apply). The next `exec`, `shell`, `logs -f`, `connect`, file op,
   workspace op, MCP call, API guest request, or inbound port-forward connection
   resumes it transparently and emits `vm.ready` (`resumed (idle)`).
 - **Live mounts (`--mount HOST:GUEST[:ro]`):** wired to virtio-fs and persisted

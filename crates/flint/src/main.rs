@@ -106,9 +106,6 @@ pub enum Cmd {
     Images(ImagesArgs),
     /// Show a VM's console log.
     Logs(LogsArgs),
-    /// Attach to a VM's console (follow the console log; resumes a paused VM).
-    #[command(visible_alias = "console")]
-    Attach(LogsArgs),
     /// Show full details of a VM.
     Inspect(NamesArgs),
     /// Show daemon, host and version information.
@@ -618,10 +615,6 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Pull(args) => cmd_system::pull(&ctx(true)?, args),
         Cmd::Images(args) => cmd_system::images(&ctx(true)?, args),
         Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),
-        Cmd::Attach(mut args) => {
-            args.follow = true;
-            cmd_exec::logs(&ctx(true)?, args)
-        }
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),
         Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
@@ -742,8 +735,8 @@ mod tests {
         assert!(matches!(cli.cmd, Cmd::Run(a) if a.idle == Some(1800)));
         let cli = Cli::try_parse_from(["flint", "fork", "base", "--idle", "0"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Fork(a) if a.idle == Some(0)));
-        let cli = Cli::try_parse_from(["flint", "attach", "web"]).unwrap();
-        assert!(matches!(cli.cmd, Cmd::Attach(a) if a.name == "web"));
+        assert!(Cli::try_parse_from(["flint", "attach", "web"]).is_err());
+        assert!(Cli::try_parse_from(["flint", "console", "web"]).is_err());
     }
 
     #[test]
