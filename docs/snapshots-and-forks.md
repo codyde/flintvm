@@ -56,6 +56,11 @@ Restore does not re-run the boot path:
 
 1. Map the disk clone and the memory file. Memory is mapped
    **`MAP_PRIVATE`**, so the file stays clean and many VMs can share its pages.
+   The sparse memory file's allocated extents (`SEEK_DATA`/`SEEK_HOLE`) are
+   prefetched in parallel with `MADV_WILLNEED` over a temporary mapping,
+   overlapped with VM/GIC/device setup; holes are never read and the temporary
+   mapping is unmapped before vCPUs run, so footprint and fork CoW sharing are
+   unchanged. On a warm cache a cheap `mincore` sample skips the prefetch.
 2. Create the VM and GIC, rebuild devices from the device records, and map the
    guest RAM at the addresses the snapshot expects.
 3. Restore each vCPU's registers and the GIC state at the reset barrier.
@@ -89,6 +94,8 @@ Measured on the M1 Pro testbed:
 | Measurement | Result |
 |---|---|
 | Restore → first agent reply | 18.9 ms p50 (p90 19.9 ms, n=50) |
+| Cold-cache restore (512 MiB–2 GiB, 1–4 vCPU) | 25–34 ms p50 (was 49–53 ms; see docs/benchmarks.md) |
+| Fork 8 cold (512 MiB snapshot) | 37–43 ms p50 (was 55–59 ms) |
 | Fork fan-out (raw VMM) 1 / 8 / 16 / 32 | 18.5 / 37 / 72 / 115 ms |
 | Fork 8 via the CLI | ~110–130 ms |
 | Snapshot (2 vCPU, 512 MiB, sparse disk) | 37–100 ms |
@@ -132,9 +139,10 @@ was restored from (as long as that parent is immutable).
 - **Snapshots are plaintext.** `memory.bin` can contain keys, tokens and
   customer data; `disk.img` contains the guest filesystem. Protect `~/.flint`
   like you protect a VM disk. There is no encryption at rest yet.
-- **Restore outliers.** The first restore after the snapshot memory file leaves
-  the page cache takes 0.2–1.2 s, and about one restore in 500 shows a ~1 s
-  first reply (under investigation; medians are unaffected).
+- **Restore outliers.** Sparse snapshot memory extents are prefetched on restore
+  (see Restore path), so the first restore after the memory file leaves the page
+  cache measures 25–34 ms p50 rather than 0.2–1.2 s; about one restore in 500
+  still shows a ~1 s first reply (under investigation; medians unaffected).
 - **Entropy and time.** The agent reseeds the kernel RNG and sets the clock on
   restore. If the guest cannot be reached, the VMM logs a warning and continues;
   the clone shares the restored CRNG state until the kernel reseeds on its own.

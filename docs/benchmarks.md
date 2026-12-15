@@ -29,6 +29,8 @@ enforces that with a gate and skips (rather than collects) a section otherwise.
 python3 bench/bench.py all            # every section, gated per section
 python3 bench/bench.py cold --n-cold 50 --cpus 1,2
 python3 bench/bench.py restore --n-restore 50
+python3 bench/bench.py coldrestore --cpus 1,2,4 --mem 512 --n-restore 20 --n-cold-restore 20 \
+  --cold-fork 8 --fork-reps 10
 python3 bench/bench.py fork --fork 1,2,4,8,16,32
 python3 bench/bench.py density --max-clones 64
 python3 bench/bench.py soak --n-soak 500
@@ -53,6 +55,11 @@ shows a red banner so dirty data cannot be mistaken for a published run.
   recorded to separate host-side setup from guest boot. n=50 per CPU count.
 * **Restore** — one snapshot of a warmed guest, then n sequential restores, same
   start→pong measurement, plus per-clone `footprint -p` `phys_footprint`.
+* **Cold-cache restore** — the same sequential restore, but before every cold
+  sample `bench.py coldrestore` evicts every file in the snapshot directory with
+  `msync(MS_INVALIDATE)` (rootless cold cache; see below), verifies
+  `memory.bin` has zero resident pages with `mincore`, and records warm and cold
+  p50/p95 per vCPU/RAM configuration; fork-8 cold evicts before each fan-out.
 * **Fork fan-out** — N concurrent restores of that snapshot; wall time from the
   first spawn to the last pong, failures, per-clone footprint, `vm_stat` deltas.
 * **Density** — idle restored clones started one at a time until a ping fails,
@@ -100,11 +107,130 @@ runs. This covers vsock, net and input alike. **Restore → first pong went from
 225 ms to 18.9 ms p50**, matching the VMM lane (30 ms including different
 instrumentation) and flintd (49–59 ms end to end).
 
-Two cold/edge effects remain, both documented below: the *first* restore after
-the snapshot's 512 MiB memory file has been evicted costs ~0.2–1.2 s of guest
-page faults (the VMM is ready at ~17 ms; warm restores are 18 ms), and roughly
-one restore in 500 shows a ~1.015 s first reply (suspiciously exactly 1 s: looks
-like a timeout in the guest/vsock path, still open).
+One edge effect remains, documented below: roughly one restore in 500 shows a
+~1.015 s first reply (suspiciously exactly 1 s: looks like a timeout in the
+guest/vsock path, still open). The old cold-cache caveat — **0.2–1.2 s** for the
+first restore after the snapshot memory file was evicted — is fixed by the
+parallel extent prefetch described in the next section; with a reproducible
+eviction the same 512 MiB / 1–4 vCPU restores now take **25–28 ms p50 cold**
+versus **18–19 ms warm** (the pre-prefetch baseline was 49–50 ms p50 cold in a
+quiet window).
+
+## Cold-cache restore: method, profile and prefetch fix
+
+### Rootless cold-cache method
+
+`purge` needs root. `bench/bench.py coldrestore` instead opens each regular file
+in the snapshot directory, maps it `PROT_READ | MAP_SHARED`, and calls
+`msync(addr, len, MS_INVALIDATE)` (then unmaps it); this drops the file's clean
+pages from the macOS unified buffer cache without modifying the snapshot or
+copying it. On the M1 the syscall takes ~0.4 ms for the 512 MiB memory file.
+The harness runs `sync` once after capturing the snapshot, then evicts every
+cold sample (and before every cold fork fan-out) and checks the first eviction
+with `mincore`: resident pages of `memory.bin` go to **0** (warm state is
+~2,370 resident 16 KiB pages for a 512 MiB guest, ~4,324 for a 2 GiB guest).
+No sudo, no unrelated 10 GiB read, and no reliance on host memory pressure.
+This is the "snapshot memory file is not in the page cache" condition the old
+caveat referred to. A system-wide `purge` would additionally evict the VMM
+executable and shared libraries, so treat that as a separate, larger condition.
+
+### Where cold time went
+
+Profiling the baseline `Restore-breakdown` and the start→pong gap showed the
+VMM setup is not the cold cost:
+
+* Internal VMM restore (`chain`/`read`/`clone`/`mmap`/`diff`/`vm`/`gic`/`map`/
+  `protect`/`dev`) was **1.9–2.2 ms p50 cold** and **1.7–2.1 ms p50 warm**,
+  with device setup ~0.3 ms, GIC ~0.8–1.4 ms, MMIO/memory mapping <0.1 ms and
+  the APFS disk `clonefile` ~0.08 ms (the disk image is not read on restore).
+  Reading `vmstate.json` + `gic.bin` was 0.1–0.5 ms.
+* The extra ~48 ms cold vs warm on 512 MiB happened **after** the VMM handed
+  control to the restored vCPUs: start→pong was 49–50 ms cold while the VMM's
+  own restore log said ~2 ms ready. Those are guest page faults on the
+  file-backed, `MAP_PRIVATE` `memory.bin`.
+* A booted 512 MiB snapshot is sparse: 19–21 allocated extents, **38–41 MiB**
+  of non-zero data in a 512 MiB file. The first ping touches ~728 16 KiB pages
+  (~11.4 MiB), spread across almost every extent (e.g. 37 % of the first
+  18 MiB extent, 62–85 % of several small extents, 5.8 % of the 10 MiB extent
+  near the top of RAM), so the guest does thousands of scattered 16 KiB cold
+  reads (~68 µs each) instead of large sequential reads (~2 µs warm). A 2 GiB
+  guest has 20 extents / ~70 MiB allocated and the same failure mode.
+
+### Fix: prefetch allocated extents in parallel, cheaply skip when warm
+
+`crates/vmm/src/memory_prefetch.rs` + `run_restore` in
+`crates/flint-vmm/src/bin/boot.rs`:
+
+1. Discover allocated (non-zero) extents with `lseek(SEEK_DATA/SEEK_HOLE)`.
+   Zero pages are holes and are never read or instantiated. This needs **no
+   snapshot format change**: existing `ignition-snapshot-v3` files already are
+   sparse; dense files return one whole-file extent, filesystems without hole
+   reporting fall back to a whole-file extent, and any scan/open/mmap error is
+   non-fatal (restore falls back to lazy faults).
+2. Map the snapshot read-only through a **temporary** mapping and issue
+   `madvise(MADV_WILLNEED)` over the extents in up to 4 background threads
+   (1 MiB chunks, balanced largest-first), overlapping VM/GIC/device setup.
+   The temporary mapping is unmapped when the workers finish, before the vCPUs
+   run. The guest's own `MAP_PRIVATE` mapping stays lazy, so untouched pages
+   are not pinned into `phys_footprint` and copy-on-write sharing across forks
+   is unchanged (clone footprint stays ~6 MiB).
+3. Warm path: after the temporary map, sample the first/mid/last page of each
+   extent with `mincore` (~0.1 ms total). If all are resident, unmap and return
+   without spawning any worker threads. Warm restore remains ~17.5–19.0 ms p50
+   at both 512 MiB and 2 GiB.
+4. Join before `manager.run_restored` so page-cache warming is complete before
+   any vCPU runs. Cold internal restore now spends 10–18 ms including the
+   bounded prefetch (instead of leaving unbounded per-fault latency in guest
+   execution); the remaining 20–34 ms start→pong is the same warm path.
+
+### Before/after measurements
+
+M1 Pro (8-core, 16 GiB), macOS 27.2.1, kernel `vmlinux-flint`, 256 MiB Alpine
+rootfs with `flint-agent`, raw `flint-vmm` start→first vCPU pong. Each row is
+n=20 warm + n=20 cold sequential restores of a fresh snapshot (one untimed
+warmup); fork-8 cold is 10 reps of 8 concurrent restores evicted before each
+rep. Baseline VMM sha `9722d1ea141f8089`; prefetch VMM sha `ba955c3aa339995e`.
+Load is the 1-minute average at section start; 6 idle foreign `flint-vmm`
+processes were present throughout (one persistent host VM + five leftovers from
+another lane's e2e, all ~0 % CPU), so this is not a zero-foreign gate run.
+
+| Config | load base/new | warm p50 / p95 base (ms) | warm p50 / p95 after (ms) | cold p50 / p95 base (ms) | cold p50 / p95 after (ms) |
+|---|---|---|---|---|---|
+| 512 MiB, 1 vCPU | 5.81 / 5.35 | 17.90 / 20.75 | **17.52 / 20.51** | 49.42 / 50.98 | **25.44 / 26.45** |
+| 512 MiB, 2 vCPU | 5.42 / 5.17 | 18.73 / 19.96 | **17.94 / 18.77** | 49.37 / 66.93* | **26.30 / 26.94** |
+| 512 MiB, 4 vCPU | 5.07 / 4.99 | 18.17 / 19.09 | **18.42 / 21.96** | 50.13 / 51.54 | **28.10 / 108.20†** |
+| 2 GiB, 1 vCPU | 2.72 / 3.94 | 17.20 / 17.84 | **18.95 / 21.78** | 52.07 / 76.95* | **30.54 / 32.78** |
+| 2 GiB, 2 vCPU | 2.72 / 3.78 | 18.39 / 19.15 | **17.87 / 19.02** | 48.87 / 53.61 | **33.76 / 34.61** |
+| 2 GiB, 4 vCPU | 2.67 / 3.78 | 18.51 / 19.88 | **18.89 / 19.75** | 52.64 / 54.42 | **33.44 / 53.49‡** |
+
+\* Baseline cold p95 includes a host-scheduling outlier (512 MiB 2 vCPU max
+334.2 ms; 2 GiB 1 vCPU max 289.9 ms). † After cold has two host stalls
+(105.9, 151.7 ms), one 39.2 ms sample, and 17 samples ≤ 28.9 ms (p50 28.1 ms).
+‡ After cold has host stalls of 49.1 and 136.9 ms; the other 18 samples were
+≤ 36.6 ms (p50 33.4 ms). Host stalls also affect p95 elsewhere; medians are
+stable. Warm medians are within noise of baseline (overall mean change ~+0.4 ms
+across the six rows).
+
+Cold restore medians fell **44–48 %** at 512 MiB and **31–41 %** at 2 GiB;
+p95 fell **35–60 %** on the rows without large host stalls. Total cold restore is now 25–34 ms p50
+(warm 17.5–19.0 ms), so the old 0.2–1.2 s caveat is no longer the behaviour
+with a cold snapshot memory file.
+
+### Fork-8 cold (512 MiB snapshot, 8 concurrent restores, 10 reps)
+
+| Config | load base/new | before wall p50 / p95 (ms) | after wall p50 / p95 (ms) | clone footprint p50 base→after (MiB) |
+|---|---|---|---|---|
+| 1 vCPU | 5.81 / 5.35 | 54.57 / 56.90 | **38.34 / 42.49** | 6.1 → 6.0 |
+| 2 vCPU | 5.42 / 5.17 | 59.28 / 66.98 | **37.07 / 37.30** | 6.2 → 6.5 |
+| 4 vCPU | 5.07 / 4.99 | 55.68 / 59.34 | **42.85 / 46.03** | 6.7 → 6.75 |
+
+Every one of the 8 clones answered ping in every rep (240/240 after, 240/240
+before, zero failures). Per-clone footprint is unchanged (~6 MiB), confirming
+the prefetch temporary mapping is unmapped and CoW sharing is preserved; warm
+restore footprint is also unchanged (5.9–6.5 MiB p50). Unit tests: 8 new tests
+in `crates/vmm/src/memory_prefetch.rs` (extent discovery, hole skipping,
+chunk/worker planning, warm-skip and no-op paths); `cargo test -p flint-vmm`
+77/77 passed; `tests/e2e-mac.sh` 33/33 passed.
 
 ## A device bug this harness found (fixed)
 
@@ -211,7 +337,9 @@ same run); SIGTERM also takes the clean path on this VMM.
 
 The first restore in a soak is preceded by a **warmup** (recorded, not counted):
 200–1174 ms depending on how much of the 512 MiB snapshot memory file is still
-in the page cache. That is a host cache effect, not per-restore cost.
+in the page cache. That was a host cache effect, not per-restore cost; since the
+cold-restore prefetch fix above the cold first restore measures 25–34 ms p50
+(see "Cold-cache restore").
 
 ### 4-vCPU soak — 200 sequential + 4 × 16 concurrent restores
 
@@ -226,9 +354,11 @@ load at start 5.47.
 
 ## Known outliers
 
-* **First restore after eviction**: 0.2–1.2 s, guest page faults on the snapshot
-  memory file; measured as a warmup before the soak and excluded from its
-  distribution.
+* **First restore after eviction**: the old 0.2–1.2 s penalty was guest page
+  faults on the sparse snapshot memory file; parallel `MADV_WILLNEED` extent
+  prefetch now brings reproducible cold restores to 25–34 ms p50 (see
+  "Cold-cache restore" above). Single host-scheduling outliers (137–152 ms)
+  still appear in p95 on this shared M1.
 * **One ~1.015 s restore in 500** (twice, in two different soaks): rare, looks
   like a 1-second timeout in the guest/vsock path; medians unaffected.
 * **Cold boot tail**: 1-vCPU p99 231 ms against p90 132 ms (a few host
