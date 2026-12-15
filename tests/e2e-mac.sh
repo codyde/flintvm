@@ -223,6 +223,20 @@ else
   fail "named network DNS + TCP" "setup failed"
 fi
 
+# 8c. plain --net none boots with no network device at all ------------------
+begin "plain --net none has no NIC"
+if "$FLINT" run -d --name e2e-nonet --net none alpine >/dev/null 2>&1; then
+  links=$("$FLINT" exec e2e-nonet -- sh -c 'ls /sys/class/net' 2>/dev/null | tr -d '\r\n ')
+  if [ "$links" = "lo" ]; then
+    pass "plain --net none has only loopback (no eth0)"
+  else
+    fail "plain --net none has no NIC" "net devices: $links"
+  fi
+  "$FLINT" rm -f e2e-nonet >/dev/null 2>&1
+else
+  fail "plain --net none has no NIC" "boot failed"
+fi
+
 # 9. snapshot list/inspect, prune no-op -----------------------------------
 begin "snapshot metadata"
 if "$FLINT" snapshots ls --json 2>/dev/null | python3 -c '

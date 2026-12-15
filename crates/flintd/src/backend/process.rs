@@ -259,14 +259,17 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     let mode = spec.net.as_deref().unwrap_or("none").trim();
     match mode {
         "user" | "full" => Ok(vec!["--net".into(), "user".into()]),
-        // CLI `--net none` keeps the userspace NIC and blocks all egress (the
-        // gateway policy enforces it); same-network peers still work.
-        "none" => Ok(vec![
+        // Plain `--net none` boots with no network device at all (stronger than
+        // a policy). Only a VM attached to a named network keeps the userspace
+        // NIC with policy `none`, so same-network peers work while all other
+        // egress stays blocked.
+        "none" if spec.network_config.is_some() => Ok(vec![
             "--net".into(),
             "user".into(),
             "--net-policy".into(),
             "none".into(),
         ]),
+        "none" => Ok(vec!["--net".into(), "none".into()]),
         // Egress policies run in the userspace gateway.
         "dev" | "llm" => Ok(vec![
             "--net".into(),
@@ -815,7 +818,7 @@ impl VmmBackend for ProcessBackend {
     }
 
     async fn net_activity(&self, spec: &StartSpec) -> Option<NetActivity> {
-        if matches!(spec.net.as_deref(), None | Some("none")) {
+        if matches!(spec.net.as_deref(), None | Some("none")) && spec.network_config.is_none() {
             return None;
         }
         let reply = control::request(
@@ -896,7 +899,7 @@ mod tests {
         };
         assert_eq!(args("full"), vec!["--net", "user"]);
         assert_eq!(args("user"), vec!["--net", "user"]);
-        assert_eq!(args("none"), vec!["--net", "user", "--net-policy", "none"]);
+        assert_eq!(args("none"), vec!["--net", "none"]);
         assert_eq!(args("dev"), vec!["--net", "user", "--net-policy", "dev"]);
         assert_eq!(args("llm"), vec!["--net", "user", "--net-policy", "llm"]);
         assert_eq!(
@@ -982,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_net_none_is_passed_through() {
+    fn explicit_net_none_has_no_nic_without_a_network() {
         let spec = StartSpec {
             net: Some("none".into()),
             ..Default::default()
@@ -992,12 +995,18 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(got.windows(2).any(|w| w == ["--net", "user"]));
-        assert!(got.windows(2).any(|w| w == ["--net-policy", "none"]));
+        assert!(got.windows(2).any(|w| w == ["--net", "none"]), "{got:?}");
+        assert!(!got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+        assert!(!got.iter().any(|a| a == "--net-policy"), "{got:?}");
+        assert!(
+            !got.windows(2)
+                .any(|w| w == ["--net-config", "/tmp/vm/net.json"]),
+            "{got:?}"
+        );
     }
 
     #[test]
-    fn network_config_is_passed_with_userspace_nic() {
+    fn network_config_with_net_none_keeps_userspace_nic_policy_none() {
         let spec = StartSpec {
             net: Some("none".into()),
             network_config: Some(PathBuf::from("/tmp/vm/net.json")),
@@ -1008,11 +1017,15 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(got.windows(2).any(|w| w == ["--net", "user"]));
-        assert!(got.windows(2).any(|w| w == ["--net-policy", "none"]));
+        assert!(got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+        assert!(
+            got.windows(2).any(|w| w == ["--net-policy", "none"]),
+            "{got:?}"
+        );
         assert!(
             got.windows(2)
-                .any(|w| w == ["--net-config", "/tmp/vm/net.json"])
+                .any(|w| w == ["--net-config", "/tmp/vm/net.json"]),
+            "{got:?}"
         );
     }
 }

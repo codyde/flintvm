@@ -35,7 +35,7 @@ any other VM as `10.0.2.2:<published host port>`:
 # VM "db": publish guest port 5432 as host loopback port 15432
 flint run -d --name db -p 15432:5432 postgres
 
-# VM "web" (any network, even --net none): connect to 10.0.2.2:15432
+# VM "web" (with a userspace NIC, e.g. default user): connect to 10.0.2.2:15432
 flint run -- sh -c 'nc -zv 10.0.2.2 15432'
 ```
 
@@ -57,10 +57,14 @@ Properties and limits of the host-mediated path:
   adds a copy and two userspace round trips compared with a named network.
 * **Egress policy still applies to `10.0.2.2`.** In `full` mode the gateway maps
   `10.0.2.2` to host loopback by design; in `allow` mode add
-  `10.0.2.2/32` (or the published path via CIDR) to reach it; in `none` mode
-  guest→`10.0.2.2` is blocked, although host→guest published forwards still
-  work. Named networks are the right tool when one VM must call another under
-  an allowlist or `--net none`.
+  `10.0.2.2/32` (or the published path via CIDR) to reach it; with policy
+  `none` (for example `--net none --network NAME`, or `flint net policy NAME
+  none`) guest→`10.0.2.2` is blocked, although host→guest published forwards
+  still work. A VM booted with plain `--net none` (no `--network`) has **no
+  network device at all**, so it cannot dial host ports or anything else;
+  host→guest published forwards still work because they use the agent vsock.
+  Named networks are the right tool when one VM must call another under an
+  allowlist or `--net none --network NAME`.
 * **Host-security note:** publishing a port opens it on the Mac's loopback
   (every local process/VM can reach it); `0.0.0.0:HOST:GUEST` opens it to the
   LAN. See [docs/SECURITY.md](SECURITY.md).
@@ -113,14 +117,17 @@ flint fork db --network other --alias standby   # move a fork to another network
   on this VM's network`). A VM with no `--network` is isolated the same way. Two
   VMs on different networks cannot reach each other by name or raw overlay IP.
 * **Egress policy:** same-network peer traffic is **allowed even under
-  `--net none` or an `allow:<...>` allowlist** — attaching to a network is the
-  explicit opt-in, and the network is a trust boundary. All non-peer traffic
-  (internet, host `10.0.2.2`, other overlay addresses) still obeys the VM's
-  `--net` policy; DNS for peer names is answered locally before policy filtering.
-  `socket_vmnet` has no policy/directory engine and cannot be combined with
-  `--network`. (The CLI's `--net none` now actually keeps the userspace NIC with
-  policy `none`, matching the documented behavior and allowing a networked VM to
-  talk to peers while remaining air-gapped from everything else.)
+  `--net none --network NAME` or an `allow:<...>` allowlist** — attaching to a
+  network is the explicit opt-in, and the network is a trust boundary. All
+  non-peer traffic (internet, host `10.0.2.2`, other overlay addresses) still
+  obeys the VM's `--net` policy; DNS for peer names is answered locally before
+  policy filtering. `socket_vmnet` has no policy/directory engine and cannot be
+  combined with `--network`. A plain `--net none` without `--network` boots
+  with **no network device at all** (only loopback exists), so there is no NIC
+  to route peers or anything else; `--net none --network NAME` is the case that
+  keeps the userspace NIC with policy `none` for peer-only traffic. Live policy
+  `none` (`flint net policy NAME none` / JSON `{"mode":"none"}`) likewise keeps
+  an existing userspace NIC and blocks all egress.
 * **Live membership:** flintd writes `vm_dir/net.json` (`--net-config`) before
   each start/restore and pushes the current running-member directory over the
   additive VMM control op `{"op":"net_directory","members":[...]}` whenever a VM
@@ -193,7 +200,7 @@ shared testbed, not a quiet-host benchmark:
 | TCP throughput (64 MiB one-way, 3 runs, `client -> db`) | **199.9–203.0 MiB/s** (median 200.4 MiB/s; earlier same-code set 174–191 MiB/s) |
 | `psql -h db` query round-trip (100 × `select 1`, one connection) | median **0.233 ms**, min 0.112 ms (earlier set: 0.186 / 0.120 ms) |
 | DNS by name/alias | local answer, < 1 ms (busybox `nslookup`) |
-| same-network TCP under `--net none` | works; internet egress still blocked (RST/refused) |
+| same-network TCP under `--net none --network` | works; internet egress still blocked (RST/refused) |
 
 The host AF_UNIX default on macOS is only 8 KiB per direction, which capped the
 same test at ~18 MiB/s before widening the peer socket buffers; the 128 KiB TCP
@@ -208,12 +215,16 @@ same-network traffic.
 
 At the VMM level `--net` selects the *backend*; the CLI's `--net` selects a
 policy or a backend and compiles the policy down to `--net user --net-policy …`.
+The one exception is `--net none`: without a named network the CLI passes
+`--net none` straight through, so the VM has **no network device at all** (only
+loopback). With `--network NAME` it instead compiles to `--net user
+--net-policy none` so same-network peers work while all other egress is blocked.
 
 | `--net` | What happens |
 |---|---|
 | `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flint run`.** Same as `full`. |
 | `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. No policy engine. |
-| `none` | No NIC when used as a backend; `--net none` on the CLI keeps the NIC and blocks all egress (see [Egress policy](#egress-policy)). |
+| `none` | No NIC at all (guest has only `lo`; no `eth0`). With `--network NAME`, a userspace NIC is kept with policy `none`: same-network peers work, all other egress is blocked (see [Egress policy](#egress-policy)). Live policy `none` on an existing userspace NIC also blocks all egress. |
 | `full`, `dev`, `llm`, `allow:<…>` | Userspace gateway with that egress policy (see below). |
 
 `socket_vmnet` and a policy are mutually exclusive: there is no place to enforce
@@ -224,10 +235,10 @@ the policy in that path.
 `--net` selects *where* the guest can go as well as how it gets there. The
 policy is enforced in the userspace gateway, per VM, with no daemon:
 
-| `--net` | Egress |
+| `--net` / policy | Egress |
 |---|---|
 | `full` (default) | All public destinations. Host LAN, link-local, loopback and cloud-metadata ranges are blocked. |
-| `none` | No egress at all. DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. Host→guest port forwards keep working. |
+| `none` (policy) | No egress at all on a userspace NIC: DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. This applies to live `flint net policy NAME none` / JSON `{"mode":"none"}`, and to `--net none --network NAME` (same-network peers are exempt). Plain `--net none` without `--network` has no NIC at all instead. Host→guest port forwards keep working. |
 | `dev` | Allowlist preset for development: package registries (PyPI, npm, crates.io, Go, Maven, Docker Hub), git hosts (GitHub, GitLab, Bitbucket, Codeberg) and the hosts they redirect to. |
 | `llm` | `dev` plus model APIs (Anthropic, OpenAI, Google Gemini, Mistral, Groq, OpenRouter, Hugging Face, Ollama). |
 | `allow:<item>,...` | Explicit allowlist, see below. |
@@ -245,8 +256,9 @@ An item is one of:
 ```
 flint run --net allow:github.com,pypi.org -- pip install -r requirements.txt
 flint run --net dev
-flint run --net none -- sh -c 'ip addr'      # air-gapped guest
-flint run --net full                          # today's behaviour
+flint run --net none -- sh -c 'ls /sys/class/net'  # only lo: no network device
+flint run --net none --network app -- ...          # userspace NIC, peers only
+flint run --net full                               # today's behaviour
 ```
 
 **How `allow` decides.** On every TCP connect and UDP flow the gateway checks,
@@ -596,7 +608,7 @@ tests/net-vm-e2e.sh                               # on the M1: named networks, p
 flint-net stacks joined to one named network over real host unix sockets (DNS,
 TCP, UDP and isolation). `tests/net-vm-e2e.sh` is the real-HVF acceptance test:
 network lifecycle, DNS by name/alias, TCP/UDP, cross-network isolation and raw
-overlay-IP denial, `--net none` peers + blocked egress, postgres in one VM with
+overlay-IP denial, `--net none --network` peers + blocked egress, postgres in one VM with
 `psql -h db` from another, two postgres forks joining with new names/IPs and
 working `psql`, workspace network create/fork, and throughput/latency measured
 with `bench/netprobe.rs`.

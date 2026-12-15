@@ -21,13 +21,15 @@ All notable changes to flint are documented here. The format follows
   `net_directory` VMM control op. No sudo, no new daemon/helper, no flintd data
   path. Different networks and network-less VMs stay isolated (all non-directory
   `10.89.0.0/16` traffic is refused before egress policy). Same-network peers
-  are allowed even under `--net none`/allowlists (documented as a trust group);
-  all other egress still obeys `--net`. Forks/restores inherit the network and
-  get their own name/overlay IP and fresh gateway stack while the guest keeps
-  its private `10.0.2.15/24`, so a clone never wakes with the parent's overlay
-  identity or needs guest network reconfiguration. `--net none` on the CLI now
-  really keeps the userspace NIC with policy `none` (as documented), so peers
-  work while the VM stays air-gapped. Docs: `docs/NETWORKING.md` (architecture,
+  are allowed even under `--net none --network NAME`/allowlists (documented as
+  a trust group); all other egress still obeys `--net`. Plain `--net none`
+  without `--network` keeps the stronger old behavior: **no network device at
+  all** (only loopback); `--net none --network NAME` is the case that gets a
+  userspace NIC with policy `none` for peer-only traffic. Forks/restores
+  inherit the network and get their own name/overlay IP and fresh gateway stack
+  while the guest keeps its private `10.0.2.15/24`, so a clone never wakes with
+  the parent's overlay identity or needs guest network reconfiguration. Docs:
+  `docs/NETWORKING.md` (architecture,
   isolation, egress semantics, measured M1 throughput/latency),
   `docs/SECURITY.md`, `SECURITY.md`, `docs/CLI.md`; tests:
   `crates/flint-net/tests/overlay.rs`, `tests/net-vm-e2e.sh` (postgres +

@@ -58,9 +58,12 @@ is the security boundary.
 Host-mediated VM-to-VM access uses this same path: a VM connects to its gateway
 alias `10.0.2.2:<published HOST port>`, which is the host's loopback, and the
 flintd forwarder connects to the target guest's `127.0.0.1:<GUEST port>` over the
-agent vsock. Any VM can reach any published port on the host (subject to that
-VM's egress policy for `10.0.2.2`); an unpublished guest service has no inbound
-path. Forked VMs start without forwards. See `docs/NETWORKING.md`.
+agent vsock. Any VM with a userspace NIC can reach any published port on the
+host (subject to that VM's egress policy for `10.0.2.2`); an unpublished guest
+service has no inbound path. A plain `--net none` VM has **no network device at
+all**, so it cannot dial host ports (host→guest published forwards still work
+over the agent vsock). Forked VMs start without forwards. See
+`docs/NETWORKING.md`.
 
 ## Named networks (`--network`)
 
@@ -82,10 +85,14 @@ Named networks are explicit trust groups of VMs on the same Mac user:
   external lookup, which will not produce another network's overlay IP unless
   host DNS itself has an entry).
 * **Egress policy boundary:** same-network peers are allowed even if the VM's
-  egress policy is `none` or an `allow:<...>` allowlist. All non-peer traffic
-  (internet, host loopback, LAN, other overlay addresses) still obeys the
-  policy. This is documented and intentional: joining a network grants access
-  to that network's members; keep untrusted workloads off a shared network.
+  egress policy is `none` (`--net none --network NAME`) or an `allow:<...>`
+  allowlist. All non-peer traffic (internet, host loopback, LAN, other overlay
+  addresses) still obeys the policy. This is documented and intentional:
+  joining a network grants access to that network's members; keep untrusted
+  workloads off a shared network. A VM launched with plain `--net none` and no
+  `--network` has **no network device at all** (no `eth0`), which is a stronger
+  boundary than a userspace NIC with policy `none`; live `flint net policy NAME
+  none` / JSON `{"mode":"none"}` blocks egress on an existing userspace NIC.
 * **Data path and trust:** TCP is a direct host AF_UNIX stream from the source
   VMM to the target VMM's `peer.sock` (JSON handshake carrying source/destination
   overlay IP:port; target checks source is a live member of its network and

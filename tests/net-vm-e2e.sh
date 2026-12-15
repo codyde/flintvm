@@ -76,8 +76,14 @@ ck_fail "isolation: client cannot reach other network by raw overlay IP" "$?"
 ck_fail "isolation: outsider cannot reach app by raw overlay IP" "$?"
 
 # 2. egress policy vs same-network peers -------------------------------------
-echo "== --net none with --network"
+echo "== --net none (no NIC) and --net none --network (peer-only NIC)"
+"$FLINT" run -d --name airgap --net none alpine >/dev/null || exit 1
+out=$("$FLINT" exec airgap -- sh -c 'ls /sys/class/net' 2>&1 | tr -d '\r\n ')
+ck_eq "plain --net none has only loopback (no eth0)" "$out" "lo"
+"$FLINT" rm -f airgap >/dev/null 2>&1
 "$FLINT" run -d --name locked --network app --net none alpine >/dev/null || exit 1
+out=$("$FLINT" exec locked -- sh -c 'ls /sys/class/net' 2>&1)
+ck_has "--net none --network keeps userspace eth0" "$out" "eth0"
 out=$("$FLINT" exec locked -- sh -c 'wget -qO- -T 5 http://db:7000' 2>&1)
 ck_has "same-network peer allowed under --net none" "$out" "pong-from-db"
 "$FLINT" exec locked -- sh -c 'wget -qO- -T 4 http://example.com' >/dev/null 2>&1

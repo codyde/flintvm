@@ -120,7 +120,7 @@ never written into the image; they are runtime secrets.
 | `events` | SSE stream of state changes, one line per event, `--json`; includes `net.denied` for blocked egress |
 | `net log NAME [--since N] [--limit N]` | recent egress decisions (action, protocol, destination, domain, reason, bytes) |
 | `net policy NAME [SPEC]` | print the live policy, or replace it (`full`, `none`, `dev`, `llm`, `allow:<…>`, JSON) |
-| `network create NAME` / `network ls` / `network rm NAME` | named userspace networks: private `10.89.N.0/24` overlay, DNS by VM name/alias, direct VMM-to-VMM TCP/UDP. `rm` refuses while VMs or snapshots reference it. Same-network peers are allowed even under `--net none`/allowlists; other traffic and other networks stay isolated. See `docs/NETWORKING.md` |
+| `network create NAME` / `network ls` / `network rm NAME` | named userspace networks: private `10.89.N.0/24` overlay, DNS by VM name/alias, direct VMM-to-VMM TCP/UDP. `rm` refuses while VMs or snapshots reference it. Same-network peers are allowed even under `--net none --network NAME`/allowlists; other traffic and other networks stay isolated. See `docs/NETWORKING.md` |
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintd.plist` |
 | `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`) |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |
@@ -129,6 +129,13 @@ never written into the image; they are runtime secrets.
 
 Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color`,
 `-q/--quiet`.
+
+`--net none` without `--network` boots the VM with **no network device at all**
+(only loopback; no `eth0`) — a stronger boundary than a policy-blocked NIC.
+`--net none --network NAME` instead keeps the userspace NIC with policy `none`
+so same-network peers resolve/connect while all other egress is blocked; live
+`flint net policy NAME none` / JSON policy `none` blocks egress on an existing
+userspace NIC. `--alias` requires `--network`.
 
 ## Files
 
