@@ -676,6 +676,26 @@ impl Ctx {
 }
 
 fn main() {
+    // `flintvm ls | head -1`: when the reader of stdout goes away, std's print
+    // macros panic with EPIPE. Exit quietly like other Unix tools (status 141,
+    // as if killed by SIGPIPE) without restoring SIGPIPE itself, which would
+    // also kill exec/connect on a closed socket instead of reporting it.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        // std's print macros say "failed printing to stdout: Broken pipe";
+        // libraries that unwrap a write say `kind: BrokenPipe`. Socket errors
+        // in exec/connect are returned as values, never panics.
+        if msg.contains("Broken pipe") || msg.contains("BrokenPipe") {
+            std::process::exit(141);
+        }
+        default_hook(info);
+    }));
     if std::env::args_os().len() == 1 {
         println!(
             "Get started with flintvm
