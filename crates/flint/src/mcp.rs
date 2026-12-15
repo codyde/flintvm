@@ -1,5 +1,4 @@
-//! `flintvm mcp`: a stdio Model Context Protocol server exposing workspace
-//! tools so an agent running on the host can create and drive workspaces.
+//! `flintvm mcp`: a stdio Model Context Protocol server for VMs and workspaces.
 //!
 //! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (the MCP stdio
 //! transport). Nothing else is printed to stdout.
@@ -19,8 +18,10 @@ use crate::error::CliError;
 const SERVER_NAME: &str = "flintvm";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
+mod vm;
+
 fn tool_defs() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "workspace_create",
             "description": "Create and start a persistent agent workspace (named VM with a repo in /work). Returns workspace state and id.",
@@ -128,7 +129,9 @@ fn tool_defs() -> Value {
                 "required": ["name"]
             }
         }
-    ])
+    ]);
+    tools.as_array_mut().unwrap().extend(vm::tools());
+    tools
 }
 
 fn resolve_secret(v: &str) -> Result<String, String> {
@@ -472,16 +475,28 @@ pub fn run(ctx: &Ctx) -> Result<i32, CliError> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match call_tool(ctx, name, &args) {
-                    Ok(text) => response(
-                        id,
-                        json!({"content": [{"type": "text", "text": text}], "isError": false}),
-                    ),
-                    Err(e) => response(
-                        id,
-                        json!({"content": [{"type": "text", "text": e}], "isError": true}),
-                    ),
-                }
+                let result = if let Some(tool) = name.strip_prefix("vm_") {
+                    vm::call(ctx, tool, args).map(|data| {
+                        json!({
+                            "content": [{"type":"text", "text":data.to_string()}],
+                            "structuredContent":data, "isError":false
+                        })
+                    })
+                } else {
+                    call_tool(ctx, name, &args).map(|text| {
+                        json!({
+                            "content": [{"type":"text", "text":text}], "isError":false
+                        })
+                    })
+                };
+                response(
+                    id,
+                    result.unwrap_or_else(|e| {
+                        json!({
+                            "content": [{"type":"text", "text":e}], "isError":true
+                        })
+                    }),
+                )
             }
             other => error(id, -32601, &format!("method not found: {other}")),
         };

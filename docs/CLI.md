@@ -148,7 +148,7 @@ never written into the image; they are runtime secrets.
 | `workspace diff NAME` / `workspace pull NAME [--branch B]` | clone mode: git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree). With a `--mount …:/work` live workspace, `pull` reports that the host directory is already the source of truth |
 | `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
 | `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
-| `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
+| `mcp` | stdio MCP server exposing [VM and workspace tools](#mcp-server) |
 | `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [-p/--publish [ADDR:]HOST:GUEST] [--no-start] [--timings] [--network NET] [--alias NAME] [--on-fork CMD] [--env K=V]` | restores in parallel; each clone gets a distinct MAC, a confirmed clock/RNG reseed (or VMGenID-only with a warning for old images; `FLINTVM_STRICT_RESEED=1` fails closed), and the optional post-restore hook (`FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME`, `FLINTVM_PARENT`) plus `/run/flint/env` overrides, and (if the source was on a named network) its own network name/overlay IP; `--network` overrides the network, `--alias` is single-clone only; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--publish` repeats per clone or `HOST+:GUEST` increments per clone (`8081+:3000` → clone i host `8081+i`), validates all host ports up front and prints the PORTS mapping per clone; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops, resumes a paused VM and keeps it awake while followed; `--vmm` shows VMM events/diagnostics |
@@ -473,7 +473,7 @@ flintvm workspace rm demo
 ### MCP server
 
 `flintvm mcp` runs a newline-delimited JSON-RPC 2.0 MCP server on stdio with
-workspace tools. Add it to Claude Code:
+VM and workspace tools. Add it to Claude Code:
 
 ```sh
 claude mcp add flintvm -- flintvm mcp
@@ -490,7 +490,26 @@ or to opencode (`opencode.json`):
 }
 ```
 
-Tools: `workspace_create` (name, image, repo, cpus, mem, mounts, ports, net,
+Standard VM tools return JSON as both text and structured content. Use `name`
+(a VM name or ID) to target one machine. Workspace VMs and their forks are
+excluded. Only connect trusted agents: `vm_exec` can access guest environment
+variables and files, including mounted shares.
+
+- `vm_create` accepts optional `name`, `image`, `cpus`, `mem` (e.g. `2G`) or
+  `mem_mib`, `env`, `ports` (e.g. `["8080:80"]`), `labels`, `net` and `start`.
+  Missing images are pulled automatically. Set `start: false` to create stopped.
+- `vm_list` optionally matches all supplied `labels`. `vm_inspect` returns one
+  machine. Summaries exclude environment values and host paths.
+- `vm_start`, `vm_pause`, `vm_resume`, `vm_stop` control power state.
+- `vm_update` edits a stopped VM in place. For example,
+  `{"name":"dev","cpus":1,"mem":"1G","labels":{"team":"api","old":null}}`
+  merges labels and clears `old`. `flint.*` keys are reserved. Snapshot-backed
+  VMs cannot be resized. Start the VM to use the new settings.
+- `vm_exec` runs `command` via `sh -c` or an `argv` array on a running VM,
+  with optional `cwd`. Check `exit_code`, `stdout`, `stderr` and `truncated`.
+- `vm_rm` deletes a VM and its disk. Stop it first or explicitly set `force: true`.
+
+Workspace tools: `workspace_create` (name, image, repo, cpus, mem, mounts, ports, net,
 env, secrets, host_repo, idle_secs), `workspace_exec` (name, command or argv,
 cwd), `workspace_read_file` (name, path), `workspace_write_file` (name, path,
 content, mode), `workspace_fork` (name, count, name_prefix, clone_name,

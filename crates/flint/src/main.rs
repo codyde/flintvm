@@ -105,7 +105,7 @@ pub enum Cmd {
     Build(BuildArgs),
     /// Persistent agent workspaces: create, exec, warm stop, fork, pull.
     Workspace(cmd_workspace::WorkspaceArgs),
-    /// Run a stdio MCP server exposing workspace tools to host agents.
+    /// Run a stdio MCP server exposing VM and workspace tools to host agents.
     Mcp,
     /// Pull an OCI image and build a bootable root disk.
     Pull(PullArgs),

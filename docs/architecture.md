@@ -115,7 +115,7 @@ The VMM control socket (line-delimited JSON) exposes `info`, `pause`, `resume`,
 
 ```
 GET  /v1/info
-GET/POST /v1/vms              GET/DELETE /v1/vms/{key}
+GET/POST /v1/vms              GET/PATCH/DELETE /v1/vms/{key}
 POST /v1/vms/{key}/start|stop|pause|resume
 POST /v1/vms/{key}/exec       (NDJSON stream)
 GET  /v1/vms/{key}/shell      (HTTP upgrade to a raw stream)
