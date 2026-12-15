@@ -46,15 +46,15 @@ COMMANDS:
   kernel ls           List cached kernels
 
 OPTIONS:
-  --store DIR          Image store root (default ~/.flint/images, $FLINT_IMAGE_STORE)
-  --agent PATH         Agent binary to inject (default $FLINT_AGENT or
-                       ~/.flint/assets/flint-agent)
+  --store DIR          Image store root (default ~/.flintvm/images, $FLINTVM_IMAGE_STORE)
+  --agent PATH         Agent binary to inject (default $FLINTVM_AGENT or
+                       ~/.flintvm/assets/flint-agent)
   --size SIZE          Explicit sparse disk size, e.g. 2G, 1536M
   --no-tar             Do not keep the flattened rootfs.tar
   --threads N          Parallel layer downloads (default 4)
   --refresh            Ignore cached tag/manifest resolutions
   --manifest-ttl SECS  Resolution cache lifetime (default 600; 0 disables)
-  --kernel-dir DIR     Kernel cache (default ~/.flint/kernels, $FLINT_KERNEL_DIR)
+  --kernel-dir DIR     Kernel cache (default ~/.flintvm/kernels, $FLINTVM_KERNEL_DIR)
   --from PATH          kernel fetch: install a locally built Image
   --kernel-url URL     Override the pinned kernel URL
   --kernel-sha256 HEX  Override the pinned kernel sha256

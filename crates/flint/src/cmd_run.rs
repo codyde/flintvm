@@ -1,12 +1,10 @@
-//! `flint run`: create + boot, then the image command, a command you passed, or
+//! `flintvm run`: create + boot, then the image command, a command you passed, or
 //! a shell.
 
 use std::io::{IsTerminal, Read, Write};
 use std::time::Instant;
 
-use flint_api::{
-    CreateVmRequest, ExecRequest, PortMapping, VmInfo, format_mib, format_ms, parse_size_mib,
-};
+use flint_api::{CreateVmRequest, ExecRequest, VmInfo, format_mib, format_ms, parse_size_mib};
 
 use crate::Ctx;
 use crate::error::CliError;
@@ -20,21 +18,18 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         }
         None => None,
     };
-    let mut ports = Vec::new();
-    for p in &args.ports {
-        ports.push(
-            p.parse::<PortMapping>()
-                .map_err(|e| CliError::new(e).hint("use -p HOST:GUEST, e.g. -p 8080:80"))?,
-        );
-    }
+    let ports = crate::publish::parse_many(&args.ports)?;
     let env = crate::parse_kv(&args.env)?;
     let labels = crate::parse_kv(&args.labels)?;
     let volumes = parse_volumes(&args.volumes)?;
 
-    if args.detach && !args.cmd.is_empty() {
-        return Err(CliError::new("--detach cannot run a command")
-            .hint("use `flint run -d` to boot, then `flint exec NAME -- CMD`"));
-    }
+    let entrypoint = args.entrypoint.as_ref().map(|s| {
+        if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.clone()]
+        }
+    });
     let req = CreateVmRequest {
         image: args.image.clone(),
         name: args.name.clone(),
@@ -44,12 +39,20 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         ports,
         labels,
         cmd: args.cmd.clone(),
+        entrypoint,
+        // Foreground `flintvm run` stays as today (it execs the command itself);
+        // the supervised service is a detached `-d` feature unless disabled.
+        no_cmd: args.no_cmd || !args.detach,
+        restart: args.restart,
         start: Some(true),
         parent: None,
         net: args.net.clone(),
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
         kernel: None,
         rootfs: None,
         volumes,
+        idle_secs: args.idle,
     };
 
     if let Some(image) = args.image.as_deref() {
@@ -86,6 +89,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         if args.timings {
             print_create_timings(ctx, &vm);
         }
+        print_expose_hint(ctx, &vm);
         if !ctx.quiet && !ctx.json {
             println!("{}", vm.name);
         }
@@ -107,7 +111,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         vm.cmd.clone()
     };
     if argv.is_empty() && !image_mode {
-        argv = vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())];
+        argv = vec![flint_api::env::var("SHELL").unwrap_or_else(|| "/bin/sh".into())];
     }
     let tty = args.tty
         || (!explicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
@@ -116,14 +120,12 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     let result: Result<i32, CliError> = if tty {
         attach(ctx, &vm, &argv, image_mode, args.keep)
     } else {
-        let piped = if !std::io::stdin().is_terminal() {
-            let mut buf = Vec::new();
-            let _ = std::io::stdin().read_to_end(&mut buf);
-            Some(buf)
-        } else {
+        let stdin: Option<Box<dyn Read + Send>> = if std::io::stdin().is_terminal() {
             None
+        } else {
+            Some(Box::new(std::io::stdin()))
         };
-        exec_stream(ctx, &vm, &argv, piped, image_mode, args.keep)
+        exec_stream(ctx, &vm, &argv, stdin, image_mode, args.keep)
     };
 
     let exec_ms = exec_start.elapsed().as_millis() as u64;
@@ -133,7 +135,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
             // Return before cleanup: an infrastructure/agent error keeps the VM
             // so its console can be inspected.
             ctx.ui.warn(&format!(
-                "VM {} kept for inspection — `flint logs {}` · `flint rm {}`",
+                "VM {} kept for inspection — `flintvm logs {}` · `flintvm rm {}`",
                 vm.name, vm.name, vm.name
             ));
             return Err(e);
@@ -164,11 +166,42 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         }
     } else if !ctx.quiet {
         ctx.ui.status(&ctx.ui.dim(&format!(
-            "{} kept · flint stop {} / flint rm {}",
+            "{} kept · flintvm stop {} / flintvm rm {}",
             vm.name, vm.name, vm.name
         )));
     }
     Ok(exit)
+}
+
+/// Informational OCI ExposedPorts hint: suggest `--publish` for ports the VM
+/// did not map to the host.
+fn print_expose_hint(ctx: &Ctx, vm: &VmInfo) {
+    if ctx.quiet || ctx.json || vm.exposed_ports.is_empty() {
+        return;
+    }
+    let mapped: std::collections::HashSet<u16> = vm.ports.iter().map(|p| p.guest).collect();
+    let unmapped: Vec<String> = vm
+        .exposed_ports
+        .iter()
+        .filter(|ep| {
+            ep.split('/')
+                .next()
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| !mapped.contains(&p))
+        })
+        .cloned()
+        .collect();
+    if unmapped.is_empty() {
+        return;
+    }
+    let first = unmapped[0].split('/').next().unwrap_or("80");
+    eprintln!(
+        "{} image exposes {}; publish it with `--publish HOST:{}` (e.g. `-p 8080:{}`)",
+        ctx.ui.dim("hint:"),
+        unmapped.join(", "),
+        first,
+        first
+    );
 }
 
 fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
@@ -187,6 +220,14 @@ fn banner(ctx: &Ctx, vm: &VmInfo, boot_ms: u64) {
         && net != "none"
     {
         meta.push_str(&format!(" · net {net}"));
+    }
+    if let Some(network) = &vm.network {
+        let ip = vm
+            .network_ip
+            .as_deref()
+            .map(|ip| format!(" {ip}"))
+            .unwrap_or_default();
+        meta.push_str(&format!(" · network {network}{ip}"));
     }
     if !vm.ports.is_empty() {
         let ports: Vec<String> = vm.ports.iter().map(|p| p.to_string()).collect();
@@ -229,7 +270,7 @@ fn exec_stream(
     ctx: &Ctx,
     vm: &VmInfo,
     argv: &[String],
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Box<dyn Read + Send>>,
     image_mode: bool,
     keep: bool,
 ) -> Result<i32, CliError> {
@@ -251,24 +292,27 @@ fn exec_stream(
             if !broken_pipe && out.write_all(&data).is_err() {
                 broken_pipe = true;
             }
+            let _ = out.flush();
         }
         flint_api::ExecEvent::Stderr(data) => {
             if !broken_pipe && err.write_all(&data).is_err() {
                 broken_pipe = true;
             }
+            let _ = err.flush();
         }
         flint_api::ExecEvent::Error(msg) => agent_error = Some(msg),
         flint_api::ExecEvent::Exit { .. } => {}
     };
-    let status = match stdin.as_deref() {
-        Some(bytes) => ctx.client.exec_with_stdin(&vm.name, &req, bytes, &mut on),
-        None => ctx.client.exec(&vm.name, &req, &mut on),
-    }
-    .map_err(CliError::from_client)?;
+    let status = ctx
+        .client
+        .exec_streaming(&vm.name, &req, stdin, &mut on)
+        .map_err(CliError::from_client)?;
     let _ = out.flush();
     let _ = err.flush();
     if let Some(msg) = agent_error {
-        return Err(CliError::new(msg).hint(format!("`flint logs {}` shows the console", vm.name)));
+        return Err(
+            CliError::new(msg).hint(format!("`flintvm logs {}` shows the console", vm.name))
+        );
     }
     Ok(if broken_pipe { 0 } else { status.code() })
 }
@@ -301,7 +345,7 @@ fn short_image_ref(image: &str) -> String {
 
 fn no_agent(vm: &VmInfo) -> CliError {
     CliError::new(format!("VM {} has no reachable guest agent", vm.name)).hint(format!(
-        "the VM is running — `flint logs {}` shows the console; the image may need pulling again",
+        "the VM is running — `flintvm logs {}` shows the console; the image may need pulling again",
         vm.name
     ))
 }

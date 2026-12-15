@@ -56,6 +56,25 @@ impl RawAgent {
         self.read_started()
     }
 
+    /// Start argv detached (`spawn` op) and return its pid.
+    pub fn spawn_detached(&mut self, req: Request) -> std::io::Result<u32> {
+        write_message(&mut self.wr, &req)?;
+        match read_message::<_, Event>(&mut self.rd).map_err(std::io::Error::other)? {
+            Some(Event::Spawned { pid }) => Ok(pid),
+            Some(Event::Error { message, code }) => Err(std::io::Error::other(format!(
+                "agent error {code}: {message}"
+            ))),
+            Some(other) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected spawned, got {other:?}"),
+            )),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "agent closed before spawned",
+            )),
+        }
+    }
+
     fn read_started(&mut self) -> std::io::Result<u32> {
         match read_message::<_, Event>(&mut self.rd).map_err(std::io::Error::other)? {
             Some(Event::Started { pid }) => Ok(pid),

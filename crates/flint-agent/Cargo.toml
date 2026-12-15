@@ -1,6 +1,6 @@
 [package]
 name = "flint-agent"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "flint guest agent: PID 1 init and vsock control server"

@@ -1,0 +1,28 @@
+#!/bin/sh
+# flint was renamed to flintvm in 0.2.0. This compatibility shim prints a
+# one-line note and runs flintvm with the same arguments. It goes away in 0.3.0.
+
+if [ -n "$1" ]; then
+  echo "flint is now flintvm; use \`flintvm $1 ...\`" >&2
+else
+  echo "flint is now flintvm; use \`flintvm\`" >&2
+fi
+
+# Run the flintvm next to this script, following symlinks (Homebrew, or
+# ~/.flint/bin/flint after a migration), else the one on PATH.
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in
+    /*) self=$target ;;
+    *) self=${self%/*}/$target ;;
+  esac
+done
+case $self in
+  */*) dir=${self%/*} ;;
+  *) dir=. ;;
+esac
+if [ -x "$dir/flintvm" ]; then
+  exec "$dir/flintvm" "$@"
+fi
+exec flintvm "$@"

@@ -148,7 +148,7 @@ impl ResolvedImage {
     }
 }
 
-/// Timing breakdown, recorded so `flint pull` can report real numbers.
+/// Timing breakdown, recorded so `flintvm pull` can report real numbers.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Timings {
     pub resolve_ms: u64,

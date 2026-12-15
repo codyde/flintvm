@@ -1,8 +1,9 @@
 [package]
 name = "flint-image"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
+publish = false
 description = "OCI image pull, whiteout flattening and arm64 ext4 root-disk builder for flint"
 
 [lib]
@@ -14,6 +15,7 @@ name = "flint-image"
 path = "src/bin/flint-image.rs"
 
 [dependencies]
+flint-api = { path = "../flint-api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

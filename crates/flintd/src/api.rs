@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -27,6 +27,163 @@ use crate::error::{DResult, DaemonError};
 use crate::images::ProgressFn;
 use crate::manager::Daemon;
 use crate::store::VmRow;
+
+/// Request-side unknown-field validation. Request-only structs use
+/// `deny_unknown_fields`; shared response/request types (PortMapping, Volume,
+/// WorkspaceMount, ImageConfigInfo) stay lenient on deserialize so clients can
+/// read responses from a newer daemon, while nested request objects are
+/// checked here before deserialisation.
+trait RequestFields {
+    fn check_fields(_value: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn check_keys(value: &serde_json::Value, allowed: &[&str]) -> Result<(), String> {
+    if let Some(obj) = value.as_object() {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("unknown field `{key}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_array<T: RequestFields>(value: &serde_json::Value, field: &str) -> Result<(), String> {
+    if let Some(arr) = value.get(field).and_then(|v| v.as_array()) {
+        for item in arr {
+            T::check_fields(item)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_nested<T: RequestFields>(value: &serde_json::Value, field: &str) -> Result<(), String> {
+    if let Some(item) = value.get(field)
+        && !item.is_null()
+    {
+        T::check_fields(item)?;
+    }
+    Ok(())
+}
+
+impl RequestFields for flint_api::PortMapping {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(value, &["host", "guest", "protocol", "bind", "stride"])
+    }
+}
+
+impl RequestFields for Volume {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(value, &["host", "guest", "read_only"])
+    }
+}
+
+impl RequestFields for WorkspaceMount {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(value, &["host", "guest", "read_only"])
+    }
+}
+
+impl RequestFields for ImageConfigInfo {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_keys(
+            value,
+            &[
+                "entrypoint",
+                "cmd",
+                "env",
+                "working_dir",
+                "user",
+                "labels",
+                "stop_signal",
+                "exposed_ports",
+            ],
+        )
+    }
+}
+
+impl RequestFields for CreateVmRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")?;
+        check_array::<Volume>(value, "volumes")
+    }
+}
+
+impl RequestFields for UpdateVmRequest {}
+
+impl RequestFields for ForkRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")
+    }
+}
+
+impl RequestFields for WorkspaceCreateRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")?;
+        check_array::<WorkspaceMount>(value, "mounts")
+    }
+}
+
+impl RequestFields for WorkspaceForkRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_array::<PortMapping>(value, "ports")
+    }
+}
+
+impl RequestFields for ImportImageRequest {
+    fn check_fields(value: &serde_json::Value) -> Result<(), String> {
+        check_nested::<ImageConfigInfo>(value, "config")
+    }
+}
+
+macro_rules! no_nested_request_fields {
+    ($($t:ty),* $(,)?) => {
+        $(impl RequestFields for $t {})*
+    };
+}
+no_nested_request_fields!(
+    CreateSnapshotRequest,
+    PruneSnapshotsRequest,
+    WorkspaceSecretsUpdate,
+    WorkspaceStopRequest,
+    WorkspacePullRequest,
+    PullImageRequest,
+    BuildImageRequest,
+    CreateNetworkRequest,
+);
+
+/// Strict JSON body extractor: deserialisation failures and unknown fields in
+/// request-only types or nested shared types become a 400 `ApiErrorBody`
+/// naming the offending field instead of axum's default 422 plain-text
+/// rejection. Shared response types themselves remain lenient.
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + RequestFields,
+{
+    type Rejection = DaemonError;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let value = match axum::Json::<serde_json::Value>::from_request(req, state).await {
+            Ok(axum::Json(v)) => v,
+            Err(rej) => {
+                return Err(DaemonError::bad_request(format!(
+                    "invalid request body: {}",
+                    rej.body_text()
+                )));
+            }
+        };
+        T::check_fields(&value)
+            .map_err(|m| DaemonError::bad_request(format!("invalid request body: {m}")))?;
+        serde_json::from_value::<T>(value)
+            .map(ApiJson)
+            .map_err(|e| DaemonError::bad_request(format!("invalid request body: {e}")))
+    }
+}
 
 pub fn router(d: Arc<Daemon>) -> Router {
     Router::new()
@@ -46,6 +203,11 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/vms/{key}/logs", get(logs_vm))
         .route("/v1/vms/{key}/files", get(download_file).put(upload_file))
         .route("/v1/vms/{key}/connect", post(connect_vm))
+        .route("/v1/vms/{key}/ports", get(list_vm_ports).post(add_vm_port))
+        .route(
+            "/v1/vms/{key}/ports/{host}",
+            axum::routing::delete(remove_vm_port),
+        )
         .route(
             "/v1/vms/{key}/net",
             get(net_policy_get).post(net_policy_set),
@@ -85,6 +247,11 @@ pub fn router(d: Arc<Daemon>) -> Router {
             "/v1/images/{reference}",
             axum::routing::delete(delete_image),
         )
+        .route("/v1/networks", get(list_networks).post(create_network))
+        .route(
+            "/v1/networks/{name}",
+            get(get_network).delete(delete_network),
+        )
         .route("/v1/events", get(events))
         .route("/v1/shutdown", post(shutdown))
         .fallback(not_found)
@@ -100,7 +267,7 @@ async fn not_found() -> impl IntoResponse {
         StatusCode::NOT_FOUND,
         Json(
             ApiErrorBody::new("no such endpoint", "not_found")
-                .with_hint("the API lives under /v1; see `flint info`"),
+                .with_hint("the API lives under /v1; see `flintvm info`"),
         ),
     )
 }
@@ -117,6 +284,46 @@ fn label_filters(q: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+async fn list_networks(State(d): State<Arc<Daemon>>) -> DResult<Json<NetworkList>> {
+    Ok(Json(NetworkList {
+        networks: d.list_networks()?,
+    }))
+}
+
+async fn create_network(
+    State(d): State<Arc<Daemon>>,
+    ApiJson(req): ApiJson<CreateNetworkRequest>,
+) -> DResult<Response> {
+    let info = d.create_network(&req.name)?;
+    Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+async fn get_network(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<Json<NetworkInfo>> {
+    let mut info = d
+        .list_networks()?
+        .into_iter()
+        .find(|n| n.name == name)
+        .ok_or_else(|| {
+            DaemonError::not_found(
+                format!("no network named {name:?}"),
+                "run `flintvm network ls`",
+            )
+        })?;
+    info.vms.sort();
+    Ok(Json(info))
+}
+
+async fn delete_network(
+    State(d): State<Arc<Daemon>>,
+    Path(name): Path<String>,
+) -> DResult<StatusCode> {
+    d.remove_network(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_vms(
     State(d): State<Arc<Daemon>>,
     Query(q): Query<Vec<(String, String)>>,
@@ -131,7 +338,7 @@ async fn list_vms(
 
 async fn create_vm(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<CreateVmRequest>,
+    ApiJson(req): ApiJson<CreateVmRequest>,
 ) -> DResult<Response> {
     let info = d.create_vm(req).await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
@@ -140,13 +347,13 @@ async fn create_vm(
 async fn update_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(req): Json<UpdateVmRequest>,
+    ApiJson(req): ApiJson<UpdateVmRequest>,
 ) -> DResult<Json<VmInfo>> {
     Ok(Json(d.update_vm(&key, req).await?))
 }
 
 async fn get_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<Json<VmInfo>> {
-    Ok(Json(d.resolve_vm(&key)?.info))
+    Ok(Json(d.inspect_vm(&key).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,6 +388,31 @@ async fn resume_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DRe
     Ok(Json(d.resume_vm(&key).await?))
 }
 
+async fn list_vm_ports(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+) -> DResult<Json<PortList>> {
+    Ok(Json(d.list_vm_ports(&key)?))
+}
+
+async fn add_vm_port(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    ApiJson(port): ApiJson<PortMapping>,
+) -> DResult<Json<VmInfo>> {
+    Ok(Json(d.add_vm_port(&key, port).await?))
+}
+
+async fn remove_vm_port(
+    State(d): State<Arc<Daemon>>,
+    Path((key, host)): Path<(String, String)>,
+) -> DResult<Json<VmInfo>> {
+    let host: u16 = host
+        .parse()
+        .map_err(|_| DaemonError::bad_request(format!("bad host port {host:?} (want 1-65535)")))?;
+    Ok(Json(d.remove_vm_port(&key, host).await?))
+}
+
 // ---------------------------------------------------------------------------
 // raw guest vsock port (PROTOCOL §2)
 // ---------------------------------------------------------------------------
@@ -206,7 +438,7 @@ async fn connect_vm(
         .cloned()
         .ok_or_else(|| {
             DaemonError::bad_request("connect requires an HTTP upgrade")
-                .with_hint("for example `curl --unix-socket ~/.flint/flintd.sock -X POST 'http://localhost/v1/vms/NAME/connect?port=5252' -H 'Connection: Upgrade' -H 'Upgrade: flint-connect'`")
+                .with_hint("for example `curl --unix-socket ~/.flintvm/flintvmd.sock -X POST 'http://localhost/v1/vms/NAME/connect?port=5252' -H 'Connection: Upgrade' -H 'Upgrade: flint-connect'`")
         })?;
     let port = q.port;
     let spec = d.spec_for(&row)?;
@@ -215,12 +447,12 @@ async fn connect_vm(
     let mut guest = d.backend.connect_guest(&spec, port).await.map_err(|e| {
         DaemonError::unavailable(
             format!("cannot connect to guest port {port} on VM {}: {e}", row.info.name),
-            "check that a service is listening on that guest vsock port (5252 is flint-agent); this is vsock, not TCP — publish TCP services with `flint run -p HOST:GUEST`",
+            "check that a service is listening on that guest vsock port (5252 is flint-agent); this is vsock, not TCP — publish TCP services with `flintvm run -p HOST:GUEST`",
         )
     })?;
     let name = row.info.name.clone();
     let vm_id = row.info.id.clone();
-    d.workspace_activity_begin_vm(&vm_id);
+    d.vm_activity_begin(&vm_id);
     let act_daemon = Arc::clone(&d);
     tokio::spawn(async move {
         match on_upgrade.await {
@@ -230,7 +462,7 @@ async fn connect_vm(
             }
             Err(e) => tracing::debug!(vm = %name, "connect upgrade failed: {e}"),
         }
-        act_daemon.workspace_activity_end_vm(&vm_id);
+        act_daemon.vm_activity_end(&vm_id);
     });
     Ok(Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -247,7 +479,7 @@ async fn connect_vm(
 fn no_agent_error(info: &VmInfo) -> DaemonError {
     DaemonError::unavailable(
         format!("VM {} has no reachable guest agent", info.name),
-        "the console is available with `flint logs NAME`; if the image was built without flint-agent, pull it again",
+        "the console is available with `flintvm logs NAME`; if the image was built without flint-agent, pull it again",
     )
 }
 
@@ -296,7 +528,7 @@ async fn exec_vm(
     }
     if req.argv.is_empty() && !req.image_exec {
         return Err(DaemonError::bad_request("exec needs an argv")
-            .with_hint("for example `flint exec NAME -- uname -a`"));
+            .with_hint("for example `flintvm exec NAME -- uname -a`"));
     }
     for (k, v) in &row.info.env {
         req.env.entry(k.clone()).or_insert_with(|| v.clone());
@@ -308,33 +540,81 @@ async fn exec_vm(
         req.user = row.info.user.clone();
     }
 
+    if req.detach {
+        if req.tty {
+            return Err(DaemonError::bad_request(
+                "--detach cannot be combined with --tty",
+            ));
+        }
+        if req.image_exec {
+            return Err(
+                DaemonError::bad_request("detached exec needs an explicit command")
+                    .with_hint("for example `flintvm exec -d NAME -- sleep 3600`"),
+            );
+        }
+        let spec = d.spec_for(&row)?;
+        let argv = req.argv.clone();
+        let env = req.env.clone();
+        let cwd = req.cwd.clone();
+        let user = req.user.clone();
+        let image = row.info.image.clone();
+        let pid = tokio::task::spawn_blocking(move || -> std::io::Result<u32> {
+            let mut raw = crate::shell::RawAgent::connect(&spec.vsock_uds)?;
+            raw.spawn_detached(Request::Spawn {
+                argv,
+                env,
+                cwd,
+                user,
+            })
+        })
+        .await
+        .map_err(|e| DaemonError::internal(format!("detached exec task: {e}")))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("UNSUPPORTED") || msg.contains("invalid request") {
+                DaemonError::unavailable(
+                    format!("the guest agent in image {image} does not support detached exec"),
+                    format!(
+                        "image built by an older flintvm; rebuild it: `flintvm pull {image} --refresh` (or re-import an updated disk)"
+                    ),
+                )
+            } else {
+                DaemonError::internal(format!("detached exec failed: {msg}"))
+            }
+        })?;
+        return Ok(Json(DetachedExec { pid }).into_response());
+    }
+
     // stdin is either small base64 in the request or the raw HTTP body.
     let stdin_bytes = req.stdin.clone().and_then(|s| b64_decode(&s).ok());
-    let stdin_rx = stdin_stream.map(|body| {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
-        tokio::spawn(async move {
-            let mut stream = body.into_data_stream();
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(b) if !b.is_empty() => {
-                        if tx.send(b).await.is_err() {
-                            break;
+    let (stdin_rx, stdin_body_task) = match stdin_stream {
+        Some(body) => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+            let task = tokio::spawn(async move {
+                let mut stream = body.into_data_stream();
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(b) if !b.is_empty() => {
+                            if tx.send(b).await.is_err() {
+                                break;
+                            }
                         }
+                        _ => break,
                     }
-                    _ => break,
                 }
-            }
-        });
-        rx
-    });
+            });
+            (Some(rx), Some(task))
+        }
+        None => (None, None),
+    };
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let activity_vm = row.info.id.clone();
-    d.workspace_activity_begin_vm(&activity_vm);
+    d.vm_activity_begin(&activity_vm);
     let activity_daemon = Arc::clone(&d);
-    // `flint run` asks the daemon to clean up so the CLI can return the exit
+    // `flintvm run` asks the daemon to clean up so the CLI can return the exit
     // code without waiting for VMM shutdown and disk removal.
     let cleanup = req.cleanup;
     let cleanup_daemon = Arc::clone(&d);
@@ -367,6 +647,7 @@ async fn exec_vm(
             // before reading it cannot turn the close frame into an error.
             let stdin_rx = stdin_rx;
             let stdin_bytes = stdin_bytes.clone();
+            let stdin_body_task = stdin_body_task;
             let writer = std::thread::Builder::new()
                 .name("exec-stdin".into())
                 .spawn(move || {
@@ -415,6 +696,12 @@ async fn exec_vm(
                     }
                 }
             }
+            // Do not let an open client stdin body pin the exec response after
+            // the main process has exited: abort the body pump (dropping its
+            // sender wakes the writer thread) and then join it briefly.
+            if let Some(t) = stdin_body_task {
+                t.abort();
+            }
             if let Some(w) = writer {
                 let _ = w.join();
             }
@@ -435,7 +722,7 @@ async fn exec_vm(
                 }
             });
         }
-        activity_daemon.workspace_activity_end_vm(&activity_vm);
+        activity_daemon.vm_activity_end(&activity_vm);
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -471,7 +758,7 @@ async fn shell_vm(
         .cloned()
         .ok_or_else(|| {
             DaemonError::bad_request("shell requires an HTTP upgrade")
-                .with_hint("use `flint shell NAME`")
+                .with_hint("use `flintvm shell NAME`")
         })?;
     let raw = axum::body::to_bytes(body, 1024 * 1024)
         .await
@@ -504,9 +791,9 @@ async fn shell_vm(
             Ok(upgraded) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
                 let vm_id = row.info.id.clone();
-                d.workspace_activity_begin_vm(&vm_id);
+                d.vm_activity_begin(&vm_id);
                 let ended = run_shell(d2, row, exec_req, io).await;
-                d.workspace_activity_end_vm(&vm_id);
+                d.vm_activity_end(&vm_id);
                 if let Err(e) = ended {
                     tracing::debug!(vm = %name, "shell ended: {e}");
                 } else if cleanup && let Err(e) = d.remove_vm(&name, true).await {
@@ -597,7 +884,7 @@ where
                     }
                     Ok(Some(AgentEvent::Error { message, code })) => {
                         let _ = out_tx.send(Some(Bytes::from(format!(
-                            "\r\n[flint] {message} ({code})\r\n"
+                            "\r\n[flintvm] {message} ({code})\r\n"
                         ))));
                         break;
                     }
@@ -715,13 +1002,18 @@ async fn logs_vm(
     Path(key): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> DResult<Response> {
+    let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
+    if follow {
+        // Following the console is an attached view: wake a paused VM and
+        // keep it awake while the stream is open.
+        d.ensure_awake_for_use(&key).await?;
+    }
     let row = d.resolve_vm(&key)?;
     let path = if q.source.as_deref() == Some("vmm") {
         std::path::PathBuf::from(&row.info.vmm_log)
     } else {
         std::path::PathBuf::from(&row.info.console_log)
     };
-    let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
     if !path.exists() {
         std::fs::File::create(&path)?;
     }
@@ -743,11 +1035,13 @@ async fn logs_vm(
     file.seek(SeekFrom::End(0)).await?;
     let d2 = Arc::clone(&d);
     let vm_id = row.info.id.clone();
+    let activity = d.activity_guard(&vm_id);
     let shutdown = d.shutdown_rx();
     let prefix =
         futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
-    let body_stream =
-        futures_util::stream::unfold((file, d2, vm_id), move |(mut file, d, vm_id)| {
+    let body_stream = futures_util::stream::unfold(
+        (file, d2, vm_id, activity),
+        move |(mut file, d, vm_id, activity)| {
             let mut shutdown = shutdown.clone();
             async move {
                 loop {
@@ -774,13 +1068,17 @@ async fn logs_vm(
                         }
                         Ok(n) => {
                             buf.truncate(n);
-                            return Some((Ok::<_, Infallible>(Bytes::from(buf)), (file, d, vm_id)));
+                            return Some((
+                                Ok::<_, Infallible>(Bytes::from(buf)),
+                                (file, d, vm_id, activity),
+                            ));
                         }
                         Err(_) => return None,
                     }
                 }
             }
-        });
+        },
+    );
     let stream = prefix.chain(body_stream);
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -811,6 +1109,7 @@ async fn download_file(
     if !row.info.agent {
         return Err(no_agent_error(&row.info));
     }
+    let _act = d.activity_guard(&row.info.id);
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let path = q.path.clone();
@@ -904,6 +1203,7 @@ async fn upload_file(
             }
         }
     });
+    let _act = d.activity_guard(&row.info.id);
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let path = q.path.clone();
@@ -937,10 +1237,17 @@ async fn upload_file(
 async fn snapshot_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(req): Json<CreateSnapshotRequest>,
+    ApiJson(req): ApiJson<CreateSnapshotRequest>,
 ) -> DResult<Response> {
     let snap = d
-        .snapshot_vm_with_options(&key, req.name, req.labels, req.allow_secrets_in_snapshot)
+        .snapshot_vm_with_fork_options(
+            &key,
+            req.name,
+            req.labels,
+            req.allow_secrets_in_snapshot,
+            req.on_fork,
+            req.env,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(snap)).into_response())
 }
@@ -977,7 +1284,7 @@ async fn delete_snapshot(
 
 async fn prune_snapshots(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<PruneSnapshotsRequest>,
+    ApiJson(req): ApiJson<PruneSnapshotsRequest>,
 ) -> DResult<Json<PruneSnapshotsResponse>> {
     let pruned = d.prune_snapshots(req.dry_run).await?;
     Ok(Json(PruneSnapshotsResponse { pruned }))
@@ -986,7 +1293,7 @@ async fn prune_snapshots(
 async fn fork_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(req): Json<ForkRequest>,
+    ApiJson(req): ApiJson<ForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
     Ok(Json(d.fork_snapshot(&key, req).await?))
 }
@@ -1026,14 +1333,14 @@ async fn get_workspace_secrets(
 async fn update_workspace_secrets(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspaceSecretsUpdate>,
+    ApiJson(req): ApiJson<WorkspaceSecretsUpdate>,
 ) -> DResult<Json<WorkspaceSecretsResponse>> {
     Ok(Json(d.workspace_update_secrets(&name, req).await?))
 }
 
 async fn create_workspace(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<WorkspaceCreateRequest>,
+    ApiJson(req): ApiJson<WorkspaceCreateRequest>,
 ) -> DResult<Json<WorkspaceInfo>> {
     Ok(Json(d.create_workspace(req).await?))
 }
@@ -1065,7 +1372,7 @@ async fn start_workspace(
 async fn stop_workspace(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspaceStopRequest>,
+    ApiJson(req): ApiJson<WorkspaceStopRequest>,
 ) -> DResult<Json<WorkspaceInfo>> {
     Ok(Json(
         d.stop_workspace_with_options(&name, req.cold, req.allow_secrets_in_snapshot)
@@ -1076,7 +1383,7 @@ async fn stop_workspace(
 async fn fork_workspace(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspaceForkRequest>,
+    ApiJson(req): ApiJson<WorkspaceForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
     Ok(Json(d.fork_workspace(&name, req).await?))
 }
@@ -1091,7 +1398,7 @@ async fn diff_workspace(
 async fn pull_workspace(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspacePullRequest>,
+    ApiJson(req): ApiJson<WorkspacePullRequest>,
 ) -> DResult<Json<WorkspacePullResponse>> {
     Ok(Json(d.workspace_pull(&name, req).await?))
 }
@@ -1115,7 +1422,7 @@ pub struct PullQuery {
 async fn pull_image(
     State(d): State<Arc<Daemon>>,
     Query(q): Query<PullQuery>,
-    Json(req): Json<PullImageRequest>,
+    ApiJson(req): ApiJson<PullImageRequest>,
 ) -> DResult<Response> {
     let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
     if req.reference == "agent" {
@@ -1207,7 +1514,7 @@ async fn pull_image(
 async fn build_image(
     State(d): State<Arc<Daemon>>,
     Query(q): Query<PullQuery>,
-    Json(req): Json<BuildImageRequest>,
+    ApiJson(req): ApiJson<BuildImageRequest>,
 ) -> DResult<Response> {
     let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
     if !stream {
@@ -1248,7 +1555,7 @@ async fn build_image(
 
 async fn import_image(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<ImportImageRequest>,
+    ApiJson(req): ApiJson<ImportImageRequest>,
 ) -> DResult<Response> {
     let path = std::path::PathBuf::from(&req.path);
     let info = d

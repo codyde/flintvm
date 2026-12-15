@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-VMM = REPO / "target" / "release" / "flint-vmm"
+VMM = REPO / "target" / "release" / "flintvm-vmm"
 BENCH = Path.home() / "flint" / "work" / "bench"
 ROOTFS = BENCH / "rootfs" / "alpine-agent.ext4"
 WORK = Path("/tmp/flint-policy-e2e")
@@ -170,7 +170,7 @@ def loadavg():
 
 
 def foreign_vmms():
-    out = subprocess.run(["pgrep", "-f", "flint-vmm"], capture_output=True, text=True).stdout
+    out = subprocess.run(["pgrep", "-f", "flint(vm)?-vmm"], capture_output=True, text=True).stdout
     return len([x for x in out.split() if x.isdigit()])
 
 
@@ -353,7 +353,7 @@ def main():
 
     load, vmms = loadavg(), foreign_vmms()
     clean = load < 8 and vmms == 0
-    print(f"\nmeasurement environment: load {load:.2f}, {vmms} flint-vmm processes "
+    print(f"\nmeasurement environment: load {load:.2f}, {vmms} flintvm-vmm processes "
           f"-> {'CLEAN' if clean else 'DIRTY (shared host; best-of-N used)'}")
     perfs = {"full": {"bw": [], "lat": []}, "allow": {"bw": [], "lat": []}}
     vm = Vm("perf", policy="allow:10.0.2.2/32")

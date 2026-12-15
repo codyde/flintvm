@@ -3,14 +3,15 @@ name = "flintd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "flint daemon: VM lifecycle, state and HTTP API on a unix socket"
+publish = false
+description = "flintvm daemon (flintvmd): VM lifecycle, state and HTTP API on a unix socket"
 
 [lib]
 name = "flintd"
 path = "src/lib.rs"
 
 [[bin]]
-name = "flintd"
+name = "flintvmd"
 path = "src/main.rs"
 
 [dependencies]
@@ -18,6 +19,7 @@ flint-api = { path = "../flint-api" }
 flint-image = { path = "../flint-image" }
 flint-proto = { path = "../flint-proto" }
 flint-agent-client = { path = "../flint-agent-client" }
+flint-client = { path = "../flint-client" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "query", "tokio", "http1"] }
 base64 = "0.22"
@@ -27,7 +29,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 rand = "0.9"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -37,5 +39,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-flint-client = { path = "../flint-client" }
 tempfile = "3"

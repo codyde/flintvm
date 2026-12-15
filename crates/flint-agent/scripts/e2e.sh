@@ -5,17 +5,17 @@
 #
 # Builds the static guest agent and the host client, puts the agent at
 # /sbin/flint-agent in a fresh Alpine 256 MiB ext4 image, boots it with
-# flint-vmm and exercises every protocol op. Prints a PASS/FAIL line per check
+# flintvm-vmm and exercises every protocol op. Prints a PASS/FAIL line per check
 # and exits non-zero on the first failure.
 #
-# Overrides: FLINT_ASSETS, FLINT_VMM, WORK, KEEP=1 (do not delete WORK).
+# Overrides: FLINTVM_ASSETS, FLINTVM_VMM, WORK, KEEP=1 (do not delete WORK).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
-FLINT_ASSETS=${FLINT_ASSETS:-$HOME/flint/assets}
+FLINTVM_ASSETS=${FLINTVM_ASSETS:-$HOME/flint/assets}
 # Outside ~/flint/work/agent: tools/m1-sync clears everything but target/ there.
 WORK=${WORK:-$HOME/flint/work/agent-e2e}
-VMM=${FLINT_VMM:-$HOME/flint/work/main/target/release/flint-vmm}
+VMM=${FLINTVM_VMM:-$HOME/flint/work/main/target/release/flintvm-vmm}
 MKE2FS=${MKE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/mke2fs}
 CLIENT=$ROOT/target/release/flint-agent-client
 AGENT=$ROOT/dist/flint-agent-aarch64
@@ -33,8 +33,8 @@ ok() { printf 'PASS  %s\n' "$*"; }
 die() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = Darwin ] || die "run this on the macOS testbed"
-[ -f "$FLINT_ASSETS/vmlinux" ] || die "missing $FLINT_ASSETS/vmlinux"
-[ -f "$FLINT_ASSETS/alpine.tgz" ] || die "missing $FLINT_ASSETS/alpine.tgz"
+[ -f "$FLINTVM_ASSETS/vmlinux" ] || die "missing $FLINTVM_ASSETS/vmlinux"
+[ -f "$FLINTVM_ASSETS/alpine.tgz" ] || die "missing $FLINTVM_ASSETS/alpine.tgz"
 [ -x "$MKE2FS" ] || die "missing $MKE2FS"
 mkdir -p "$WORK"
 rm -f "$VSOCK" "$CONTROL" "${VSOCK}_5253"
@@ -62,18 +62,18 @@ say "build host client"
 (cd "$ROOT" && cargo build -q -j 4 --release -p flint-agent-client)
 
 if [ ! -x "$VMM" ]; then
-  say "build flint-vmm from this worktree"
+  say "build flintvm-vmm from this worktree"
   (cd "$ROOT" && cargo build -q -j 4 --release -p flint-vmm-bin)
   codesign -s - -f --entitlements "$ROOT/flint.entitlements" \
-    "$ROOT/target/release/flint-vmm" >/dev/null
-  VMM=$ROOT/target/release/flint-vmm
+    "$ROOT/target/release/flintvm-vmm" >/dev/null
+  VMM=$ROOT/target/release/flintvm-vmm
 fi
 say "VMM: $(basename "$VMM")"
 
 say "build 256 MiB rootfs with /sbin/flint-agent"
 rm -rf "$WORK/rootfs"
 mkdir -p "$WORK/rootfs"
-tar -xzf "$FLINT_ASSETS/alpine.tgz" -C "$WORK/rootfs"
+tar -xzf "$FLINTVM_ASSETS/alpine.tgz" -C "$WORK/rootfs"
 install -m 0755 "$AGENT" "$WORK/rootfs/sbin/flint-agent"
 rm -f "$IMG"
 "$MKE2FS" -q -F -t ext4 -d "$WORK/rootfs" "$IMG" 256M
@@ -93,7 +93,7 @@ say "boot VM (init=/sbin/flint-agent)"
 "$VMM" --mem 512 --store "$WORK/vmstore" --name "$NAME" \
   --vsock-uds "$VSOCK" --control-sock "$CONTROL" \
   --append "init=/sbin/flint-agent flint.hostname=demo" \
-  "$FLINT_ASSETS/vmlinux" "$IMG" </dev/null >"$WORK/vmm.log" 2>&1 &
+  "$FLINTVM_ASSETS/vmlinux" "$IMG" </dev/null >"$WORK/vmm.log" 2>&1 &
 VMM_PID=$!
 trap cleanup EXIT
 
@@ -111,7 +111,7 @@ for _ in $(seq 1 100); do
   if C ping 2>/dev/null; then break; fi
   sleep 0.1
 done
-C ping | tee "$WORK/ping.txt" | grep -q 'version=0.1.3' || die "ping"
+C ping | tee "$WORK/ping.txt" | grep -q 'version=0.2.0' || die "ping"
 ok "ping answered on vsock 5252"
 
 say "PID 1 state (hostname, pid 1, mounts, lo)"
@@ -127,7 +127,7 @@ ok "configure set hostname to demo2"
 say "agent --version"
 VER=$(C exec -- /sbin/flint-agent --version)
 echo "      $VER"
-[ "$VER" = "flint-agent 0.1.3" ] || die "unexpected --version output: $VER"
+[ "$VER" = "flint-agent 0.2.0" ] || die "unexpected --version output: $VER"
 ok "flint-agent --version"
 
 say "exec uname -a"
@@ -250,7 +250,7 @@ if kill -0 "$VMM_PID" 2>/dev/null; then
   die "VMM still running 10s after shutdown"
 fi
 VMM_PID=
-ok "guest powered off (${E2E_STOP:-shutdown}) and flint-vmm exited"
+ok "guest powered off (${E2E_STOP:-shutdown}) and flintvm-vmm exited"
 
 say "done"
 echo "all checks passed"

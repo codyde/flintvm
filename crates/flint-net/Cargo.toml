@@ -1,15 +1,17 @@
 [package]
 name = "flint-net"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 description = "Userspace (slirp-style) guest networking for flint: no root, no daemons"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_net"
 path = "src/lib.rs"
 
 [dependencies]
+flint-api = { path = "../flint-api" }
 flint-devices = { package = "flint-devices", path = "../devices" }
 libc = "0.2"
 log = "0.4"

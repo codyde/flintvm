@@ -28,7 +28,7 @@ pub const READY_PORT: u32 = 5253;
 pub const HOST_CID: u32 = 2;
 
 /// Version reported by `ping`.
-pub const AGENT_VERSION: &str = "0.1.3";
+pub const AGENT_VERSION: &str = "0.2.0";
 
 /// Features a current guest agent reports in `ping` and `ready` frames.
 /// Older images omit the field, so the daemon treats them as unsupported.
@@ -39,7 +39,22 @@ pub const AGENT_FEATURES: &[&str] = &[
     "image_exec",
     "files",
     "tcp_connect",
+    // sync credits host entropy and forces RNDRESEEDCRNG; the reply is only
+    // sent after the kernel accepts both ioctls.
+    "rng-reseed",
+    // sync can write /run/flint/env and run the post-restore hook before
+    // replying `synced`.
+    "fork-env",
+    "on-fork",
+    // `spawn` starts a detached process and returns its pid.
+    "exec-detach",
+    "service",
 ];
+
+/// Reserved guest vsock port for the VMM's raw post-restore entropy push
+/// (PROTOCOL.md §1). Newer agents listen on it with a best-effort raw frame;
+/// flintvmd's authoritative reseed still goes through `sync` on 5252.
+pub const RESEED_PORT: u32 = 9000;
 
 /// Largest allowed frame body, in bytes (1 MiB).
 pub const MAX_FRAME: usize = 1 << 20;
@@ -253,6 +268,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    /// Start and supervise the VM's main service (the image ENTRYPOINT+CMD).
+    /// The agent drains its output to the guest console and keeps the
+    /// supervision state in guest memory so snapshots/forks restore it running.
+    ServiceStart {
+        argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// `no`, `on-failure` or `always`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        restart: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_signal: Option<String>,
+    },
+    /// Report the supervised service's current state.
+    ServiceStatus,
     ReadFile {
         path: String,
     },
@@ -274,6 +308,24 @@ pub enum Request {
         /// `Some(empty)` clears them (default for forks).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secrets: Option<BTreeMap<String, String>>,
+        /// Optional: post-restore hook command for forks. Runs after the
+        /// entropy reseed and env write, before the `synced` reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_fork: Option<String>,
+        /// Optional: KEY=VALUE overrides written to `/run/flint/env` (replacing
+        /// the file) before the hook runs. `Some(empty)` clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<BTreeMap<String, String>>,
+        /// Per-clone index (0-based) exported to the hook as FLINTVM_FORK_INDEX.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_index: Option<u32>,
+        /// Parent snapshot/VM label exported to the hook as FLINTVM_PARENT.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        /// Clone name exported to the hook as FLINTVM_VM_NAME (falls back to
+        /// `hostname`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_name: Option<String>,
     },
     /// Replace the agent-managed secrets (env defaults + /run/secrets files).
     Secrets {
@@ -295,6 +347,17 @@ pub enum Request {
     /// Turn the connection into a raw pipe to 127.0.0.1:<port> in the guest.
     TcpConnect {
         port: u16,
+    },
+    /// Start argv detached (setsid, stdio to the VM console/log or /dev/null),
+    /// reply `{"kind":"spawned","pid":N}` and close. No output stream follows.
+    Spawn {
+        argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
     },
     /// Write data to a running exec's stdin.
     Stdin {
@@ -369,6 +432,11 @@ impl Request {
             entropy: b64_encode(entropy),
             hostname: None,
             secrets: None,
+            on_fork: None,
+            env: None,
+            fork_index: None,
+            parent: None,
+            fork_name: None,
         }
     }
 
@@ -379,6 +447,11 @@ impl Request {
             entropy: b64_encode(entropy),
             hostname,
             secrets: None,
+            on_fork: None,
+            env: None,
+            fork_index: None,
+            parent: None,
+            fork_name: None,
         }
     }
 
@@ -394,6 +467,38 @@ impl Request {
             entropy: b64_encode(entropy),
             hostname,
             secrets,
+            on_fork: None,
+            env: None,
+            fork_index: None,
+            parent: None,
+            fork_name: None,
+        }
+    }
+
+    /// `sync` for a fork restore: hostname, secrets, RNG reseed, optional
+    /// post-restore hook and `/run/flint/env` overrides in one op.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_for_fork(
+        unix_time_ns: i64,
+        entropy: &[u8],
+        hostname: Option<String>,
+        secrets: Option<BTreeMap<String, String>>,
+        on_fork: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        fork_index: Option<u32>,
+        parent: Option<String>,
+        fork_name: Option<String>,
+    ) -> Self {
+        Request::Sync {
+            unix_time_ns,
+            entropy: b64_encode(entropy),
+            hostname,
+            secrets,
+            on_fork,
+            env,
+            fork_index,
+            parent,
+            fork_name,
         }
     }
 
@@ -431,6 +536,8 @@ pub enum Event {
     },
     /// Reply to `exec` once the child exists.
     Started { pid: u32 },
+    /// Reply to `spawn` (detached exec) with the new session leader's pid.
+    Spawned { pid: u32 },
     /// Child stdout (or the PTY master in tty mode).
     Stdout { data: String },
     /// Child stderr; never sent in tty mode.
@@ -463,6 +570,26 @@ pub enum Event {
     },
     /// Reply to the write_file `eof` frame.
     Written { size: u64 },
+    /// Reply to `service_start`.
+    ServiceStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    /// Reply to `service_status`. `state` is `none`, `running` or `exited`;
+    /// a signal death also fills in `exit_code` as `128 + signal`.
+    ServiceStatus {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
+        #[serde(default)]
+        restarts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Reply to `sync`.
     Synced,
     /// Reply to `secrets`.
@@ -656,6 +783,30 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+        match roundtrip_request(
+            r#"{"op":"service_start","argv":["postgres"],"env":{"A":"b"},"cwd":"/","user":"postgres","restart":"on-failure","stop_signal":"SIGTERM"}"#,
+        ) {
+            Request::ServiceStart {
+                argv,
+                env,
+                cwd,
+                user,
+                restart,
+                stop_signal,
+            } => {
+                assert_eq!(argv, ["postgres"]);
+                assert_eq!(env.get("A").map(String::as_str), Some("b"));
+                assert_eq!(cwd.as_deref(), Some("/"));
+                assert_eq!(user.as_deref(), Some("postgres"));
+                assert_eq!(restart, "on-failure");
+                assert_eq!(stop_signal.as_deref(), Some("SIGTERM"));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            roundtrip_request(r#"{"op":"service_status"}"#),
+            Request::ServiceStatus
+        );
         assert_eq!(
             roundtrip_request(r#"{"op":"image_exec"}"#),
             Request::ImageExec {
@@ -695,6 +846,32 @@ mod tests {
         );
         match roundtrip_request(r#"{"op":"sync","unix_time_ns":1,"entropy":"AAAA","secrets":{}}"#) {
             Request::Sync { secrets, .. } => assert_eq!(secrets, Some(BTreeMap::new())),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match roundtrip_request(
+            r#"{"op":"sync","unix_time_ns":1,"entropy":"AAAA","on_fork":"echo hi","env":{"A":"b"},"fork_index":3,"parent":"base/snap","fork_name":"clone-3"}"#,
+        ) {
+            Request::Sync {
+                on_fork,
+                env,
+                fork_index,
+                parent,
+                fork_name,
+                ..
+            } => {
+                assert_eq!(on_fork.as_deref(), Some("echo hi"));
+                assert_eq!(env.unwrap()["A"], "b");
+                assert_eq!(fork_index, Some(3));
+                assert_eq!(parent.as_deref(), Some("base/snap"));
+                assert_eq!(fork_name.as_deref(), Some("clone-3"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match roundtrip_request(r#"{"op":"spawn","argv":["sleep","9"],"cwd":"/tmp"}"#) {
+            Request::Spawn { argv, cwd, .. } => {
+                assert_eq!(argv, ["sleep", "9"]);
+                assert_eq!(cwd.as_deref(), Some("/tmp"));
+            }
             other => panic!("unexpected: {other:?}"),
         }
         match roundtrip_request(
@@ -747,6 +924,7 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"op":"exec","argv":"nope"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"op":"image_exec","args":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"op":"service_start"}"#).is_err());
     }
 
     #[test]
@@ -760,7 +938,7 @@ mod tests {
                 })
                 .unwrap()
             ),
-            json(r#"{"kind":"pong","version":"0.1.3","uptime_ms":42}"#)
+            json(r#"{"kind":"pong","version":"0.2.0","uptime_ms":42}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::exit_code(3)).unwrap()),
@@ -801,12 +979,16 @@ mod tests {
             json(r#"{"kind":"ready"}"#)
         );
         assert_eq!(
-            json(&serde_json::to_string(&Event::agent_ready("0.1.3", 175, "boot-1")).unwrap()),
-            json(r#"{"kind":"ready","version":"0.1.3","uptime_ms":175,"boot_id":"boot-1"}"#)
+            json(&serde_json::to_string(&Event::agent_ready("0.2.0", 175, "boot-1")).unwrap()),
+            json(r#"{"kind":"ready","version":"0.2.0","uptime_ms":175,"boot_id":"boot-1"}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::Connected).unwrap()),
             json(r#"{"kind":"connected"}"#)
+        );
+        assert_eq!(
+            json(&serde_json::to_string(&Event::Spawned { pid: 99 }).unwrap()),
+            json(r#"{"kind":"spawned","pid":99}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::Written { size: 9 }).unwrap()),
@@ -815,6 +997,24 @@ mod tests {
         assert_eq!(
             json(&serde_json::to_string(&Event::Synced).unwrap()),
             json(r#"{"kind":"synced"}"#)
+        );
+        assert_eq!(
+            json(&serde_json::to_string(&Event::ServiceStarted { pid: Some(42) }).unwrap()),
+            json(r#"{"kind":"service_started","pid":42}"#)
+        );
+        assert_eq!(
+            json(
+                &serde_json::to_string(&Event::ServiceStatus {
+                    state: "exited".into(),
+                    pid: None,
+                    exit_code: Some(1),
+                    signal: None,
+                    restarts: 0,
+                    error: None,
+                })
+                .unwrap()
+            ),
+            json(r#"{"kind":"service_status","state":"exited","exit_code":1,"restarts":0}"#)
         );
         assert_eq!(
             json(&serde_json::to_string(&Event::Configured).unwrap()),
@@ -827,7 +1027,7 @@ mod tests {
 
         // And they parse back.
         for raw in [
-            r#"{"kind":"pong","version":"0.1.3","uptime_ms":1}"#,
+            r#"{"kind":"pong","version":"0.2.0","uptime_ms":1}"#,
             r#"{"kind":"started","pid":7}"#,
             r#"{"kind":"stdout","data":"aGk="}"#,
             r#"{"kind":"stderr","data":"aGk="}"#,
@@ -837,10 +1037,13 @@ mod tests {
             r#"{"kind":"chunk","data":"aGk="}"#,
             r#"{"kind":"eof"}"#,
             r#"{"kind":"ready"}"#,
-            r#"{"kind":"ready","version":"0.1.3","uptime_ms":1,"boot_id":"b"}"#,
+            r#"{"kind":"ready","version":"0.2.0","uptime_ms":1,"boot_id":"b"}"#,
             r#"{"kind":"connected"}"#,
             r#"{"kind":"written","size":1}"#,
             r#"{"kind":"synced"}"#,
+            r#"{"kind":"service_started","pid":7}"#,
+            r#"{"kind":"service_status","state":"running","pid":7,"restarts":0}"#,
+            r#"{"kind":"service_status","state":"exited","exit_code":1,"restarts":2}"#,
             r#"{"kind":"configured"}"#,
             r#"{"kind":"ok"}"#,
             r#"{"kind":"error","message":"x","code":"EIO"}"#,

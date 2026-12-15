@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.1.3
-#   scripts/set-version.sh 0.1.3 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.2.0
+#   scripts/set-version.sh 0.2.0 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and
@@ -49,12 +49,12 @@ import os, re, subprocess, sys
 old, new, sha = sys.argv[1], sys.argv[2], sys.argv[3]
 
 if old == new:
-    if sha and os.path.exists("packaging/homebrew/flint.rb"):
-        t = open("packaging/homebrew/flint.rb").read()
+    if sha and os.path.exists("packaging/homebrew/flintvm.rb"):
+        t = open("packaging/homebrew/flintvm.rb").read()
         t2 = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', t)
         if t2 != t:
-            open("packaging/homebrew/flint.rb", "w").write(t2)
-            print("  updated packaging/homebrew/flint.rb")
+            open("packaging/homebrew/flintvm.rb", "w").write(t2)
+            print("  updated packaging/homebrew/flintvm.rb")
     sys.exit(0)
 
 def tracked():
@@ -78,7 +78,7 @@ for path in tracked():
     if not os.path.isfile(path):
         continue
     # Data snapshots that may contain unrelated crate/image version numbers.
-    if path.startswith(("third_party/", "bench/results/", "feed/")):
+    if path.startswith(("third_party/", "bench/results/", "feed/", "site/")):
         continue
     try:
         text = open(path, encoding="utf-8").read()
@@ -121,15 +121,16 @@ for path in tracked():
         if new_text != text:
             write(path, new_text)
         continue
-    new_text = text.replace(old, new)
-    if path == "packaging/homebrew/flint.rb" and sha:
+    # Whole version numbers only: `0.1.3` must not match inside `10.1.3.3`.
+    new_text = re.sub(r'(?<![\d.])' + re.escape(old) + r'(?![\d])', new, text)
+    if path == "packaging/homebrew/flintvm.rb" and sha:
         new_text = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', new_text)
     if new_text != text:
         write(path, new_text)
 
 # The formula sha can be set even when the version string did not change.
-if sha and "packaging/homebrew/flint.rb" not in changed:
-    p = "packaging/homebrew/flint.rb"
+if sha and "packaging/homebrew/flintvm.rb" not in changed:
+    p = "packaging/homebrew/flintvm.rb"
     if os.path.exists(p):
         t = open(p).read()
         t2 = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', t)

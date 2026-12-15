@@ -1,7 +1,7 @@
 //! VM backends. The daemon owns lifecycle and state; a backend owns the thing
 //! that actually runs a guest. Two implementations:
 //!
-//! - [`process::ProcessBackend`] spawns one `flint-vmm` process per VM (HVF
+//! - [`process::ProcessBackend`] spawns one `flintvm-vmm` process per VM (HVF
 //!   permits one VM per process).
 //! - [`fake::FakeBackend`] simulates VMs, consoles and the guest agent
 //!   in-process so the daemon, client and CLI can be tested anywhere, including
@@ -83,7 +83,7 @@ pub struct StartSpec {
     pub store: PathBuf,
     pub vsock_uds: PathBuf,
     pub control_sock: PathBuf,
-    /// Guest console (what `flint logs` shows).
+    /// Guest console (what `flintvm logs` shows).
     pub console_log: PathBuf,
     /// VMM diagnostics + machine-readable events.
     pub vmm_log: PathBuf,
@@ -95,6 +95,8 @@ pub struct StartSpec {
     pub ports: Vec<flint_api::PortMapping>,
     /// "user", "socket_vmnet" or "none".
     pub net: Option<String>,
+    /// Named-network membership file (`--net-config`), written by flintvmd.
+    pub network_config: Option<PathBuf>,
     /// Host directory shares passed as `--share volN=HOST[:ro]`.
     pub volumes: Vec<flint_api::Volume>,
     /// How long to wait for the guest before declaring boot failure.
@@ -105,6 +107,17 @@ pub struct StartSpec {
     /// Managed secrets to install at start/restore. `None` leaves the guest's
     /// current set alone; `Some(map)` replaces it (empty clears, used for forks).
     pub secrets: Option<BTreeMap<String, String>>,
+    /// Post-restore hook command for a fork (runs after reseed, before ready).
+    pub on_fork: Option<String>,
+    /// `/run/flint/env` overrides for a fork (cleared when empty on forks).
+    pub fork_env: BTreeMap<String, String>,
+    /// 0-based fork index exported as FLINTVM_FORK_INDEX.
+    pub fork_index: Option<u32>,
+    /// Parent identifier (`vm/snapshot`) exported as FLINTVM_PARENT.
+    pub fork_parent: Option<String>,
+    /// Reject restores when the guest agent cannot confirm an immediate CRNG
+    /// reseed (old images fall back to VMGenID-only otherwise).
+    pub strict_reseed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +132,17 @@ pub struct Ready {
     pub agent_ready_ms: Option<u64>,
     /// Capability names reported by the guest agent (empty for old agents).
     pub features: Vec<String>,
+    /// RNG reseed evidence: `"confirmed"` or `"vmgenid-only"`.
+    pub rng_reseed: Option<String>,
+}
+
+/// Userspace-net counters used by idle detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetActivity {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub open_conns: u64,
+    pub open_flows: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +189,17 @@ pub trait VmmBackend: Send + Sync {
             .map_err(|e| DaemonError::internal(format!("VMM control socket: {e}")))
     }
 
+    /// Total CPU time consumed by the VM process in milliseconds, if known.
+    /// Used by idle detection so a busy guest is not paused.
+    fn cpu_time_ms(&self, _spec: &StartSpec, _pid: u32) -> Option<u64> {
+        None
+    }
+
+    /// Guest network counters, if the backend can report them.
+    async fn net_activity(&self, _spec: &StartSpec) -> Option<NetActivity> {
+        None
+    }
+
     /// True while the VM's process (and therefore the guest) is alive.
     async fn is_alive(&self, spec: &StartSpec, pid: u32) -> bool;
     /// Exit code if the backend has reaped the process.
@@ -178,6 +213,10 @@ pub trait VmmBackend: Send + Sync {
         let _ = std::fs::remove_file(&spec.control_sock);
         let ready = flint_agent_client::ready_socket_path(&spec.vsock_uds);
         let _ = std::fs::remove_file(&ready);
+        if let Some(dir) = spec.control_sock.parent() {
+            let _ = std::fs::remove_file(dir.join("peer.sock"));
+            let _ = std::fs::remove_file(dir.join("udp.sock"));
+        }
         if let Some(dir) = spec.vsock_uds.parent()
             && let Ok(entries) = std::fs::read_dir(dir)
         {

@@ -101,9 +101,42 @@ jobs:
           path: images/kernel/out/flint-kernel-*-source*.tar.xz
           if-no-files-found: error
 
+  compliance:
+    name: Compliance checks (attribution, licenses, cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Attribution notices and file headers
+        run: scripts/check-attribution.sh
+
+      - name: Dependency license audit (cargo-about)
+        run: |
+          if ! command -v cargo-about >/dev/null 2>&1; then
+            cargo install cargo-about --locked --version 0.9.3 --features cli
+          fi
+          cargo about generate --format json -o "$RUNNER_TEMP/licenses.json"
+          test -s "$RUNNER_TEMP/licenses.json"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: cargo-deny (advisories, bans, licenses, sources)
+        run: |
+          cargo deny check
+          (cd crates/flint-agent && cargo deny check)
+
   release:
     name: Tarball + GitHub release
-    needs: kernel
+    needs: [kernel, compliance]
     # Only a pushed tag releases, and only when the CI kernel is the exact
     # authoritative Mac-built Image. workflow_dispatch is a kernel build check.
     if: github.event_name == 'push' && needs.kernel.outputs.pinned == 'true'
@@ -147,8 +180,8 @@ jobs:
             test -s "$f" || { echo "missing corresponding-source artifact: $f"; exit 1; }
           done
           tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
-          codesign --verify --strict "$RUNNER_TEMP"/flint-*-darwin-arm64/bin/flint-vmm
-          codesign -d --entitlements - "$RUNNER_TEMP"/flint-*-darwin-arm64/bin/flint-vmm 2>&1 \
+          codesign --verify --strict "$RUNNER_TEMP"/flintvm-*-darwin-arm64/bin/flintvm-vmm
+          codesign -d --entitlements - "$RUNNER_TEMP"/flintvm-*-darwin-arm64/bin/flintvm-vmm 2>&1 \
             | grep com.apple.security.hypervisor
 
       - name: Create or update the GitHub release
@@ -158,7 +191,9 @@ jobs:
           TAG="$GITHUB_REF_NAME"
           VERSION="${TAG#v}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "flint $VERSION" --generate-notes
+            # Always create a draft: a maintainer reviews the assets and
+            # publishes it from the GitHub UI/CLI.
+            gh release create "$TAG" --draft --title "flintvm $VERSION" --generate-notes
           fi
           # Never replace a tarball that is already attached: releases cut on a
           # Mac with the HVF end-to-end suite are authoritative, and this job's
@@ -174,7 +209,7 @@ jobs:
               dist/e2fsprogs-NOTICE dist/RELEASE_NOTES.md
           else
             gh release upload "$TAG" \
-              dist/flint-*.tar.gz dist/flint-*.tar.gz.sha256 \
+              dist/flintvm-*.tar.gz dist/flintvm-*.tar.gz.sha256 \
               dist/flint-kernel-*-source.tar.xz dist/flint-kernel-*-source.tar.xz.sha256 \
               dist/flint-kernel-*-source-metadata.tar.xz dist/flint-kernel-*-source-metadata.tar.xz.sha256 \
               dist/e2fsprogs-*.tar.xz dist/e2fsprogs-*.tar.xz.sha256 \

@@ -1,6 +1,6 @@
-//! Shared types for the flint daemon API.
+//! Shared types for the flintvm daemon API.
 //!
-//! flintd speaks HTTP/1.1 + JSON over a unix socket. These types are the wire
+//! flintvmd speaks HTTP/1.1 + JSON over a unix socket. These types are the wire
 //! contract: the CLI, the Rust client and third-party drivers (e.g. hatchway)
 //! all use them.
 
@@ -20,26 +20,307 @@ pub const DEFAULT_MEM_MIB: u64 = 512;
 /// Default share of host RAM a user may hand to VMs.
 pub const DEFAULT_BUDGET_PERCENT: u64 = 60;
 
+/// Name of the per-user data directory under `$HOME` (`~/.flintvm`).
+pub const HOME_DIR_NAME: &str = ".flintvm";
+/// The pre-0.2 data directory name (`~/.flintvm`), read only by the migration.
+pub const LEGACY_HOME_DIR_NAME: &str = ".flint";
+/// Directory under `<prefix>/share` that holds release assets.
+pub const SHARE_DIR_NAME: &str = "flintvm";
+/// Daemon socket file name inside the data directory.
+pub const SOCKET_NAME: &str = "flintvmd.sock";
+
+/// `FLINTVM_*` environment variables, with the pre-0.2 `FLINT_*` names read
+/// as a fallback for one minor release.
+pub mod env {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    /// `FLINTVM_<suffix>`, else `FLINT_<suffix>` (with a one-time deprecation
+    /// note on stderr). Empty values count as set.
+    pub fn var_os(suffix: &str) -> Option<OsString> {
+        if let Some(v) = std::env::var_os(format!("FLINTVM_{suffix}")) {
+            return Some(v);
+        }
+        let legacy = format!("FLINT_{suffix}");
+        let v = std::env::var_os(&legacy)?;
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.insert(legacy.clone()) {
+            eprintln!("note: {legacy} is deprecated; set FLINTVM_{suffix} instead");
+        }
+        Some(v)
+    }
+
+    /// [`var_os`] as a UTF-8 string; `None` if unset or not valid UTF-8.
+    pub fn var(suffix: &str) -> Option<String> {
+        var_os(suffix).and_then(|v| v.into_string().ok())
+    }
+
+    /// [`var`], treating an empty value as unset.
+    pub fn non_empty(suffix: &str) -> Option<String> {
+        var(suffix).filter(|v| !v.is_empty())
+    }
+
+    /// True if either the new or the legacy name is set.
+    pub fn is_set(suffix: &str) -> bool {
+        std::env::var_os(format!("FLINTVM_{suffix}")).is_some()
+            || std::env::var_os(format!("FLINT_{suffix}")).is_some()
+    }
+}
+
+/// The pre-0.2 `~/.flint` store and its move to `~/.flintvm`. The move itself
+/// runs in `flintvmd migrate`; these are the shared paths, checks and report.
+pub mod legacy {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    /// Marker left in the old directory once its data has moved.
+    pub const MOVED_NOTE: &str = "MOVED_TO_FLINTVM";
+    pub const LOCK_FILE: &str = ".migrate.lock";
+    /// The 0.1 daemon socket and pid file.
+    pub const SOCKET: &str = "flintd.sock";
+    pub const PID_FILE: &str = "flintd.pid";
+    /// Label of the launchd job `flint daemon install` created before 0.2.
+    pub const LAUNCH_LABEL: &str = "com.flint.flintd";
+    /// Not moved: the old install prefix and runtime files.
+    pub const SKIP: &[&str] = &[
+        "bin",
+        "share",
+        SOCKET,
+        PID_FILE,
+        MOVED_NOTE,
+        LOCK_FILE,
+        ".DS_Store",
+    ];
+
+    /// The legacy and new data directories.
+    #[derive(Debug, Clone)]
+    pub struct Paths {
+        pub old: PathBuf,
+        pub new: PathBuf,
+    }
+
+    impl Paths {
+        /// `~/.flint` and `~/.flintvm` under `$HOME`.
+        pub fn default_for_user() -> Self {
+            Self::for_home(&super::home_dir())
+        }
+
+        pub fn for_home(home: &Path) -> Self {
+            Paths {
+                old: home.join(super::LEGACY_HOME_DIR_NAME),
+                new: home.join(super::HOME_DIR_NAME),
+            }
+        }
+
+        /// The old daemon's socket.
+        pub fn legacy_socket(&self) -> PathBuf {
+            self.old.join(SOCKET)
+        }
+    }
+
+    /// `~/Library/LaunchAgents/com.flint.flintd.plist`.
+    pub fn launch_agent_path() -> PathBuf {
+        super::home_dir().join(format!("Library/LaunchAgents/{LAUNCH_LABEL}.plist"))
+    }
+
+    /// Data entries of the old directory (everything but [`SKIP`]).
+    pub fn entries(old: &Path) -> std::io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(old)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !SKIP.contains(&name.as_str()) {
+                out.push(name);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// True if `paths.old` holds a store that has not moved yet and
+    /// `paths.new` has no state of its own.
+    pub fn pending(paths: &Paths) -> bool {
+        paths.old.is_dir()
+            && !paths.old.join(MOVED_NOTE).exists()
+            && !paths.new.join("state.db").exists()
+            && entries(&paths.old).is_ok_and(|e| !e.is_empty())
+    }
+
+    /// True once `paths.old` has been migrated (the note is there).
+    pub fn migrated(paths: &Paths) -> bool {
+        paths.old.join(MOVED_NOTE).exists()
+    }
+
+    /// `/Users/me/.flint` -> `~/.flint`.
+    pub fn tilde(path: &Path) -> String {
+        let home = super::home_dir();
+        match path.strip_prefix(&home) {
+            Ok(rest) if home != Path::new(".") => format!("~/{}", rest.display()),
+            _ => path.display().to_string(),
+        }
+    }
+
+    /// What a migration did.
+    #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+    pub struct Report {
+        /// Top-level entries moved (`state.db`, `vms`, ...).
+        pub moved: Vec<String>,
+        pub vms: usize,
+        pub snapshots: usize,
+        pub workspaces: usize,
+        pub images: usize,
+        /// Database values, metadata files and symlinks whose paths changed.
+        pub db_values: usize,
+        pub files: usize,
+        pub symlinks: usize,
+        /// The old daemon was running and has been stopped.
+        pub stopped_daemon: bool,
+        /// `~/.flint/bin` now points at the new binaries.
+        pub shimmed_bin: bool,
+    }
+
+    impl Report {
+        /// One line for the user.
+        pub fn summary(&self, paths: &Paths) -> String {
+            format!(
+                "moved {} to {} ({} VMs, {} snapshots, {} workspaces, {} images)",
+                tilde(&paths.old),
+                tilde(&paths.new),
+                self.vms,
+                self.snapshots,
+                self.workspaces,
+                self.images
+            )
+        }
+    }
+
+    /// Why a migration did not happen.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "error", rename_all = "snake_case")]
+    pub enum MigrateError {
+        /// The old daemon still has live VMs (names), or orphaned VMM processes.
+        VmsRunning { vms: Vec<String> },
+        Failed {
+            message: String,
+            hint: Option<String>,
+        },
+    }
+
+    impl MigrateError {
+        pub fn failed(message: impl Into<String>, hint: impl Into<String>) -> Self {
+            MigrateError::Failed {
+                message: message.into(),
+                hint: Some(hint.into()),
+            }
+        }
+
+        pub fn message(&self, paths: &Paths) -> String {
+            match self {
+                MigrateError::VmsRunning { vms } => format!(
+                    "flint is now flintvm, and {} can't move to {} while VMs are running ({})",
+                    tilde(&paths.old),
+                    tilde(&paths.new),
+                    vms.join(", ")
+                ),
+                MigrateError::Failed { message, .. } => message.clone(),
+            }
+        }
+
+        pub fn hint(&self) -> Option<String> {
+            match self {
+                MigrateError::VmsRunning { .. } => Some(
+                    "run `flint stop --all` first; your data moves on the next flintvm command"
+                        .to_string(),
+                ),
+                MigrateError::Failed { hint, .. } => hint.clone(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for MigrateError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                MigrateError::VmsRunning { vms } => {
+                    write!(f, "VMs are still running: {}", vms.join(", "))
+                }
+                MigrateError::Failed { message, .. } => f.write_str(message),
+            }
+        }
+    }
+
+    /// The JSON line `flintvmd migrate` prints.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum Outcome {
+        Nothing,
+        Migrated { report: Report },
+        Blocked { error: MigrateError },
+    }
+}
+
+/// `$HOME`, or `.` when unset.
+pub fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// The default data directory, `~/.flintvm`, ignoring overrides.
+pub fn default_data_dir() -> std::path::PathBuf {
+    home_dir().join(HOME_DIR_NAME)
+}
+
+/// The data directory: `$FLINTVM_DATA_DIR`, else `~/.flintvm`.
+pub fn data_dir() -> std::path::PathBuf {
+    env::non_empty("DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_data_dir)
+}
+
+/// Directories holding the running executable: as invoked and with symlinks
+/// resolved (so `~/.flint/bin/flintd -> ~/.flintvm/bin/flintvmd` still finds
+/// its siblings and `share/flintvm`).
+pub fn exe_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+        if let Ok(real) = std::fs::canonicalize(&exe)
+            && let Some(dir) = real.parent()
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// `<prefix>/share/flintvm` for each of [`exe_dirs`] (release tarball layout).
+pub fn share_dirs() -> Vec<std::path::PathBuf> {
+    exe_dirs()
+        .iter()
+        .filter_map(|bin| bin.parent())
+        .map(|prefix| prefix.join("share").join(SHARE_DIR_NAME))
+        .collect()
+}
+
 /// Where release/install assets live, in lookup order.
 ///
-/// `$FLINT_ASSETS`, then `<exe>/../share/flint` (release tarball layout), then
-/// `~/.flint/assets` (source/dev layout).
+/// `$FLINTVM_ASSETS`, then `<exe>/../share/flintvm` (release tarball layout),
+/// then `~/.flintvm/assets` (source/dev layout).
 pub fn asset_dirs() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("FLINT_ASSETS").filter(|d| !d.is_empty()) {
+    if let Some(dir) = env::non_empty("ASSETS") {
         dirs.push(PathBuf::from(dir));
     } else {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(bin) = exe.parent()
-            && let Some(prefix) = bin.parent()
-        {
-            dirs.push(prefix.join("share/flint"));
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        dirs.push(home.join(".flint/assets"));
+        dirs.extend(share_dirs());
+        dirs.push(default_data_dir().join("assets"));
     }
     dirs
 }
@@ -121,32 +402,209 @@ pub struct PortMapping {
     pub guest: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// Bind address (IPv4). `None` means 127.0.0.1 (loopback only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+    /// Request-only per-clone host port increment (CLI `8081+:3000`);
+    /// resolved to concrete host ports before a fork is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<u16>,
+}
+
+impl PortMapping {
+    /// Parse and validate the bind address (default loopback).
+    pub fn bind_ip(&self) -> Result<std::net::Ipv4Addr, String> {
+        match &self.bind {
+            Some(b) => b
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|e| format!("bad bind address {b:?}: {e}")),
+            None => Ok(std::net::Ipv4Addr::LOCALHOST),
+        }
+    }
+
+    pub fn bind_ip_or_default(&self) -> std::net::Ipv4Addr {
+        self.bind_ip().unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    pub fn is_non_loopback(&self) -> bool {
+        self.bind_ip().is_ok_and(|ip| !ip.is_loopback())
+    }
+
+    pub fn endpoint(&self) -> Result<std::net::SocketAddr, String> {
+        Ok(std::net::SocketAddr::from((self.bind_ip()?, self.host)))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.host == 0 {
+            return Err("host port must be 1-65535".into());
+        }
+        if self.guest == 0 {
+            return Err("guest port must be 1-65535".into());
+        }
+        self.bind_ip()?;
+        if self.stride == Some(0) {
+            return Err("port increment must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Human/CLI spec: `[ADDR:]HOST:GUEST`.
+    pub fn spec(&self) -> String {
+        match &self.bind {
+            Some(b) => format!("{b}:{}:{}", self.host, self.guest),
+            None => format!("{}:{}", self.host, self.guest),
+        }
+    }
 }
 
 impl fmt::Display for PortMapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.host, self.guest)
+        write!(f, "{}", self.spec())
     }
 }
 
 impl std::str::FromStr for PortMapping {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (host, guest) = s
-            .split_once(':')
-            .ok_or_else(|| format!("port mapping {s:?} must look like 8080:80"))?;
+        let parts: Vec<&str> = s.split(':').collect();
+        let (bind, host, guest) = match parts.as_slice() {
+            [h, g] => (None, *h, *g),
+            [b, h, g] => {
+                let ip: std::net::Ipv4Addr = b
+                    .parse()
+                    .map_err(|e| format!("bad bind address {b:?}: {e}"))?;
+                (Some(ip.to_string()), *h, *g)
+            }
+            _ => {
+                return Err(format!(
+                    "port mapping {s:?} must look like HOST:GUEST or ADDR:HOST:GUEST"
+                ));
+            }
+        };
         let host: u16 = host
             .parse()
             .map_err(|_| format!("bad host port {host:?} (want 1-65535)"))?;
         let guest: u16 = guest
             .parse()
             .map_err(|_| format!("bad guest port {guest:?} (want 1-65535)"))?;
+        if host == 0 {
+            return Err("host port must be 1-65535".into());
+        }
+        if guest == 0 {
+            return Err("guest port must be 1-65535".into());
+        }
         Ok(PortMapping {
             host,
             guest,
             protocol: None,
+            bind,
+            stride: None,
         })
     }
+}
+
+/// Restart policy for the VM's supervised main service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RestartPolicy {
+    /// Do not restart (default, like `docker run`).
+    #[default]
+    #[serde(rename = "no")]
+    No,
+    /// Restart only after a non-zero exit or signal.
+    #[serde(rename = "on-failure")]
+    OnFailure,
+    /// Always restart.
+    #[serde(rename = "always")]
+    Always,
+}
+
+impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestartPolicy::No => "no",
+            RestartPolicy::OnFailure => "on-failure",
+            RestartPolicy::Always => "always",
+        }
+    }
+}
+
+impl fmt::Display for RestartPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RestartPolicy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "no" => Ok(RestartPolicy::No),
+            "on-failure" => Ok(RestartPolicy::OnFailure),
+            "always" => Ok(RestartPolicy::Always),
+            other => Err(format!(
+                "unknown restart policy {other:?} (use no, on-failure or always)"
+            )),
+        }
+    }
+}
+
+/// How the daemon configures and starts the VM's main service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ServiceSpec {
+    /// Final argv (entrypoint + cmd/args) executed as the service.
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceState {
+    Running,
+    Exited,
+}
+
+/// Last known status of the VM's supervised main service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub state: ServiceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ServiceStatus {
+    /// Compact status shown by `flintvm inspect` (`running`, `exited(1)`).
+    pub fn status_text(&self) -> String {
+        match self.state {
+            ServiceState::Running => "running".to_string(),
+            ServiceState::Exited => match self.exit_code {
+                Some(code) => format!("exited({code})"),
+                None => "exited".to_string(),
+            },
+        }
+    }
+}
+
+/// `GET /v1/vms/{key}/ports` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortList {
+    pub ports: Vec<PortMapping>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +631,9 @@ pub struct VmInfo {
     /// Snapshot this VM was forked from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Human-readable fork lineage, e.g. `snap:app-base` or `ws:blog`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
@@ -181,6 +642,15 @@ pub struct VmInfo {
     pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Ports the image exposes (OCI `ExposedPorts`, informational).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    /// Main service configuration when the VM was created with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_spec: Option<ServiceSpec>,
+    /// Last known state of the main service (`running` / `exited(N)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
     /// Working directory for exec/shell (from the image config or a request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
@@ -190,13 +660,22 @@ pub struct VmInfo {
     /// Network mode: "user", "socket_vmnet" or None for no NIC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Named network this VM is attached to (None = isolated private network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// This VM's overlay IP on its named network (10.89.N.x).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_ip: Option<String>,
+    /// Extra DNS aliases for this VM on its named network.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Host directories shared into this VM over virtio-fs.
     #[serde(default)]
     pub volumes: Vec<Volume>,
     pub kernel: String,
     pub rootfs: String,
     pub vm_dir: String,
-    /// Guest console (what `flint logs` shows).
+    /// Guest console (what `flintvm logs` shows).
     pub console_log: String,
     /// VMM diagnostics and machine-readable events.
     #[serde(default)]
@@ -207,8 +686,22 @@ pub struct VmInfo {
     /// Last failure message, for `ls --wide` / `inspect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Per-VM idle auto-pause timeout in seconds. `None` uses the daemon
+    /// default (`FLINTVM_IDLE_PAUSE_SECS` / config `idle_pause_secs`); `Some(0)`
+    /// disables auto-pause for this VM. Inherited by forks from snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    /// Why the VM is paused, e.g. `"idle"` for idle auto-pause (manual pause
+    /// leaves this unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    /// RNG reseed evidence for a restored/forked VM: `"confirmed"` (agent
+    /// sync applied RNDADDENTROPY + RNDRESEEDCRNG) or `"vmgenid-only"` (old
+    /// agent; kernel VMGenID reseed only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rng_reseed: Option<String>,
     /// Phase breakdown from the create call (not persisted; present on the
-    /// response to `POST /v1/vms` and `flint run --timings`).
+    /// response to `POST /v1/vms` and `flintvm run --timings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<VmTimings>,
 }
@@ -228,7 +721,7 @@ pub struct StartTimings {
     pub boot_ms: u64,
 }
 
-/// Breakdown for a cold `flint run` create.
+/// Breakdown for a cold `flintvm run` create.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmTimings {
     pub image_ms: u64,
@@ -308,14 +801,20 @@ pub struct WorkspaceInfo {
     pub workdir: String,
     #[serde(default)]
     pub mounts: Vec<WorkspaceMount>,
-    /// Policy: `full`, `allow:...` or `none` (enforcement lands with the net lane).
+    /// Policy: `full`, `allow:...` or `none`.
     pub net: String,
+    /// Named network the workspace VM is attached to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Secret names only; values live in a 0600 file outside the VM disk.
     #[serde(default)]
     pub secrets: Vec<String>,
     pub idle_secs: Option<u64>,
+    /// Why the workspace VM is paused (`"idle"` for idle auto-pause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
     pub created_at_ms: i64,
     pub last_used_at_ms: i64,
     /// Internal snapshot backing a warm stop (`state` is Stopped).
@@ -331,6 +830,7 @@ pub struct WorkspaceInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceCreateRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +851,12 @@ pub struct WorkspaceCreateRequest {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Named network to attach the workspace VM to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases on that named network.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Secret values resolved by the client; stored 0600 by the daemon.
@@ -364,6 +870,7 @@ pub struct WorkspaceCreateRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceStopRequest {
     #[serde(default)]
     pub cold: bool,
@@ -374,6 +881,7 @@ pub struct WorkspaceStopRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
@@ -391,11 +899,32 @@ pub struct WorkspaceForkRequest {
     /// cleared (secrets may remain in the snapshot).
     #[serde(default)]
     pub allow_secrets_in_snapshot: bool,
+    /// Per-clone idle auto-pause seconds (overrides the source workspace's
+    /// value inherited through the snapshot; 0 disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    /// Host port forwards to publish on the new clones (empty by default;
+    /// `stride` expands `HOST+:GUEST` per clone).
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
+    /// Post-restore hook for the clones (overrides the snapshot's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// KEY=VALUE overrides written to /run/flint/env in each clone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Join a named network (default: inherit the source workspace's network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases for each fork (single-fork only).
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspacePullRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -422,6 +951,7 @@ pub struct WorkspaceSecretsResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSecretsUpdate {
     #[serde(default)]
     pub set: BTreeMap<String, String>,
@@ -478,6 +1008,7 @@ impl Volume {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateVmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
@@ -499,6 +1030,15 @@ pub struct CreateVmRequest {
     pub rootfs: Option<String>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Override the image ENTRYPOINT (an empty vec clears it). `None` keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+    /// Do not run the image command as the VM's main service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_cmd: bool,
+    /// Restart policy for the main service (default `no`).
+    #[serde(default)]
+    pub restart: RestartPolicy,
     /// Boot immediately (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
@@ -508,9 +1048,19 @@ pub struct CreateVmRequest {
     /// Network mode ("user" is the default; "none" disables the NIC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Attach to a named network (created with `flintvm network create`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases on that network.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Host directories shared over virtio-fs (read-write unless marked).
     #[serde(default)]
     pub volumes: Vec<Volume>,
+    /// Per-VM idle auto-pause seconds (`None` uses the daemon default;
+    /// `Some(0)` disables; forks inherit the snapshot's value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 /// Partial update for a stopped VM. Labels merge by key; null removes a key.
@@ -531,6 +1081,7 @@ impl VmInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
@@ -553,6 +1104,27 @@ pub struct ForkRequest {
     /// the same host directory).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_shared_writes: Option<bool>,
+    /// Override the idle auto-pause timeout inherited from the snapshot
+    /// (`Some(0)` disables; `None` inherits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    /// Post-restore hook for these clones (overrides the snapshot default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// KEY=VALUE overrides written to /run/flint/env in each clone (merged over
+    /// the snapshot's recorded overrides).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Join a named network (default: inherit the snapshot's network).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Extra DNS aliases for the clones (single-clone forks only).
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Host port forwards to publish on the new clones (empty by default;
+    /// `stride` expands `HOST+:GUEST` per clone).
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +1146,9 @@ pub struct SnapshotInfo {
     /// Network mode of the source VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
+    /// Named network of the source VM (forks inherit it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     /// Host shares the VM had at snapshot time (restore/fork need the same).
     #[serde(default)]
     pub volumes: Vec<Volume>,
@@ -592,9 +1167,27 @@ pub struct SnapshotInfo {
     /// The source VM's effective command (image default or explicit).
     #[serde(default)]
     pub cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    /// Main service configuration inherited by forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_spec: Option<ServiceSpec>,
+    /// Service status at snapshot time (refreshed after restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
+    /// Per-VM idle auto-pause timeout of the source VM (inherited by forks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    /// Default post-restore hook run in forks of this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// Default KEY=VALUE overrides written to /run/flint/env in forks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fork_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSnapshotRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -604,6 +1197,12 @@ pub struct CreateSnapshotRequest {
     /// The snapshot may then contain secrets still held in guest memory.
     #[serde(default)]
     pub allow_secrets_in_snapshot: bool,
+    /// Default post-restore hook recorded for forks of this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fork: Option<String>,
+    /// Default KEY=VALUE overrides recorded for forks of this snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +1210,7 @@ pub struct CreateSnapshotRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
     #[serde(default)]
@@ -636,6 +1236,16 @@ pub struct ExecRequest {
     /// Remove the VM in the background once this exec exits (ephemeral `run`).
     #[serde(default)]
     pub cleanup: bool,
+    /// Start the command detached and return `{"pid": N}` (JSON) instead of
+    /// streaming its output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach: bool,
+}
+
+/// Response to a detached exec request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedExec {
+    pub pid: u32,
 }
 
 /// One line of the streaming exec response (`application/x-ndjson`):
@@ -728,6 +1338,7 @@ pub struct ImageInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PullImageRequest {
     pub reference: String,
 }
@@ -740,7 +1351,7 @@ pub struct PullImageResponse {
 }
 
 /// Image-level defaults (OCI config subset) carried by images created by
-/// `flint build` and imported disks. Additive: older clients omit it.
+/// `flintvm build` and imported disks. Additive: older clients omit it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageConfigInfo {
     #[serde(default)]
@@ -755,11 +1366,18 @@ pub struct ImageConfigInfo {
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// OCI `StopSignal` (name like `SIGTERM` or a number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    /// OCI `ExposedPorts` (e.g. `80/tcp`), informational.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportImageRequest {
-    /// Name to register, usable as `flint run NAME`.
+    /// Name to register, usable as `flintvm run NAME`.
     pub name: String,
     /// Host path to a prebuilt arm64 ext4 disk.
     pub path: String,
@@ -772,6 +1390,7 @@ pub struct ImportImageRequest {
 
 /// Request to build an image from a Flintfile recipe (`POST /v1/images/build`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildImageRequest {
     /// Name to register the result under.
     pub tag: String,
@@ -827,6 +1446,7 @@ pub struct BuildProgress {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PruneSnapshotsRequest {
     /// Also remove snapshots whose VM records are gone (always true) or only
     /// those with missing files.
@@ -925,6 +1545,34 @@ pub struct Event {
     /// Snapshot name for snapshot/fork events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Networks
+// ---------------------------------------------------------------------------
+
+/// A named userspace network: a private 10.89.N.0/24 overlay with a per-VM DNS
+/// directory and direct VMM-to-VMM TCP/UDP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub name: String,
+    /// Overlay subnet, e.g. `10.89.1.0/24`.
+    pub subnet: String,
+    pub created_at_ms: i64,
+    /// Names of VMs currently referencing this network.
+    #[serde(default)]
+    pub vms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkList {
+    pub networks: Vec<NetworkInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateNetworkRequest {
+    pub name: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,14 +1771,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_types_ignore_future_fields_in_responses() {
+        let p: PortMapping =
+            serde_json::from_str(r#"{"host":8080,"guest":80,"bind":null,"future_field":true}"#)
+                .unwrap();
+        assert_eq!(p.host, 8080);
+        let v: Volume =
+            serde_json::from_str(r#"{"host":"/h","guest":"/g","future_field":true}"#).unwrap();
+        assert_eq!(v.guest, "/g");
+        let m: WorkspaceMount =
+            serde_json::from_str(r#"{"host":"/h","guest":"/g","future_field":true}"#).unwrap();
+        assert_eq!(m.host, "/h");
+        let c: ImageConfigInfo =
+            serde_json::from_str(r#"{"cmd":["sh"],"future_field":true}"#).unwrap();
+        assert_eq!(c.cmd, vec!["sh"]);
+    }
+
+    #[test]
     fn port_mapping_parse() {
         assert_eq!(
             "8080:80".parse::<PortMapping>().unwrap(),
             PortMapping {
                 host: 8080,
                 guest: 80,
-                protocol: None
+                protocol: None,
+                bind: None,
+                stride: None,
             }
+        );
+        assert_eq!(
+            "0.0.0.0:8080:80".parse::<PortMapping>().unwrap().spec(),
+            "0.0.0.0:8080:80"
         );
         assert!("80".parse::<PortMapping>().is_err());
     }

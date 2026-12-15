@@ -8,6 +8,7 @@ pub struct CliError {
     pub hint: Option<String>,
     pub exit: i32,
     /// HTTP status from the daemon, when the error came from the API.
+    #[allow(dead_code)]
     pub status: Option<u16>,
 }
 
@@ -26,6 +27,7 @@ impl CliError {
         self
     }
 
+    #[allow(dead_code)]
     pub fn exit(mut self, code: i32) -> Self {
         self.exit = code;
         self
@@ -44,7 +46,7 @@ impl CliError {
         }
         let hint = e.hint().map(str::to_string).or_else(|| {
             e.status()
-                .map(|_| "run `flint info` to check the daemon".to_string())
+                .map(|_| "run `flintvm info` to check the daemon".to_string())
         });
         let mut err = CliError::new(e.to_string());
         err.hint = hint;

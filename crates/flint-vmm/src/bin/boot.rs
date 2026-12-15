@@ -8,7 +8,7 @@
 // reaches our 16550 on host stdout.
 //
 // MUST be codesigned with the hypervisor entitlement before running:
-//   cargo build -p flint-vmm --bin boot
+//   cargo build -p flint-vmm-bin --bin flintvm-vmm
 //   scripts/sign.sh target/debug/boot
 //   target/debug/boot <kernel-Image> [rootfs-disk]
 //
@@ -428,6 +428,10 @@ struct ControlCtx {
     stop_requested: Arc<AtomicBool>,
     /// Userspace-net policy + audit log (None when the NIC is not `--net user`).
     net_policy: Option<flint_net::PolicyHandle>,
+    /// Shared userspace-net counters for the additive `stats` op.
+    net_stats: Option<Arc<flint_net::NetStats>>,
+    /// Named-network peer directory, updated live by flintvmd.
+    net_directory: Option<flint_net::PeerDirectoryHandle>,
 }
 
 struct ControlReply {
@@ -546,6 +550,30 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                 line: json_line(serde_json::json!({"ok": true})),
                 stop: true,
             },
+            "stats" => {
+                let (rx_bytes, tx_bytes, open_conns, open_flows) = match &ctx.net_stats {
+                    Some(stats) => {
+                        let s = stats.snapshot();
+                        (
+                            s.tcp_rx_bytes + s.udp_rx_bytes,
+                            s.tcp_tx_bytes + s.udp_tx_bytes,
+                            s.open_conns as u64,
+                            s.open_flows as u64,
+                        )
+                    }
+                    None => (0, 0, 0, 0),
+                };
+                ControlReply {
+                    line: json_line(serde_json::json!({
+                        "ok": true,
+                        "net_rx_bytes": rx_bytes,
+                        "net_tx_bytes": tx_bytes,
+                        "net_open_conns": open_conns,
+                        "net_open_flows": open_flows,
+                    })),
+                    stop: false,
+                }
+            }
             "net_policy" => {
                 let Some(handle) = ctx.net_policy.clone() else {
                     return ControlReply {
@@ -572,6 +600,33 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                         "policy": handle.policy_json(),
                     })),
                     Err(e) => json_line(serde_json::json!({"ok": false, "error": e})),
+                };
+                ControlReply { line, stop: false }
+            }
+            "net_directory" => {
+                let Some(dir) = ctx.net_directory.clone() else {
+                    return ControlReply {
+                        line: json_line(serde_json::json!({
+                            "ok": false,
+                            "error": "network directory needs a named network (--net-config)"
+                        })),
+                        stop: false,
+                    };
+                };
+                let members: Result<Vec<flint_net::NetMember>, _> = match v.get("members") {
+                    Some(m) => serde_json::from_value(m.clone()),
+                    None => Ok(Vec::new()),
+                };
+                let line = match members {
+                    Ok(members) => {
+                        dir.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replace(&members);
+                        json_line(serde_json::json!({"ok": true, "members": members.len()}))
+                    }
+                    Err(e) => json_line(
+                        serde_json::json!({"ok": false, "error": format!("bad members: {e}")}),
+                    ),
                 };
                 ControlReply { line, stop: false }
             }
@@ -1200,7 +1255,7 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
     }
 
     // virtio-gpu + virtio-input — only when a restore record exists (a snapshot
-    // taken by the legacy --gui harness). flint-vmm is headless: frames go to a
+    // taken by the legacy --gui harness). flintvm-vmm is headless: frames go to a
     // NoopSink, and the input devices are rebuilt inert so their MMIO windows and
     // saved state line up. A fresh boot never wires a GPU.
     let want_gpu = match &mode {
@@ -1332,7 +1387,7 @@ enum CmdlineMode {
     Replace,
 }
 
-/// `--config <file.json>` shape (PLAN.md "flint-vmm config"). Every field is
+/// `--config <file.json>` shape (PLAN.md "flintvm-vmm config"). Every field is
 /// optional so a file can be partial and CLI flags fill the rest; the CLI always
 /// wins over the file. Relative paths inside the file are resolved against the
 /// config file's directory.
@@ -1364,6 +1419,8 @@ struct FileConfig {
     net_policy: Option<String>,
     /// Allow the host LAN / link-local / metadata ranges in `full` mode.
     allow_lan: Option<bool>,
+    /// Named-network membership file written by flintvmd.
+    net_config: Option<PathBuf>,
     store: Option<PathBuf>,
     /// Stable per-clone identity; sets a deterministic virtio-net MAC.
     clone_id: Option<u64>,
@@ -1507,7 +1564,7 @@ fn load_file_config(path: &Path) -> FileConfig {
     cfg
 }
 
-/// One machine-readable line on stderr (flintd parses these; diagnostics remain
+/// One machine-readable line on stderr (flintvmd parses these; diagnostics remain
 /// free-form). Used for "running" and "exit".
 fn emit_event(v: serde_json::Value) {
     eprintln!("{v}");
@@ -1572,11 +1629,11 @@ fn install_signal_watch(
 
 fn print_usage(bin: &str) {
     println!(
-        "flint-vmm {} (flint microVM monitor, HVF)",
+        "flintvm-vmm {} (flintvm microVM monitor, HVF)",
         env!("CARGO_PKG_VERSION")
     );
     println!(
-        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--net-policy SPEC|@FILE] [--allow-lan] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--share TAG=/host/path[:ro]] [--share-owner UID[:GID]] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
+        "usage: {bin} [--config <file.json>] [--smp N] [--mem MiB] [--net [user|socket_vmnet|none]] [--net-policy SPEC|@FILE] [--allow-lan] [--net-config <path>] [--port HOST:GUEST] [--net-socket <path>] [--vsock-uds <path>] [--control-sock <path>] [--console-log <path>] [--store <dir>] [--name <name>] [--clone-id N] [--share TAG=/host/path[:ro]] [--share-owner UID[:GID]] [--cmdline <str> | --append <str>] [--force] [--track-dirty] [--no-sandbox] [--no-reseed] <kernel-Image> [rootfs-disk]"
     );
     println!(
         "   or: {bin} --restore <snapshot> [--store <dir>] [--vsock-uds <path>] [--control-sock <path>]"
@@ -1595,7 +1652,7 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
-        println!("flint-vmm {}", env!("CARGO_PKG_VERSION"));
+        println!("flintvm-vmm {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
@@ -1613,6 +1670,7 @@ fn main() {
     let mut net_dhcp = true;
     let mut net_policy: Option<String> = None;
     let mut net_allow_lan = false;
+    let mut net_config_path: Option<PathBuf> = None;
     let mut vsock_uds: Option<PathBuf> = None;
     let mut store: Option<PathBuf> = None;
     let mut name: Option<String> = None;
@@ -1707,6 +1765,10 @@ fn main() {
                 );
             }
             "--allow-lan" => net_allow_lan = true,
+            "--net-config" => {
+                net_config_path =
+                    Some(PathBuf::from(it.next().expect("--net-config needs a path")));
+            }
             "--store" => {
                 store = Some(PathBuf::from(it.next().expect("--store needs a path")));
             }
@@ -1855,6 +1917,21 @@ fn main() {
     if net_policy.is_none() {
         net_policy = cfg.net_policy.clone();
     }
+    if net_config_path.is_none() {
+        net_config_path = cfg
+            .net_config
+            .as_deref()
+            .map(|p| path_or_exit("config net_config", p, &cwd));
+    }
+    if net_config_path.is_some() {
+        if matches!(net_mode, NetMode::None) {
+            net_mode = NetMode::User;
+        }
+        if matches!(net_mode, NetMode::Vmnet(_)) {
+            eprintln!("--net-config needs the userspace network stack (--net user)");
+            process::exit(2);
+        }
+    }
     if cfg.allow_lan == Some(true) {
         net_allow_lan = true;
     }
@@ -1934,6 +2011,29 @@ fn main() {
         process::exit(2);
     }
 
+    // Named-network membership (optional): overlay IP, self names and the peer
+    // directory. Parsed before the sandbox is applied.
+    let overlay_cfg = match &net_config_path {
+        Some(path) => {
+            let text = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("--net-config {}: {e}", path.display());
+                process::exit(2);
+            });
+            let parsed: flint_net::NetConfigFile =
+                serde_json::from_str(&text).unwrap_or_else(|e| {
+                    eprintln!("--net-config {}: {e}", path.display());
+                    process::exit(2);
+                });
+            Some(
+                flint_net::OverlayConfig::from_file(&parsed).unwrap_or_else(|e| {
+                    eprintln!("--net-config: {e}");
+                    process::exit(2);
+                }),
+            )
+        }
+        None => None,
+    };
+
     // Build the userspace config once so the virtio device and the guest cmdline
     // agree. The guest MAC is stable unless a clone id selects a distinct one;
     // the gateway MAC is always stable (a restore keeps the guest's ARP cache
@@ -1950,6 +2050,7 @@ fn main() {
             net_cfg.policy = policy;
         }
         net_cfg.emit_denial_events = true;
+        net_cfg.overlay = overlay_cfg;
         if let Some(dns) = net_dns {
             net_cfg.dns_server = Some(std::net::SocketAddrV4::new(dns, 53));
         }
@@ -2371,6 +2472,8 @@ fn main() {
                 },
                 stop_requested: stop_requested.clone(),
                 net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
+                net_stats: ctx.user_net.as_ref().map(|n| n.stats_handle()),
+                net_directory: ctx.user_net.as_ref().and_then(|n| n.overlay_directory()),
             }),
         );
     }
@@ -2570,8 +2673,30 @@ fn try_push(uds: &Path, msg: &[u8]) -> bool {
     if !ack.starts_with(b"OK ") {
         return false;
     }
-    // Drop on return closes the stream -> EOF, which the helper reads as end-of-frame.
-    s.write_all(msg).is_ok()
+    if s.write_all(msg).is_err() {
+        return false;
+    }
+    // The agent-side reseed listener replies "OK\n" only after both
+    // RNDADDENTROPY and RNDRESEEDCRNG succeeded; wait for that confirmation
+    // instead of assuming a successful write means the kernel reseeded.
+    let mut reply = Vec::new();
+    let mut b = [0u8; 32];
+    loop {
+        match s.read(&mut b) {
+            Ok(0) => return false,
+            Ok(n) => {
+                reply.extend_from_slice(&b[..n]);
+                if reply.contains(&b'\n') {
+                    break;
+                }
+                if reply.len() > 32 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    reply.starts_with(b"OK")
 }
 
 /// Best-effort: push a fresh CRNG seed to the guest after restore so sibling
@@ -2586,7 +2711,7 @@ fn reseed_guest(uds: &Path) {
 
     for _ in 0..30 {
         if try_push(uds, &msg) {
-            eprintln!("vmid: pushed fresh CRNG seed to guest (vsock port {VMID_PORT})");
+            eprintln!("vmid: pushed fresh CRNG seed to guest (vsock port {VMID_PORT}, confirmed)");
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2718,6 +2843,19 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     //    modified), and every restore maps the SAME base vnode, so its page
     //    cache stays warm across launches. No per-instance memory clone.
     let basef = fs::File::open(&root_paths.memory)?;
+    // Discover the sparse file's allocated extents before closing the fd. We
+    // prefetch these into the page cache with MADV_WILLNEED, overlapped with
+    // VM/GIC/device setup, so the guest's first touches don't pay one random
+    // cold disk read per 16 KiB fault. Existing v3 snapshots work unchanged:
+    // SEEK_DATA/SEEK_HOLE reads the layout already on disk. Any failure here is
+    // non-fatal; restore falls back to the previous lazy-fault path.
+    let mut root_extents = match flint_vmm::memory_prefetch::data_extents(&basef, mem_size) {
+        Ok(extents) => extents,
+        Err(e) => {
+            log::debug!("snapshot memory extent scan failed: {e}");
+            Vec::new()
+        }
+    };
     let host = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -2734,6 +2872,27 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     drop(basef); // the mapping keeps the underlying file alive after the fd closes
     let host_addr = host as u64;
     let t_mmap = restore_start.elapsed();
+    let start_prefetch =
+        |extents: Vec<flint_vmm::memory_prefetch::Extent>| -> Option<flint_vmm::memory_prefetch::PrefetchHandle> {
+            if extents.is_empty() {
+                None
+            } else {
+                Some(flint_vmm::memory_prefetch::prefetch_async(
+                    &root_paths.memory,
+                    mem_size as usize,
+                    extents,
+                    flint_vmm::memory_prefetch::PREFETCH_THREADS,
+                ))
+            }
+        };
+    // Single-layer (full) snapshot: start prefetching immediately so it
+    // overlaps the VM/GIC/device setup below. Diff chains write into the
+    // mapping in step 2b, so they start prefetch after the overlay instead.
+    let mut prefetch = if chain.len() == 1 {
+        start_prefetch(std::mem::take(&mut root_extents))
+    } else {
+        None
+    };
 
     // 2b. Overlay each Diff layer in order onto the MAP_PRIVATE mapping. Writes
     //     copy-on-write to private anon pages (the base file stays immutable),
@@ -2753,6 +2912,9 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
             chain.len() - 1,
             leaf.name
         );
+        // Now that the private overlay writes are done, prefetch the root's
+        // still-file-backed pages for the remaining setup window.
+        prefetch = start_prefetch(std::mem::take(&mut root_extents));
     }
     let t_diff = restore_start.elapsed();
 
@@ -2990,6 +3152,8 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
                 },
                 stop_requested: stop_requested.clone(),
                 net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
+                net_stats: ctx.user_net.as_ref().map(|n| n.stats_handle()),
+                net_directory: ctx.user_net.as_ref().and_then(|n| n.overlay_directory()),
             }),
         );
     }
@@ -3010,11 +3174,18 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     }
 
     eprintln!("== flint restore == (no kernel boot; resuming from saved PC)");
+    // Ensure every prefetch worker has finished before the vCPUs run. On a
+    // warm cache this wait is ~0 because the workers finished during setup.
+    let t_prefetch_join = std::time::Instant::now();
+    if let Some(p) = prefetch.take() {
+        p.wait();
+    }
+    let t_prefetch_wait = t_prefetch_join.elapsed();
     let total = restore_start.elapsed();
     let us = |d: std::time::Duration| d.as_micros();
     log::info!(
         "Restore-breakdown = chain:{}us read:{}us clone:{}us mmap:{}us diff:{}us \
-         vm:{}us gic:{}us map:{}us protect:{}us dev:{}us total:{}us",
+         vm:{}us gic:{}us map:{}us protect:{}us dev:{}us prefetch:{}us total:{}us",
         us(t_chain),
         us(t_read - t_chain),
         us(t_clone - t_read),
@@ -3025,6 +3196,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
         us(t_map - t_gic),
         us(t_protect - t_map),
         us(t_dev - t_protect),
+        us(t_prefetch_wait),
         us(total),
     );
     log::info!("Restore-time = {} ms", total.as_millis());
@@ -3271,6 +3443,9 @@ mod control_tests {
                 clone_id: None,
             },
             stop_requested: Arc::new(AtomicBool::new(false)),
+            net_policy: None,
+            net_stats: None,
+            net_directory: None,
         }
     }
     #[test]
@@ -3312,6 +3487,14 @@ mod control_tests {
         let r = dispatch_control("{\"op\":\"snapshot\",\"name\":\"s1\"}", &c).line;
         assert!(r.contains("\"ok\":false"), "got: {r}");
         assert!(r.contains("snapshot failed"), "got: {r}");
+    }
+    #[test]
+    fn stats_reports_net_counters() {
+        let c = ctx();
+        let r = dispatch_control("{\"op\":\"stats\"}", &c).line;
+        assert!(r.contains("\"ok\":true"), "got: {r}");
+        assert!(r.contains("\"net_rx_bytes\":0"), "got: {r}");
+        assert!(r.contains("\"net_open_conns\":0"), "got: {r}");
     }
     #[test]
     fn stop_acks_and_signals_exit() {

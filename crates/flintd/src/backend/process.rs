@@ -1,4 +1,4 @@
-//! Real backend: one `flint-vmm` process per VM.
+//! Real backend: one `flintvm-vmm` process per VM.
 //!
 //! Spawn uses today's flags with **absolute** paths. Control requests follow
 //! PROTOCOL.md §3 (`info`, `pause`, `resume`, `snapshot`, `stop`). Readiness uses
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use flint_agent_client::{AgentClient, ReadyListener};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, tail_of};
+use super::{NetActivity, Ready, SnapshotOutcome, StartSpec, VmmBackend, tail_of};
 use crate::config::Config;
 use crate::control;
 use crate::error::{DResult, DaemonError};
@@ -44,8 +44,8 @@ impl ProcessBackend {
         match &self.bin {
             Some(p) => Ok(p),
             None => Err(DaemonError::unavailable(
-                "flint-vmm was not found",
-                "build it with `cargo build --release -p flint-vmm-bin`, sign it (`codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm`), then put it on PATH or set FLINT_VMM",
+                "flintvm-vmm was not found",
+                "build it with `cargo build --release -p flint-vmm-bin`, sign it (`codesign -s - -f --entitlements flint.entitlements target/release/flintvm-vmm`), then put it on PATH or set FLINTVM_VMM",
             )),
         }
     }
@@ -59,21 +59,24 @@ impl ProcessBackend {
     }
 }
 
-/// `flint-vmm` next to the daemon binary, else on PATH.
+/// `flintvm-vmm` next to the daemon binary, else on PATH.
 fn default_vmm_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("flint-vmm");
+    for dir in flint_api::exe_dirs() {
+        let candidate = dir.join("flintvm-vmm");
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|d| d.join("flint-vmm"))
+            .map(|d| d.join("flintvm-vmm"))
             .find(|p| p.is_file())
     })
+}
+
+/// A `flintvm-vmm` command line, or a pre-0.2 `flint-vmm` one.
+pub(crate) fn is_vmm_command(command: &str) -> bool {
+    command.contains("flintvm-vmm") || command.contains("flint-vmm")
 }
 
 pub(crate) fn pid_alive(pid: u32) -> bool {
@@ -85,18 +88,59 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 }
 
 /// Guard against pid reuse when adopting: only treat it as ours if the process
-/// looks like flint-vmm.
+/// looks like flintvm-vmm.
 pub(crate) fn pid_is_flint_vmm(pid: u32) -> bool {
     if let Some(comm) = super::cmd_stdout("ps", &["-p", &pid.to_string(), "-o", "comm="]) {
-        return comm.contains("flint-vmm");
+        return is_vmm_command(&comm);
     }
     #[cfg(target_os = "linux")]
     {
         if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-            return String::from_utf8_lossy(&cmdline).contains("flint-vmm");
+            return is_vmm_command(&String::from_utf8_lossy(&cmdline));
         }
     }
     true
+}
+
+/// Total CPU time of `pid` in milliseconds (user + system). Best effort.
+#[cfg(target_os = "macos")]
+fn process_cpu_time_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some((info.ri_user_time + info.ri_system_time) / 1_000_000)
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_time_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After comm: state(3), ppid(4), ... utime(14), stime(15) => indices 11, 12.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let tck = if tck > 0 { tck as u64 } else { 100 };
+    Some((utime + stime).saturating_mul(1000) / tck)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cpu_time_ms(_pid: u32) -> Option<u64> {
+    None
 }
 
 fn signal(pid: u32, sig: i32) {
@@ -132,7 +176,7 @@ async fn probe_agent_features(uds: &Path) -> DResult<Vec<String>> {
     .map_err(|e| DaemonError::internal(format!("agent features task: {e}")))?;
     res.map_err(|e| {
         DaemonError::internal(format!("could not query guest agent capabilities: {e}"))
-            .with_hint("the guest agent may be too old or unresponsive; check `flint logs NAME`")
+            .with_hint("the guest agent may be too old or unresponsive; check `flintvm logs NAME`")
     })
 }
 
@@ -205,11 +249,14 @@ fn failure_hint(spec: &StartSpec, detail: &str) -> String {
     }
     if out.trim().is_empty() {
         out.push_str(&format!(
-            "run `flint logs {}` for the guest console and `flint logs {} --vmm` for VMM diagnostics",
+            "run `flintvm logs {}` for the guest console and `flintvm logs {} --vmm` for VMM diagnostics",
             spec.name, spec.name
         ));
     } else {
-        out.push_str(&format!("`flint logs {}` shows the full output", spec.name));
+        out.push_str(&format!(
+            "`flintvm logs {}` shows the full output",
+            spec.name
+        ));
     }
     out
 }
@@ -218,6 +265,16 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     let mode = spec.net.as_deref().unwrap_or("none").trim();
     match mode {
         "user" | "full" => Ok(vec!["--net".into(), "user".into()]),
+        // Plain `--net none` boots with no network device at all (stronger than
+        // a policy). Only a VM attached to a named network keeps the userspace
+        // NIC with policy `none`, so same-network peers work while all other
+        // egress stays blocked.
+        "none" if spec.network_config.is_some() => Ok(vec![
+            "--net".into(),
+            "user".into(),
+            "--net-policy".into(),
+            "none".into(),
+        ]),
         "none" => Ok(vec!["--net".into(), "none".into()]),
         // Egress policies run in the userspace gateway.
         "dev" | "llm" => Ok(vec![
@@ -240,13 +297,16 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
             m.into(),
         ]),
         "socket_vmnet" => {
-            let Some(sock) = std::env::var("FLINT_NET_SOCKET")
-                .ok()
-                .filter(|s| !s.is_empty())
-            else {
+            if spec.network_config.is_some() {
+                return Err(DaemonError::conflict(
+                    "named networks need the userspace network backend; socket_vmnet has no switch/directory",
+                )
+                .with_hint("use --net full (or none/dev/llm/allow:...) on a networked VM"));
+            }
+            let Some(sock) = flint_api::env::var("NET_SOCKET").filter(|s| !s.is_empty()) else {
                 return Err(DaemonError::unavailable(
                     "socket_vmnet networking needs a daemon socket",
-                    "set FLINT_NET_SOCKET=/path/to/vmnet.sock (socket_vmnet must be running as root), or use --net user",
+                    "set FLINTVM_NET_SOCKET=/path/to/vmnet.sock (socket_vmnet must be running as root), or use --net user",
                 ));
             };
             Ok(vec!["--net-socket".into(), sock])
@@ -257,7 +317,7 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     }
 }
 
-/// The complete `flint-vmm` argument list for a boot or restore. Kept separate
+/// The complete `flintvm-vmm` argument list for a boot or restore. Kept separate
 /// from `start` so tests can assert device wiring (notably `--net user`) without
 /// spawning a VM.
 fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
@@ -295,6 +355,10 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
     for arg in net_args(spec)? {
         a.push(OsString::from(arg));
     }
+    if let Some(cfg) = &spec.network_config {
+        a.push("--net-config".into());
+        a.push(cfg.clone().into_os_string());
+    }
     for (i, v) in spec.volumes.iter().enumerate() {
         let mut arg = format!("{}={}", flint_api::volume_tag(i), v.host);
         if v.read_only {
@@ -308,6 +372,42 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
         a.push(spec.rootfs.clone().into_os_string());
     }
     Ok(a)
+}
+
+/// Gate restore/fork features. Hook/env features fail closed whenever the
+/// user requested them. The host-entropy reseed is fail-closed only in strict
+/// mode (`FLINTVM_STRICT_RESEED=1` / config `strict_reseed`); otherwise old
+/// agents fall back to the kernel's VMGenID reseed and the clone is marked
+/// `rng_reseed: "vmgenid-only"`.
+fn check_restore_features(features: &[String], spec: &StartSpec) -> DResult<&'static str> {
+    let has = |f: &str| features.iter().any(|x| x == f);
+    let want_env = !spec.fork_env.is_empty() || spec.on_fork.is_some();
+    let missing = if spec.on_fork.is_some() && !has("on-fork") {
+        Some("run the post-restore --on-fork hook")
+    } else if want_env && !has("fork-env") {
+        Some("write /run/flint/env overrides")
+    } else if spec.strict_reseed && !has("rng-reseed") {
+        Some("confirm the RNG reseed")
+    } else {
+        None
+    };
+    if let Some(what) = missing {
+        return Err(DaemonError::unavailable(
+            format!(
+                "the guest agent in image {} cannot {} (older agent)",
+                spec.image, what
+            ),
+            format!(
+                "image built by an older flintvm; rebuild it: `flintvm pull {} --refresh` (or re-import an updated disk)",
+                spec.image
+            ),
+        ));
+    }
+    Ok(if has("rng-reseed") {
+        "confirmed"
+    } else {
+        "vmgenid-only"
+    })
 }
 
 #[async_trait]
@@ -333,7 +433,7 @@ impl VmmBackend for ProcessBackend {
         ] {
             if !p.is_absolute() {
                 return Err(DaemonError::internal(format!(
-                    "internal error: path {} is not absolute (flint-vmm needs absolute paths)",
+                    "internal error: path {} is not absolute (flintvm-vmm needs absolute paths)",
                     p.display()
                 )));
             }
@@ -376,8 +476,8 @@ impl VmmBackend for ProcessBackend {
         );
         let child = cmd.spawn().map_err(|e| {
             DaemonError::unavailable(
-                format!("could not start flint-vmm ({}): {e}", bin.display()),
-                "check that the binary is signed for Hypervisor.framework: `codesign -s - -f --entitlements flint.entitlements <flint-vmm>`",
+                format!("could not start flintvm-vmm ({}): {e}", bin.display()),
+                "check that the binary is signed for Hypervisor.framework: `codesign -s - -f --entitlements flint.entitlements <flintvm-vmm>`",
             )
         })?;
         let pid = child.id();
@@ -395,7 +495,7 @@ impl VmmBackend for ProcessBackend {
         let dead_error = |backend: &Self, detail: String| {
             let code = backend.note_exit(pid);
             DaemonError::internal(format!(
-                "flint-vmm exited before the guest was ready{}",
+                "flintvm-vmm exited before the guest was ready{}",
                 code.map(|c| format!(" (exit {c})")).unwrap_or_default()
             ))
             .with_hint(failure_hint(spec, &detail))
@@ -422,6 +522,14 @@ impl VmmBackend for ProcessBackend {
             let uds = spec.vsock_uds.clone();
             let name = spec.name.clone();
             let secrets = spec.secrets.clone();
+            let on_fork = spec.on_fork.clone();
+            // Only send /run/flint/env (and require fork-env) when the user
+            // actually asked for env overrides (or a hook, which may use them).
+            let want_env = !spec.fork_env.is_empty() || on_fork.is_some();
+            let fork_env = want_env.then(|| spec.fork_env.clone());
+            let fork_index = spec.fork_index;
+            let fork_parent = spec.fork_parent.clone();
+            let fork_name = Some(name.clone());
             let sync_deadline = Instant::now() + timeout;
             let mut sync = tokio::task::spawn_blocking(move || {
                 #[allow(unused_assignments)]
@@ -436,7 +544,15 @@ impl VmmBackend for ProcessBackend {
                         // multi-second fork.
                         let mut c = AgentClient::connect_timeout(&uds, Duration::from_millis(250))?;
                         c.set_timeout(Some(Duration::from_millis(500)))?;
-                        c.sync_with_hostname_secrets(Some(name.clone()), secrets.clone())
+                        c.sync_restore(
+                            Some(name.clone()),
+                            secrets.clone(),
+                            on_fork.clone(),
+                            fork_env.clone(),
+                            fork_index,
+                            fork_parent.clone(),
+                            fork_name.clone(),
+                        )
                     })();
                     match attempt {
                         Ok(()) => {
@@ -496,15 +612,27 @@ impl VmmBackend for ProcessBackend {
                 .map_err(|_| DaemonError::internal("agent sync timed out after restore"))??;
             joined.map_err(|e| {
                 DaemonError::internal(format!("agent sync failed after restore: {e}"))
-                    .with_hint(format!("inspect `flint logs {}`", spec.name))
+                    .with_hint(format!(
+                        "inspect `flintvm logs {}`; if the image bakes an older flint-agent, rebuild it with `flintvm pull {} --refresh`",
+                        spec.name, spec.image
+                    ))
             })?;
+            // Confirm the agent actually supports an immediate CRNG reseed
+            // (RNDADDENTROPY + RNDRESEEDCRNG) and any fork features we asked
+            // for. Old agents silently ignore extra sync fields, so the
+            // feature list is what makes this fail closed.
+            let features = probe_agent_features(&spec.vsock_uds).await?;
+            let reseed = check_restore_features(&features, spec)?;
+            if reseed == "vmgenid-only" {
+                tracing::warn!(
+                    vm = %spec.name,
+                    image = %spec.image,
+                    "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
+                    spec.image
+                );
+            }
             let boot_ms = started.elapsed().as_millis() as u64;
             let running_ms = running_ms.unwrap_or(boot_ms).min(boot_ms);
-            let features = if spec.volumes.is_empty() {
-                Vec::new()
-            } else {
-                probe_agent_features(&spec.vsock_uds).await?
-            };
             return Ok(Ready {
                 boot_ms,
                 agent: true,
@@ -512,6 +640,7 @@ impl VmmBackend for ProcessBackend {
                 vmm_running_ms: Some(running_ms),
                 agent_ready_ms: Some(boot_ms.saturating_sub(running_ms)),
                 features,
+                rng_reseed: Some(reseed.to_string()),
             });
         }
 
@@ -599,6 +728,7 @@ impl VmmBackend for ProcessBackend {
                     vmm_running_ms: running_ms,
                     agent_ready_ms: Some(agent_ready_ms),
                     features,
+                    rng_reseed: None,
                 })
             }
             Err(e) => {
@@ -712,7 +842,7 @@ impl VmmBackend for ProcessBackend {
         .await
         .map_err(|e| {
             DaemonError::internal(format!("snapshot request failed: {e}"))
-                .with_hint("the VM must be running; `flint logs` shows the console")
+                .with_hint("the VM must be running; `flintvm logs` shows the console")
         })?;
         if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(DaemonError::internal(format!(
@@ -749,6 +879,33 @@ impl VmmBackend for ProcessBackend {
             kind,
             parent,
             ms,
+        })
+    }
+
+    fn cpu_time_ms(&self, _spec: &StartSpec, pid: u32) -> Option<u64> {
+        process_cpu_time_ms(pid)
+    }
+
+    async fn net_activity(&self, spec: &StartSpec) -> Option<NetActivity> {
+        if matches!(spec.net.as_deref(), None | Some("none")) && spec.network_config.is_none() {
+            return None;
+        }
+        let reply = control::request(
+            &spec.control_sock,
+            &json!({"op": "stats"}),
+            Duration::from_millis(750),
+        )
+        .await
+        .ok()?;
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        let g = |k: &str| reply.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        Some(NetActivity {
+            rx_bytes: g("net_rx_bytes"),
+            tx_bytes: g("net_tx_bytes"),
+            open_conns: g("net_open_conns"),
+            open_flows: g("net_open_flows"),
         })
     }
 
@@ -853,6 +1010,8 @@ mod tests {
                 host: 2222,
                 guest: 22,
                 protocol: None,
+                bind: None,
+                stride: None,
             }],
             ..Default::default()
         };
@@ -897,7 +1056,59 @@ mod tests {
     }
 
     #[test]
-    fn explicit_net_none_is_passed_through() {
+    fn restore_feature_gate_policy_for_old_agents() {
+        // Default (non-strict): old agents without rng-reseed are allowed for a
+        // plain fork, marked vmgenid-only.
+        let mut spec = StartSpec {
+            image: "oldimg".into(),
+            fork_index: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_restore_features(&["virtiofs-mounts".into()], &spec).unwrap(),
+            "vmgenid-only"
+        );
+        // Strict mode keeps fail-closed for the reseed.
+        spec.strict_reseed = true;
+        let err = check_restore_features(&["virtiofs-mounts".into()], &spec).unwrap_err();
+        assert!(err.body.error.contains("RNG reseed"), "{}", err.body.error);
+        assert!(
+            err.body
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("flintvm pull oldimg --refresh")
+        );
+        spec.strict_reseed = false;
+
+        // on-fork / env requests always require their features, even non-strict.
+        spec.on_fork = Some("echo hi".into());
+        let err = check_restore_features(&["virtiofs-mounts".into()], &spec).unwrap_err();
+        assert!(
+            err.body.error.contains("--on-fork hook"),
+            "{}",
+            err.body.error
+        );
+        let ok = vec![
+            "rng-reseed".to_string(),
+            "on-fork".to_string(),
+            "fork-env".to_string(),
+        ];
+        assert_eq!(check_restore_features(&ok, &spec).unwrap(), "confirmed");
+        spec.on_fork = None;
+        spec.fork_env = [("DB".to_string(), "x".to_string())].into();
+        assert!(check_restore_features(&["on-fork".to_string()], &spec).is_err());
+        assert_eq!(
+            check_restore_features(&["fork-env".to_string()], &spec).unwrap(),
+            "vmgenid-only"
+        );
+        // Plain fork with an old agent that lacks fork-env is fine too.
+        spec.fork_env.clear();
+        assert_eq!(check_restore_features(&[], &spec).unwrap(), "vmgenid-only");
+    }
+
+    #[test]
+    fn explicit_net_none_has_no_nic_without_a_network() {
         let spec = StartSpec {
             net: Some("none".into()),
             ..Default::default()
@@ -907,6 +1118,37 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(got.windows(2).any(|w| w == ["--net", "none"]));
+        assert!(got.windows(2).any(|w| w == ["--net", "none"]), "{got:?}");
+        assert!(!got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+        assert!(!got.iter().any(|a| a == "--net-policy"), "{got:?}");
+        assert!(
+            !got.windows(2)
+                .any(|w| w == ["--net-config", "/tmp/vm/net.json"]),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn network_config_with_net_none_keeps_userspace_nic_policy_none() {
+        let spec = StartSpec {
+            net: Some("none".into()),
+            network_config: Some(PathBuf::from("/tmp/vm/net.json")),
+            ..Default::default()
+        };
+        let got: Vec<String> = vmm_args(&spec)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(got.windows(2).any(|w| w == ["--net", "user"]), "{got:?}");
+        assert!(
+            got.windows(2).any(|w| w == ["--net-policy", "none"]),
+            "{got:?}"
+        );
+        assert!(
+            got.windows(2)
+                .any(|w| w == ["--net-config", "/tmp/vm/net.json"]),
+            "{got:?}"
+        );
     }
 }

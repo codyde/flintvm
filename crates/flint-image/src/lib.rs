@@ -15,7 +15,7 @@
 //!    afterwards with `debugfs` (`sif`/`ea_set`/`mknod`) before the base image
 //!    is marked read-only. Per-VM writable disks are APFS clones of the base.
 //!
-//! [`Store`] is the high-level entry point used by `flintd`; the `flint-image`
+//! [`Store`] is the high-level entry point used by `flintvmd`; the `flint-image`
 //! binary is a thin developer CLI over the same API.
 
 pub mod assets;

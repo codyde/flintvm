@@ -1,5 +1,5 @@
 //! `tcp_connect`: turn a vsock connection into a raw byte pipe to
-//! 127.0.0.1:<port> inside the guest. This is what `flint run -p 8080:80`
+//! 127.0.0.1:<port> inside the guest. This is what `flintvm run -p 8080:80`
 //! will use for inbound traffic, independent of guest networking.
 
 use std::io::{self, BufReader, Read, Write};

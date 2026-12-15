@@ -1,18 +1,19 @@
 #!/bin/bash
-# Build a flint release tarball for Apple silicon macOS.
+# Build a flintvm release tarball for Apple silicon macOS.
 #
 #   scripts/release.sh --kernel ~/flint/assets/vmlinux
-#   scripts/release.sh --kernel /path/to/Image --version 0.1.3
+#   scripts/release.sh --kernel /path/to/Image --version 0.2.0
 #
-# Produces dist/flint-<version>-darwin-arm64.tar.gz with:
+# Produces dist/flintvm-<version>-darwin-arm64.tar.gz with:
 #
-#   flint-<version>-darwin-arm64/
-#     bin/{flint,flintd,flint-vmm}
-#     share/flint/{vmlinux,flint-agent,Flintfile,presets.json}
-#     share/flint/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE,e2fsprogs-*.tar.xz,build-e2fsprogs.sh}
+#   flintvm-<version>-darwin-arm64/
+#     bin/{flintvm,flintvmd,flintvm-vmm}
+#     bin/{flint,flintd,flint-vmm}    0.1 compatibility (shim, symlinks; removed in 0.3)
+#     share/flintvm/{vmlinux,flint-agent,Flintfile,presets.json}
+#     share/flintvm/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE,e2fsprogs-*.tar.xz,build-e2fsprogs.sh}
 #     LICENSE  NOTICE  README.md
 #
-# and dist/flint-<version>-darwin-arm64.tar.gz.sha256. It does not tag, push or
+# and dist/flintvm-<version>-darwin-arm64.tar.gz.sha256. It does not tag, push or
 # publish anything; attach the tarball to the GitHub release yourself.
 #
 # The kernel is a prebuilt, uncompressed arm64 Linux `Image` (Linux 6.1 in the
@@ -24,20 +25,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 OUT="$ROOT/dist"
-KERNEL="${FLINT_KERNEL:-}"
+KERNEL="${FLINTVM_KERNEL:-${FLINT_KERNEL:-}}"
 VERSION="${VERSION:-}"
 JOBS="${JOBS:-}"
 ALLOW_ANY_KERNEL=0
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Options:
-  --kernel PATH        arm64 Linux Image to ship (default: $FLINT_KERNEL, then
+  --kernel PATH        arm64 Linux Image to ship (default: $FLINTVM_KERNEL, then
                        ~/flint/assets/vmlinux, then dist/vmlinux)
-  --version VERSION    release version, e.g. 0.1.3 (default: VERSION env, the
-                       nearest git tag, the workspace Cargo version, 0.1.3)
+  --version VERSION    release version, e.g. 0.2.0 (default: VERSION env, the
+                       nearest git tag, the workspace Cargo version, 0.2.0)
   --out DIR            output directory (default: dist)
   --jobs N             cargo build parallelism (default: cargo's choice)
   --allow-any-kernel   skip the arm64 Image magic check (not recommended)
@@ -87,13 +88,13 @@ fi
 if [ -z "$VERSION" ]; then
   VERSION="$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 fi
-VERSION="${VERSION:-0.1.3}"
+VERSION="${VERSION:-0.2.0}"
 VERSION="${VERSION#v}"
 case "$VERSION" in
   *[!0-9A-Za-z.+-]*) die "version $VERSION contains characters that are not safe in a filename" ;;
 esac
 GIT_DESC="$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
-NAME="flint-$VERSION-darwin-arm64"
+NAME="flintvm-$VERSION-darwin-arm64"
 
 # --- kernel ----------------------------------------------------------------
 
@@ -102,7 +103,7 @@ if [ -z "$KERNEL" ]; then
     if [ -f "$candidate" ]; then KERNEL="$candidate"; break; fi
   done
 fi
-[ -n "$KERNEL" ] || die "no kernel given: pass --kernel /path/to/arm64/Image (or set FLINT_KERNEL)"
+[ -n "$KERNEL" ] || die "no kernel given: pass --kernel /path/to/arm64/Image (or set FLINTVM_KERNEL)"
 [ -f "$KERNEL" ] || die "kernel not found: $KERNEL"
 KERNEL_SIZE="$(stat -f%z "$KERNEL")"
 [ "$KERNEL_SIZE" -gt 1048576 ] || die "kernel $KERNEL is only $KERNEL_SIZE bytes; that is not a Linux Image"
@@ -117,10 +118,10 @@ fi
 BUILD_ARGS=(--release)
 [ -n "$JOBS" ] && BUILD_ARGS+=(-j "$JOBS")
 
-note "building flint, flintd and flint-vmm ($VERSION)"
+note "building flintvm, flintvmd and flintvm-vmm ($VERSION)"
 cargo build "${BUILD_ARGS[@]}" -p flint -p flintd -p flint-vmm-bin
 
-for bin in flint flintd flint-vmm; do
+for bin in flintvm flintvmd flintvm-vmm; do
   [ -x "target/release/$bin" ] || die "target/release/$bin is missing after the build"
 done
 
@@ -155,24 +156,30 @@ fi
 STAGE="$OUT/$NAME"
 note "staging $STAGE"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin" "$STAGE/share/flint"
-install -m 0755 target/release/flint "$STAGE/bin/flint"
-install -m 0755 target/release/flintd "$STAGE/bin/flintd"
-install -m 0755 target/release/flint-vmm "$STAGE/bin/flint-vmm"
-install -m 0644 "$KERNEL" "$STAGE/share/flint/vmlinux"
-install -m 0755 "$AGENT" "$STAGE/share/flint/flint-agent"
-# Runtime data files found at <exe>/../share/flint (embedded fallbacks exist,
+mkdir -p "$STAGE/bin" "$STAGE/share/flintvm"
+install -m 0755 target/release/flintvm "$STAGE/bin/flintvm"
+install -m 0755 target/release/flintvmd "$STAGE/bin/flintvmd"
+install -m 0755 target/release/flintvm-vmm "$STAGE/bin/flintvm-vmm"
+# 0.1 names, for one minor release: `flint` prints a note and runs flintvm;
+# flintd and flint-vmm are plain symlinks so integrations keep working.
+[ -f packaging/shims/flint ] || die "packaging/shims/flint is missing"
+install -m 0755 packaging/shims/flint "$STAGE/bin/flint"
+ln -s flintvmd "$STAGE/bin/flintd"
+ln -s flintvm-vmm "$STAGE/bin/flint-vmm"
+install -m 0644 "$KERNEL" "$STAGE/share/flintvm/vmlinux"
+install -m 0755 "$AGENT" "$STAGE/share/flintvm/flint-agent"
+# Runtime data files found at <exe>/../share/flintvm (embedded fallbacks exist,
 # but the installed layout ships the editable copies).
 [ -f images/agent/Flintfile ] || die "images/agent/Flintfile is missing"
 [ -f crates/flint-net/presets.json ] || die "crates/flint-net/presets.json is missing"
-install -m 0644 images/agent/Flintfile "$STAGE/share/flint/Flintfile"
-install -m 0644 crates/flint-net/presets.json "$STAGE/share/flint/presets.json"
+install -m 0644 images/agent/Flintfile "$STAGE/share/flintvm/Flintfile"
+install -m 0644 crates/flint-net/presets.json "$STAGE/share/flintvm/presets.json"
 install -m 0644 LICENSE NOTICE README.md THIRD_PARTY.md "$STAGE/"
 mkdir -p "$STAGE/third_party"
 cp -R third_party/licenses "$STAGE/third_party/"
 install -m 0644 third_party/dependency-licenses.tsv "$STAGE/third_party/"
 note "building standalone ext4 tools and including corresponding source"
-JOBS="${JOBS:-3}" bash scripts/build-e2fsprogs.sh "$STAGE/share/flint"
+JOBS="${JOBS:-3}" bash scripts/build-e2fsprogs.sh "$STAGE/share/flintvm"
 
 # --- corresponding source: attribution + GPL artifacts ---------------------
 
@@ -184,9 +191,9 @@ E2FS_VERSION="$(sed -n 's/^version=//p' scripts/build-e2fsprogs.sh | head -1)"
 E2FS_SHA="$(sed -n 's/^sha=//p' scripts/build-e2fsprogs.sh | head -1)"
 [ -n "$E2FS_VERSION" ] && [ -n "$E2FS_SHA" ] || die "cannot read the pinned e2fsprogs version/sha from scripts/build-e2fsprogs.sh"
 for f in "e2fsprogs-$E2FS_VERSION.tar.xz" e2fsprogs-NOTICE build-e2fsprogs.sh mke2fs.conf; do
-  [ -f "$STAGE/share/flint/$f" ] || die "corresponding-source artifact missing: share/flint/$f (refusing to release)"
+  [ -f "$STAGE/share/flintvm/$f" ] || die "corresponding-source artifact missing: share/flintvm/$f (refusing to release)"
 done
-echo "$E2FS_SHA  $STAGE/share/flint/e2fsprogs-$E2FS_VERSION.tar.xz" | shasum -a 256 -c - >/dev/null \
+echo "$E2FS_SHA  $STAGE/share/flintvm/e2fsprogs-$E2FS_VERSION.tar.xz" | shasum -a 256 -c - >/dev/null \
   || die "e2fsprogs source archive does not match the pinned sha256"
 
 # Guest kernel corresponding source: full tarball+build recipe and the
@@ -213,35 +220,46 @@ tar -tJf "$KERNEL_META" | grep -q "flint-kernel-$KERNEL_VERSION-source-metadata/
 
 # --- sign ------------------------------------------------------------------
 
-note "codesigning flint-vmm with flint.entitlements"
+note "codesigning flintvm-vmm with flint.entitlements"
 [ -f flint.entitlements ] || die "flint.entitlements is missing"
-codesign -s - -f --entitlements flint.entitlements "$STAGE/bin/flint-vmm"
+codesign -s - -f --entitlements flint.entitlements "$STAGE/bin/flintvm-vmm"
 
 # Verify the signature and the entitlement, not just that codesign exited 0.
-codesign --verify --strict --verbose=2 "$STAGE/bin/flint-vmm"
-ENTITLEMENTS="$(codesign -d --entitlements - "$STAGE/bin/flint-vmm" 2>/dev/null || true)"
+codesign --verify --strict --verbose=2 "$STAGE/bin/flintvm-vmm"
+ENTITLEMENTS="$(codesign -d --entitlements - "$STAGE/bin/flintvm-vmm" 2>/dev/null || true)"
 case "$ENTITLEMENTS" in
   *com.apple.security.hypervisor*) ;;
-  *) die "signed flint-vmm has no com.apple.security.hypervisor entitlement" ;;
+  *) die "signed flintvm-vmm has no com.apple.security.hypervisor entitlement" ;;
 esac
-ARCHS="$(lipo -archs "$STAGE/bin/flint-vmm" 2>/dev/null || true)"
+ARCHS="$(lipo "$STAGE/bin/flintvm-vmm" -archs 2>/dev/null || true)"
 case "$ARCHS" in
   *arm64*) ;;
-  *) die "flint-vmm is not an arm64 binary (lipo says: ${ARCHS:-unknown})" ;;
+  *) die "flintvm-vmm is not an arm64 binary (lipo says: ${ARCHS:-unknown})" ;;
 esac
+[ -L "$STAGE/bin/flintd" ] && [ -L "$STAGE/bin/flint-vmm" ] || die "0.1 compatibility symlinks are missing"
 
 # --- archive ---------------------------------------------------------------
 
 TARBALL="$OUT/$NAME.tar.gz"
 note "writing $TARBALL"
 rm -f "$TARBALL" "$TARBALL.sha256"
-# COPYFILE_DISABLE stops bsdtar from adding AppleDouble ._ entries.
-COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$OUT" "$NAME"
+# Strip macOS metadata: no AppleDouble ._ files, no .DS_Store, no xattrs or
+# com.apple.* metadata PAX headers (LIBARCHIVE.xattr.*) in the archive.
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata \
+  --exclude '._*' --exclude '.DS_Store' \
+  -czf "$TARBALL" -C "$OUT" "$NAME"
 (
   cd "$OUT"
   shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
 )
 SHA="$(cut -d' ' -f1 "$TARBALL.sha256")"
+note "verifying the archive carries no macOS metadata"
+if tar -tzf "$TARBALL" | grep -Eq '(^|/)\._|(^|/)\.DS_Store'; then
+  die "release tarball contains AppleDouble/._ or .DS_Store entries"
+fi
+if gzip -dc "$TARBALL" | LC_ALL=C grep -a -E 'LIBARCHIVE\.xattr|com\.apple\.(provenance|quarantine|metadata)' >/dev/null; then
+  die "release tarball contains macOS xattr/metadata headers (LIBARCHIVE.xattr/com.apple.*)"
+fi
 
 # --- corresponding-source assets beside the tarball -----------------------
 
@@ -251,8 +269,8 @@ KERNEL_META_NAME="$(basename "$KERNEL_META")"
 E2FS_SOURCE_NAME="e2fsprogs-$E2FS_VERSION.tar.xz"
 cp "$KERNEL_SOURCE" "$OUT/$KERNEL_SOURCE_NAME"
 cp "$KERNEL_META" "$OUT/$KERNEL_META_NAME"
-cp "$STAGE/share/flint/$E2FS_SOURCE_NAME" "$OUT/$E2FS_SOURCE_NAME"
-cp "$STAGE/share/flint/e2fsprogs-NOTICE" "$OUT/e2fsprogs-NOTICE"
+cp "$STAGE/share/flintvm/$E2FS_SOURCE_NAME" "$OUT/$E2FS_SOURCE_NAME"
+cp "$STAGE/share/flintvm/e2fsprogs-NOTICE" "$OUT/e2fsprogs-NOTICE"
 ( cd "$OUT" && for f in "$KERNEL_SOURCE_NAME" "$KERNEL_META_NAME" "$E2FS_SOURCE_NAME"; do
     shasum -a 256 "$f" > "$f.sha256"
   done )
@@ -290,7 +308,7 @@ KERNEL_SHA="$(cut -d' ' -f1 "$OUT/$KERNEL_SOURCE_NAME.sha256")"
 KERNEL_META_SHA="$(cut -d' ' -f1 "$OUT/$KERNEL_META_NAME.sha256")"
 E2FS_SOURCE_SHA="$(cut -d' ' -f1 "$OUT/$E2FS_SOURCE_NAME.sha256")"
 echo
-echo "flint $VERSION ($GIT_DESC)"
+echo "flintvm $VERSION ($GIT_DESC)"
 echo "  tarball  $TARBALL"
 echo "  sha256   $SHA"
 echo "  size     $((SIZE / 1024)) KiB"

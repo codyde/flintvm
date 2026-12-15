@@ -1,4 +1,4 @@
-//! `flint mcp`: a stdio Model Context Protocol server for VMs and workspaces.
+//! `flintvm mcp`: a stdio Model Context Protocol server for VMs and workspaces.
 //!
 //! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (the MCP stdio
 //! transport). Nothing else is printed to stdout.
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::error::CliError;
 
-const SERVER_NAME: &str = "flint";
+const SERVER_NAME: &str = "flintvm";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 mod vm;
@@ -31,14 +31,14 @@ fn tool_defs() -> Value {
                     "name": {"type": "string", "description": "Workspace name (lowercase letters, digits, . _ -)"},
                     "image": {"type": "string", "description": "Guest image, e.g. 'agent' or 'ubuntu:24.04'"},
                     "repo": {"type": "string", "description": "Host git repo path to copy into /work, or git URL to clone inside the guest"},
-                    "cpus": {"type": "integer", "minimum": 1, "maximum": 2},
+                    "cpus": {"type": "integer", "minimum": 1, "maximum": 4},
                     "mem": {"type": "string", "description": "Memory size, e.g. '512m' or '2g'"},
                     "mem_mib": {"type": "integer"},
                     "mounts": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST[:ro] virtio-fs mounts (live host directories)"},
                     "ports": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST forwards tied to the workspace lifecycle"},
                     "net": {"type": "string", "description": "full, none, or allow:domain1,domain2"},
                     "env": {"type": "object", "additionalProperties": {"type": "string"}},
-                    "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret values (or @file / env:VAR); stored 0600 by flintd, never on disk"},
+                    "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret values (or @file / env:VAR); stored 0600 by flintvmd, never on disk"},
                     "host_repo": {"type": "string"},
                     "idle_secs": {"type": "integer"}
                 },
@@ -95,6 +95,8 @@ fn tool_defs() -> Value {
                     "keep_secrets": {"type": "boolean"},
                     "allow_shared_writes": {"type": "boolean"},
                     "allow_secrets_in_snapshot": {"type": "boolean"},
+                    "idle_secs": {"type": "integer"},
+                    "ports": {"type": "array", "items": {"type": "string"}, "description": "Per-clone publishes: [ADDR:]HOST:GUEST or HOST+:GUEST"},
                     "start": {"type": "boolean"}
                 },
                 "required": ["name"]
@@ -143,6 +145,28 @@ fn resolve_secret(v: &str) -> Result<String, String> {
         std::env::var(var).map_err(|_| format!("environment variable {var} is not set"))
     } else {
         Ok(v.to_string())
+    }
+}
+
+/// Wake a workspace, fork or plain VM for an MCP tool call: paused VMs resume
+/// transparently; stopped workspaces warm-start, other stopped VMs start.
+fn wake_for_tool(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let vm = ctx.client.get_vm(name).map_err(|e| e.to_string())?;
+    match vm.state {
+        flint_api::VmState::Running => Ok(()),
+        flint_api::VmState::Paused => {
+            ctx.client.resume_vm(name).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        flint_api::VmState::Stopped => match ctx.client.start_workspace(name) {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.status(), Some(404) | Some(400)) => {
+                ctx.client.start_vm(name).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        other => Err(format!("VM {name} is {other}")),
     }
 }
 
@@ -214,6 +238,17 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                 mounts,
                 ports,
                 net: s("net"),
+                network: s("network"),
+                aliases: args
+                    .get("aliases")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 env,
                 secrets,
                 host_repo: s("host_repo"),
@@ -227,9 +262,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "workspace_exec" => {
             let name = s("name").ok_or("missing 'name'")?;
-            ctx.client
-                .start_workspace(&name)
-                .map_err(|e| e.to_string())?;
+            wake_for_tool(ctx, &name)?;
             let argv: Vec<String> = if let Some(a) = args.get("argv").and_then(|v| v.as_array()) {
                 a.iter()
                     .filter_map(|v| v.as_str())
@@ -264,9 +297,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         "workspace_read_file" => {
             let name = s("name").ok_or("missing 'name'")?;
             let path = s("path").ok_or("missing 'path'")?;
-            ctx.client
-                .start_workspace(&name)
-                .map_err(|e| e.to_string())?;
+            wake_for_tool(ctx, &name)?;
             let data = ctx
                 .client
                 .download(&name, &path)
@@ -278,9 +309,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             let path = s("path").ok_or("missing 'path'")?;
             let content = s("content").ok_or("missing 'content'")?;
             let mode = args.get("mode").and_then(|v| v.as_u64()).unwrap_or(0o644) as u32;
-            ctx.client
-                .start_workspace(&name)
-                .map_err(|e| e.to_string())?;
+            wake_for_tool(ctx, &name)?;
             ctx.client
                 .upload(&name, &path, mode, content.as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -288,8 +317,20 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "workspace_fork" => {
             let name = s("name").ok_or("missing 'name'")?;
+            let count = args.get("count").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let port_specs: Vec<String> = args
+                .get("ports")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ports = crate::publish::parse_for_fork(&port_specs, count.unwrap_or(1))
+                .map_err(|e| e.message)?;
             let req = WorkspaceForkRequest {
-                count: args.get("count").and_then(|v| v.as_u64()).map(|v| v as u32),
+                count,
                 name: s("clone_name"),
                 name_prefix: s("name_prefix"),
                 keep_secrets: args
@@ -304,7 +345,30 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .get("allow_secrets_in_snapshot")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                idle_secs: args.get("idle_secs").and_then(|v| v.as_u64()),
+                ports,
                 start: args.get("start").and_then(|v| v.as_bool()),
+                on_fork: s("on_fork"),
+                env: args
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                network: s("network"),
+                aliases: args
+                    .get("aliases")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let resp = ctx
                 .client

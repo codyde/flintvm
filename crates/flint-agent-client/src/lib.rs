@@ -19,7 +19,7 @@
 //! ```
 //!
 //! `flint-agent-client` (same crate, binary) is the CLI used by the E2E script
-//! and can be reused by the CLI lane for `flint exec` / `flint cp`.
+//! and can be reused by the CLI lane for `flintvm exec` / `flintvm cp`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -462,20 +462,56 @@ impl AgentClient {
         hostname: Option<String>,
         secrets: Option<BTreeMap<String, String>>,
     ) -> io::Result<()> {
+        self.sync_restore(hostname, secrets, None, None, None, None, None)
+    }
+
+    /// `sync` with all optional restore/fork fields (additive; older agents
+    /// ignore the extra JSON fields and newer agents act on them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_restore(
+        &mut self,
+        hostname: Option<String>,
+        secrets: Option<BTreeMap<String, String>>,
+        on_fork: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        fork_index: Option<u32>,
+        parent: Option<String>,
+        fork_name: Option<String>,
+    ) -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| io::Error::other(e.to_string()))?;
         let mut entropy = [0u8; 64];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
-        self.send(&Request::sync_with_hostname_secrets(
+        self.send(&Request::sync_for_fork(
             now.as_nanos() as i64,
             &entropy,
             hostname,
             secrets,
+            on_fork,
+            env,
+            fork_index,
+            parent,
+            fork_name,
         ))?;
         match self.recv()? {
             Event::Synced => Ok(()),
             other => Err(unexpected("synced", &other)),
+        }
+    }
+
+    /// Start argv detached and return its pid (`spawn` op).
+    pub fn spawn_detached(&mut self, argv: Vec<String>, opts: ExecOptions) -> io::Result<u32> {
+        let req = Request::Spawn {
+            argv,
+            env: opts.env,
+            cwd: opts.cwd,
+            user: opts.user,
+        };
+        self.send(&req)?;
+        match self.recv()? {
+            Event::Spawned { pid } => Ok(pid),
+            other => Err(unexpected("spawned", &other)),
         }
     }
 
@@ -563,6 +599,7 @@ fn describe(ev: &Event) -> String {
     match ev {
         Event::Pong { .. } => "pong".into(),
         Event::Started { .. } => "started".into(),
+        Event::Spawned { .. } => "spawned".into(),
         Event::Stdout { .. } => "stdout".into(),
         Event::Stderr { .. } => "stderr".into(),
         Event::Exit { .. } => "exit".into(),
@@ -572,6 +609,8 @@ fn describe(ev: &Event) -> String {
         Event::Ready { .. } => "ready".into(),
         Event::Connected => "connected".into(),
         Event::Written { .. } => "written".into(),
+        Event::ServiceStarted { .. } => "service_started".into(),
+        Event::ServiceStatus { .. } => "service_status".into(),
         Event::Synced => "synced".into(),
         Event::SecretsApplied => "secrets_applied".into(),
         Event::SecretsStatus { .. } => "secrets_status".into(),
@@ -618,7 +657,7 @@ mod tests {
             write_message(
                 &mut s,
                 &Event::Pong {
-                    version: "0.1.3".into(),
+                    version: "0.2.0".into(),
                     uptime_ms: 7,
                     features: Vec::new(),
                 },
@@ -639,7 +678,7 @@ mod tests {
         assert_eq!(
             c.ping().unwrap(),
             Pong {
-                version: "0.1.3".into(),
+                version: "0.2.0".into(),
                 uptime_ms: 7,
                 features: Vec::new()
             }
@@ -744,7 +783,7 @@ fn copy_until_eof<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<u64> {
 
 /// Listens on a local TCP port and forwards each connection to the guest's
 /// 127.0.0.1:<guest_port> through a fresh vsock connection.
-/// Called when a forwarded connection starts and ends (used by flintd for
+/// Called when a forwarded connection starts and ends (used by flintvmd for
 /// workspace activity tracking and transparent resume).
 pub type ForwardHook = Arc<dyn Fn() + Send + Sync>;
 

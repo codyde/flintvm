@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Architecture support (boot regs, FDT, sysreg tables) for the ignition VMM"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_arch"

@@ -1,12 +1,12 @@
 //! Guest kernel assets.
 //!
-//! flint ships its own arm64 Linux kernel (see `images/kernel/`). The daemon
+//! flintvm ships its own arm64 Linux kernel (see `images/kernel/`). The daemon
 //! needs it on first run, so this module downloads a pinned asset by URL and
-//! sha256 into `~/.flint/kernels/`, verifies it, and installs it atomically.
+//! sha256 into `~/.flintvm/kernels/`, verifies it, and installs it atomically.
 //!
 //! Until release assets are published, `KERNEL_URL` is a placeholder. It can be
-//! overridden with `FLINT_KERNEL_URL` (and `FLINT_KERNEL_SHA256`,
-//! `FLINT_KERNEL_VERSION`, `FLINT_KERNEL_ASSET`), or a locally built kernel can
+//! overridden with `FLINTVM_KERNEL_URL` (and `FLINTVM_KERNEL_SHA256`,
+//! `FLINTVM_KERNEL_VERSION`, `FLINTVM_KERNEL_ASSET`), or a locally built kernel can
 //! be installed with [`install_from_file`] / `flint-image kernel fetch --from`.
 
 use std::fs::{self, File};
@@ -47,7 +47,7 @@ impl Default for KernelAsset {
 }
 
 impl KernelAsset {
-    /// The kernel flint currently pins.
+    /// The kernel flintvm currently pins.
     pub fn pinned() -> Self {
         Self {
             version: KERNEL_VERSION.to_string(),
@@ -61,17 +61,17 @@ impl KernelAsset {
     /// daemon should call so a release can be tested without a code change.
     pub fn from_env() -> Self {
         let mut asset = Self::pinned();
-        if let Some(version) = std::env::var_os("FLINT_KERNEL_VERSION") {
+        if let Some(version) = flint_api::env::var_os("KERNEL_VERSION") {
             asset.version = version.to_string_lossy().into_owned();
             asset.file_name = format!("flint-kernel-{}-arm64", asset.version);
         }
-        if let Some(name) = std::env::var_os("FLINT_KERNEL_ASSET") {
+        if let Some(name) = flint_api::env::var_os("KERNEL_ASSET") {
             asset.file_name = name.to_string_lossy().into_owned();
         }
-        if let Some(url) = std::env::var_os("FLINT_KERNEL_URL") {
+        if let Some(url) = flint_api::env::var_os("KERNEL_URL") {
             asset.url = url.to_string_lossy().into_owned();
         }
-        if let Some(sha) = std::env::var_os("FLINT_KERNEL_SHA256") {
+        if let Some(sha) = flint_api::env::var_os("KERNEL_SHA256") {
             asset.sha256 = sha.to_string_lossy().trim().to_ascii_lowercase();
         }
         asset
@@ -94,15 +94,12 @@ impl KernelAsset {
     }
 }
 
-/// `~/.flint/kernels`, or `$FLINT_KERNEL_DIR`.
+/// `~/.flintvm/kernels`, or `$FLINTVM_KERNEL_DIR`.
 pub fn default_kernel_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FLINT_KERNEL_DIR") {
+    if let Some(dir) = flint_api::env::var_os("KERNEL_DIR") {
         return PathBuf::from(dir);
     }
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".flint").join("kernels"),
-        None => PathBuf::from(".flint/kernels"),
-    }
+    flint_api::default_data_dir().join("kernels")
 }
 
 /// Where `asset` lives inside `dir`.

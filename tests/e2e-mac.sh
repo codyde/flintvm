@@ -1,22 +1,23 @@
 #!/bin/bash
-# Real-HVF end-to-end test for flint on an Apple silicon Mac.
+# Real-HVF end-to-end test for flintvm on an Apple silicon Mac.
 #
 #   tests/e2e-mac.sh
 #
-# Runs entirely in an isolated FLINT_DATA_DIR / FLINT_SOCKET / image store and
+# Runs entirely in an isolated FLINTVM_DATA_DIR / FLINTVM_SOCKET / image store and
 # cleans up every VMM it started, even on failure. Prints a PASS/FAIL table.
-# Requires a signed flint-vmm and a guest kernel; see README/doctor.
+# Requires a signed flintvm-vmm and a guest kernel; see README/doctor.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
-FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintd}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/flint-e2e.XXXXXX")
+FLINT=${FLINTVM_BIN:-$ROOT/target/release/flintvm}
+FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintvmd}
+BASE=${TMPDIR:-/tmp}
+TMP=$(mktemp -d "${BASE%/}/flint-e2e.XXXXXX")
 
-export FLINT_DATA_DIR="$TMP/data"
-export FLINT_SOCKET="$TMP/data/flintd.sock"
-export FLINT_IMAGE_STORE="$TMP/images"
-export FLINTD
+export FLINTVM_DATA_DIR="$TMP/data"
+export FLINTVM_SOCKET="$TMP/data/flintvmd.sock"
+export FLINTVM_IMAGE_STORE="$TMP/images"
+export FLINTVMD="$FLINTD"
 
 die() { echo "e2e: $*" >&2; exit 2; }
 
@@ -25,36 +26,38 @@ die() { echo "e2e: $*" >&2; exit 2; }
 [ "$(uname -s)" = Darwin ] || die "this test needs macOS"
 [ "$(uname -m)" = arm64 ] || die "this test needs Apple silicon"
 
-if [ -z "${FLINT_KERNEL:-}" ]; then
+if [ -z "${FLINTVM_KERNEL:-}" ]; then
   for candidate in \
-    "$(ls -1 "$HOME"/.flint/kernels/flint-kernel-*-arm64 2>/dev/null | tail -1)" \
+    "$(ls -1 "$HOME"/.flintvm/kernels/flint-kernel-*-arm64 2>/dev/null | tail -1)" \
     "$HOME/flint/assets/vmlinux-flint" \
-    "$HOME/.flint/assets/vmlinux" \
+    "$HOME/.flintvm/assets/vmlinux" \
     "$HOME/flint/assets/vmlinux"; do
-    if [ -n "$candidate" ] && [ -f "$candidate" ]; then FLINT_KERNEL=$candidate; break; fi
+    if [ -n "$candidate" ] && [ -f "$candidate" ]; then FLINTVM_KERNEL=$candidate; break; fi
   done
 fi
-[ -n "${FLINT_KERNEL:-}" ] && [ -f "$FLINT_KERNEL" ] || die "no guest kernel; set FLINT_KERNEL"
-export FLINT_KERNEL
+[ -n "${FLINTVM_KERNEL:-}" ] && [ -f "$FLINTVM_KERNEL" ] || die "no guest kernel; set FLINTVM_KERNEL"
+export FLINTVM_KERNEL
 
-if [ -z "${FLINT_AGENT:-}" ]; then
-  for candidate in "$ROOT/dist/flint-agent-aarch64" "$HOME/.flint/assets/flint-agent"; do
-    if [ -f "$candidate" ]; then FLINT_AGENT=$candidate; break; fi
+if [ -z "${FLINTVM_AGENT:-}" ]; then
+  for candidate in "$ROOT/dist/flint-agent-aarch64" "$HOME/.flintvm/assets/flint-agent"; do
+    if [ -f "$candidate" ]; then FLINTVM_AGENT=$candidate; break; fi
   done
 fi
-[ -n "${FLINT_AGENT:-}" ] && [ -f "$FLINT_AGENT" ] || die "no flint-agent; run crates/flint-agent/scripts/build-agent.sh"
-export FLINT_AGENT
+[ -n "${FLINTVM_AGENT:-}" ] && [ -f "$FLINTVM_AGENT" ] || die "no flint-agent; run crates/flint-agent/scripts/build-agent.sh"
+export FLINTVM_AGENT
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1
-  # Kill anything still holding a VM store under our temp data dir.
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -TERM "$pid" 2>/dev/null
+  # Kill anything still holding a VM store under our temp data dir. Check the
+  # per-VM pid files too so a daemon-less or orphaned VMM cannot survive.
+  pids=""
+  for pf in "$TMP"/data/vms/*/pid; do
+    [ -f "$pf" ] && pids="$pids $(cat "$pf" 2>/dev/null)"
   done
+  pids="$pids $(pgrep -f "flintvm-vmm .*--store $TMP/data/vms" 2>/dev/null)"
+  for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
   sleep 0.3
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -KILL "$pid" 2>/dev/null
-  done
+  for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -79,9 +82,9 @@ fail() {
 }
 begin() { LINE_MS=$(NOW_MS); printf '→ %s\n' "$1"; }
 
-echo "flint e2e: data=$FLINT_DATA_DIR"
-echo "kernel: $FLINT_KERNEL"
-echo "agent:  $FLINT_AGENT"
+echo "flintvm e2e: data=$FLINTVM_DATA_DIR"
+echo "kernel: $FLINTVM_KERNEL"
+echo "agent:  $FLINTVM_AGENT"
 
 # 1. pull ------------------------------------------------------------------
 begin "pull alpine"
@@ -200,6 +203,40 @@ if event.get("kind") != "pong":
 PY
 then pass "raw vsock connect + agent ping"; else fail "raw vsock connect + ping"; fi
 
+# 8b. named network: DNS by name/alias + direct VM-to-VM TCP ----------------
+begin "named network DNS + TCP"
+if "$FLINT" network create e2eapp >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-db --network e2eapp --alias dbalias alpine >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-client --network e2eapp alpine >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-db -- sh -c '(while true; do printf "HTTP/1.0 200 OK\r\n\r\nnet-ok\n" | nc -l -p 7070; done) >/dev/null 2>&1 & echo up' >/dev/null 2>&1; then
+  sleep 1
+  dns_out=$("$FLINT" exec e2e-client -- nslookup dbalias 2>&1)
+  http_out=$("$FLINT" exec e2e-client -- sh -c 'wget -qO- -T 5 http://e2e-db:7070' 2>&1)
+  if echo "$dns_out" | grep -q "10.89." && echo "$http_out" | grep -q "net-ok"; then
+    pass "named network: alias DNS + direct TCP"
+  else
+    fail "named network DNS + TCP" "dns=$dns_out http=$http_out"
+  fi
+  "$FLINT" rm -f e2e-db e2e-client >/dev/null 2>&1
+  "$FLINT" network rm e2eapp >/dev/null 2>&1
+else
+  fail "named network DNS + TCP" "setup failed"
+fi
+
+# 8c. plain --net none boots with no network device at all ------------------
+begin "plain --net none has no NIC"
+if "$FLINT" run -d --name e2e-nonet --net none alpine >/dev/null 2>&1; then
+  links=$("$FLINT" exec e2e-nonet -- sh -c 'ls /sys/class/net' 2>/dev/null | tr -d '\r\n ')
+  if [ "$links" = "lo" ]; then
+    pass "plain --net none has only loopback (no eth0)"
+  else
+    fail "plain --net none has no NIC" "net devices: $links"
+  fi
+  "$FLINT" rm -f e2e-nonet >/dev/null 2>&1
+else
+  fail "plain --net none has no NIC" "boot failed"
+fi
+
 # 9. snapshot list/inspect, prune no-op -----------------------------------
 begin "snapshot metadata"
 if "$FLINT" snapshots ls --json 2>/dev/null | python3 -c '
@@ -213,9 +250,44 @@ else
   fail "snapshot labels + inspect"
 fi
 
+# 9b. fork RNG divergence: 8 clones x 20 repetitions ------------------------
+begin "fork 8 clones x20: /dev/urandom + getrandom all differ"
+if python3 - "$FLINT" <<'PY'
+import json, subprocess, sys
+flint = sys.argv[1]
+def run(args, timeout=30):
+    return subprocess.run([flint] + args, capture_output=True, text=True, timeout=timeout)
+def outputs(name):
+    r = run(["exec", name, "--", "sh", "-c",
+             "/sbin/flint-agent --getrandom 32; dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64"])
+    if r.returncode != 0:
+        raise AssertionError(f"exec {name} rc={r.returncode} {r.stderr[:200]}")
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    if len(lines) != 2:
+        raise AssertionError(f"expected 2 RNG outputs from {name}, got {lines!r}")
+    return lines
+for rep in range(20):
+    r = run(["fork", "warm", "-n", "8", "--name-prefix", "rng-", "--json"], timeout=60)
+    if r.returncode != 0:
+        raise AssertionError(f"rep {rep}: fork failed {r.stderr[:300]} {r.stdout[:200]}")
+    vms = json.loads(r.stdout)
+    names = [v["name"] for v in vms]
+    try:
+        all_out = []
+        for name in names:
+            all_out.extend(outputs(name))
+        if len(all_out) != 16 or len(set(all_out)) != 16:
+            raise AssertionError(f"rep {rep}: duplicate RNG output: {all_out}")
+    finally:
+        run(["rm", "-f"] + names, timeout=30)
+print("20 reps x 8 clones: 16/16 unique outputs every rep")
+PY
+then pass "fork 8 clones x20: urandom + getrandom diverge"
+else fail "fork RNG divergence"; fi
+
 # 10. import a prebuilt disk (round-trip through the store) ----------------
 begin "images import"
-MKE2FS="$(dirname "$FLINT")/../share/flint/mke2fs"
+MKE2FS="$(dirname "$FLINT")/../share/flintvm/mke2fs"
 [ -x "$MKE2FS" ] || MKE2FS=$(command -v mke2fs 2>/dev/null || true)
 [ -n "$MKE2FS" ] || MKE2FS=$(ls /opt/homebrew/opt/e2fsprogs/sbin/mke2fs 2>/dev/null || true)
 truncate -s 16m "$TMP/import.ext4"
@@ -274,7 +346,7 @@ fi
 # the workspace repo steps work in the isolated image store.
 begin "workspace git image"
 if "$FLINT" run -d --name e2e-git alpine >/dev/null 2>&1 &&
-   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git busybox-extras >/dev/null 2>&1' >/dev/null 2>&1 &&
+   "$FLINT" exec e2e-git -- sh -c 'apk add --no-cache git busybox-extras socat >/dev/null 2>&1' >/dev/null 2>&1 &&
    "$FLINT" exec e2e-git -- git --version >/dev/null 2>&1 &&
    "$FLINT" stop e2e-git >/dev/null 2>&1; then
   disk=$("$FLINT" inspect e2e-git --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["vm_dir"]+"/disk.img")')
@@ -287,6 +359,104 @@ if "$FLINT" run -d --name e2e-git alpine >/dev/null 2>&1 &&
 else
   fail "workspace git image"
 fi
+
+begin "fork --publish N clones + lineage"
+forkpub_ok=0
+if "$FLINT" run -d --name forkweb e2e-gitimg >/dev/null 2>&1 &&
+   "$FLINT" exec forkweb -- sh -c 'mkdir -p /www && echo forkweb-ok > /www/index.html && httpd -p 8080 -h /www' >/dev/null 2>&1 &&
+   sleep 0.2 &&
+   "$FLINT" snapshot forkweb --name web-base >/dev/null 2>&1; then
+  PUB_BASE=$(python3 - <<'PY'
+import socket
+for _ in range(500):
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); base = s.getsockname()[1]; s.close()
+    if base + 3 >= 65000:
+        continue
+    held = []
+    ok = True
+    for i in range(3):
+        t = socket.socket()
+        try:
+            t.bind(("127.0.0.1", base + i))
+            held.append(t)
+        except OSError:
+            ok = False
+            break
+    for t in held: t.close()
+    if ok:
+        print(base); break
+PY
+)
+  fork_out=$("$FLINT" fork web-base -n 3 --name-prefix pub- --publish "$PUB_BASE+:8080" 2>&1); fork_rc=$?
+  curl_ok=1
+  for i in 0 1 2; do
+    p=$((PUB_BASE + i))
+    body=$(curl -s --max-time 4 "http://127.0.0.1:$p/" 2>/dev/null)
+    [ "$body" = "forkweb-ok" ] || curl_ok=0
+  done
+  lineage_ok=1
+  "$FLINT" ls 2>/dev/null | grep -q "snap:web-base" || lineage_ok=0
+  # A conflicting publish fails the whole fork before creating any clone.
+  "$FLINT" fork web-base --name-prefix clash- --publish "$PUB_BASE+:8080" >/dev/null 2>&1; clash_rc=$?
+  clash_n=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(len([v for v in json.load(sys.stdin) if v["name"].startswith("clash-")]))')
+  if [ "$fork_rc" -eq 0 ] && echo "$fork_out" | grep -q "$PUB_BASE:8080" &&
+     echo "$fork_out" | grep -q "$((PUB_BASE + 1)):8080" &&
+     echo "$fork_out" | grep -q "$((PUB_BASE + 2)):8080" &&
+     [ "$curl_ok" = "1" ] && [ "$lineage_ok" = "1" ] &&
+     [ "$clash_rc" -ne 0 ] && [ "$clash_n" = "0" ]; then
+    forkpub_ok=1
+  fi
+fi
+if [ "$forkpub_ok" = "1" ]; then
+  pass "fork --publish N clones (8081+ per clone), curl each, lineage, port-conflict refusal"
+else
+  fail "fork --publish" "rc=$fork_rc curl=$curl_ok lineage=$lineage_ok clash_rc=$clash_rc clash_n=$clash_n"
+fi
+
+begin "live port add/rm"
+portlive_ok=0
+LIVE_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+if "$FLINT" port add forkweb "$LIVE_PORT:8080" >/dev/null 2>&1 &&
+   "$FLINT" port ls forkweb 2>/dev/null | grep -q "$LIVE_PORT:8080" &&
+   [ "$(curl -s --max-time 4 "http://127.0.0.1:$LIVE_PORT/" 2>/dev/null)" = "forkweb-ok" ] &&
+   "$FLINT" port rm forkweb "$LIVE_PORT" >/dev/null 2>&1 &&
+   ! "$FLINT" port ls forkweb 2>/dev/null | grep -q "$LIVE_PORT:8080"; then
+  curl -s --max-time 2 "http://127.0.0.1:$LIVE_PORT/" >/dev/null 2>&1; closed_rc=$?
+  if [ "$closed_rc" -ne 0 ]; then
+    portlive_ok=1
+  fi
+fi
+if [ "$portlive_ok" = "1" ]; then
+  pass "live port add/ls/rm on a running VM (curl works, then listener closes)"
+else
+  fail "live port add/rm" "port=$LIVE_PORT"
+fi
+
+begin "unknown request field -> 400"
+if python3 - "$FLINTVM_SOCKET" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+body = json.dumps({"name": "bad", "bogus_field": 1}).encode()
+req = (b"POST /v1/vms HTTP/1.1\r\nHost: flintvmd\r\nContent-Type: application/json\r\n"
+       b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+s.sendall(req)
+data = b""
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+head, _, payload = data.partition(b"\r\n\r\n")
+assert b" 400 " in head.split(b"\r\n", 1)[0], head
+j = json.loads(payload)
+assert j.get("code") == "bad_request" and "bogus_field" in j.get("error", ""), j
+PY
+then pass "unknown request field returns 400 naming the field"; else fail "unknown field 400"; fi
+
+# Clean up the fork/port test VMs to keep the memory budget free for workspaces.
+pub_names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin) if v["name"]=="forkweb" or v["name"].startswith("pub-")))')
+[ -n "$pub_names" ] && "$FLINT" rm -f $pub_names >/dev/null 2>&1
 
 # A small host git repo with a runnable test.
 mkdir -p "$TMP/repo" "$TMP/host"
@@ -537,7 +707,77 @@ else
   fail "workspace ports/idle" "create or httpd failed"
 fi
 
-begin "flint mcp workspace tools"
+begin "plain VM + fork idle auto-pause"
+idle_ok=0
+idlebase_state=
+fork_state=
+fork_after=
+resumed=
+if "$FLINT" run -d --name idlebase --net none --idle 1 alpine >/dev/null 2>&1 &&
+   "$FLINT" snapshot idlebase --name idlebase-snap >/dev/null 2>&1 &&
+   "$FLINT" fork idlebase-snap --name idlefork --idle 3 >/dev/null 2>&1; then
+  sleep 4.5
+  idlebase_state=$("$FLINT" --json inspect idlebase 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"], w.get("paused_reason"))')
+  fork_state=$("$FLINT" --json inspect idlefork 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"], w.get("paused_reason"))')
+  ls_out=$("$FLINT" ls 2>/dev/null)
+  resumed=$("$FLINT" exec idlefork -- sh -c 'echo idle-resumed' 2>/dev/null)
+  fork_after=$("$FLINT" --json inspect idlefork 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"])')
+  if [ "$idlebase_state" = "paused idle" ] && [ "$fork_state" = "paused idle" ] &&
+     echo "$ls_out" | grep -q "paused (idle)" &&
+     [ "$resumed" = "idle-resumed" ] && [ "$fork_after" = "running" ]; then
+    idle_ok=1
+  fi
+fi
+if [ "$idle_ok" = "1" ]; then
+  pass "plain VM + fork --idle pauses (paused (idle)), exec resumes"
+else
+  fail "plain/fork idle" "base=$idlebase_state fork=$fork_state after=$fork_after resumed=$resumed"
+fi
+"$FLINT" rm -f idlebase idlefork >/dev/null 2>&1
+
+begin "port-forward client keeps idle VM running"
+FWD_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+fwd_ok=0
+active_state=
+after_close=
+fwd_create_rc=
+fwd_httpd_rc=
+fwd_create_out=
+fwd_httpd_out=
+fwd_create_out=$("$FLINT" run -d --name fwdidle --idle 1 -p "$FWD_PORT:8080" e2e-gitimg 2>&1); fwd_create_rc=$?
+fwd_httpd_out=$("$FLINT" exec fwdidle -- sh -c 'mkdir -p /www && echo fwd-ok > /www/index.html && httpd -p 8080 -h /www' 2>&1); fwd_httpd_rc=$?
+if [ "$fwd_create_rc" -eq 0 ] && [ "$fwd_httpd_rc" -eq 0 ]; then
+  rm -f "$TMP/fwd-connected"
+  python3 - "$FWD_PORT" "$TMP/fwd-connected" <<'PY' &
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+open(sys.argv[2], "w").write("ok")
+time.sleep(2.5)
+s.close()
+PY
+  hold_pid=$!
+  for _ in $(seq 1 40); do
+    [ -f "$TMP/fwd-connected" ] && break
+    sleep 0.05
+  done
+  sleep 2.2
+  active_state=$("$FLINT" --json inspect fwdidle 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  wait "$hold_pid" 2>/dev/null
+  # After the client disconnects the VM is idle again and pauses.
+  sleep 2.0
+  after_close=$("$FLINT" --json inspect fwdidle 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  if [ "$active_state" = "running" ] && [ "$after_close" = "paused" ]; then
+    fwd_ok=1
+  fi
+fi
+if [ "$fwd_ok" = "1" ]; then
+  pass "active port-forward client keeps VM running; disconnecting lets it pause"
+else
+  fail "port-forward idle" "active=$active_state after_close=$after_close create_rc=$fwd_create_rc httpd_rc=$fwd_httpd_rc create=$(echo "$fwd_create_out" | tail -1) httpd=$(echo "$fwd_httpd_out" | tail -1)"
+fi
+"$FLINT" rm -f fwdidle >/dev/null 2>&1
+
+begin "flintvm mcp workspace tools"
 mcp_out=$(python3 - "$FLINT" <<'PY'
 import json, subprocess, sys
 p = subprocess.Popen([sys.argv[1], "mcp"], stdin=subprocess.PIPE,
@@ -551,7 +791,7 @@ def call(i, method, params=None):
     return json.loads(p.stdout.readline())
 r = call(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                            "clientInfo": {"name": "e2e", "version": "1"}})
-assert r["result"]["serverInfo"]["name"] == "flint", r
+assert r["result"]["serverInfo"]["name"] == "flintvm", r
 tools = [t["name"] for t in call(2, "tools/list")["result"]["tools"]]
 for want in ("workspace_create", "workspace_exec", "workspace_pull", "workspace_fork"):
     assert want in tools, tools
@@ -572,7 +812,7 @@ p.wait(timeout=5)
 print("ok")
 PY
 )
-if [ "$mcp_out" = "ok" ]; then pass "flint mcp workspace exec + 3 MiB write_file"; else fail "flint mcp" "$mcp_out"; fi
+if [ "$mcp_out" = "ok" ]; then pass "flintvm mcp workspace exec + 3 MiB write_file"; else fail "flintvm mcp" "$mcp_out"; fi
 
 begin "workspace gc + list --size"
 gc_ok=0
@@ -595,6 +835,380 @@ if [ "$gc_ok" = "1" ] && [ "$left" = "0" ] && [ "$sized" -gt 0 ] 2>/dev/null; th
 else
   fail "workspace gc" "gc=$gc_ok ws-fork-left=$left disk=$sized"
 fi
+
+# 11d. exec streams stdin before EOF, returns despite background stdio; -d ---
+begin "exec stdin streaming + EOF"
+if python3 - "$FLINT" <<'PY'
+import os, select, subprocess, sys, time
+flint = sys.argv[1]
+p = subprocess.Popen([flint, "exec", "e2e-net", "--", "sh", "-c", "cat; echo EOF"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def read_until(marker, deadline):
+    buf = b""
+    while marker not in buf:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            sys.exit(f"timeout waiting for {marker!r}; got {buf!r}")
+        r, _, _ = select.select([p.stdout], [], [], remaining)
+        if not r:
+            sys.exit("timeout reading exec stdout")
+        chunk = os.read(p.stdout.fileno(), 1024)
+        if not chunk:
+            sys.exit(f"exec closed early; got {buf!r}, stderr={p.stderr.read()!r}")
+        buf += chunk
+    return buf
+t0 = time.time()
+p.stdin.write(b"alpha\n"); p.stdin.flush()
+out = read_until(b"alpha", time.time() + 3)
+if time.time() - t0 > 2.0:
+    sys.exit(f"first stdin line was delayed: {time.time()-t0:.2f}s")
+p.stdin.write(b"beta\n"); p.stdin.flush()
+p.stdin.close()
+out += read_until(b"EOF", time.time() + 3)
+if b"alpha" not in out or b"beta" not in out or b"EOF" not in out:
+    sys.exit(f"unexpected output: {out!r}")
+rc = p.wait(timeout=5)
+if rc != 0:
+    sys.exit(f"exec exit {rc}")
+PY
+then pass "exec streams stdin before EOF (low latency, EOF semantics)"
+else fail "exec stdin streaming"; fi
+
+begin "exec returns with background child; -d prints pid"
+if python3 - "$FLINT" <<'PY'
+import subprocess, sys, time
+flint = sys.argv[1]
+t0 = time.time()
+r = subprocess.run([flint, "exec", "e2e-net", "--", "sh", "-c",
+                    "echo bg-ready; (sleep 30) &"], capture_output=True, text=True, timeout=6)
+elapsed = time.time() - t0
+if r.returncode != 0 or "bg-ready" not in r.stdout or elapsed > 3.0:
+    sys.exit(f"background exec hung/failed: rc={r.returncode} {elapsed:.2f}s out={r.stdout!r} err={r.stderr!r}")
+d = subprocess.run([flint, "exec", "-d", "e2e-net", "--", "sleep", "30"],
+                   capture_output=True, text=True, timeout=10)
+pid = d.stdout.strip()
+if d.returncode != 0 or not pid.isdigit():
+    sys.exit(f"detach failed: rc={d.returncode} out={d.stdout!r} err={d.stderr!r}")
+alive = subprocess.run([flint, "exec", "e2e-net", "--", "sh", "-c", f"kill -0 {pid} && echo alive"],
+                       capture_output=True, text=True, timeout=10)
+if "alive" not in alive.stdout:
+    sys.exit(f"detached pid {pid} not running: {alive.stdout!r} {alive.stderr!r}")
+subprocess.run([flint, "exec", "e2e-net", "--", "sh", "-c", f"kill -9 {pid} 2>/dev/null || true"],
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+PY
+then pass "exec returns without waiting for inherited stdio; -d prints live PID"
+else fail "exec background + detach"; fi
+
+# 11e. connect reliability: 50 sequential + 10 concurrent TCP echo sessions --
+begin "connect 50 sequential + 10 concurrent echo"
+"$FLINT" run -d --name e2e-conn e2e-gitimg >/dev/null 2>&1
+conn_ready=0
+if "$FLINT" exec e2e-conn -- sh -c 'socat TCP-LISTEN:7001,reuseaddr,fork EXEC:/bin/cat >/dev/null 2>&1 & socat VSOCK-LISTEN:7000,reuseaddr,fork TCP:127.0.0.1:7001 >/dev/null 2>&1 & sleep 0.4; true' >/dev/null 2>&1; then
+  conn_ready=1
+fi
+if [ "$conn_ready" = "1" ] && python3 - "$FLINT" <<'PY'
+import concurrent.futures, subprocess, sys
+flint = sys.argv[1]
+def echo_once(payload):
+    r = subprocess.run([flint, "connect", "e2e-conn", "7000"],
+                       input=payload, capture_output=True, timeout=12)
+    if r.returncode != 0:
+        raise AssertionError(f"connect rc={r.returncode} err={r.stderr[:300]!r}")
+    if r.stdout != payload:
+        raise AssertionError(f"byte mismatch: sent {len(payload)} got {len(r.stdout)} {r.stdout[:80]!r}")
+    return True
+for i in range(50):
+    echo_once(f"seq-{i}-".encode() + b"a" * 128)
+def one(i):
+    return echo_once(f"conc-{i}-".encode() + bytes([i]) * 2048)
+with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    list(ex.map(one, range(10)))
+PY
+then pass "connect 50 sequential + 10 concurrent sessions byte-exact"
+else fail "connect sequential/concurrent echo" "guest socat setup failed or session mismatch"
+fi
+# Free the VM budget for the later service steps.
+"$FLINT" rm -f e2e-conn >/dev/null 2>&1
+
+# 11g. post-restore --on-fork hook + --env overrides ------------------------
+begin "snapshot/fork --on-fork + --env"
+"$FLINT" run -d --name e2e-hook e2e-gitimg >/dev/null 2>&1
+hook_ok=0
+names=
+if "$FLINT" snapshot e2e-hook --name hooksnap \
+      --on-fork 'printf "%s|%s|%s|%s\n" "$FLINTVM_FORK_INDEX" "$FLINTVM_VM_NAME" "$FLINTVM_PARENT" "$DB_HOST" > /tmp/hook.txt; cat /run/flint/env >> /tmp/hook.txt' \
+      --env DB_HOST=snap-db >/dev/null 2>&1 &&
+   "$FLINT" fork hooksnap -n 2 --name-prefix hook- >/dev/null 2>&1; then
+  names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin) if v["name"].startswith("hook-") and v["name"] != "hook-over"))')
+  ok=1
+  for c in $names; do
+    out=$("$FLINT" exec "$c" -- cat /tmp/hook.txt 2>/dev/null)
+    first=$(printf '%s\n' "$out" | head -1)
+    [ "$(printf '%s\n' "$first" | cut -d'|' -f2)" = "$c" ] || ok=0
+    [ "$(printf '%s\n' "$first" | cut -d'|' -f3)" = "e2e-hook/hooksnap" ] || ok=0
+    [ "$(printf '%s\n' "$first" | cut -d'|' -f4)" = "snap-db" ] || ok=0
+    printf '%s\n' "$out" | grep -qx "DB_HOST=snap-db" || ok=0
+    [ "$("$FLINT" exec "$c" -- printenv DB_HOST 2>/dev/null)" = "snap-db" ] || ok=0
+  done
+  got_idxs=$(for c in $names; do "$FLINT" exec "$c" -- sh -c 'head -1 /tmp/hook.txt | cut -d"|" -f1' 2>/dev/null; done | sort | tr '\n' ' ')
+  [ "$got_idxs" = "0 1 " ] || ok=0
+  if [ "$ok" = "1" ] &&
+     "$FLINT" fork hooksnap --name hook-over --on-fork 'printf "override:%s|%s\n" "$FLINT_FORK_INDEX" "$DB_HOST" > /tmp/hook.txt' --env DB_HOST=fork-db >/dev/null 2>&1 &&
+     [ "$("$FLINT" exec hook-over -- cat /tmp/hook.txt 2>/dev/null)" = "override:0|fork-db" ] &&
+     [ "$("$FLINT" exec hook-over -- printenv DB_HOST 2>/dev/null)" = "fork-db" ]; then
+    hook_ok=1
+  fi
+fi
+if [ "$hook_ok" = "1" ]; then pass "snapshot default + per-fork --on-fork hook and --env overrides"; else fail "on-fork hook + env"; fi
+"$FLINT" rm -f hook-over $names >/dev/null 2>&1
+"$FLINT" rm -f e2e-hook >/dev/null 2>&1
+
+begin "workspace fork --on-fork + --env"
+if "$FLINT" workspace fork e2ews --clone-name wshook \
+      --on-fork 'printf "%s|%s|%s\n" "$FLINTVM_FORK_INDEX" "$FLINTVM_VM_NAME" "$DB_HOST" > /work/wshook.txt' \
+      --env DB_HOST=ws-db >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec wshook -- cat /work/wshook.txt 2>/dev/null)" = "0|wshook|ws-db" ] &&
+   [ "$("$FLINT" workspace exec wshook -- printenv DB_HOST 2>/dev/null)" = "ws-db" ]; then
+  pass "workspace fork --on-fork + --env"
+else
+  fail "workspace fork --on-fork + --env"
+fi
+"$FLINT" rm -f wshook >/dev/null 2>&1
+
+# 11b. 4-vCPU snapshot/fork/warm stop (workspace round trip) ----------------
+begin "workspace 4-vCPU warm stop/resume + fork/diff/pull"
+ok4=0
+nproc4= alive4= persist4= f4_nproc= pull4=
+if create4=$("$FLINT" workspace create e2ews4 --image e2e-gitimg --repo "$TMP/repo" --cpus 4 2>&1) &&
+   [ "$("$FLINT" workspace exec e2ews4 -- nproc 2>/dev/null | tr -d '\r')" = "4" ] &&
+   "$FLINT" workspace exec e2ews4 -- sh -c 'echo kept4 > /work/persist4.txt; (while true; do date +%s > /tmp/hb4; sleep 1; done) >/dev/null 2>&1 & echo $! > /tmp/hb4pid' >/dev/null 2>&1; then
+  sleep 1
+  "$FLINT" workspace stop e2ews4 >/dev/null 2>&1 &&
+    "$FLINT" workspace start e2ews4 >/dev/null 2>&1
+  pid4=$("$FLINT" workspace exec e2ews4 -- cat /tmp/hb4pid 2>/dev/null | tr -d '\r')
+  alive4=$("$FLINT" workspace exec e2ews4 -- sh -c "kill -0 $pid4 2>/dev/null && echo alive" 2>/dev/null)
+  nproc4=$("$FLINT" workspace exec e2ews4 -- nproc 2>/dev/null | tr -d '\r')
+  persist4=$("$FLINT" workspace exec e2ews4 -- cat /work/persist4.txt 2>/dev/null)
+  if [ "$alive4" = "alive" ] && [ "$nproc4" = "4" ] && [ "$persist4" = "kept4" ] &&
+     "$FLINT" workspace fork e2ews4 --clone-name fourfork >/dev/null 2>&1; then
+    f4_nproc=$("$FLINT" workspace exec fourfork -- nproc 2>/dev/null | tr -d '\r')
+    "$FLINT" workspace exec fourfork -- sh -c 'cd /work && echo four-change > four.txt' >/dev/null 2>&1
+    diff4=$("$FLINT" workspace diff fourfork 2>&1)
+    pull4=$("$FLINT" workspace pull fourfork --branch e2e4-result 2>&1)
+    if [ "$f4_nproc" = "4" ] && echo "$diff4" | grep -q "four-change" &&
+       [ "$(git -C "$TMP/repo" show e2e4-result:four.txt 2>/dev/null)" = "four-change" ]; then
+      ok4=1
+    fi
+  fi
+fi
+if [ "$ok4" = "1" ]; then
+  pass "workspace 4-vCPU warm stop (process alive) + fork + diff + pull"
+else
+  fail "workspace 4-vCPU fork/warm stop" "create=${create4:-} nproc=$nproc4 alive=$alive4 persist=$persist4 fork_nproc=$f4_nproc pull=$pull4"
+fi
+"$FLINT" rm -f fourfork >/dev/null 2>&1
+"$FLINT" workspace rm e2ews4 --force >/dev/null 2>&1
+
+# 11c. run -d main service (OCI ENTRYPOINT+CMD) ----------------------------
+begin "run -d postgres:17-alpine service + psql"
+pg_ok=0
+pg_row=
+if "$FLINT" run -d --name e2e-pg -e POSTGRES_PASSWORD=flint postgres:17-alpine >/dev/null 2>&1; then
+  for _ in $(seq 1 60); do
+    pg_row=$("$FLINT" exec e2e-pg -- psql -U postgres -tAc 'select 42' 2>/dev/null | tr -d ' \r\n')
+    [ "$pg_row" = "42" ] && { pg_ok=1; break; }
+    sleep 0.5
+  done
+fi
+if [ "$pg_ok" = "1" ] &&
+   "$FLINT" --json inspect e2e-pg 2>/dev/null | python3 -c '
+import json,sys
+v=json.load(sys.stdin)
+assert v["service"]["state"]=="running", v.get("service")
+assert v["cmd"]==["docker-entrypoint.sh","postgres"], v.get("cmd")
+' &&
+   "$FLINT" logs e2e-pg 2>/dev/null | grep -q "ready to accept connections"; then
+  pass "run -d postgres:17-alpine (service running, psql row, logs)"
+else
+  fail "run -d postgres service" "row=$pg_row inspectsvc=$("$FLINT" --json inspect e2e-pg 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("service"))' 2>/dev/null)"
+fi
+
+begin "override args + fork running postgres"
+args_ok=0
+fork_ok=0
+pg_args_row=
+fork_row=
+fork_state=
+if "$FLINT" run -d --name e2e-pg-args -e POSTGRES_PASSWORD=flint postgres:17-alpine -- postgres -c fsync=off >/dev/null 2>&1; then
+  for _ in $(seq 1 60); do
+    pg_args_row=$("$FLINT" exec e2e-pg-args -- psql -U postgres -tAc 'select 44' 2>/dev/null | tr -d ' \r\n')
+    [ "$pg_args_row" = "44" ] && { args_ok=1; break; }
+    sleep 0.5
+  done
+  if [ "$args_ok" = "1" ] &&
+     "$FLINT" --json inspect e2e-pg-args 2>/dev/null | python3 -c '
+import json,sys
+v=json.load(sys.stdin)
+assert v["cmd"]==["docker-entrypoint.sh","postgres","-c","fsync=off"], v.get("cmd")
+assert v["service"]["state"]=="running", v.get("service")
+'; then :; else args_ok=0; fi
+fi
+if "$FLINT" snapshot e2e-pg --name pg-warm >/dev/null 2>&1 &&
+   "$FLINT" fork pg-warm --name e2e-pg-fork >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    fork_row=$("$FLINT" exec e2e-pg-fork -- psql -U postgres -tAc 'select 43' 2>/dev/null | tr -d ' \r\n')
+    [ "$fork_row" = "43" ] && break
+    sleep 0.3
+  done
+  fork_state=$("$FLINT" --json inspect e2e-pg-fork 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v.get("service") or {}).get("state"))' 2>/dev/null)
+  [ "$fork_row" = "43" ] && [ "$fork_state" = "running" ] && fork_ok=1
+fi
+if [ "$args_ok" = "1" ]; then
+  pass "override trailing args keep ENTRYPOINT (postgres -c fsync=off)"
+else
+  fail "override args" "row=$pg_args_row"
+fi
+if [ "$fork_ok" = "1" ]; then
+  pass "fork of running postgres (service restored running)"
+else
+  fail "fork postgres service" "row=$fork_row state=${fork_state:-none}"
+fi
+
+begin "stop + start restarts supervised service"
+restart_cold_ok=0
+cold_row=
+if "$FLINT" stop e2e-pg >/dev/null 2>&1 && "$FLINT" start e2e-pg >/dev/null 2>&1; then
+  for _ in $(seq 1 60); do
+    cold_row=$("$FLINT" exec e2e-pg -- psql -U postgres -tAc 'select 45' 2>/dev/null | tr -d ' \r\n')
+    [ "$cold_row" = "45" ] && { restart_cold_ok=1; break; }
+    sleep 0.5
+  done
+  cold_state=$("$FLINT" --json inspect e2e-pg 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v.get("service") or {}).get("state"))' 2>/dev/null)
+  [ "$cold_state" = "running" ] || restart_cold_ok=0
+fi
+if [ "$restart_cold_ok" = "1" ]; then
+  pass "flintvm stop + start cold-boots the service again"
+else
+  fail "stop + start service" "row=$cold_row state=${cold_state:-none}"
+fi
+"$FLINT" rm -f e2e-pg e2e-pg-args e2e-pg-fork >/dev/null 2>&1
+
+begin "run -d --entrypoint override"
+entry_ok=0
+entry_logs=
+if "$FLINT" run -d --name e2e-entry --entrypoint /bin/sh alpine -- -c 'echo entry-ok; sleep 30' >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    entry_logs=$("$FLINT" logs e2e-entry 2>/dev/null)
+    echo "$entry_logs" | grep -q "entry-ok" && break
+    sleep 0.2
+  done
+  if echo "$entry_logs" | grep -q "entry-ok" &&
+     "$FLINT" --json inspect e2e-entry 2>/dev/null | python3 -c '
+import json,sys
+v=json.load(sys.stdin)
+assert v["cmd"][:2]==["/bin/sh","-c"], v.get("cmd")
+assert v["service"]["state"]=="running", v.get("service")
+'; then entry_ok=1; fi
+fi
+if [ "$entry_ok" = "1" ]; then
+  pass "--entrypoint overrides image ENTRYPOINT"
+else
+  fail "--entrypoint override" "logs=$(echo "$entry_logs" | tail -2 | tr '\n' ' ')"
+fi
+"$FLINT" rm -f e2e-entry >/dev/null 2>&1
+
+begin "run -d --no-cmd leaves no service"
+nocmd_ok=0
+svc=
+procs=
+if "$FLINT" run -d --name e2e-nocmd --no-cmd -e POSTGRES_PASSWORD=flint postgres:17-alpine >/dev/null 2>&1; then
+  svc=$("$FLINT" --json inspect e2e-nocmd 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v.get("service"))')
+  procs=$("$FLINT" exec e2e-nocmd -- sh -c 'ps -ef | grep -c "[p]ostgres" || true' 2>/dev/null | tr -d ' \r\n')
+  if [ "$svc" = "None" ] && [ "$procs" = "0" ]; then nocmd_ok=1; fi
+fi
+if [ "$nocmd_ok" = "1" ]; then
+  pass "--no-cmd boots exec-driven VM with no service"
+else
+  fail "--no-cmd" "service=$svc procs=$procs"
+fi
+"$FLINT" rm -f e2e-nocmd >/dev/null 2>&1
+
+begin "image with non-root User"
+nonroot_ok=0
+nr_logs=
+nr_uid=
+cold_state=
+cat > "$TMP/nonroot.Flintfile" <<'FLINTFILE'
+FROM alpine
+USER nobody
+WORKDIR /tmp
+CMD ["/bin/sh", "-c", "echo nonroot-uid=$(id -u) cwd=$(pwd); sleep 30"]
+FLINTFILE
+if "$FLINT" build -f "$TMP/nonroot.Flintfile" -t e2e-nonroot >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-nonroot e2e-nonroot >/dev/null 2>&1; then
+  nr_logs=
+  for _ in $(seq 1 30); do
+    nr_logs=$("$FLINT" logs e2e-nonroot 2>/dev/null)
+    echo "$nr_logs" | grep -q "nonroot-uid=65534 cwd=/tmp" && break
+    sleep 0.2
+  done
+  nr_uid=$("$FLINT" exec e2e-nonroot -- id -u 2>/dev/null | tr -d ' \r\n')
+  if echo "$nr_logs" | grep -q "nonroot-uid=65534 cwd=/tmp" && [ "$nr_uid" = "65534" ]; then
+    nonroot_ok=1
+  fi
+fi
+if [ "$nonroot_ok" = "1" ]; then
+  pass "service runs as image non-root User + WorkingDir (nobody/65534, /tmp)"
+else
+  fail "non-root User" "uid=$nr_uid logs=$(echo "$nr_logs" | tail -2 | tr '\n' ' ')"
+fi
+"$FLINT" rm -f e2e-nonroot >/dev/null 2>&1
+
+begin "nginx:alpine --publish + curl"
+NGINX_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+nginx_ok=0
+nginx_body=
+if "$FLINT" run -d --name e2e-nginx -p "$NGINX_PORT:80" nginx:alpine >/dev/null 2>&1; then
+  for _ in $(seq 1 40); do
+    nginx_body=$(curl -s --max-time 3 "http://127.0.0.1:$NGINX_PORT/" 2>/dev/null)
+    echo "$nginx_body" | grep -q "Welcome to nginx" && { nginx_ok=1; break; }
+    sleep 0.3
+  done
+fi
+if [ "$nginx_ok" = "1" ]; then
+  pass "nginx:alpine service with --publish + curl"
+else
+  fail "nginx service" "body=$(echo "$nginx_body" | head -c 120)"
+fi
+"$FLINT" rm -f e2e-nginx >/dev/null 2>&1
+
+begin "ExposedPorts --publish hint"
+hint_out=$("$FLINT" run -d --name e2e-hint --no-cmd nginx:alpine 2>&1)
+if echo "$hint_out" | grep -q -- "--publish" && echo "$hint_out" | grep -q "80/tcp"; then
+  pass "ExposedPorts hint suggests --publish"
+else
+  fail "ExposedPorts hint" "$(echo "$hint_out" | tail -2 | tr '\n' ' ')"
+fi
+"$FLINT" rm -f e2e-hint >/dev/null 2>&1
+
+begin "restart policy on-failure"
+restart_ok=0
+ticks=0
+restarts=0
+if "$FLINT" run -d --name e2e-restart --restart on-failure alpine -- sh -c 'echo tick >> /tmp/ticks; exit 1' >/dev/null 2>&1; then
+  sleep 1.5
+  ticks=$("$FLINT" exec e2e-restart -- sh -c 'wc -l < /tmp/ticks' 2>/dev/null | tr -d ' \r\n')
+  restarts=$("$FLINT" --json inspect e2e-restart 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v.get("service") or {}).get("restarts",0))')
+  if [ "${ticks:-0}" -ge 2 ] 2>/dev/null && [ "${restarts:-0}" -ge 1 ] 2>/dev/null; then
+    restart_ok=1
+  fi
+fi
+if [ "$restart_ok" = "1" ]; then
+  pass "restart on-failure restarts a failing service"
+else
+  fail "restart policy" "ticks=$ticks restarts=${restarts:-0}"
+fi
+"$FLINT" rm -f e2e-restart >/dev/null 2>&1
 
 # 12. clean up -------------------------------------------------------------
 begin "rm all"

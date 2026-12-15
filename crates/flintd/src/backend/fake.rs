@@ -7,7 +7,7 @@
 //! what gets tested.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,17 +18,19 @@ use async_trait::async_trait;
 use flint_proto::{Event, Request, read_message, write_message};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend};
+use super::{NetActivity, Ready, SnapshotOutcome, StartSpec, VmmBackend};
 use crate::error::{DResult, DaemonError};
 
 type SecretMap = std::sync::Arc<Mutex<BTreeMap<String, String>>>;
 type SecretMaps = Mutex<HashMap<String, SecretMap>>;
+type ForkEnvMaps = Mutex<HashMap<String, std::sync::Arc<Mutex<BTreeMap<String, String>>>>>;
 
 pub struct FakeBackend {
     boot_ms: u64,
     running: Mutex<HashSet<String>>,
     listeners: Mutex<HashMap<String, std::sync::Arc<AtomicBool>>>,
     secret_maps: SecretMaps,
+    fork_envs: ForkEnvMaps,
     pid: u32,
 }
 
@@ -48,6 +50,47 @@ pub fn set_secret_scrub_failure(vm_id: &str, fail: bool) {
     }
 }
 
+/// Simulated CPU-busy VMs for idle-detection tests: when marked busy, the
+/// fake backend reports CPU time advancing with wall time.
+fn fake_cpu_busy() -> &'static Mutex<HashSet<String>> {
+    static BUSY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    BUSY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+type FakeNetTuple = (u64, u64, u64, u64);
+
+/// Simulated network counters `(rx_bytes, tx_bytes, open_conns, open_flows)`.
+fn fake_net() -> &'static Mutex<HashMap<String, FakeNetTuple>> {
+    static NET: OnceLock<Mutex<HashMap<String, FakeNetTuple>>> = OnceLock::new();
+    NET.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fake_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+pub fn set_fake_cpu_busy(vm_id: &str, busy: bool) {
+    let mut g = fake_cpu_busy().lock().unwrap();
+    if busy {
+        g.insert(vm_id.to_string());
+    } else {
+        g.remove(vm_id);
+    }
+}
+
+pub fn set_fake_net_activity(vm_id: &str, rx_bytes: u64, tx_bytes: u64, open_conns: u64) {
+    fake_net()
+        .lock()
+        .unwrap()
+        .insert(vm_id.to_string(), (rx_bytes, tx_bytes, open_conns, 0));
+}
+
+pub fn clear_fake_activity(vm_id: &str) {
+    fake_cpu_busy().lock().unwrap().remove(vm_id);
+    fake_net().lock().unwrap().remove(vm_id);
+}
+
 impl FakeBackend {
     pub fn new(boot_ms: u64) -> Self {
         Self {
@@ -55,9 +98,18 @@ impl FakeBackend {
             running: Mutex::new(HashSet::new()),
             listeners: Mutex::new(HashMap::new()),
             secret_maps: Mutex::new(HashMap::new()),
+            fork_envs: Mutex::new(HashMap::new()),
             pid: std::process::id(),
         }
     }
+}
+
+#[derive(Clone)]
+struct FakeService {
+    state: String,
+    pid: Option<u32>,
+    exit_code: Option<i32>,
+    restarts: u32,
 }
 
 #[derive(Clone)]
@@ -66,7 +118,9 @@ struct GuestCtx {
     hostname: String,
     image: String,
     env: BTreeMap<String, String>,
+    fork_env: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
     secrets: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
+    service: std::sync::Arc<Mutex<Option<FakeService>>>,
     fs: PathBuf,
 }
 
@@ -95,7 +149,7 @@ impl VmmBackend for FakeBackend {
         std::fs::write(
             &spec.console_log,
             format!(
-                "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=0.1.3 uptime_ms={}\n",
+                "[flint-fake] booting {} ({} vCPU, {} MiB)\n[flint-fake] kernel {}\n[flint-fake] rootfs {}\nFLINT_AGENT_READY v=0.2.0 uptime_ms={}\n",
                 spec.image,
                 spec.cpus,
                 spec.mem_mib,
@@ -135,12 +189,19 @@ impl VmmBackend for FakeBackend {
             .lock()
             .unwrap()
             .insert(spec.vm_id.clone(), std::sync::Arc::clone(&secrets));
+        let fork_env = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        self.fork_envs
+            .lock()
+            .unwrap()
+            .insert(spec.vm_id.clone(), std::sync::Arc::clone(&fork_env));
         let ctx = GuestCtx {
             vm_id: spec.vm_id.clone(),
             hostname: spec.name.clone(),
             image: spec.image.clone(),
             env: spec.env.clone(),
+            fork_env,
             secrets,
+            service: std::sync::Arc::new(Mutex::new(None)),
             fs: spec.vm_dir.join("fs"),
         };
         std::fs::create_dir_all(&ctx.fs)?;
@@ -188,6 +249,25 @@ impl VmmBackend for FakeBackend {
                 "fake VM disappeared before it was ready",
             ));
         }
+        if spec.fork_index.is_some() || spec.on_fork.is_some() || !spec.fork_env.is_empty() {
+            if let Some(map) = self.fork_envs.lock().unwrap().get(&spec.vm_id).cloned() {
+                *map.lock().unwrap() = spec.fork_env.clone();
+            }
+            let record = json!({
+                "command": spec.on_fork,
+                "index": spec.fork_index,
+                "parent": spec.fork_parent,
+                "vm_name": spec.name,
+                "env": spec.fork_env,
+            });
+            append_log(&spec.vm_dir.join("fork-hook.log"), &record.to_string());
+            if let Some(cmd) = &spec.on_fork {
+                append_log(
+                    &spec.console_log,
+                    &format!("[flint-fake] on-fork hook: {cmd}"),
+                );
+            }
+        }
         append_log(
             &spec.console_log,
             &format!("[flint-fake] guest ready, pid {pid}"),
@@ -202,6 +282,7 @@ impl VmmBackend for FakeBackend {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            rng_reseed: Some("confirmed".into()),
         })
     }
 
@@ -260,6 +341,24 @@ impl VmmBackend for FakeBackend {
             kind: "full".into(),
             parent: None,
             ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn cpu_time_ms(&self, spec: &StartSpec, _pid: u32) -> Option<u64> {
+        let busy = fake_cpu_busy().lock().unwrap().contains(&spec.vm_id);
+        let now = fake_epoch().elapsed().as_millis() as u64;
+        Some(if busy { now } else { 0 })
+    }
+
+    async fn net_activity(&self, spec: &StartSpec) -> Option<NetActivity> {
+        let g = fake_net().lock().unwrap();
+        let (rx_bytes, tx_bytes, open_conns, open_flows) =
+            g.get(&spec.vm_id).copied().unwrap_or_default();
+        Some(NetActivity {
+            rx_bytes,
+            tx_bytes,
+            open_conns,
+            open_flows,
         })
     }
 
@@ -328,6 +427,40 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
         return;
     }
     let _ = wr.flush();
+    if port != flint_proto::AGENT_PORT {
+        // Raw TCP-like echo service for `flintvm connect NAME PORT` tests.
+        //
+        // The host half-closes after its last byte and waits for our EOF. On
+        // macOS a blocking recv() here can miss that half-close: under load the
+        // read sleeps forever although the socket is already at EOF (a re-read
+        // returns 0 at once). Wake up every 50 ms and read again instead of
+        // trusting the wakeup.
+        let _ = rd
+            .get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)));
+        let mut buf = [0u8; 8192];
+        loop {
+            match rd.get_mut().read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if wr.write_all(&buf[..n]).is_err() || wr.flush().is_err() {
+                        return;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            }
+        }
+    }
     let started = Instant::now();
     loop {
         let req: Request = match read_message(&mut rd) {
@@ -363,6 +496,7 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
             } => {
                 let mut env = ctx.secrets.lock().unwrap().clone();
                 env.extend(ctx.env.clone());
+                env.extend(ctx.fork_env.lock().unwrap().clone());
                 env.extend(req_env);
                 if write_message(&mut wr, &Event::Started { pid: 1 }).is_err() {
                     return;
@@ -378,20 +512,21 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     argv
                 };
                 if argv.len() == 1 && argv[0] == "cat" {
-                    let mut data = Vec::new();
+                    // Echo each stdin frame as it arrives so streaming/latency
+                    // tests observe output before stdin closes.
                     loop {
                         match read_message::<_, Request>(&mut rd) {
                             Ok(Some(Request::Stdin { data: d })) => {
-                                if let Ok(mut b) = flint_proto::b64_decode(&d) {
-                                    data.append(&mut b);
+                                if let Ok(bytes) = flint_proto::b64_decode(&d)
+                                    && !bytes.is_empty()
+                                    && write_message(&mut wr, &Event::stdout(&bytes)).is_err()
+                                {
+                                    return;
                                 }
                             }
                             Ok(Some(Request::StdinClose)) | Err(_) | Ok(None) => break,
                             Ok(Some(_)) => {}
                         }
-                    }
-                    if !data.is_empty() {
-                        let _ = write_message(&mut wr, &Event::stdout(&data));
                     }
                     let _ = write_message(
                         &mut wr,
@@ -518,11 +653,29 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
                     }
                 }
             }
-            Request::Sync { secrets, .. } => {
+            Request::Sync {
+                secrets,
+                env,
+                on_fork,
+                ..
+            } => {
                 if let Some(map) = secrets {
                     *ctx.secrets.lock().unwrap() = map;
                 }
+                if let Some(map) = env {
+                    *ctx.fork_env.lock().unwrap() = map;
+                }
+                if let Some(cmd) = on_fork {
+                    append_log(
+                        &ctx.fs.join("fork-hook.log"),
+                        &json!({"command": cmd}).to_string(),
+                    );
+                }
                 let _ = write_message(&mut wr, &Event::Synced);
+            }
+            Request::Spawn { .. } => {
+                let _ = write_message(&mut wr, &Event::Spawned { pid: 4242 });
+                return;
             }
             Request::Secrets { secrets } => {
                 if secrets.is_empty() && scrub_failures().lock().unwrap().contains(&ctx.vm_id) {
@@ -538,6 +691,45 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
             Request::SecretsStatus => {
                 let count = ctx.secrets.lock().unwrap().len();
                 let _ = write_message(&mut wr, &Event::SecretsStatus { count, files: 0 });
+            }
+            Request::ServiceStart { .. } => {
+                let mut svc = ctx.service.lock().unwrap();
+                if svc.is_some() {
+                    let _ = write_message(
+                        &mut wr,
+                        &Event::error("the VM already has a main service", "EINVAL"),
+                    );
+                    return;
+                }
+                *svc = Some(FakeService {
+                    state: "running".into(),
+                    pid: Some(1),
+                    exit_code: None,
+                    restarts: 0,
+                });
+                let _ = write_message(&mut wr, &Event::ServiceStarted { pid: Some(1) });
+            }
+            Request::ServiceStatus => {
+                let svc = ctx.service.lock().unwrap().clone();
+                let ev = match svc {
+                    Some(s) => Event::ServiceStatus {
+                        state: s.state,
+                        pid: s.pid,
+                        exit_code: s.exit_code,
+                        signal: None,
+                        restarts: s.restarts,
+                        error: None,
+                    },
+                    None => Event::ServiceStatus {
+                        state: "none".into(),
+                        pid: None,
+                        exit_code: None,
+                        signal: None,
+                        restarts: 0,
+                        error: None,
+                    },
+                };
+                let _ = write_message(&mut wr, &ev);
             }
             Request::Configure { .. } => {
                 let _ = write_message(&mut wr, &Event::Configured);
@@ -566,7 +758,10 @@ fn shell_session(
     ctx: &GuestCtx,
     env: &BTreeMap<String, String>,
 ) {
-    let prompt = format!("\r\nWelcome to flint (fake guest)\r\n{}:~# ", ctx.hostname);
+    let prompt = format!(
+        "\r\nWelcome to flintvm (fake guest)\r\n{}:~# ",
+        ctx.hostname
+    );
     let _ = write_message(wr, &Event::stdout(prompt.as_bytes()));
     let mut line = String::new();
     loop {
@@ -641,12 +836,12 @@ fn fs_path(ctx: &GuestCtx, path: &str) -> Option<PathBuf> {
 fn default_file(ctx: &GuestCtx, path: &str) -> Option<String> {
     match path {
         "/etc/os-release" => Some(format!(
-            "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21 (flint {})\"\n",
+            "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21 (flintvm {})\"\n",
             ctx.image
         )),
         "/etc/hostname" => Some(format!("{}\n", ctx.hostname)),
         "/proc/version" => {
-            Some("Linux version 6.6.30-flint (flint@build) #1 SMP PREEMPT aarch64\n".into())
+            Some("Linux version 6.6.30-flint (flintvm@build) #1 SMP PREEMPT aarch64\n".into())
         }
         "/etc/alpine-release" => Some("3.21.0\n".into()),
         _ => None,
@@ -877,10 +1072,16 @@ mod tests {
             env: [("FOO".into(), "bar".into())].into(),
             ports: vec![],
             net: Some("none".into()),
+            network_config: None,
             volumes: vec![],
             boot_timeout_ms: 5_000,
             expect_agent: true,
             secrets: None,
+            on_fork: None,
+            fork_env: BTreeMap::new(),
+            fork_index: None,
+            fork_parent: None,
+            strict_reseed: false,
         }
     }
 

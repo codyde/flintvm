@@ -1,5 +1,5 @@
 //! `POST /v1/images/build`: execute a Flintfile in a throwaway microVM and
-//! register the resulting disk as a flint image.
+//! register the resulting disk as a flintvm image.
 //!
 //! The build VM boots from the FROM image with userspace networking, runs the
 //! steps through flint-agent, writes the final `/etc/flint` config defaults,
@@ -31,8 +31,8 @@ const DEFAULT_BUILD_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const BUILTIN_AGENT: &str = "agent";
 const AGENT_FLINTFILE: &str = include_str!("../../../images/agent/Flintfile");
 
-/// The bundled `agent` Flintfile: prefer `<exe>/../share/flint/Flintfile`
-/// (release tarball layout, `FLINT_ASSETS` or `~/.flint/assets`), falling back
+/// The bundled `agent` Flintfile: prefer `<exe>/../share/flintvm/Flintfile`
+/// (release tarball layout, `FLINTVM_ASSETS` or `~/.flintvm/assets`), falling back
 /// to the copy compiled into the daemon.
 fn agent_flintfile() -> String {
     flint_api::find_asset("Flintfile")
@@ -138,6 +138,8 @@ impl Daemon {
             env: base.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             working_dir: base.workdir.clone(),
             user: base.user.clone(),
+            stop_signal: base.stop_signal.clone(),
+            exposed_ports: base.exposed_ports.clone(),
             ..flint_image::ImageConfig::default()
         };
         let mut env = base.env.clone();
@@ -175,6 +177,7 @@ impl Daemon {
                 labels: BTreeMap::from([("flint.build".into(), req.tag.clone())]),
                 net: Some("user".into()),
                 start: Some(true),
+                no_cmd: true,
                 ..CreateVmRequest::default()
             })
             .await?;
@@ -288,6 +291,8 @@ impl Daemon {
             working_dir: config.working_dir.clone(),
             user: config.user.clone(),
             labels: config.labels.clone(),
+            stop_signal: config.stop_signal.clone(),
+            exposed_ports: config.exposed_ports.clone(),
         };
         let imported = self
             .images

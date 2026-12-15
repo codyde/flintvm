@@ -1,48 +1,49 @@
 #!/bin/bash
 # Host directory sharing (virtio-fs) end-to-end test on an Apple silicon Mac.
 #
-# Exercises `flint run -v HOST:GUEST[:ro]`, guest/host live mutations, git in
+# Exercises `flintvm run -v HOST:GUEST[:ro]`, guest/host live mutations, git in
 # the guest on a shared repo, snapshot/fork semantics, and optionally the
-# benchmark (`--bench`). Uses an isolated FLINT_DATA_DIR / socket / image store
+# benchmark (`--bench`). Uses an isolated FLINTVM_DATA_DIR / socket / image store
 # and cleans up every VM it starts.
 #
 # Required env (defaults in parentheses):
-#   FLINT_BIN, FLINTD_BIN, FLINT_VMM_BIN   release binaries in target/release
-#   FLINT_KERNEL                            (~/flint/assets/vmlinux-flint)
-#   FLINT_AGENT                             (dist/flint-agent-aarch64)
-#   FLINT_VIRTIOFS_IMAGE                    ext4 with /sbin/flint-agent + git
+#   FLINTVM_BIN, FLINTD_BIN, FLINTVM_VMM_BIN   release binaries in target/release
+#   FLINTVM_KERNEL                            (~/flint/assets/vmlinux-flint)
+#   FLINTVM_AGENT                             (dist/flint-agent-aarch64)
+#   FLINTVM_VIRTIOFS_IMAGE                    optional ext4 with a current /sbin/flint-agent + git
+#                                           (default: build alpine+git with `flintvm build`)
 #                                           (default /tmp/fs-git.ext4)
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
-FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintd}
-VMM=${FLINT_VMM_BIN:-$ROOT/target/release/flint-vmm}
-KERNEL=${FLINT_KERNEL:-$HOME/flint/assets/vmlinux-flint}
-AGENT=${FLINT_AGENT:-$ROOT/dist/flint-agent-aarch64}
-IMG=${FLINT_VIRTIOFS_IMAGE:-/tmp/fs-git.ext4}
+FLINT=${FLINTVM_BIN:-$ROOT/target/release/flintvm}
+FLINTD=${FLINTD_BIN:-$ROOT/target/release/flintvmd}
+VMM=${FLINTVM_VMM_BIN:-$ROOT/target/release/flintvm-vmm}
+KERNEL=${FLINTVM_KERNEL:-$HOME/flint/assets/vmlinux-flint}
+AGENT=${FLINTVM_AGENT:-$ROOT/dist/flint-agent-aarch64}
+IMG=${FLINTVM_VIRTIOFS_IMAGE:-}
 BENCH=0
 [ "${1:-}" = "--bench" ] && BENCH=1
 
 fail() { echo "FAIL  $*" >&2; exit 1; }
 pass() { echo "PASS  $*"; }
 [ "$(uname -s)" = Darwin ] || fail "run this on the macOS testbed"
-for f in "$FLINT" "$FLINTD" "$VMM" "$KERNEL"; do
-  [ -f "$f" ] && [ -x "$f" ] || fail "missing executable/asset: $f"
+for f in "$FLINT" "$FLINTD" "$VMM"; do
+  [ -f "$f" ] && [ -x "$f" ] || fail "missing executable: $f"
 done
-for f in "$AGENT" "$IMG"; do
+for f in "$KERNEL" "$AGENT" ${IMG:+"$IMG"}; do
   [ -f "$f" ] || fail "missing asset: $f"
 done
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/flint-vfs.XXXXXX")
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
-export FLINT_DATA_DIR="$TMP/data"
-export FLINT_SOCKET="$TMP/data/flintd.sock"
-export FLINT_IMAGE_STORE="$TMP/images"
-export FLINT_KERNEL="$KERNEL"
-export FLINT_AGENT="$AGENT"
-export FLINT_VMM="$VMM"
-export FLINTD
+export FLINTVM_DATA_DIR="$TMP/data"
+export FLINTVM_SOCKET="$TMP/data/flintvmd.sock"
+export FLINTVM_IMAGE_STORE="$TMP/images"
+export FLINTVM_KERNEL="$KERNEL"
+export FLINTVM_AGENT="$AGENT"
+export FLINTVM_VMM="$VMM"
+export FLINTVMD="$FLINTD"
 SHARE="$TMP/share"
 RO="$TMP/ro"
 mkdir -p "$SHARE" "$RO"
@@ -79,10 +80,18 @@ else
 fi
 
 "$FLINT" daemon start >/dev/null || fail "daemon start"
-"$FLINT" images import fstest "$IMG" >/dev/null 2>&1 || fail "images import $IMG"
+if [ -n "${FLINTVM_VIRTIOFS_IMAGE:-}" ]; then
+  # An imported disk keeps the agent baked into it, so it must come from this flint.
+  "$FLINT" images import fstest "$IMG" >/dev/null 2>&1 || fail "images import $IMG"
+else
+  # Build the fixture with this flint so it always carries the current agent.
+  printf 'FROM alpine:3.21\nRUN apk add --no-cache git\n' > "$TMP/Flintfile"
+  "$FLINT" build -f "$TMP/Flintfile" -t fstest >"$TMP/build.log" 2>&1 \
+    || { tail -20 "$TMP/build.log" >&2; fail "build fstest fixture"; }
+fi
 
 # ---------------------------------------------------------------------------
-echo "== non-detached flint run -v (guest mutations visible on host)"
+echo "== non-detached flintvm run -v (guest mutations visible on host)"
 OUT=$("$FLINT" run -v "$SHARE:/work" -v "$RO:/ro:ro" fstest -- sh -c '
   set -e
   echo "host=$(cat /work/host.txt)"
@@ -96,7 +105,7 @@ OUT=$("$FLINT" run -v "$SHARE:/work" -v "$RO:/ro:ro" fstest -- sh -c '
   cat /work/link
   rm /work/d/f && rmdir /work/d
   echo try > /ro/x 2>/dev/null && exit 9 || echo "ro-write-failed"
-' 2>&1) || fail "flint run -v failed: $OUT"
+' 2>&1) || fail "flintvm run -v failed: $OUT"
 echo "$OUT" | grep -q 'host=host-original' || fail "guest read host file: $OUT"
 echo "$OUT" | grep -q 'readonly-data' || fail "guest read ro share: $OUT"
 echo "$OUT" | grep -q 'ro-write-failed' || fail "ro share accepted a write: $OUT"

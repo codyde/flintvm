@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// The parts of an OCI image config that matter when running a container.
 ///
-/// These are stored alongside the ext4 disk so `flint run python:3.12` can
+/// These are stored alongside the ext4 disk so `flintvm run python:3.12` can
 /// execute the image's default command, environment and working directory
 /// without re-contacting the registry.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

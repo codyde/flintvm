@@ -1,4 +1,4 @@
-//! Connecting to flintd, starting it when needed, and launchd integration.
+//! Connecting to flintvmd, starting it when needed, and launchd integration.
 
 use std::io::Write as _;
 use std::os::unix::process::CommandExt;
@@ -11,59 +11,51 @@ use flint_client::{Client, Error as ClientError};
 use crate::error::CliError;
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_DATA_DIR")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".flint")
+    flint_api::data_dir()
 }
 
 pub fn default_socket() -> PathBuf {
-    if let Ok(p) = std::env::var("FLINT_SOCKET")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    data_dir().join("flintd.sock")
+    flint_api::env::non_empty("SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir().join(flint_api::SOCKET_NAME))
 }
 
-/// Find the flintd binary: $FLINTD, next to this executable, then PATH.
+/// Find the flintvmd binary: $FLINTVMD (or the legacy $FLINTD), next to this
+/// executable, then PATH.
 pub fn find_daemon() -> Result<PathBuf, CliError> {
-    if let Ok(p) = std::env::var("FLINTD")
-        && !p.is_empty()
+    if let Some(p) = std::env::var("FLINTVMD")
+        .ok()
+        .or_else(|| std::env::var("FLINTD").ok())
+        .filter(|p| !p.is_empty())
     {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Ok(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("flintd");
+    for dir in flint_api::exe_dirs() {
+        let candidate = dir.join("flintvmd");
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("flintd");
+            let candidate = dir.join("flintvmd");
             if candidate.is_file() {
                 return Ok(candidate);
             }
         }
     }
-    Err(CliError::new("flintd was not found")
-        .hint("build it with `cargo build --release -p flintd`, or set FLINTD=/path/to/flintd"))
+    Err(CliError::new("flintvmd was not found")
+        .hint("build it with `cargo build --release -p flintd`, or set FLINTVMD=/path/to/flintvmd"))
 }
 
 pub fn log_path() -> PathBuf {
-    data_dir().join("logs/flintd.log")
+    data_dir().join("logs/flintvmd.log")
 }
 
-/// Spawn flintd detached (new session), logging to ~/.flint/logs/flintd.log.
+/// Spawn flintvmd detached (new session), logging to ~/.flintvm/logs/flintvmd.log.
 pub fn spawn_detached(socket: &Path) -> Result<u32, CliError> {
     let bin = find_daemon()?;
     let log = log_path();
@@ -101,7 +93,7 @@ pub fn spawn_detached(socket: &Path) -> Result<u32, CliError> {
     Ok(child.id())
 }
 
-/// A connected client, auto-starting flintd if the socket is not answering.
+/// A connected client, auto-starting flintvmd if the socket is not answering.
 pub fn connect(socket: &Path, ui: &crate::ui::Ui) -> Result<Client, CliError> {
     let client = Client::new(socket);
     match client.info() {
@@ -114,7 +106,7 @@ pub fn connect(socket: &Path, ui: &crate::ui::Ui) -> Result<Client, CliError> {
         let _ = std::fs::remove_file(socket);
     }
     let _ = ui;
-    let spinner = crate::ui::Spinner::start("starting flintd", ui);
+    let spinner = crate::ui::Spinner::start("starting flintvmd", ui);
     let pid = spawn_detached(socket)?;
     match flint_client::wait_for_daemon(socket, Duration::from_secs(10)) {
         Ok(_) => {
@@ -134,12 +126,12 @@ pub fn connect(socket: &Path, ui: &crate::ui::Ui) -> Result<Client, CliError> {
                 .collect::<Vec<_>>()
                 .join("\n");
             Err(CliError::new(format!(
-                "flintd started (pid {pid}) but did not answer on {}",
+                "flintvmd started (pid {pid}) but did not answer on {}",
                 socket.display()
             ))
             .hint(format!(
                 "{}\nlast daemon log:\n{tail}",
-                e.hint().unwrap_or("run `flint doctor`")
+                e.hint().unwrap_or("run `flintvm doctor`")
             )))
         }
     }
@@ -170,7 +162,7 @@ pub fn wait_down(socket: &Path, timeout: Duration) -> bool {
 
 pub fn launch_agent_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Library/LaunchAgents/com.flint.flintd.plist")
+    PathBuf::from(home).join("Library/LaunchAgents/com.flintvm.flintvmd.plist")
 }
 
 pub fn plist(bin: &Path, socket: &Path, log: &Path) -> String {
@@ -191,7 +183,7 @@ pub fn plist(bin: &Path, socket: &Path, log: &Path) -> String {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.flint.flintd</string>
+    <string>com.flintvm.flintvmd</string>
     <key>ProgramArguments</key>
     <array>
 {args_xml}
@@ -239,6 +231,14 @@ pub fn install_agent(socket: &Path, ui: &crate::ui::Ui) -> Result<PathBuf, CliEr
 
     let uid = unsafe { libc::getuid() };
     let domain = format!("gui/{uid}");
+    // The pre-0.2 `com.flint.flintd` job would start a second daemon.
+    let legacy = flint_api::legacy::launch_agent_path();
+    if legacy.exists() {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &domain, legacy.to_str().unwrap_or_default()])
+            .output();
+        let _ = std::fs::remove_file(&legacy);
+    }
     // `bootstrap` fails if the job is already loaded; boot it out first.
     let _ = Command::new("launchctl")
         .args(["bootout", &domain, path.to_str().unwrap_or_default()])
@@ -250,7 +250,7 @@ pub fn install_agent(socket: &Path, ui: &crate::ui::Ui) -> Result<PathBuf, CliEr
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(CliError::new(format!("launchctl bootstrap failed: {stderr}"))
-            .hint("check `launchctl print gui/$UID/com.flint.flintd`; the plist is written and can be loaded manually"));
+            .hint("check `launchctl print gui/$UID/com.flintvm.flintvmd`; the plist is written and can be loaded manually"));
     }
     let _ = ui;
     Ok(path)
@@ -350,12 +350,12 @@ mod tests {
     #[test]
     fn plist_mentions_binary_socket_and_label() {
         let p = plist(
-            Path::new("/usr/local/bin/flintd"),
+            Path::new("/usr/local/bin/flintvmd"),
             Path::new("/tmp/f.sock"),
             Path::new("/tmp/log"),
         );
-        assert!(p.contains("com.flint.flintd"));
-        assert!(p.contains("<string>/usr/local/bin/flintd</string>"));
+        assert!(p.contains("com.flintvm.flintvmd"));
+        assert!(p.contains("<string>/usr/local/bin/flintvmd</string>"));
         assert!(p.contains("<string>/tmp/f.sock</string>"));
         assert!(p.contains("RunAtLoad"));
     }

@@ -1,6 +1,6 @@
-# Corresponding source for flint guest kernels
+# Corresponding source for flintvm guest kernels
 
-This directory is the complete build recipe for the kernel Image flint ships.
+This directory is the complete build recipe for the kernel Image flintvm ships.
 The kernel binaries are GPL-2.0; the scripts and config here are Apache-2.0.
 
 ## The binary
@@ -73,7 +73,7 @@ and sha256 instead of the tarball.
 `config-flint-aarch64` starts from Firecracker's
 [`microvm-kernel-ci-aarch64-6.1.config`](https://github.com/firecracker-microvm/firecracker/blob/main/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config)
 (Apache-2.0, Copyright Amazon.com, Inc. or its affiliates) and is resolved for
-Linux 6.18.67 with `olddefconfig`; flint's changes are listed in `README.md`.
+Linux 6.18.67 with `olddefconfig`; flintvm's changes are listed in `README.md`.
 See `NOTICE` and `THIRD_PARTY.md` at the repository root and
 `third_party/licenses/firecracker-NOTICE.txt`.
 
@@ -82,4 +82,4 @@ See `NOTICE` and `THIRD_PARTY.md` at the repository root and
 Linux is GPL-2.0-only (with the Linux syscall note; see `COPYING.linux`). If you redistribute a kernel Image built from these files,
 redistribute the corresponding source (the tarball above) and this build recipe
 alongside it, as required by GPL-2.0. The scripts, config and documentation in
-this directory are Apache-2.0, matching the rest of flint.
+this directory are Apache-2.0, matching the rest of flintvm.

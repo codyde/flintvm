@@ -1,8 +1,10 @@
-//! flint — microVMs on Apple silicon that feel like `docker run`.
+//! flintvm — microVMs on Apple silicon that feel like `docker run`.
 
 mod cmd_build;
 mod cmd_exec;
 mod cmd_net;
+mod cmd_network;
+mod cmd_ports;
 mod cmd_run;
 mod cmd_snapshot;
 mod cmd_system;
@@ -12,6 +14,8 @@ mod daemon;
 mod doctor;
 mod error;
 mod mcp;
+mod migrate;
+mod publish;
 mod term;
 mod ui;
 
@@ -27,27 +31,27 @@ pub const ABOUT: &str = "MicroVMs on Apple silicon, fast enough to feel local";
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "flint",
+    name = "flintvm",
     version,
     about = ABOUT,
-    long_about = "flint runs Linux microVMs on Apple silicon in well under a second.\n\n\
-                  Get started with `flint run` — it boots the default image and drops you\n\
-                  into a shell. Run a command instead with `flint run alpine -- uname -a`.",
+    long_about = "flintvm runs Linux microVMs on Apple silicon in well under a second.\n\n\
+                  Get started with `flintvm run` — it boots the default image and drops you\n\
+                  into a shell. Run a command instead with `flintvm run alpine -- uname -a`.",
 
     after_help = "Docs: https://flint.hatchway.run/\n\
                   Examples:\n  \
-                  flint run\n  \
-                  flint run alpine -- uname -a\n  \
-                  flint run --name web -p 8080:80\n  \
-                  flint ls\n  \
-                  flint snapshot web --name clean\n  \
-                  flint fork clean -n 3"
+                  flintvm run\n  \
+                  flintvm run alpine -- uname -a\n  \
+                  flintvm run --name web -p 8080:80\n  \
+                  flintvm ls\n  \
+                  flintvm snapshot web --name clean\n  \
+                  flintvm fork clean -n 3"
 )]
 pub struct Cli {
     /// Print machine-readable JSON (read commands).
     #[arg(long, global = true)]
     pub json: bool,
-    /// Daemon socket path (default ~/.flint/flintd.sock).
+    /// Daemon socket path (default ~/.flintvm/flintvmd.sock).
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
     /// Disable colour.
@@ -75,8 +79,10 @@ pub enum Cmd {
     Connect(ConnectArgs),
     /// Copy a file between the host and a VM (NAME:/path).
     Cp(CpArgs),
-    /// Stop a VM.
-    Stop(NamesArgs),
+    /// Add, remove or list a running VM's published ports.
+    Port(PortArgs),
+    /// Stop a VM (or every VM with --all).
+    Stop(StopArgs),
     /// Start a stopped VM.
     Start(NamesArgs),
     /// Pause a running VM.
@@ -110,13 +116,15 @@ pub enum Cmd {
     Inspect(NamesArgs),
     /// Show daemon, host and version information.
     Info,
-    /// Check that this Mac can run flint; print fixes for anything missing.
+    /// Check that this Mac can run flintvm; print fixes for anything missing.
     Doctor,
     /// Stream daemon events (state changes, snapshots).
     Events,
     /// Inspect or change a VM's network egress policy and audit log.
     Net(NetArgs),
-    /// Manage the flintd daemon.
+    /// Manage named userspace networks (VM-to-VM by name).
+    Network(NetworkArgs),
+    /// Manage the flintvmd daemon.
     Daemon(DaemonArgs),
     /// Print shell completions.
     Completions(CompletionsArgs),
@@ -124,6 +132,9 @@ pub enum Cmd {
     Version,
     /// Print bundled components, licenses and corresponding-source locations.
     Licenses,
+    /// Move a pre-0.2 ~/.flint store to ~/.flintvm (runs automatically).
+    #[command(hide = true)]
+    Migrate,
 }
 
 #[derive(Args, Debug)]
@@ -131,9 +142,19 @@ pub struct RunArgs {
     /// Image to boot (default: the daemon's default image, alpine).
     #[arg(value_name = "IMAGE")]
     pub image: Option<String>,
-    /// Command to run; without it you get a shell.
+    /// Command to run; without it you get a shell. With -d, these replace the
+    /// image CMD (the image ENTRYPOINT is kept).
     #[arg(last = true, value_name = "CMD", num_args = 0.., allow_hyphen_values = true)]
     pub cmd: Vec<String>,
+    /// Override the image ENTRYPOINT (one executable; pass "" to clear it).
+    #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
+    pub entrypoint: Option<String>,
+    /// Do not start the image command as the VM's main service (exec-driven).
+    #[arg(long)]
+    pub no_cmd: bool,
+    /// Restart policy for the main service: no, on-failure or always.
+    #[arg(long, value_name = "POLICY", default_value = "no", value_parser = parse_restart)]
+    pub restart: flint_api::RestartPolicy,
     /// Name the VM (default: a friendly random name).
     #[arg(short = 'n', long)]
     pub name: Option<String>,
@@ -146,8 +167,9 @@ pub struct RunArgs {
     /// Environment variable for the VM (repeatable; KEY inherits from your shell).
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
-    /// Publish a port, host:guest (repeatable).
-    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    /// Publish a port: [ADDR:]HOST:GUEST, e.g. 8080:80 or 0.0.0.0:8080:80
+    /// (binds 127.0.0.1 by default; repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
     pub ports: Vec<String>,
     /// Label the VM, KEY=VAL (repeatable).
     #[arg(long = "label", value_name = "K=V")]
@@ -162,15 +184,54 @@ pub struct RunArgs {
     /// allow:<domains|cidrs|port:N> — e.g. allow:github.com,pypi.org.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
+    /// Attach to a named network: peers resolve each other by VM name.
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias on the named network (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
     /// Share a host directory into the guest: HOST:GUEST[:ro] (repeatable).
     #[arg(short = 'v', long = "volume", value_name = "HOST:GUEST[:ro]")]
     pub volumes: Vec<String>,
+    /// Auto-pause this VM after N idle seconds (0 disables; omit uses the
+    /// daemon default, which is off).
+    #[arg(long, value_name = "SECS", value_parser = parse_idle_secs)]
+    pub idle: Option<u64>,
     /// Boot in the background and print the VM name.
     #[arg(short = 'd', long)]
     pub detach: bool,
     /// Print a phase breakdown (image, disk, boot, exec, cleanup).
     #[arg(long)]
     pub timings: bool,
+}
+
+fn parse_restart(value: &str) -> Result<flint_api::RestartPolicy, String> {
+    value.parse()
+}
+
+#[derive(Args, Debug)]
+pub struct NetworkArgs {
+    #[command(subcommand)]
+    pub cmd: NetworkCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetworkCmd {
+    /// Create a named network (private 10.89.N.0/24 overlay).
+    Create {
+        /// Network name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// List named networks.
+    #[command(visible_alias = "list")]
+    Ls,
+    /// Remove a named network (must have no VMs or snapshots).
+    Rm {
+        /// Network name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -211,6 +272,36 @@ pub struct NetPolicyArgs {
     pub spec: Option<String>,
 }
 
+#[derive(Args, Debug)]
+pub struct PortArgs {
+    #[command(subcommand)]
+    pub cmd: PortCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PortCmd {
+    /// Publish a host port to a VM: [ADDR:]HOST:GUEST (default 127.0.0.1).
+    Add {
+        #[arg(value_name = "VM")]
+        vm: String,
+        #[arg(value_name = "[ADDR:]HOST:GUEST")]
+        publish: String,
+    },
+    /// Remove a published host port from a VM.
+    Rm {
+        #[arg(value_name = "VM")]
+        vm: String,
+        #[arg(value_name = "HOST")]
+        host: u16,
+    },
+    /// List a VM's published ports.
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(value_name = "VM")]
+        vm: String,
+    },
+}
+
 #[derive(Args, Debug, Default)]
 pub struct LsArgs {
     /// Show only VMs in this state (running, paused, stopped, error).
@@ -222,6 +313,9 @@ pub struct LsArgs {
     /// Add a REASON column for VMs in an error state.
     #[arg(short = 'w', long)]
     pub wide: bool,
+    /// Show forks nested under their source VM.
+    #[arg(long)]
+    pub tree: bool,
 }
 
 #[derive(Args, Debug)]
@@ -241,6 +335,9 @@ pub struct ExecArgs {
     /// User to run as (name or uid); defaults to the image's USER.
     #[arg(short = 'u', long, value_name = "USER")]
     pub user: Option<String>,
+    /// Start the command detached (setsid, stdio to the VM log) and print its PID.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
 }
 
 #[derive(Args, Debug)]
@@ -281,6 +378,16 @@ pub struct NamesArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct StopArgs {
+    /// VM name(s) or id(s).
+    #[arg(value_name = "NAME", required_unless_present = "all")]
+    pub names: Vec<String>,
+    /// Stop every running or paused VM.
+    #[arg(long, conflicts_with = "names")]
+    pub all: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct RmArgs {
     /// VM name(s) or id(s).
     #[arg(value_name = "NAME", required = true)]
@@ -308,6 +415,13 @@ pub struct SnapshotArgs {
     /// cleared. The snapshot will contain secrets still held in guest memory.
     #[arg(long)]
     pub allow_secrets_in_snapshot: bool,
+    /// Default post-restore hook for forks of this snapshot (runs in each clone
+    /// after RNG reseed, before it reports ready).
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Default env override for forks, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -373,6 +487,10 @@ pub struct ForkArgs {
     /// Must match the snapshot's memory.
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub mem: Option<String>,
+    /// Auto-pause each clone after N idle seconds (0 disables; default:
+    /// inherit the snapshot/source VM's setting; omit uses daemon default).
+    #[arg(long, value_name = "SECS", value_parser = parse_idle_secs)]
+    pub idle: Option<u64>,
     /// Create but do not boot the clones.
     #[arg(long)]
     pub no_start: bool,
@@ -383,6 +501,23 @@ pub struct ForkArgs {
     /// write the same host directory).
     #[arg(long)]
     pub allow_shared_writes: bool,
+    /// Post-restore hook to run in each clone after RNG reseed, before ready
+    /// (overrides the snapshot's recorded default).
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Env override for clones, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+    /// Join a named network (default: inherit the snapshot's network).
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias for a single clone (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
+    /// Publish a port on every clone: [ADDR:]HOST:GUEST, or HOST+:GUEST to
+    /// increment the host port per clone (repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
+    pub ports: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -453,7 +588,7 @@ pub enum ImagesCmd {
     Ls,
     /// Register a prebuilt arm64 ext4 disk as an image.
     Import {
-        /// Name to register (usable with `flint run NAME`).
+        /// Name to register (usable with `flintvm run NAME`).
         #[arg(value_name = "NAME")]
         name: String,
         /// Path to a prebuilt ext4 disk.
@@ -474,22 +609,22 @@ pub enum ImagesCmd {
 pub struct DaemonArgs {
     #[command(subcommand)]
     pub cmd: Option<DaemonCmd>,
-    /// Write the daemon log here (default ~/.flint/logs/flintd.log).
+    /// Write the daemon log here (default ~/.flintvm/logs/flintvmd.log).
     #[arg(long, global = true, value_name = "PATH")]
     pub log: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum DaemonCmd {
-    /// Show whether flintd is running.
+    /// Show whether flintvmd is running.
     Status,
-    /// Start flintd in the background.
+    /// Start flintvmd in the background.
     Start,
-    /// Stop flintd.
+    /// Stop flintvmd.
     Stop,
-    /// Restart flintd.
+    /// Restart flintvmd.
     Restart,
-    /// Install a launchd agent so flintd starts at login.
+    /// Install a launchd agent so flintvmd starts at login.
     Install,
     /// Remove the launchd agent.
     Uninstall,
@@ -540,14 +675,14 @@ impl Ctx {
 fn main() {
     if std::env::args_os().len() == 1 {
         println!(
-            "Get started with flint
+            "Get started with flintvm
 
-  flint doctor                       Check this Mac
-  flint run                          Open a Linux shell (exit to leave)
-  flint workspace create demo --image agent --repo .
+  flintvm doctor                       Check this Mac
+  flintvm run                          Open a Linux shell (exit to leave)
+  flintvm workspace create demo --image agent --repo .
                                      Copy the current Git repo into a workspace
 
-For all commands: flint --help"
+For all commands: flintvm --help"
         );
         return;
     }
@@ -585,6 +720,44 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         })
     };
 
+    // flint 0.1 kept its data in ~/.flint: move it before the first command
+    // that touches the store. While old VMs still run, `stop` talks to the
+    // old daemon so `flint stop --all` can unblock the move.
+    let migrates = !matches!(
+        cli.cmd,
+        Cmd::Completions(_) | Cmd::Version | Cmd::Licenses | Cmd::Migrate
+    );
+    if migrates && migrate::uses_default_store(cli.socket.is_some()) {
+        match migrate::ensure(&ui) {
+            Ok(_) => {}
+            Err(flint_api::legacy::MigrateError::VmsRunning { .. })
+                if matches!(cli.cmd, Cmd::Stop(_)) =>
+            {
+                let Cmd::Stop(args) = cli.cmd else {
+                    unreachable!()
+                };
+                let legacy = flint_api::legacy::Paths::default_for_user().legacy_socket();
+                let code = cmd_vm::stop(
+                    &Ctx {
+                        client: Client::new(legacy),
+                        ui,
+                        json,
+                        quiet,
+                    },
+                    args,
+                )?;
+                if let Err(e) = migrate::ensure(&ui) {
+                    let e = migrate::cli_error(&e);
+                    eprintln!("{} {}", ui.yellow("note:"), e.message);
+                }
+                return Ok(code);
+            }
+            // doctor reports a blocked migration as a check instead.
+            Err(_) if matches!(cli.cmd, Cmd::Doctor) => {}
+            Err(e) => return Err(migrate::cli_error(&e)),
+        }
+    }
+
     match cli.cmd {
         Cmd::Run(args) => cmd_run::run(&ctx(true)?, args),
         Cmd::Ls(args) => cmd_vm::ls(&ctx(true)?, args),
@@ -592,6 +765,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Shell(args) => cmd_exec::shell(&ctx(true)?, args),
         Cmd::Connect(args) => cmd_exec::connect(&ctx(true)?, args),
         Cmd::Cp(args) => cmd_exec::cp(&ctx(true)?, args),
+        Cmd::Port(args) => cmd_ports::run(&ctx(true)?, args),
         Cmd::Stop(args) => cmd_vm::stop(&ctx(true)?, args),
         Cmd::Start(args) => cmd_vm::start(&ctx(true)?, args),
         Cmd::Pause(args) => cmd_vm::pause(&ctx(true)?, args),
@@ -610,18 +784,30 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),
         Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
+        Cmd::Network(args) => cmd_network::network(&ctx(true)?, args),
         Cmd::Licenses => cmd_system::licenses(&ctx(false)?),
+        Cmd::Migrate => {
+            if !migrate::uses_default_store(cli.socket.is_some()) {
+                ui.say("custom data directory or socket set; nothing to migrate");
+                return Ok(0);
+            }
+            match migrate::ensure(&ui).map_err(|e| migrate::cli_error(&e))? {
+                Some(_) => {}
+                None => ui.say("nothing to migrate"),
+            }
+            Ok(0)
+        }
         Cmd::Doctor => doctor::run(&ctx(false)?, &socket),
         Cmd::Daemon(args) => cmd_system::daemon(&ctx(false)?, &socket, args),
         Cmd::Completions(args) => {
             use clap::CommandFactory as _;
             let mut cmd = Cli::command();
-            clap_complete::generate(args.shell, &mut cmd, "flint", &mut std::io::stdout());
+            clap_complete::generate(args.shell, &mut cmd, "flintvm", &mut std::io::stdout());
             Ok(0)
         }
         Cmd::Version => {
             println!(
-                "flint {} (api {})",
+                "flintvm {} (api {})",
                 env!("CARGO_PKG_VERSION"),
                 flint_api::API_VERSION
             );
@@ -630,8 +816,30 @@ fn run(cli: Cli) -> Result<i32, CliError> {
     }
 }
 
+/// Parse `--idle` seconds: `3`, `30s`, `30m`, `1h`, `0`/`off`.
+pub(crate) fn parse_idle_secs(s: &str) -> Result<u64, String> {
+    let v = s.trim();
+    let lower = v.to_ascii_lowercase();
+    if lower == "off" || lower == "none" || lower == "0" {
+        return Ok(0);
+    }
+    let (num, mult) = if let Some(n) = lower.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let n: u64 = num.trim().parse().map_err(|_| {
+        format!("bad idle duration {s:?}: use seconds (e.g. 300), 30m, 1h, or 0/off")
+    })?;
+    Ok(n.saturating_mul(mult))
+}
+
 /// Parse `KEY=VAL` (or inherit `KEY` from the environment) arguments.
-pub fn parse_kv(items: &[String]) -> Result<std::collections::BTreeMap<String, String>, CliError> {
+fn parse_kv(items: &[String]) -> Result<std::collections::BTreeMap<String, String>, CliError> {
     let mut out = std::collections::BTreeMap::new();
     for item in items {
         match item.split_once('=') {
@@ -701,6 +909,12 @@ mod tests {
             }
             _ => panic!("expected run"),
         }
+        let cli = Cli::try_parse_from(["flint", "run", "alpine", "--idle", "30m"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Run(a) if a.idle == Some(1800)));
+        let cli = Cli::try_parse_from(["flint", "fork", "base", "--idle", "0"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Fork(a) if a.idle == Some(0)));
+        assert!(Cli::try_parse_from(["flint", "attach", "web"]).is_err());
+        assert!(Cli::try_parse_from(["flint", "console", "web"]).is_err());
     }
 
     #[test]

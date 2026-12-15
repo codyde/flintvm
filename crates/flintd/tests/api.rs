@@ -18,14 +18,14 @@ fn write_assets(dir: &Path) {
     std::fs::write(assets.join("alpine.ext4"), vec![0u8; 16 * 1024]).unwrap();
 }
 
-/// Start flintd on a background thread. Returns (socket, join handle).
+/// Start flintvmd on a background thread. Returns (socket, join handle).
 fn start_daemon(dir: &Path, budget_mib: Option<u64>) -> (PathBuf, JoinHandle<()>) {
     write_assets(dir);
     let mut cfg = flintd::Config::resolve(true, Some(dir.to_path_buf()));
-    cfg.socket = dir.join("flintd.sock");
+    cfg.socket = dir.join("flintvmd.sock");
     cfg.fake_boot_ms = 5;
     cfg.boot_timeout = Duration::from_secs(5);
-    // The production default; make the API-default test independent of FLINT_NET.
+    // The production default; make the API-default test independent of FLINTVM_NET.
     cfg.net = "user".into();
     if let Some(b) = budget_mib {
         cfg.budget_mib = b;
@@ -79,7 +79,7 @@ fn api_create_defaults_to_net_user_like_the_cli() {
     assert_eq!(
         vm.net.as_deref(),
         Some("user"),
-        "an API create without `net` must get the same default as `flint run`"
+        "an API create without `net` must get the same default as `flintvm run`"
     );
     let off = c
         .create_vm(&CreateVmRequest {
@@ -89,6 +89,175 @@ fn api_create_defaults_to_net_user_like_the_cli() {
         })
         .unwrap();
     assert_eq!(off.net.as_deref(), Some("none"));
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn named_networks_attach_alias_fork_and_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+
+    let app = c.create_network("app").unwrap();
+    assert_eq!(app.name, "app");
+    assert!(app.subnet.ends_with(".0/24"));
+    assert!(c.create_network("app").is_err(), "duplicate network");
+    let other = c.create_network("other").unwrap();
+    assert_ne!(app.subnet, other.subnet);
+
+    // --alias without --network is rejected.
+    let err = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("lonely".into()),
+            aliases: vec!["x".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(400), "{err}");
+
+    // Unknown network is actionable.
+    let err = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("badnet".into()),
+            network: Some("nope".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), Some(400));
+    assert!(
+        err.hint()
+            .unwrap_or("")
+            .contains("flintvm network create nope")
+    );
+
+    let db = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("db".into()),
+            network: Some("app".into()),
+            aliases: vec!["database".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(db.network.as_deref(), Some("app"));
+    assert_eq!(db.aliases, vec!["database"]);
+    let db_ip = db.network_ip.clone().unwrap();
+    assert!(db_ip.starts_with("10.89."), "{db_ip}");
+
+    let client = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("client".into()),
+            network: Some("app".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(client.network_ip, db.network_ip);
+    assert_eq!(client.aliases, Vec::<String>::new());
+
+    // Alias collisions within a network are refused (also against VM names).
+    let dup = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("other-app".into()),
+            network: Some("app".into()),
+            aliases: vec!["database".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(dup.status(), Some(409), "{dup}");
+
+    // A VM on another network gets that network's subnet; no network = no IP.
+    let out = c
+        .create_vm(&CreateVmRequest {
+            image: Some("alpine".into()),
+            name: Some("outsider".into()),
+            network: Some("other".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(out.network_ip.as_deref().unwrap().starts_with("10.89."));
+    let o_ip: std::net::Ipv4Addr = out.network_ip.as_deref().unwrap().parse().unwrap();
+    let d_ip: std::net::Ipv4Addr = db_ip.parse().unwrap();
+    assert_ne!(o_ip.octets()[2], d_ip.octets()[2], "different subnets");
+
+    // Network ls reports members.
+    let nets = c.list_networks().unwrap();
+    let app_listed = nets.iter().find(|n| n.name == "app").unwrap();
+    assert_eq!(app_listed.vms, vec!["client", "db"]);
+
+    // rm refuses while VMs/snapshots reference it.
+    assert_eq!(c.remove_network("app").unwrap_err().status(), Some(409));
+
+    // A fork of a network VM joins the network with a fresh IP; an alias can be
+    // attached to a single fork.
+    let snap = c
+        .snapshot_vm("db", Some("net-snap"), Default::default())
+        .unwrap();
+    assert_eq!(snap.network.as_deref(), Some("app"));
+    let fork = c
+        .fork_vm(
+            &snap.id,
+            &ForkRequest {
+                name: Some("db-fork".into()),
+                aliases: vec!["db-ro".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let f = &fork.vms[0];
+    assert_eq!(f.network.as_deref(), Some("app"));
+    assert_ne!(f.network_ip.as_deref(), Some(db_ip.as_str()));
+    assert_eq!(f.aliases, vec!["db-ro"]);
+    // A multi-fork cannot share one alias.
+    let multi = c.fork_vm(
+        &snap.id,
+        &ForkRequest {
+            count: Some(2),
+            aliases: vec!["dup".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(multi.unwrap_err().status(), Some(400));
+
+    // Workspace create/fork attach to the network too.
+    let ws = c
+        .create_workspace(&WorkspaceCreateRequest {
+            name: "wsnet".into(),
+            image: Some("alpine".into()),
+            network: Some("app".into()),
+            aliases: vec!["ws-alias".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ws.network.as_deref(), Some("app"));
+    let vm = c.get_vm("wsnet").unwrap();
+    assert_eq!(vm.network.as_deref(), Some("app"));
+    assert_eq!(vm.aliases, vec!["ws-alias"]);
+    let wf = c
+        .fork_workspace(
+            "wsnet",
+            &WorkspaceForkRequest {
+                count: Some(1),
+                name: Some("wsnet-fork".into()),
+                network: Some("app".into()),
+                aliases: vec!["ws-alias-2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(wf.vms[0].network.as_deref(), Some("app"));
+    assert_eq!(wf.vms[0].aliases, vec!["ws-alias-2"]);
+
+    // Remove everything, then the network can be removed.
+    for name in ["db-fork", "wsnet", "wsnet-fork", "db", "client", "outsider"] {
+        let _ = c.remove_vm(name, true);
+    }
+    c.remove_network("app").unwrap();
+    c.remove_network("other").unwrap();
+    assert!(c.list_networks().unwrap().is_empty());
     stop_daemon(&socket, handle);
 }
 
@@ -114,6 +283,8 @@ fn workspaces_lifecycle_secrets_fork_remove() {
                 host: 45221,
                 guest: 80,
                 protocol: None,
+                bind: None,
+                stride: None,
             }],
             net: Some("full".into()),
             env: [("FOO".to_string(), "bar".to_string())].into(),
@@ -432,7 +603,7 @@ fn lifecycle_exec_streams_logs_snapshots_forks() {
     // Unknown endpoints and VMs have actionable errors.
     let missing = c.get_vm("nope").unwrap_err();
     assert_eq!(missing.status(), Some(404));
-    assert!(missing.hint().unwrap().contains("flint ls"));
+    assert!(missing.hint().unwrap().contains("flintvm ls"));
 
     stop_daemon(&socket, handle);
 }
@@ -556,8 +727,10 @@ fn events_stream_reports_state_changes() {
     // Subscribe before creating anything.
     let mut raw = UnixStream::connect(&socket).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    raw.write_all(b"GET /v1/events HTTP/1.1\r\nHost: flintd\r\nAccept: text/event-stream\r\n\r\n")
-        .unwrap();
+    raw.write_all(
+        b"GET /v1/events HTTP/1.1\r\nHost: flintvmd\r\nAccept: text/event-stream\r\n\r\n",
+    )
+    .unwrap();
     let mut reader = BufReader::new(raw);
     let mut line = String::new();
     loop {
@@ -768,12 +941,453 @@ fn raw_connect_reaches_the_guest_agent() {
     stop_daemon(&socket, handle);
 }
 
+fn raw_http(socket: &Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut raw = UnixStream::connect(socket).unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    raw.write_all(req.as_bytes()).unwrap();
+    let mut response = String::new();
+    raw.read_to_string(&mut response).unwrap();
+    let status = response
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn strict_bodies_accept_network_fields_for_vm_fork_workspace_and_networks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    // /v1/networks: strict body (name accepted, unknown field rejected).
+    let (status, body) = raw_http(&socket, "POST", "/v1/networks", r#"{"name":"strictnet"}"#);
+    assert_eq!(status, 201, "body: {body}");
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/networks",
+        r#"{"name":"badnet","unknown_net_field":1}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("unknown_net_field"), "{body}");
+
+    // POST /v1/vms: network + aliases accepted alongside nested ports/volumes.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"image":"alpine","name":"strict-db","network":"strictnet","aliases":["database"],"ports":[],"volumes":[]}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["network"], "strictnet", "{body}");
+    assert_eq!(created["aliases"][0], "database", "{body}");
+
+    // Snapshot + POST /v1/vms/{key}/fork: network/aliases + empty ports accepted.
+    let c = Client::new(&socket);
+    let snap = c
+        .snapshot_vm("strict-db", Some("strict-snap"), Default::default())
+        .unwrap();
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        &format!("/v1/vms/{}/fork", snap.id),
+        r#"{"count":1,"name":"strict-fork","network":"strictnet","aliases":["forkalias"],"ports":[]}"#,
+    );
+    assert_eq!(status, 200, "body: {body}");
+    let forked: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(forked["vms"][0]["network"], "strictnet", "{body}");
+    assert_eq!(forked["vms"][0]["aliases"][0], "forkalias", "{body}");
+
+    // POST /v1/workspaces: network + aliases accepted with mounts/ports.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/workspaces",
+        r#"{"name":"strict-ws","image":"alpine","network":"strictnet","aliases":["wsalias"],"mounts":[],"ports":[]}"#,
+    );
+    assert_eq!(status, 200, "body: {body}");
+    let ws: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ws["network"], "strictnet", "{body}");
+
+    // POST /v1/workspaces/{name}/fork: network/aliases + ports accepted.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/workspaces/strict-ws/fork",
+        r#"{"count":1,"name":"strict-ws-fork","network":"strictnet","aliases":["wsfalias"],"ports":[]}"#,
+    );
+    assert_eq!(status, 200, "body: {body}");
+    let wsf: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(wsf["vms"][0]["network"], "strictnet", "{body}");
+    assert_eq!(wsf["vms"][0]["aliases"][0], "wsfalias", "{body}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn api_accepts_service_request_fields_and_nested_image_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    // New create fields: entrypoint, cmd, no_cmd and restart are accepted by
+    // strict ApiJson and reflected in the created VM.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"svc-api","image":"alpine","entrypoint":["/bin/sh"],"cmd":["-c","echo hi"],"no_cmd":false,"restart":"on-failure","start":false}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let vm: VmInfo = serde_json::from_str(&body).unwrap();
+    assert_eq!(vm.cmd, vec!["/bin/sh", "-c", "echo hi"]);
+    let svc = vm.service_spec.expect("service_spec");
+    assert_eq!(svc.argv, vec!["/bin/sh", "-c", "echo hi"]);
+    assert_eq!(svc.restart, RestartPolicy::OnFailure);
+    assert!(vm.service.is_none());
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"svc-nocmd","image":"alpine","cmd":["/bin/true"],"no_cmd":true,"restart":"always"}"#,
+    );
+    assert_eq!(status, 201, "body: {body}");
+    let vm: VmInfo = serde_json::from_str(&body).unwrap();
+    assert!(vm.service_spec.is_none(), "--no-cmd must skip the service");
+    assert_eq!(vm.cmd, vec!["/bin/true"]);
+
+    // Nested image config now includes our OCI StopSignal/ExposedPorts fields;
+    // they must pass RequestFields validation (the dev image store may reject
+    // the import itself, but never as an unknown field / invalid body).
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/images/import",
+        r#"{"name":"svc-cfg","path":"/nonexistent.ext4","config":{"entrypoint":["/bin/sh"],"cmd":["-c","true"],"env":["A=1"],"working_dir":"/tmp","user":"nobody","labels":{"k":"v"},"stop_signal":"SIGTERM","exposed_ports":["8080/tcp"]}}"#,
+    );
+    assert_ne!(status, 400, "nested config fields must be allowed: {body}");
+    assert!(!body.contains("unknown field"), "{body}");
+    assert!(!body.contains("invalid request body"), "{body}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn api_accepts_fork_hook_env_ports_and_detach_request_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    c.create_vm(&CreateVmRequest {
+        name: Some("hooksrc".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Snapshot defaults on_fork/env pass strict ApiJson and are recorded.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hooksrc/snapshots",
+        r#"{"name":"hookbase","labels":{},"allow_secrets_in_snapshot":false,"on_fork":"echo base","env":{"DB_HOST":"base-db"}}"#,
+    );
+    assert!((200..300).contains(&status), "{status}: {body}");
+    let snap: SnapshotInfo = serde_json::from_str(&body).unwrap();
+    assert_eq!(snap.on_fork.as_deref(), Some("echo base"));
+    assert_eq!(snap.fork_env["DB_HOST"], "base-db");
+
+    // Fork combines lane/agent's on_fork/env with lane/cli's ports + stride.
+    let p = test_port_block(1);
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hookbase/fork",
+        &format!(
+            r#"{{"count":2,"name_prefix":"hk-","on_fork":"echo clone","env":{{"DB_HOST":"fork-db"}},"ports":[{{"host":{p},"guest":80,"stride":1}}]}}"#
+        ),
+    );
+    assert!((200..300).contains(&status), "{status}: {body}");
+    let resp: ForkResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.vms.len(), 2);
+    for (i, vm) in resp.vms.iter().enumerate() {
+        assert_eq!(vm.ports.len(), 1, "{:?}", vm.ports);
+        assert_eq!(vm.ports[0].guest, 80);
+        let log = std::fs::read_to_string(Path::new(&vm.vm_dir).join("fork-hook.log")).unwrap();
+        let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(rec["command"], "echo clone");
+        assert_eq!(rec["env"]["DB_HOST"], "fork-db");
+        assert!(rec["index"].as_u64().unwrap() < 2, "clone {i}: {rec}");
+    }
+    let mut hosts: Vec<u16> = resp.vms.iter().map(|v| v.ports[0].host).collect();
+    hosts.sort();
+    assert_eq!(hosts, vec![p, p + 1]);
+
+    // Workspace fork accepts the same trio.
+    c.create_workspace(&WorkspaceCreateRequest {
+        name: "hookws".into(),
+        mem_mib: Some(256),
+        ..Default::default()
+    })
+    .unwrap();
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/workspaces/hookws/fork",
+        &format!(
+            r#"{{"count":1,"name":"hookws-1","on_fork":"echo ws","env":{{"DB_HOST":"ws-db"}},"ports":[{{"host":{},"guest":3000}}]}}"#,
+            p + 10
+        ),
+    );
+    assert!((200..300).contains(&status), "{status}: {body}");
+    let resp: ForkResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.vms[0].ports[0].host, p + 10);
+    let log =
+        std::fs::read_to_string(Path::new(&resp.vms[0].vm_dir).join("fork-hook.log")).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(rec["command"], "echo ws");
+    assert_eq!(rec["env"]["DB_HOST"], "ws-db");
+
+    // exec detach is accepted by the strict ExecRequest and returns a pid.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hooksrc/exec",
+        r#"{"argv":["sleep","60"],"detach":true}"#,
+    );
+    assert_eq!(status, 200, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["pid"].as_u64().is_some(), "{body}");
+
+    // Typos next to the new fields are still rejected.
+    for (path, json, field) in [
+        (
+            "/v1/vms/hookbase/fork",
+            r#"{"count":1,"on_fork_cmd":"x"}"#,
+            "on_fork_cmd",
+        ),
+        (
+            "/v1/vms/hooksrc/snapshots",
+            r#"{"name":"x","fork_envs":{}}"#,
+            "fork_envs",
+        ),
+        (
+            "/v1/workspaces/nope/fork",
+            r#"{"count":1,"on_fork":"x","envv":{}}"#,
+            "envv",
+        ),
+    ] {
+        let (status, body) = raw_http(&socket, "POST", path, json);
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(body.contains(field), "{path}: {body}");
+    }
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn unknown_request_fields_return_400_with_the_field_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad","bogus_field":true}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "bad_request");
+    assert!(
+        v["error"].as_str().unwrap_or("").contains("bogus_field"),
+        "{body}"
+    );
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad2","ports":[{"host":18888,"guest":80,"nested_bogus":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("nested_bogus"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad3","volumes":[{"host":"/tmp","guest":"/x","vol_future":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("vol_future"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/workspaces",
+        r#"{"name":"badws","mounts":[{"host":"/tmp","guest":"/x","mount_future":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("mount_future"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/images/import",
+        r#"{"name":"x","path":"/tmp/x","config":{"future_cfg":1}}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("future_cfg"), "{body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/anything/fork",
+        r#"{"ports":[{"host":18080,"guest":80,"fork_future":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("fork_future"), "{body}");
+
+    // The hatchway driver's create body is accepted verbatim.
+    let port = test_port_block(1);
+    let hatchway = format!(
+        r#"{{"image":"alpine","name":"hatch","cpus":2,"mem_mib":256,"labels":{{"hatchway.owner":"u"}},"ports":[{{"host":{port},"guest":22}}],"net":"user","start":true}}"#
+    );
+    let (status, body) = raw_http(&socket, "POST", "/v1/vms", &hatchway);
+    assert_eq!(status, 201, "body: {body}");
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hatch/ports",
+        r#"{"host":18081,"guest":80,"port_future":1}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("port_future"), "{body}");
+
+    // Live port API: list/add/remove on a running VM.
+    let c = Client::new(&socket);
+    let p = c
+        .add_vm_port(
+            "hatch",
+            &PortMapping {
+                host: test_port_block(1),
+                guest: 80,
+                protocol: None,
+                bind: None,
+                stride: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p.ports.len(), 2);
+    let listed = c.list_vm_ports("hatch").unwrap();
+    assert_eq!(listed.ports.len(), 2);
+    let added = listed.ports[1].host;
+    let after = c.remove_vm_port("hatch", added).unwrap();
+    assert_eq!(after.ports.len(), 1);
+    assert!(after.ports[0].host == port);
+
+    // Unknown field on an exec body is also a 400 naming it.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hatch/exec",
+        r#"{"argv":["true"],"surprise":1}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("surprise"), "{body}");
+
+    stop_daemon(&socket, handle);
+}
+
+#[test]
+fn client_deserializes_unknown_nested_response_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+    let c = Client::new(&socket);
+    let port = test_port_block(1);
+    let vm = c
+        .create_vm(&CreateVmRequest {
+            name: Some("future".into()),
+            ports: vec![PortMapping {
+                host: port,
+                guest: 80,
+                protocol: None,
+                bind: None,
+                stride: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut value = serde_json::to_value(&vm).unwrap();
+    value["ports"][0]["future_field"] = serde_json::json!(true);
+    value["ports"][0]["future_nested"] = serde_json::json!({"a": 1});
+    value["lineage"] = serde_json::json!("snap:future");
+    let body = serde_json::to_vec(&value).unwrap();
+
+    // A mock daemon sends a newer response shape; the real client must accept
+    // it because shared response types are lenient on deserialize.
+    let mock = dir.path().join("mock.sock");
+    let _ = std::fs::remove_file(&mock);
+    let listener = std::os::unix::net::UnixListener::bind(&mock).unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = s.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        let _ = s.flush();
+    });
+    let parsed = Client::new(&mock).get_vm("future").unwrap();
+    assert_eq!(parsed.ports[0].host, port);
+    assert_eq!(parsed.lineage.as_deref(), Some("snap:future"));
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&mock);
+
+    // Shared nested response types tolerate future fields too.
+    let ws: WorkspaceInfo = serde_json::from_str(
+        r#"{"name":"w","vm_id":"v","state":"running","image":"alpine","cpus":2,"mem_mib":256,"repo_mode":"none","repo_source":null,"host_repo":null,"base_commit":null,"workdir":"/work","mounts":[{"host":"/h","guest":"/work","future_field":1}],"net":"full","env":{},"secrets":[],"idle_secs":null,"created_at_ms":1,"last_used_at_ms":1,"state_snapshot":null,"warm":false,"ports":[{"host":8080,"guest":80,"future_field":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ws.mounts[0].host, "/h");
+    assert_eq!(ws.ports[0].host, 8080);
+    let cfg: ImageConfigInfo =
+        serde_json::from_str(r#"{"cmd":["true"],"future_field":1}"#).unwrap();
+    assert_eq!(cfg.cmd, vec!["true"]);
+    stop_daemon(&socket, handle);
+}
+
 #[test]
 fn http_shape_and_health() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n")
+    raw.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     raw.read_to_string(&mut response).unwrap();
@@ -781,11 +1395,42 @@ fn http_shape_and_health() {
     assert!(response.contains("\"ok\":true"));
 
     let mut raw = UnixStream::connect(&socket).unwrap();
-    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\n\r\n")
+    raw.write_all(b"GET /v1/nope HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut response = String::new();
     raw.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
     assert!(response.contains("no such endpoint"));
     stop_daemon(&socket, handle);
+}
+
+fn test_port_block(n: u16) -> u16 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 20000..32000 is below both macOS (49152+) and Linux (32768+) ephemeral
+    // ranges, so outgoing connections never take a port a test is about to
+    // bind. Parallel tests get disjoint blocks from one counter (offset per
+    // process) and each block is still probed.
+    const LO: usize = 20_000;
+    const SPAN: usize = 12_000;
+    static NEXT: AtomicUsize = AtomicUsize::new(usize::MAX);
+    let _ = NEXT.compare_exchange(
+        usize::MAX,
+        (std::process::id() as usize * 997) % SPAN,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    for _ in 0..SPAN {
+        let off = NEXT.fetch_add(n as usize + 1, Ordering::SeqCst) % SPAN;
+        if off + n as usize >= SPAN {
+            continue;
+        }
+        let base = LO + off;
+        let probes: Vec<_> = (0..n)
+            .map(|i| std::net::TcpListener::bind(("127.0.0.1", (base + i as usize) as u16)))
+            .collect();
+        if probes.iter().all(Result::is_ok) {
+            return base as u16;
+        }
+    }
+    panic!("no free test port block of {n}");
 }

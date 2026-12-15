@@ -1,15 +1,15 @@
 #!/bin/sh
-# CLI-level acceptance for per-VM egress policy: flint run --net, net policy,
+# CLI-level acceptance for per-VM egress policy: flintvm run --net, net policy,
 # net log, live changes, and the net.denied event stream.
 set -u
 REPO="$HOME/flint/work/net"
 ASSETS="$HOME/flint/assets"
 ROOTFS="$HOME/flint/work/bench/rootfs/alpine-agent.ext4"
-export FLINT_DATA_DIR=/tmp/flint-netcli
-export FLINT_KERNEL="$ASSETS/vmlinux-flint"
-export FLINT_INIT=/sbin/flint-agent
+export FLINTVM_DATA_DIR=/tmp/flint-netcli
+export FLINTVM_KERNEL="$ASSETS/vmlinux-flint"
+export FLINTVM_INIT=/sbin/flint-agent
 export PATH="$REPO/target/release:$PATH"
-rm -rf "$FLINT_DATA_DIR"
+rm -rf "$FLINTVM_DATA_DIR"
 F=flint
 fail=0
 
@@ -77,7 +77,7 @@ $F workspace rm wsnet >/dev/null 2>&1
 
 $F rm -f pol >/dev/null 2>&1
 $F daemon stop >/dev/null 2>&1
-rm -rf "$FLINT_DATA_DIR"
+rm -rf "$FLINTVM_DATA_DIR"
 
 [ $fail -eq 0 ] && echo "CLI policy acceptance: all checks passed" || echo "CLI policy acceptance: FAILURES"
 exit $fail

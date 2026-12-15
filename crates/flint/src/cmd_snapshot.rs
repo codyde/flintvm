@@ -12,14 +12,17 @@ use crate::ui::Table;
 
 pub fn snapshot(ctx: &Ctx, args: crate::SnapshotArgs) -> Result<i32, CliError> {
     let labels = crate::parse_kv(&args.labels)?;
+    let env = crate::parse_kv(&args.env)?;
     let t0 = Instant::now();
     let snap = ctx
         .client
-        .snapshot_vm_with_options(
+        .snapshot_vm_with_hooks(
             &args.name,
             args.snapshot_name.as_deref(),
             labels,
             args.allow_secrets_in_snapshot,
+            args.on_fork.clone(),
+            env,
         )
         .map_err(CliError::from_client)?;
     if ctx.json {
@@ -151,7 +154,7 @@ fn list(ctx: &Ctx, vm: Option<&str>, labels: &BTreeMap<String, String>) -> Resul
     if snapshots.is_empty() {
         ctx.ui.say(
             &ctx.ui
-                .dim("no snapshots — take one with `flint snapshot NAME --name clean`"),
+                .dim("no snapshots — take one with `flintvm snapshot NAME --name clean`"),
         );
         return Ok(0);
     }
@@ -195,12 +198,14 @@ fn list(ctx: &Ctx, vm: Option<&str>, labels: &BTreeMap<String, String>) -> Resul
 pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
     let labels = crate::parse_kv(&args.labels)?;
+    let env = crate::parse_kv(&args.env)?;
     let mem_mib = match &args.mem {
         Some(m) => {
             Some(parse_size_mib(m).map_err(|e| CliError::new(e).hint("examples: 512m, 1g"))?)
         }
         None => None,
     };
+    let ports = crate::publish::parse_for_fork(&args.ports, args.count)?;
     let req = ForkRequest {
         count: Some(args.count),
         name: args.name.clone(),
@@ -210,6 +215,12 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         mem_mib,
         start: Some(!args.no_start),
         allow_shared_writes: args.allow_shared_writes.then_some(true),
+        idle_secs: args.idle,
+        on_fork: args.on_fork.clone(),
+        env,
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
+        ports,
     };
     let resp = ctx
         .client
@@ -217,6 +228,15 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
     let vms = &resp.vms;
+    if let Some(vm) = vms
+        .iter()
+        .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
+    {
+        ctx.ui.warn(&format!(
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
+            vm.image
+        ));
+    }
     if ctx.json {
         return ctx.by_json(vms);
     }
@@ -239,11 +259,21 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         }
         eprint!("{}", t.render());
     }
-    let mut t = Table::new(&["NAME", "STATE", "BOOT"]).right_align(&[2]);
+    let mut t = Table::new(&["NAME", "STATE", "PORTS", "BOOT"]).right_align(&[3]);
     for vm in vms {
+        let ports = if vm.ports.is_empty() {
+            "-".to_string()
+        } else {
+            vm.ports
+                .iter()
+                .map(|p| p.spec())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         t.row(vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),
+            ports,
             vm.boot_ms.map(format_ms).unwrap_or_else(|| "-".into()),
         ]);
     }

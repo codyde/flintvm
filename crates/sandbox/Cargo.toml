@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Self-applied macOS Seatbelt (sandbox_init) profile for the ignition VMM process"
 license = "Apache-2.0"
+publish = false
 
 [lib]
 name = "flint_sandbox"

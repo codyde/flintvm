@@ -1,14 +1,14 @@
 # FAQ
 
-### Is flint a container runtime?
+### Is flintvm a container runtime?
 
-No. Every `flint run` boots a real Linux kernel in its own VM. There is no
-container runtime, no shared Linux VM, no namespaces layer. `flint run alpine --
+No. Every `flintvm run` boots a real Linux kernel in its own VM. There is no
+container runtime, no shared Linux VM, no namespaces layer. `flintvm run alpine --
 uname -a` prints `aarch64` because it is a kernel, not an emulated userland.
 
 ### Do I need Docker, Lima, Homebrew or sudo?
 
-No. The installer puts three binaries and two guest assets under `~/.flint`.
+No. The installer puts three binaries and two guest assets under `~/.flintvm`.
 VMs are started by your user; the only privileged interface is
 Hypervisor.framework through the `com.apple.security.hypervisor` entitlement,
 which ad-hoc signing grants locally. No kernel extension, no root daemon, no
@@ -17,13 +17,13 @@ which ad-hoc signing grants locally. No kernel extension, no root daemon, no
 ### Which Macs and macOS versions work?
 
 Apple silicon (M1 or newer) and macOS 15 (Sequoia) or newer. macOS 15 added the
-in-kernel GICv3 API flint uses for interrupts. Intel Macs and Linux hosts are
+in-kernel GICv3 API flintvm uses for interrupts. Intel Macs and Linux hosts are
 not supported: the VMM is Hypervisor.framework-specific.
 
 ### Why not use Virtualization.framework?
 
 Its save/restore state is encrypted with Secure Enclave-managed key material and
-needs an unlocked session. flint's snapshots must work on a headless CI Mac and
+needs an unlocked session. flintvm's snapshots must work on a headless CI Mac and
 with the screen locked, so we write our own VMM state.
 [Details](snapshots-and-forks.md).
 
@@ -32,12 +32,15 @@ with the screen locked, so we write our own VMM state.
 From the gated 2026-12-14 run on an M1 Pro (512 MiB guests, load 1.7–5.5):
 cold boot p50 122 ms (1 vCPU) / 151 ms (2 vCPU) to guest init, restore →
 guest reply 18.9 ms p50 (n=50), fork fan-out 8/16/32 clones in 37/72/115 ms
-at the VMM (`flint fork -n 8` ~110–130 ms via the CLI), snapshots 37–100 ms,
-`flint run alpine -- echo hi` p50 ~200 ms end to end with a warm image, exec
+at the VMM (`flintvm fork -n 8` ~110–130 ms via the CLI), snapshots 37–100 ms,
+`flintvm run alpine -- echo hi` p50 ~200 ms end to end with a warm image, exec
 0.66 ms p50, ping 0.24 ms p50, 64 idle 512 MiB clones in 395.5 MiB, 556–714
-MiB/s network, and 0 failures across ~1,800 VM lifecycles. Known outliers: the
-first restore after page-cache eviction takes 0.2–1.2 s, and about 1 restore in
-500 shows a ~1 s reply. [README](../README.md) has the full table and
+MiB/s network, and 0 failures across ~1,800 VM lifecycles. With snapshot files
+evicted from the page cache, cold restore is 25–34 ms p50 (was 49–53 ms before
+prefetch; measured with idle foreign VMMs present; not gate-quality; see
+[docs/benchmarks.md](benchmarks.md)); about 1 restore in 500 shows a ~1 s reply,
+and the older 0.2–1.2 s soak-warmup caveat has not been re-measured with
+prefetch. [README](../README.md) has the full table and
 [docs/benchmarks.md](benchmarks.md) the distributions.
 
 ### Does it work with the screen locked?
@@ -52,9 +55,9 @@ rejected (there is no emulation).
 
 ### Can I run arbitrary OCI images?
 
-Yes, for `linux/arm64/v8`: flint resolves the manifest, flattens layers and
+Yes, for `linux/arm64/v8`: flintvm resolves the manifest, flattens layers and
 builds an ext4 root disk, preserving ownership, xattrs and the image config.
-`flint run` auto-pulls a missing image with progress (or use `flint pull`).
+`flintvm run` auto-pulls a missing image with progress (or use `flintvm pull`).
 Images that need a container runtime's namespaces or multiple system services
 may need an init of their own.
 
@@ -62,8 +65,8 @@ may need an init of their own.
 
 Defaults are 2 vCPUs and 512 MiB. `--cpus` is clamped to the host's cores (max
 8), `--mem` accepts `512m`, `1g`, `2048`, up to 64 GiB. The daemon enforces a
-total budget of 60% of host RAM by default (`FLINT_VM_BUDGET_MIB` or
-`flint daemon config set vm_budget`). Forks share clean pages, so many clones
+total budget of 60% of host RAM by default (`FLINTVM_VM_BUDGET_MIB` or
+`flintvm daemon config set vm_budget`). Forks share clean pages, so many clones
 are much cheaper than their nominal memory.
 
 ### Is it secure enough for untrusted code?
@@ -81,29 +84,29 @@ helper, on by default (`--net user`). Measured throughput is ~714 MiB/s.
 `socket_vmnet` mode exists for a real LAN address but needs its privileged
 daemon. IPv6 is not implemented in the userspace stack.
 
-### Does `flint run` pull images automatically?
+### Does `flintvm run` pull images automatically?
 
 Yes. A missing image is pulled with progress on stderr; `-q` silences it. The
-pull is cached in `~/.flint/images`, so later runs need no network.
+pull is cached in `~/.flintvm/images`, so later runs need no network.
 
 ### Can I share folders with the host?
 
-`flint cp SRC DST` copies files and directories between host and guest
+`flintvm cp SRC DST` copies files and directories between host and guest
 (`NAME:/path`; directories use tar over exec). There is no virtiofs/shared-folder
 mount yet. For a live project directory, copy it in or serve it over the
 network.
 
-### Can I run Docker inside flint?
+### Can I run Docker inside flintvm?
 
 Yes. `docker:27-dind` boots and a plain `dockerd` starts inside the guest; the
-pinned kernel has cgroup v2, overlayfs and nftables NAT. flint does not manage
+pinned kernel has cgroup v2, overlayfs and nftables NAT. flintvm does not manage
 containers for you — start `dockerd` and use the Docker CLI as usual:
-`flint run -d --name docker -m 1g docker:27-dind`, then
-`flint exec docker -- sh -c 'dockerd >/tmp/dockerd.log 2>&1 &'`.
+`flintvm run -d --name docker -m 1g docker:27-dind`, then
+`flintvm exec docker -- sh -c 'dockerd >/tmp/dockerd.log 2>&1 &'`.
 
 ### Can I use it with Kubernetes or Docker Compose?
 
-Not yet. flint exposes a local HTTP API and a Rust client; a Kubernetes CRI or
+Not yet. flintvm exposes a local HTTP API and a Rust client; a Kubernetes CRI or
 Compose provider is future work. Each VM is a long-lived machine, not a pod
 sandbox.
 
@@ -113,28 +116,28 @@ No. They encode CPU and device state for a specific VMM build and host. Moving
 them to another macOS build or chip is unsupported (and untested). Treat them as
 local checkpoints. Exporting a disk image is a separate, future feature.
 
-### Does `flint fork` work today?
+### Does `flintvm fork` work today?
 
-Yes. `flint fork SNAPSHOT -n 4` restores clones in parallel, each with its own
+Yes. `flintvm fork SNAPSHOT -n 4` restores clones in parallel, each with its own
 disk clone, MAC and clock/RNG reseed; 8 clones take ~110–130 ms via the CLI.
-Snapshots are limited to VMs with at most 2 vCPUs in 0.1, so a 4-vCPU VM is
-refused with a hint (the 4-vCPU restore soak itself passes). Clones inherit the image's machine-id and SSH host keys;
+Snapshots, forks and warm stop are limited to VMs with at most 4 vCPUs; a 5+
+vCPU VM is refused with a hint. Clones inherit the image's machine-id and SSH host keys;
 rotate them if that matters to you.
 
 ### Where do images, VMs and snapshots live?
 
-Under `~/.flint` (`FLINT_DATA_DIR` overrides): `images/`, `vms/<id>/`,
+Under `~/.flintvm` (`FLINTVM_DATA_DIR` overrides): `images/`, `vms/<id>/`,
 `state.db`, `logs/`. Uninstalling the binaries leaves that state in place; `rm
--rf ~/.flint` removes everything.
+-rf ~/.flintvm` removes everything.
 
 ### How do I upgrade?
 
-Re-run the installer. It replaces `bin/` and `share/flint/` and keeps state. Pin
+Re-run the installer. It replaces `bin/` and `share/flintvm/` and keeps state. Pin
 a version with `--version`.
 
-### Why "flint"?
+### Why "flintvm"?
 
-A flint is small, sharp and starts a spark. Also, `flint` is short enough to
+A flintvm is small, sharp and starts a spark. Also, `flintvm` is short enough to
 type.
 
 ### How can I contribute?

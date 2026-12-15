@@ -1,4 +1,4 @@
-//! `flint build`: execute a Flintfile in a throwaway VM and register the disk.
+//! `flintvm build`: execute a Flintfile in a throwaway VM and register the disk.
 
 use std::io::Write;
 
@@ -56,10 +56,10 @@ pub fn build(ctx: &Ctx, args: crate::BuildArgs) -> Result<i32, CliError> {
             crate::cmd_exec::human_bytes(resp.image.size_bytes),
             ctx.ui.cyan(&format!("{} ms", resp.build_ms))
         ));
-        ctx.ui.status(
-            &ctx.ui
-                .dim(&format!("run it with `flint run {}`", resp.image.reference)),
-        );
+        ctx.ui.status(&ctx.ui.dim(&format!(
+            "run it with `flintvm run {}`",
+            resp.image.reference
+        )));
     }
     Ok(0)
 }
@@ -132,7 +132,7 @@ fn parse_size_bytes(value: &str) -> Result<u64, String> {
     Ok((number * mult as f64).round() as u64)
 }
 
-/// Used by `flint run agent` to show first-use build progress before creating
+/// Used by `flintvm run agent` to show first-use build progress before creating
 /// the VM. The daemon also materialises `agent` lazily for other API clients.
 pub fn ensure_agent_for_run(ctx: &Ctx, image: &str) -> Result<(), CliError> {
     if image == "agent" {

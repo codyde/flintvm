@@ -3,10 +3,11 @@ name = "flint"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "flint CLI: microVMs on Apple silicon that feel like docker run"
+publish = false
+description = "flintvm CLI: microVMs on Apple silicon that feel like docker run"
 
 [[bin]]
-name = "flint"
+name = "flintvm"
 path = "src/main.rs"
 
 [dependencies]

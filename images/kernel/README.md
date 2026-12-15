@@ -1,8 +1,8 @@
-# flint guest kernel
+# flintvm guest kernel
 
-flint boots its own arm64 Linux kernel, built from a pinned kernel.org tarball
+flintvm boots its own arm64 Linux kernel, built from a pinned kernel.org tarball
 with a checked-in config. No modules: every driver the VMM exposes is built in,
-so the `Image` can be handed straight to `flint-vmm`.
+so the `Image` can be handed straight to `flintvm-vmm`.
 
 | | |
 |---|---|
@@ -62,7 +62,7 @@ need, and we verified each of these in the final config:
   `xt_REDIRECT`.
 - **VMGenID:** `CONFIG_VMGENID=y`.
 
-flint's additions on top of the Firecracker base:
+flintvm's additions on top of the Firecracker base:
 
 | Symbol | Why |
 |---|---|
@@ -72,7 +72,7 @@ flint's additions on top of the Firecracker base:
 | `NETFILTER_XTABLES_LEGACY`, `IP_NF_IPTABLES_LEGACY`, `IP6_NF_IPTABLES_LEGACY` | legacy iptables compatibility |
 | `IP_NF_FILTER`, `IP_NF_MANGLE`, `IP_NF_NAT`, `IP_NF_TARGET_MASQUERADE`, `IP_NF_RAW`, ARP tables, `IP6_NF_*` equivalents, `IP_NF_TARGET_REDIRECT` | docker bridge NAT/filter port forwarding |
 | `IP_VS`, `IP_VS_NFCT`, `IP_VS_PROTO_*`, `IP_VS_RR`, `NETFILTER_XT_MATCH_IPVS` | Docker Swarm/IPVS and a clean `check-config.sh` |
-| `IKCONFIG`, `IKCONFIG_PROC` | `/proc/config.gz` for `flint doctor`/debugging |
+| `IKCONFIG`, `IKCONFIG_PROC` | `/proc/config.gz` for `flintvm doctor`/debugging |
 | `NETFILTER_XT_MATCH_PHYSDEV`, `NETFILTER_XT_MATCH_COMMENT`, `NETFILTER_XT_MATCH_MULTIPORT` | iptables rules Docker installs |
 | `CONFIG_LOCALVERSION="-flint"` | identifies our kernel in `uname` |
 
@@ -98,15 +98,15 @@ release job is skipped; the Mac-built tarball remains authoritative.
 `workflow_dispatch` (input `tag`) runs the kernel build only, with no release
 upload.
 
-## Verification (M1 Pro, flint-vmm from main)
+## Verification (M1 Pro, flintvm-vmm from main)
 
 A 256 MiB Alpine disk with the spike init, `--mem 512 --smp 1`, vsock UDS and
 control socket:
 
-| | flint 6.18.67 | Firecracker CI 6.1.155 |
+| | flintvm 6.18.67 | Firecracker CI 6.1.155 |
 |---|---|---|
 | Image size | 18,266,624 B | 17,111,552 B (+6.7 %) |
-| boot → `FLINT_READY` | 162 ms (median of 3; 154–198) | 270 ms (median; 245–274) |
+| boot → `FLINTVM_READY` | 162 ms (median of 3; 154–198) | 270 ms (median; 245–274) |
 | boot → vsock `pong` | 163 ms (median; 154–218) | 278 ms (median; 255–285) |
 | snapshot (512 MiB) | 0.4–0.6 s | 0.6–0.7 s |
 | restore → ping, 10× | 25–60 ms, mean 38.3 ms | – |
@@ -116,23 +116,23 @@ version 18.1.3 …) #1 SMP 2024-01-01 00:00:00 UTC`, mounts the ext4 root, bring
 up all four `virtio_mmio` devices, and answers Firecracker-style vsock
 `CONNECT 1024` + `ping` with `pong`. Ten consecutive restores of the snapshot
 all answered vsock and reported `"state":"running"`. Boot timings are noisy on
-the shared M1; the table uses three back-to-back runs of each kernel. flint's
+the shared M1; the table uses three back-to-back runs of each kernel. flintvm's
 kernel was faster than the CI kernel in every paired run, including earlier
 windows (284→295 ms vs 297→325 ms).
 
 ## Bench
 
-`bench.py` is the script used for the numbers above. It drives `flint-vmm`
+`bench.py` is the script used for the numbers above. It drives `flintvm-vmm`
 over the control socket and the Firecracker-style vsock UDS, and expects a
 guest whose init listens on vsock port 1024 and answers `ping` with `pong`
 (the spike init does):
 
 ```bash
-python3 bench.py cold <flint-vmm> <kernel-Image> <alpine.ext4> <workdir>
-python3 bench.py restore <flint-vmm> <workdir>/store s 10
+python3 bench.py cold <flintvm-vmm> <kernel-Image> <alpine.ext4> <workdir>
+python3 bench.py restore <flintvm-vmm> <workdir>/store s 10
 ```
 
-`cold` prints time to `FLINT_READY`, time to the first vsock `pong`, takes a
+`cold` prints time to `FLINTVM_READY`, time to the first vsock `pong`, takes a
 snapshot named `s`, then stops the VM. `restore` restores it N times, timing
 each restore to a control-socket `info` and to a vsock `pong`.
 
@@ -180,5 +180,5 @@ The Linux kernel is GPL-2.0. The `Image` produced here is a Linux kernel
 binary and is distributed under GPL-2.0; its corresponding source is the
 unmodified kernel.org tarball pinned in `kernel.env` built with
 `config-flint-aarch64` (there are no local patches). `build.sh`, the config and
-`bench.py` are Apache-2.0 like the rest of flint. Publish the tarball URL and
+`bench.py` are Apache-2.0 like the rest of flintvm. Publish the tarball URL and
 config alongside any kernel Image asset so recipients can rebuild it.

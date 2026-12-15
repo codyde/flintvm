@@ -1,8 +1,328 @@
 # Changelog
 
-All notable changes to flint are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flint uses
+All notable changes to flintvm (formerly flint) are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-14
+
+### Renamed to flintvm
+
+flint is now **flintvm**. Nothing about how VMs run changes; the names do:
+
+| 0.1 | 0.2 |
+|---|---|
+| `flint` | `flintvm` |
+| `flintd` | `flintvmd` |
+| `flint-vmm` | `flintvm-vmm` |
+| `~/.flint/` (install prefix and data) | `~/.flintvm/` |
+| `share/flint/` | `share/flintvm/` |
+| `~/.flint/flintd.sock` | `~/.flintvm/flintvmd.sock` |
+| `flint-VERSION-darwin-arm64.tar.gz` | `flintvm-VERSION-darwin-arm64.tar.gz` |
+| `FLINT_*` environment variables | `FLINTVM_*` |
+| launchd job `com.flint.flintd` | `com.flintvm.flintvmd` |
+| MCP server name `flint` | `flintvm` |
+
+Kept as they are, so existing images, snapshots and integrations keep working:
+the guest agent `flint-agent` (`/sbin/flint-agent`), guest paths such as
+`/run/flint/…` and `/run/secrets`, the vsock protocol, the `flint.*` label
+keys, the HTTP API (`/v1`) and the install URL
+(`https://flint.hatchway.run/install.sh`). The post-restore hook gets
+`FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` and `FLINTVM_PARENT` and, until 0.3.0,
+the same values under their `FLINT_*` names.
+
+### Migrating from 0.1
+
+- **Your data moves by itself.** Re-run the installer (or run any `flintvm`
+  command). If `~/.flintvm` has no state yet and `~/.flint` does, flintvm stops
+  the old `flintd`, moves VMs, snapshots, workspaces, images, kernels, logs,
+  `state.db` and `config.json` to `~/.flintvm`, rewrites the absolute paths
+  stored in the database, snapshot manifests and image metadata, and leaves
+  `~/.flint/MOVED_TO_FLINTVM`. The move is a rename on the same volume, so it
+  takes well under a second even with large images.
+- **Stop running VMs first.** If the old daemon still has running or paused
+  VMs, nothing moves and flintvm says so; run `flint stop --all`, then any
+  flintvm command.
+- **PATH.** The installer rewrites the `~/.flint/bin` PATH line it added before
+  to `~/.flintvm/bin` in place (zsh, bash and fish). Open a new terminal.
+- **Old names keep working until 0.3.0.** `flint` prints
+  `flint is now flintvm; use flintvm …` on stderr and runs `flintvm`;
+  `flintd` and `flint-vmm` are symlinks to the new binaries, and
+  `~/.flint/bin/{flint,flintd,flint-vmm}` point at them too. `FLINT_*`
+  environment variables are read when the `FLINTVM_*` one is not set, with a
+  one-time note on stderr. The installer still honours `FLINT_DIST_URL` and the
+  other `FLINT_*` settings.
+- **launchd.** If `flint daemon install` was used, the `com.flint.flintd` job is
+  replaced by `com.flintvm.flintvmd` during the move.
+- **Clean up.** `flintvm doctor` reports a leftover `~/.flint`; once no shell or
+  integration uses `~/.flint/bin`, remove it with `rm -rf ~/.flint`.
+
+### Added
+
+- **Post-restore hooks and env overrides.** `flintvm snapshot`, `flintvm fork` and
+  `flintvm workspace fork` accept `--on-fork CMD` and repeatable `--env K=V`.
+  `snapshot` records defaults for later forks; fork flags override them per
+  clone. The guest agent runs `/bin/sh -c CMD` in each clone after the RNG
+  reseed and `/run/flint/env` write, before replying `synced`/reporting ready,
+  with `FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` and `FLINTVM_PARENT` plus image
+  defaults/secrets/overrides. A non-zero hook fails the restore/fork closed.
+  `--env` overrides are written to `/run/flint/env` and merged into later exec
+  defaults. The agent advertises `on-fork`/`fork-env`; old images get a clear
+  `flintvm pull IMAGE --refresh` hint.
+- **`flintvm exec -d/--detach`** starts a process detached (`setsid`, stdin
+  `/dev/null`, stdout/stderr to the VM console log) and prints its PID. Added
+  the additive agent `spawn` op / `spawned` event (`exec-detach` feature) and
+  `ExecRequest.detach` (`POST /v1/vms/{key}/exec` returns `{"pid":N}`).
+- **Exec stdin streaming and docker-like exit semantics.** `flintvm exec` (and
+  `flintvm run` with piped stdin) now streams stdin as an HTTP chunked request
+  body instead of reading it to EOF first, preserving EOF/half-close semantics.
+  The agent drains output already buffered when the main child exits and
+  returns immediately without waiting for inherited stdio; flintvmd aborts an
+  open stdin body pump when the command exits, so background children holding
+  stdio cannot hang the CLI.
+- **Reliable `flintvm connect`.** Upgraded streams preserve bytes buffered with
+  the HTTP 101 response, stdin EOF half-closes the write side while replies
+  continue, and the VMM vsock muxer preserves pipelined `CONNECT` bytes,
+  supports virtio-vsock half-close (`OP_SHUTDOWN` flags), and drops stale
+  LocalInit connections when the host disappears. Covered by 50 sequential +
+  10 concurrent echo sessions.
+- **Post-restore RNG reseed is confirmed; old images fall back to VMGenID-only
+  with a warning.** The guest agent now forces an immediate CRNG reseed
+  (`RNDADDENTROPY` + `RNDRESEEDCRNG`) and only replies `synced` on success, and
+  listens on vsock port 9000 for the VMM's 37-byte VMID entropy push
+  (acknowledged with `OK`). VMGenID's fresh 16-byte generation ID and edge
+  interrupt remain the pre-resume in-kernel reseed. Restored/forked VMs report
+  `rng_reseed: "confirmed"` in inspect/JSON. Images with an older agent lack
+  `rng-reseed`: measured 20 repetitions × 8 clones gave 16/16 unique
+  `getrandom` + `/dev/urandom` outputs every rep from VMGenID alone, so they
+  are allowed by default with a one-line warning and
+  `rng_reseed: "vmgenid-only"`; `FLINTVM_STRICT_RESEED=1` / config
+  `strict_reseed` keeps the previous fail-closed behavior (`flintvm pull IMAGE
+  --refresh` hint). Requested `--on-fork`/`--env` features still fail closed
+  when missing, and fail only when actually requested. Documented in
+  `SECURITY.md`.
+
+- **Named networks: VM-to-VM by name.** `flintvm network create NAME` / `ls` /
+  `rm` manage private `10.89.N.0/24` overlay networks; `run`, `fork`,
+  `workspace create` and `workspace fork` accept `--network NAME` and repeatable
+  `--alias NAME` (plus additive API fields `network`/`aliases` on create/fork
+  requests and `network`/`network_ip`/`aliases` on `VmInfo`). Running members
+  resolve each other by VM name or alias through the existing userspace DNS
+  (`10.0.2.3`); the VM's own name resolves to `127.0.0.1`. TCP goes directly
+  between VMMs over a per-member `peer.sock` (unix stream, peer overlay IP/port
+  preserved) and UDP over `udp.sock` (framed unix datagrams, ≤1472-byte payload);
+  flintvmd owns the address plan and pushes live membership over the additive
+  `net_directory` VMM control op. No sudo, no new daemon/helper, no flintvmd data
+  path. Different networks and network-less VMs stay isolated (all non-directory
+  `10.89.0.0/16` traffic is refused before egress policy). Same-network peers
+  are allowed even under `--net none --network NAME`/allowlists (documented as
+  a trust group); all other egress still obeys `--net`. Plain `--net none`
+  without `--network` keeps the stronger old behavior: **no network device at
+  all** (only loopback); `--net none --network NAME` is the case that gets a
+  userspace NIC with policy `none` for peer-only traffic. Forks/restores
+  inherit the network and get their own name/overlay IP and fresh gateway stack
+  while the guest keeps its private `10.0.2.15/24`, so a clone never wakes with
+  the parent's overlay identity or needs guest network reconfiguration. Docs:
+  `docs/NETWORKING.md` (architecture,
+  isolation, egress semantics, measured M1 throughput/latency),
+  `docs/SECURITY.md`, `SECURITY.md`, `docs/CLI.md`; tests:
+  `crates/flint-net/tests/overlay.rs`, `tests/net-vm-e2e.sh` (postgres +
+  `psql -h db`, isolation, 2 forks, workspace, perf).
+- **Reaching one VM from another via the host (works today):** documented in
+  `docs/NETWORKING.md` — publish a guest port with `-p HOST:GUEST` and dial
+  `10.0.2.2:<HOST>` from any other VM, with the port namespace, egress-policy
+  and security caveats spelled out.
+
+### Fixed
+
+- `fork --name-prefix` no longer fails with "a VM named … already exists" when a generated name collides; it retries like unprefixed names.
+- `flintvm connect` no longer discards bytes that arrive together with the HTTP
+  upgrade response (`ShellSession` now retains the reader buffer), and
+  sequential/concurrent connections no longer lose pipelined data or tear down
+  half-closed streams.
+- `flintvm exec` no longer buffers piped stdin until EOF, returns promptly when
+  a child leaves a background process holding stdout/stderr, and no longer
+  joins a writer blocked on an open client stdin after the command exits.
+- Fork/restore clones no longer warn that the vmid reseed listener never
+  answered: the agent now actually binds the reseed port and acks only after
+  reseeding, and flintvmd's `sync` forces an immediate `RNDRESEEDCRNG`.
+- The VMM vsock muxer no longer resets the whole stream on host EOF (breaking
+  half-closed clients), no longer leaks stale LocalInit connections, and no
+  longer drops bytes pipelined after `CONNECT <port>`.
+
+### Tests
+
+- Agent Linux tests for streaming stdin before EOF, background-child exit with
+  buffered output, 50 sequential + 10 concurrent `tcp_connect` echo sessions,
+  post-restore hook env/failure, and VMID/reseed framing. Client upgrade-buffer
+  test. CLI tests for streaming stdin, open-stdin exit, `exec -d`, 50+10
+  connect echo, and snapshot/fork `--on-fork`/`--env` (fake backend). New
+  real-HVF e2e steps cover each field report including 20 repetitions of
+  8-clone `/dev/urandom` + `getrandom` divergence. Old-agent VMGenID-only
+  divergence was measured separately on the M1 (20 × 8 clones, 16/16 unique
+  every rep).
+
+- **`flintvm run -d IMAGE` runs the image's ENTRYPOINT + CMD as a supervised main
+  service, like `docker run -d`.** The guest agent (PID 1) starts and supervises
+  the process; output goes to the guest console (`flintvm logs`); `flintvm inspect`
+  reports `service: running` / `service: exited(CODE)` and its exit code/restart
+  count. The OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` (name or
+  `uid:gid` via `/etc/passwd`/`/etc/group`) and `StopSignal` are honoured;
+  `ExposedPorts` prints a `--publish` hint when not mapped. Trailing args
+  replace CMD (keeping ENTRYPOINT), `--entrypoint CMD` replaces ENTRYPOINT,
+  `--restart no|on-failure|always` supervises restarts (default `no`), and
+  `--no-cmd` boots an exec-driven VM with no service. Single-shell image CMDs
+  (`/bin/sh`, `bash`, …; alpine/ubuntu/agent) are treated as "no service" for
+  `-d`; foreground `flintvm run` is unchanged and `flintvm build`/workspace VMs never
+  start a service. Snapshots/forks restore a running service and its supervision
+  state; images with an older guest agent fail with a `flintvm pull IMAGE
+  --refresh` hint. Additive agent ops `service_start` / `service_status` and a
+  `"service"` entry in `AGENT_FEATURES`. E2E covers Postgres + psql, fork of a
+  running Postgres, override args/`--entrypoint`, `--no-cmd`, non-root User,
+  nginx `--publish`+curl, the ExposedPorts hint and `--restart on-failure`.
+- **Idle auto-pause for every VM, not just workspaces.** `flintvm run --idle SECS`
+  and `flintvm fork --idle SECS` (plus `workspace fork --idle`) set a per-VM
+  timeout (`0`/`off` disables; `30s`/`30m`/`1h` accepted); forks inherit the
+  snapshot/source timeout unless overridden. The existing daemon-wide
+  `FLINTVM_IDLE_PAUSE_SECS` / `idle_pause_secs` config now applies to all VMs with
+  no per-VM setting, and remains **off (0) by default** because `run -d`
+  services look idle while waiting for requests. `--idle 0` opts out even with
+  a global default.
+- **Idle definition and transparent wake.** A VM is idle only with no in-flight
+  guest operation (exec/shell/connect/cp/files/workspace ops/MCP), no followed
+  console (`logs -f`, PTY/shell), no active port-forward client
+  connection, guest CPU below 5% of one core (sampled from the VMM process), and
+  no guest network bytes/open connections (additive VMM control `stats` op).
+  Idle-paused VMs show `paused (idle)` in `ls`/`inspect` (JSON `paused_reason:
+  "idle"`, plus persisted `idle_secs`), emit `vm.state` with message `paused
+  (idle)`, and resume transparently on exec, shell, `logs -f`, connect,
+  file access, port-forward connection, workspace ops, MCP calls and API guest
+  requests, emitting `vm.ready` with `resumed (idle)`.
+- **Pause semantics:** idle pause is a VMM vCPU park (no snapshot), so fork
+  copy-on-write memory and agent-held secrets are untouched; the fail-closed
+  pre-snapshot secret scrub is unchanged for snapshots/warm stops. VMM control
+  `{"op":"stats"}` exposes userspace-net byte/connection counters.
+- **Snapshots, forks and warm stops now support 3- and 4-vCPU VMs** (up from 2).
+  5+ vCPUs are refused with a clear error that names the 4-vCPU limit. Multi-vCPU
+  capture/restore keeps one `VcpuCheckpoint` per core (including an `offline`
+  marker for cores parked in PSCI CPU_OFF), restores all GIC redistributors and
+  per-vCPU ICC/vtimer state, re-applies device IRQ lines, and forces the vtimer
+  unmasked so idle secondary cores cannot restore with a dead timer. Workspaces
+  can be created with `--cpus` up to 4, and the MCP schema allows 4 vCPUs.
+
+### Ports, forks and API hardening
+
+- **Forks can publish ports.** `flintvm fork SNAP -p/--publish [ADDR:]HOST:GUEST`
+  and `flintvm workspace fork --publish` assign forwards to clones (API
+  `ForkRequest.ports` / `WorkspaceForkRequest.ports`; previously silently
+  ignored). `HOST+:GUEST` (e.g. `8081+:3000`) increments the host port per
+  clone (`clone i = host + i`); the whole fork fails up front if any clone port
+  duplicates or is already taken (another VM or a host listener), and the fork
+  output prints the PORTS mapping per clone. Forks without `--publish` still
+  start with no forwards.
+- **Live port changes.** `flintvm port add VM [ADDR:]HOST:GUEST`, `flintvm port rm
+  VM HOST`, `flintvm port ls VM` plus `GET/POST /v1/vms/{key}/ports` and `DELETE
+  /v1/vms/{key}/ports/{host}` add/remove forwarders on running (or paused)
+  VMs immediately and persist them for stopped VMs; daemon-managed via the
+  existing agent `tcp_connect` path (no new VMM control op; documented in
+  `docs/PROTOCOL.md`).
+- **Bind address.** `--publish`/`-p` accepts `[ADDR:]HOST:GUEST`, defaulting
+  to `127.0.0.1`; binding a non-loopback address prints a one-line warning and
+  is stored as `ports[].bind` in JSON/inspect.
+- **Lineage in `ls`.** `flintvm ls` gained a `FROM` column (`snap:<snapshot>` /
+  `ws:<workspace>`) and `--tree` to nest forks under their source VM; `VmInfo`
+  JSON carries `lineage`.
+- **Strict request bodies.** API request types use `deny_unknown_fields` and a
+  custom JSON extractor that also validates nested objects for shared types:
+  unknown fields in requests return HTTP 400 with the field name. Shared
+  response/request types (`PortMapping`, `Volume`, `WorkspaceMount`,
+  `ImageConfigInfo`) remain lenient on deserialize so clients can read
+  responses from a newer daemon. The hatchway driver (`vmd-flint`) sends only
+  known fields, so no compatibility exceptions were needed.
+- **Papercuts.** `flintvm rm` reports snapshots removed with a VM (`removed N
+  snapshot(s): a, b`), `flintvm snapshots rm` on a missing name hints that
+  snapshots go with their VM, and removing a running VM hints the exact force
+  command with its resolved name (`flintvm rm -f web-test`).
+- **Tests.** Fake-backend unit tests cover fork port expansion/conflict refusal,
+  workspace fork ports/lineage, live add/list/remove/bind, lineage, snapshots/
+  running-rm hints, strict 400s (including nested fields and hatchway's create
+  body), and CLI output/warnings; macOS e2e adds fork `--publish` N clones
+  (curl each + conflict refusal + lineage), live `port add/rm`, and unknown
+  field 400.
+
+### Performance
+
+- **Named-network VM-to-VM performance (M1, 2 vCPU/512 MiB Alpine VMs, release):**
+  TCP round-trip latency median 0.102–0.141 ms (p95 0.16–0.18 ms, 2000 round
+  trips, 3 runs; earlier same-code set 0.133–0.163 ms); 64 MiB one-way TCP
+  throughput 199.9–203.0 MiB/s (median 200.4; earlier set 174–191 MiB/s);
+  `psql -h db` query round trip median 0.233 ms (earlier set 0.186 ms).
+  Conditions and method are in `docs/NETWORKING.md`; measured on the shared
+  testbed with `bench/netprobe.rs`. Host AF_UNIX default buffers on macOS are 8 KiB per
+  direction, which capped the same path at ~18 MiB/s; peer sockets are widened
+  to 1 MiB and TCP socket buffers raised from 64 KiB to 128 KiB per direction.
+- **Cold-cache snapshot restore: 49–53 ms → 25–34 ms p50 with snapshot files
+  evicted** (rootless `msync(MS_INVALIDATE)` method, `mincore`-verified; see
+  `docs/benchmarks.md`). Restore maps the sparse `memory.bin` `MAP_PRIVATE` and previously paid one
+  random disk read per touched 16 KiB page after the vCPUs resumed. On restore,
+  `crates/vmm/src/memory_prefetch.rs` now discovers the file's allocated extents
+  with `SEEK_DATA`/`SEEK_HOLE` (holes/zero pages are never read), warms them via
+  parallel `madvise(MADV_WILLNEED)` over a temporary read-only mapping
+  overlapped with VM/GIC/device setup, and unmaps that mapping before vCPUs run
+  so clone `phys_footprint` (~6 MiB) and copy-on-write fork sharing are
+  unchanged. A cheap `mincore` sample skips all prefetch work on a warm cache.
+  No snapshot format change: existing `ignition-snapshot-v3` snapshots work,
+  dense files and filesystems without hole reporting fall back to whole-file
+  prefetch, and any error is non-fatal.
+  Measured on the M1 Pro (n=20 warm + n=20 cold per config, baseline VMM
+  `9722d1ea141f8089` → prefetch `ba955c3aa339995e`; 512 MiB / 2 GiB, 1–4 vCPU):
+  snapshot-files-evicted cold p50 49–53 ms → **25–34 ms** (**44–48 %** faster
+  at 512 MiB, **31–41 %** at 2 GiB), while warm p50 stays 17.5–19.0 ms. Fork-8
+  cold wall p50 55–59 ms → **37–43 ms**; all clones pinged and per-clone
+  footprint stayed ~6 MiB. These numbers were measured with idle foreign VMMs
+  present; not gate-quality (no zero-foreign window was available on the
+  shared M1). The older 0.2–1.2 s soak-warmup/first-restore figure was not
+  re-measured with prefetch and is kept only as a historical caveat.
+- **Cold-cache restore benchmark** (`bench/bench.py coldrestore`): rootless
+  cold cache via `msync(MS_INVALIDATE)` on each snapshot file (verified with
+  `mincore`: 0 resident pages, no sudo/copy), warm+cold p50/p95 at 1/2/4 vCPU
+  and configurable RAM, and cold fork-8 fan-out, plus cold-restore breakdown
+  fields in `Restore-breakdown` (`prefetch`).
+- **4-vCPU snapshot/restore/fork measurements** on the merged code: cold boot
+  p50 174.3 ms, warm restore p50 18.5 ms (n=50), fork-8 wall median 35.3 ms at
+  4 vCPU / 512 MiB; 30 busy + 30 idle snapshot→restore→fork cycles at 4 vCPU
+  after the merge (and 30 each at 1/2/3/4 vCPU before it) all passed
+  (`docs/benchmarks.md`).
+
+### Fixed
+
+- **PSCI CPU_OFF / CPU_ON on secondary vCPUs.** CPU_OFF previously returned
+  `NOT_SUPPORTED`, which made Linux BUG in `cpu_die()`; offline cores are now
+  parked (still participating in snapshot/pause rendezvous) and restored
+  offline, and a later CPU_ON resets the core to its architectural reset state
+  with the shared CNTVCT offset before starting it. PSCI AFFINITY_INFO reports
+  ON/OFF so hotplug does not wait for a timeout.
+- **Secondary-core vtimer restore.** Restored vCPUs are unmasked even if the
+  snapshot captured `vtimer_mask=true` mid timer activation, matching the reset
+  path and preventing a wedged timer/RCU stall on idle cores.
+- **Snapshot/fork error text** no longer mentions a stale version number.
+
+### Tests
+
+- 8 unit tests in `crates/vmm/src/memory_prefetch.rs` for extent discovery,
+  hole skipping, chunk/worker planning, asynchronous prefetch, warm-cache skip
+  and non-fatal no-op paths; `cargo test -p flintvm-vmm` 77/77 passed and
+  `tests/e2e-mac.sh` 36/36 passed (after merging main, including the 4-vCPU
+  workspace warm-stop/fork/diff/pull step added by lane/vmm).
+- Service supervision tests: `crates/flint-agent` 48/48 (service lifecycle
+  running/exited status, `on-failure` restart, default SIGTERM stop, StopSignal
+  parsing, env parsing); `cargo test -p flintd -p flintvm -p flint-client` passed
+  (52+16+11+9+4 tests) plus `flint-proto`, `flint-api`, `flint-image`; real-HVF
+  `tests/e2e-mac.sh` **49/49 passed** on the M1 Pro (merged with `lane/cli`) with the new `run -d`
+  service steps (Postgres+psql, fork of running Postgres, override args,
+  `--entrypoint`, `--no-cmd`, non-root User + WorkingDir, nginx
+  `--publish`+curl, ExposedPorts hint, on-failure restart, stop/start cold
+  service restart).
 
 ## [0.1.3] - 2026-12-14
 
@@ -314,9 +634,10 @@ workloads — there is no security boundary between guest and host yet.
 - Snapshots and forks via the CLI are limited to VMs with at most 2 vCPUs in
   this release (the 4-vCPU restore soak passes 200 sequential + 4×16 concurrent
   restores, but the CLI guard stays).
-- Restore outliers: the first restore after the snapshot memory file leaves
-  the page cache takes 0.2–1.2 s, and about one restore in 500 shows a ~1 s
-  first reply (under investigation; medians are unaffected).
+- Restore outliers (pre-prefetch historical caveat, not re-measured with
+  prefetch): the first restore after the snapshot memory file leaves the page
+  cache took 0.2–1.2 s in soak warmups, and about one restore in 500 shows a
+  ~1 s first reply (under investigation; medians are unaffected).
 - Userspace networking is IPv4-only; `-p` forwards bind host loopback;
   `socket_vmnet` needs its privileged daemon.
 - Snapshots are host- and VMM-build-specific (no host fingerprint check yet)
@@ -330,5 +651,6 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.2.0]: https://github.com/codyde/flint/releases/tag/v0.2.0
 [0.1.3]: https://github.com/codyde/flint/releases/tag/v0.1.3
 [0.1.2]: https://github.com/codyde/flint/releases/tag/v0.1.2

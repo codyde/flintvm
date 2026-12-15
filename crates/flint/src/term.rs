@@ -1,4 +1,4 @@
-//! Raw terminal handling for `flint shell`, `run` and `exec -t`.
+//! Raw terminal handling for `flintvm shell`, `run` and `exec -t`.
 //!
 //! The upgraded stream is asymmetric: stdin/resize/close from the client are
 //! length-prefixed frames, terminal output from the daemon is raw bytes.

@@ -1,9 +1,9 @@
 //! Agent-managed per-workspace secrets.
 //!
-//! Secrets arrive over vsock from flintd and never live on the VM disk:
+//! Secrets arrive over vsock from flintvmd and never live on the VM disk:
 //! they are kept in this process's memory (as defaults for every exec's
 //! environment) and mirrored as 0600 files under `/run/secrets` (tmpfs).
-//! flintd clears them before memory snapshots and re-injects on resume, and
+//! flintvmd clears them before memory snapshots and re-injects on resume, and
 //! clears them on fork restores unless `--keep-secrets` was asked for.
 
 use std::collections::BTreeMap;

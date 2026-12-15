@@ -381,6 +381,18 @@ where
     Ok((pid, rx))
 }
 
+/// Fork a child whose exit status nobody waits for (detached `spawn`); the
+/// PID 1 reaper still reaps it, and the dropped receiver makes delivery a
+/// no-op without sending a signal.
+pub fn fork_registered_without_status<F>(child: F) -> std::io::Result<libc::pid_t>
+where
+    F: FnOnce(),
+{
+    let (pid, rx) = fork_common(child, None)?;
+    drop(rx);
+    Ok(pid)
+}
+
 /// Fork a child whose raw wait status is written to `status_w` by the reaper.
 /// The caller polls the pipe; no executor thread is needed.
 pub fn fork_registered_with_status<F>(
@@ -545,6 +557,8 @@ pub fn poweroff(reboot: bool) -> ! {
     } else {
         "poweroff requested"
     });
+    // Give the supervised main service its StopSignal before powering off.
+    crate::service::stop_for_shutdown(Duration::from_secs(2));
     unsafe { libc::sync() };
     let cmd = if reboot {
         libc::LINUX_REBOOT_CMD_RESTART

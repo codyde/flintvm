@@ -1,4 +1,4 @@
-//! `flint workspace ...`: persistent agent workspaces (named VM + repo in
+//! `flintvm workspace ...`: persistent agent workspaces (named VM + repo in
 //! /work, warm stop/resume, secrets, forks, diff/pull).
 
 use std::collections::BTreeMap;
@@ -106,7 +106,7 @@ pub struct WorkspaceCreateArgs {
     /// Guest image (e.g. agent, ubuntu:24.04, alpine).
     #[arg(long, value_name = "IMAGE")]
     pub image: Option<String>,
-    /// vCPUs (1-2; snapshot/restore limit in 1.0).
+    /// vCPUs (1-4; snapshots, forks and warm stop support at most 4).
     #[arg(long)]
     pub cpus: Option<u32>,
     /// Memory, e.g. 512m or 2g.
@@ -115,20 +115,28 @@ pub struct WorkspaceCreateArgs {
     /// Mount a host directory HOST:GUEST[:ro] (virtio-fs; live edits).
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
     pub mounts: Vec<String>,
-    /// Publish a port, host:guest (repeatable). Tied to the workspace lifecycle.
-    #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+    /// Publish a port: [ADDR:]HOST:GUEST (default 127.0.0.1; repeatable).
+    /// Tied to the workspace lifecycle.
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
     pub ports: Vec<String>,
     /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
+    /// Attach the workspace VM to a named network.
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias on the named network (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
     /// Env var for the workspace, KEY=VAL or KEY (repeatable).
     #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
     pub env: Vec<String>,
-    /// Secret: NAME=@file, NAME=env:VAR, or NAME=value (repeatable, stored 0600 by flintd).
+    /// Secret: NAME=@file, NAME=env:VAR, or NAME=value (repeatable, stored 0600 by flintvmd).
     #[arg(long = "secret", value_name = "NAME=SOURCE")]
     pub secrets: Vec<String>,
-    /// Auto-pause after this many idle seconds (0 disables).
-    #[arg(long, value_name = "SECS")]
+    /// Auto-pause after this many idle seconds (0 disables; omit uses the
+    /// daemon default, which is off).
+    #[arg(long, value_name = "SECS", value_parser = crate::parse_idle_secs)]
     pub idle: Option<u64>,
     /// Host repo to pull a --repo URL workspace into (default: current repo).
     #[arg(long, value_name = "PATH", hide = true)]
@@ -180,9 +188,29 @@ pub struct WorkspaceForkArgs {
     /// cleared. The snapshot (and any fork from it) will contain them.
     #[arg(long)]
     pub allow_secrets_in_snapshot: bool,
+    /// Override the idle auto-pause timeout inherited from the workspace
+    /// (0 disables).
+    #[arg(long, value_name = "SECS", value_parser = crate::parse_idle_secs)]
+    pub idle: Option<u64>,
+    /// Publish a port on every clone: [ADDR:]HOST:GUEST, or HOST+:GUEST to
+    /// increment the host port per clone (repeatable).
+    #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
+    pub ports: Vec<String>,
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
+    /// Post-restore hook to run in each clone after RNG reseed, before ready.
+    #[arg(long, value_name = "CMD")]
+    pub on_fork: Option<String>,
+    /// Env override for clones, KEY=VAL (repeatable; written to /run/flint/env).
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+    /// Join a named network (default: inherit the workspace's network).
+    #[arg(long, value_name = "NETWORK")]
+    pub network: Option<String>,
+    /// Additional DNS alias for a single fork (repeatable).
+    #[arg(long = "alias", value_name = "NAME")]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -227,14 +255,7 @@ fn parse_secrets(items: &[String]) -> Result<BTreeMap<String, String>, CliError>
 }
 
 fn parse_ports(items: &[String]) -> Result<Vec<PortMapping>, CliError> {
-    let mut out = Vec::new();
-    for p in items {
-        out.push(
-            p.parse::<PortMapping>()
-                .map_err(|e| CliError::new(e).hint("use -p HOST:GUEST, e.g. -p 8080:80"))?,
-        );
-    }
-    Ok(out)
+    crate::publish::parse_many(items)
 }
 
 fn parse_mounts(items: &[String]) -> Result<Vec<WorkspaceMount>, CliError> {
@@ -337,6 +358,8 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
         mounts,
         ports,
         net: args.net.clone(),
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
         env,
         secrets,
         host_repo,
@@ -345,7 +368,8 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
     let ws = match ctx.client.create_workspace(&req) {
         Err(e)
             if e.status() == Some(404)
-                && e.hint().is_some_and(|h| h.starts_with("run `flint pull ")) =>
+                && e.hint()
+                    .is_some_and(|h| h.starts_with("run `flintvm pull ")) =>
         {
             crate::cmd_system::pull_missing(ctx, req.image.as_deref())?;
             ctx.client
@@ -365,6 +389,9 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
             format_mib(ws.mem_mib),
             ws.net
         );
+        if let Some(network) = &ws.network {
+            meta.push_str(&format!(" · network {network}"));
+        }
         if ws.repo_mode != "none" {
             let src = ws.repo_source.as_deref().unwrap_or("repo");
             meta.push_str(&format!(" · repo {src}"));
@@ -383,7 +410,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
             ctx.ui.dim(&meta)
         ));
         ctx.ui.status(&ctx.ui.dim(&format!(
-            "Open {}: flint workspace shell {}",
+            "Open {}: flintvm workspace shell {}",
             ws.workdir, ws.name
         )));
     }
@@ -402,7 +429,7 @@ fn ls(ctx: &Ctx, args: WorkspaceLsArgs) -> Result<i32, CliError> {
         println!(
             "{}",
             ctx.ui
-                .dim("no workspaces — create one with `flint workspace create NAME`")
+                .dim("no workspaces — create one with `flintvm workspace create NAME`")
         );
         return Ok(0);
     }
@@ -420,7 +447,7 @@ fn ls(ctx: &Ctx, args: WorkspaceLsArgs) -> Result<i32, CliError> {
         };
         let mut row = vec![
             ctx.ui.bold(&w.name),
-            ctx.ui.state(w.state),
+            ctx.ui.vm_state(w.state, w.paused_reason.as_deref()),
             short_image(&w.image),
             w.cpus.to_string(),
             format_mib(w.mem_mib),
@@ -451,7 +478,14 @@ fn inspect(ctx: &Ctx, args: WorkspaceName) -> Result<i32, CliError> {
     let mut lines: Vec<(String, String)> = vec![
         ("name".into(), w.name.clone()),
         ("vm".into(), w.vm_id.clone()),
-        ("state".into(), w.state.to_string()),
+        (
+            "state".into(),
+            if w.state == VmState::Paused && w.paused_reason.as_deref() == Some("idle") {
+                "paused (idle)".into()
+            } else {
+                w.state.to_string()
+            },
+        ),
         ("image".into(), w.image.clone()),
         ("cpus".into(), w.cpus.to_string()),
         ("memory".into(), format_mib(w.mem_mib)),
@@ -562,6 +596,12 @@ fn stop(ctx: &Ctx, args: WorkspaceStopArgs) -> Result<i32, CliError> {
 }
 
 fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
+    let snapshots = ctx
+        .client
+        .get_vm(&args.name)
+        .ok()
+        .and_then(|vm| ctx.client.list_snapshots(Some(&vm.id)).ok())
+        .unwrap_or_default();
     ctx.client
         .delete_workspace(&args.name, args.force)
         .map_err(CliError::from_client)?;
@@ -571,12 +611,23 @@ fn rm(ctx: &Ctx, args: WorkspaceRmArgs) -> Result<i32, CliError> {
             ctx.ui.green("✓"),
             ctx.ui.bold(&args.name)
         ));
+        if !snapshots.is_empty() {
+            let names: Vec<&str> = snapshots.iter().map(|s| s.name.as_str()).collect();
+            ctx.ui.say(&format!(
+                "  removed {} snapshot{}: {}",
+                names.len(),
+                if names.len() == 1 { "" } else { "s" },
+                names.join(", ")
+            ));
+        }
     }
     Ok(0)
 }
 
 fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
     let t0 = Instant::now();
+    let env = crate::parse_kv(&args.env)?;
+    let ports = crate::publish::parse_for_fork(&args.ports, args.count)?;
     let req = WorkspaceForkRequest {
         count: Some(args.count),
         name: args.clone_name.clone(),
@@ -584,21 +635,47 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         keep_secrets: args.keep_secrets,
         allow_shared_writes: args.allow_shared_writes,
         allow_secrets_in_snapshot: args.allow_secrets_in_snapshot,
+        idle_secs: args.idle,
+        ports,
         start: Some(!args.no_start),
+        on_fork: args.on_fork.clone(),
+        env,
+        network: args.network.clone(),
+        aliases: args.aliases.clone(),
     };
     let resp = ctx
         .client
         .fork_workspace(&args.name, &req)
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
+    if let Some(vm) = resp
+        .vms
+        .iter()
+        .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
+    {
+        ctx.ui.warn(&format!(
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
+            vm.image
+        ));
+    }
     if ctx.json {
         return ctx.by_json(&resp.vms);
     }
-    let mut t = Table::new(&["NAME", "STATE", "BOOT"]).right_align(&[2]);
+    let mut t = Table::new(&["NAME", "STATE", "PORTS", "BOOT"]).right_align(&[3]);
     for vm in &resp.vms {
+        let ports = if vm.ports.is_empty() {
+            "-".to_string()
+        } else {
+            vm.ports
+                .iter()
+                .map(|p| p.spec())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         t.row(vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),
+            ports,
             vm.boot_ms.map(format_ms).unwrap_or_else(|| "-".into()),
         ]);
     }
