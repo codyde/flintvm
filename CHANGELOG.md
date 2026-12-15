@@ -61,7 +61,7 @@ All notable changes to flint are documented here. The format follows
 - 8 unit tests in `crates/vmm/src/memory_prefetch.rs` for extent discovery,
   hole skipping, chunk/worker planning, asynchronous prefetch, warm-cache skip
   and non-fatal no-op paths; `cargo test -p flint-vmm` 77/77 passed and
-  `tests/e2e-mac.sh` 33/33 passed.
+  `tests/e2e-mac.sh` 35/35 passed (after merging main).
 
 ## [0.1.3] - 2026-12-14
 

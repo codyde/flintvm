@@ -230,7 +230,7 @@ the prefetch temporary mapping is unmapped and CoW sharing is preserved; warm
 restore footprint is also unchanged (5.9–6.5 MiB p50). Unit tests: 8 new tests
 in `crates/vmm/src/memory_prefetch.rs` (extent discovery, hole skipping,
 chunk/worker planning, warm-skip and no-op paths); `cargo test -p flint-vmm`
-77/77 passed; `tests/e2e-mac.sh` 33/33 passed.
+77/77 passed; `tests/e2e-mac.sh` 35/35 passed (after merging main).
 
 ## A device bug this harness found (fixed)
 
