@@ -111,7 +111,7 @@ for _ in $(seq 1 100); do
   if C ping 2>/dev/null; then break; fi
   sleep 0.1
 done
-C ping | tee "$WORK/ping.txt" | grep -q 'version=0.2.0' || die "ping"
+C ping | tee "$WORK/ping.txt" | grep -q 'version=0.3.0' || die "ping"
 ok "ping answered on vsock 5252"
 
 say "PID 1 state (hostname, pid 1, mounts, lo)"
@@ -127,7 +127,7 @@ ok "configure set hostname to demo2"
 say "agent --version"
 VER=$(C exec -- /sbin/flint-agent --version)
 echo "      $VER"
-[ "$VER" = "flint-agent 0.2.0" ] || die "unexpected --version output: $VER"
+[ "$VER" = "flint-agent 0.3.0" ] || die "unexpected --version output: $VER"
 ok "flint-agent --version"
 
 say "exec uname -a"

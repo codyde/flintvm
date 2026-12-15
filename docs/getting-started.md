@@ -48,7 +48,7 @@ curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --prefix /opt/homebr
 or pin a version:
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.2.0
+curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.3.0
 ```
 
 A Homebrew tap (`codyde/flint/flintvm`) is prepared in
@@ -318,7 +318,7 @@ stops the old daemon, moves VMs, snapshots, workspaces, images and the
 database, rewrites the stored paths, and leaves `~/.flint/MOVED_TO_FLINTVM`. If
 VMs are still running under the old daemon nothing moves; run
 `flint stop --all` and try again. The installer also rewrites the
-`~/.flint/bin` PATH line it added before. Until 0.3.0, `flint` (with a one-line
+`~/.flint/bin` PATH line it added before. Until 0.4.0, `flint` (with a one-line
 note), `flintd`, `flint-vmm` and `FLINT_*` environment variables keep working.
 `flintvm doctor` reports the leftover `~/.flint`; remove it with
 `rm -rf ~/.flint` once nothing uses `~/.flint/bin`.

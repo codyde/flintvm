@@ -7,13 +7,13 @@ shared Linux VM — with Firecracker-class boot times, millisecond-scale snapsho
 restores, and copy-on-write forks. `flintvm run alpine` should feel like
 `docker run`, except `uname -a` says `aarch64 Linux` and the VM is yours.
 
-> **Status: 0.2.0.** Apple silicon and macOS 15+ only. Built for
+> **Status: 0.3.0.** Apple silicon and macOS 15+ only. Built for
 > trusted workloads — there is no security boundary between guest and Mac yet.
 > See [Status and limitations](#status-and-limitations).
 
 > **flint is now flintvm.** From 0.2.0 the commands are `flintvm`, `flintvmd`
 > and `flintvm-vmm`, and data lives in `~/.flintvm`. Upgrading moves an existing
-> `~/.flint` over automatically, and the old names keep working until 0.3.0. See
+> `~/.flint` over automatically, and the old names keep working until 0.4.0. See
 > [Migrating from 0.1](CHANGELOG.md#migrating-from-01).
 
 ## Why
@@ -150,7 +150,7 @@ The release tarball has this layout:
 ```
 flintvm-<version>-darwin-arm64/
   bin/{flintvm,flintvmd,flintvm-vmm}
-  bin/{flint,flintd,flint-vmm}       0.1 names until 0.3.0 (shim, symlinks)
+  bin/{flint,flintd,flint-vmm}       0.1 names until 0.4.0 (shim, symlinks)
   share/flintvm/{vmlinux,flint-agent,Flintfile,presets.json}
   share/flintvm/{mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE}
   share/flintvm/{e2fsprogs-*.tar.xz,build-e2fsprogs.sh}

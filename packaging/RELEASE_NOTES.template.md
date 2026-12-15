@@ -54,7 +54,7 @@ Tarball layout:
 ```
 flintvm-@VERSION@-darwin-arm64/
   bin/{flintvm,flintvmd,flintvm-vmm}
-  bin/{flint,flintd,flint-vmm}   0.1 names until 0.3.0 (shim, symlinks)
+  bin/{flint,flintd,flint-vmm}   0.1 names until 0.4.0 (shim, symlinks)
   share/flintvm/{vmlinux,flint-agent,Flintfile,presets.json,
                mke2fs,debugfs,mke2fs.conf,e2fsprogs-NOTICE,
                @E2FS_SOURCE@,build-e2fsprogs.sh}

@@ -135,7 +135,7 @@ The hook runs as `/bin/sh -c CMD` with the image defaults, secrets and
 `/run/flint/env` in its environment plus `FLINTVM_FORK_INDEX` (0-based clone
 index), `FLINTVM_VM_NAME` (clone name) and `FLINTVM_PARENT` (`VM/SNAPSHOT`); the
 same values are also set as `FLINT_FORK_INDEX`, `FLINT_VM_NAME` and
-`FLINT_PARENT` until 0.3.0. Its
+`FLINT_PARENT` until 0.4.0. Its
 stdout/stderr go to the VM console log; a non-zero exit fails the restore and
 removes the clone. `flintvm fork` and `flintvm workspace fork` accept the same
 flags; `snapshot` records them as defaults for later forks. The hook needs a

@@ -1484,8 +1484,8 @@ mod tests {
         let order: Vec<&str> = m.start_order().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(order, ["configd", "vmd-flint", "vmlink"]);
         check(&hello()).unwrap();
-        check_compat(&m, "0.2.0").unwrap();
-        check_compat(&m, "0.2.0-dev").unwrap();
+        check_compat(&m, "0.3.0").unwrap();
+        check_compat(&m, "0.3.0-dev").unwrap();
         assert_eq!(
             check_compat(&m, "0.1.9").unwrap_err().code,
             code::FLINTVM_TOO_OLD
