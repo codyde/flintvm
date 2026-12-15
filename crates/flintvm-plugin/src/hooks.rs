@@ -64,21 +64,31 @@ pub fn fail_at(step: &str) -> crate::error::Result<()> {
 /// Whether a login may verify on plain `http://127.0.0.1:<declared port>`
 /// (tests against hatchway's mock hub only:
 /// `FLINTVM_PLUGIN_TEST_LOOPBACK_HTTP=1`).
+#[cfg(feature = "test-hooks")]
 #[inline]
 pub fn loopback_http() -> bool {
-    #[cfg(feature = "test-hooks")]
-    if std::env::var("FLINTVM_PLUGIN_TEST_LOOPBACK_HTTP").is_ok_and(|s| s == "1") {
-        return true;
-    }
+    std::env::var("FLINTVM_PLUGIN_TEST_LOOPBACK_HTTP").is_ok_and(|s| s == "1")
+}
+
+// Release builds: the hook compiles to a constant and its variable name is
+// never linked in (scripts/release.sh refuses binaries that contain it).
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+pub fn loopback_http() -> bool {
     false
 }
 
 /// Whether native (non-Mach-O) executables are acceptable (tests only).
+#[cfg(feature = "test-hooks")]
 #[inline]
 pub fn native_executables() -> bool {
-    #[cfg(feature = "test-hooks")]
-    if std::env::var("FLINTVM_PLUGIN_TEST_NATIVE").is_ok_and(|s| s == "1") {
-        return true;
-    }
+    std::env::var("FLINTVM_PLUGIN_TEST_NATIVE").is_ok_and(|s| s == "1")
+}
+
+// Release builds: the hook compiles to a constant and its variable name is
+// never linked in (scripts/release.sh refuses binaries that contain it).
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+pub fn native_executables() -> bool {
     false
 }

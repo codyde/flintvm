@@ -52,11 +52,15 @@ pub fn agents_dir() -> PathBuf {
 }
 
 /// Whether jobs run under the test fake (no real launchd involved).
+#[cfg(feature = "test-hooks")]
 pub fn is_fake() -> bool {
-    #[cfg(feature = "test-hooks")]
-    if std::env::var_os("FLINTVM_PLUGIN_TEST_LAUNCHD").is_some_and(|d| !d.is_empty()) {
-        return true;
-    }
+    std::env::var_os("FLINTVM_PLUGIN_TEST_LAUNCHD").is_some_and(|d| !d.is_empty())
+}
+
+// Release builds: the hook compiles to a constant and its variable name is
+// never linked in (scripts/release.sh refuses binaries that contain it).
+#[cfg(not(feature = "test-hooks"))]
+pub fn is_fake() -> bool {
     false
 }
 
