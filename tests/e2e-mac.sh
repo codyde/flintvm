@@ -47,14 +47,16 @@ export FLINT_AGENT
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1
-  # Kill anything still holding a VM store under our temp data dir.
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -TERM "$pid" 2>/dev/null
+  # Kill anything still holding a VM store under our temp data dir. Check the
+  # per-VM pid files too so a daemon-less or orphaned VMM cannot survive.
+  pids=""
+  for pf in "$TMP"/data/vms/*/pid; do
+    [ -f "$pf" ] && pids="$pids $(cat "$pf" 2>/dev/null)"
   done
+  pids="$pids $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null)"
+  for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
   sleep 0.3
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -KILL "$pid" 2>/dev/null
-  done
+  for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -665,6 +667,39 @@ if [ "$gc_ok" = "1" ] && [ "$left" = "0" ] && [ "$sized" -gt 0 ] 2>/dev/null; th
 else
   fail "workspace gc" "gc=$gc_ok ws-fork-left=$left disk=$sized"
 fi
+
+# 11b. 4-vCPU snapshot/fork/warm stop (workspace round trip) ----------------
+begin "workspace 4-vCPU warm stop/resume + fork/diff/pull"
+ok4=0
+if "$FLINT" workspace create e2ews4 --image e2e-gitimg --repo "$TMP/repo" --cpus 4 >/dev/null 2>&1 &&
+   [ "$("$FLINT" workspace exec e2ews4 -- nproc 2>/dev/null | tr -d '\r')" = "4" ] &&
+   "$FLINT" workspace exec e2ews4 -- sh -c 'echo kept4 > /work/persist4.txt; (while true; do date +%s > /tmp/hb4; sleep 1; done) >/dev/null 2>&1 & echo $! > /tmp/hb4pid' >/dev/null 2>&1; then
+  sleep 1
+  "$FLINT" workspace stop e2ews4 >/dev/null 2>&1 &&
+    "$FLINT" workspace start e2ews4 >/dev/null 2>&1
+  pid4=$("$FLINT" workspace exec e2ews4 -- cat /tmp/hb4pid 2>/dev/null | tr -d '\r')
+  alive4=$("$FLINT" workspace exec e2ews4 -- sh -c "kill -0 $pid4 2>/dev/null && echo alive" 2>/dev/null)
+  nproc4=$("$FLINT" workspace exec e2ews4 -- nproc 2>/dev/null | tr -d '\r')
+  persist4=$("$FLINT" workspace exec e2ews4 -- cat /work/persist4.txt 2>/dev/null)
+  if [ "$alive4" = "alive" ] && [ "$nproc4" = "4" ] && [ "$persist4" = "kept4" ] &&
+     "$FLINT" workspace fork e2ews4 --clone-name fourfork >/dev/null 2>&1; then
+    f4_nproc=$("$FLINT" workspace exec fourfork -- nproc 2>/dev/null | tr -d '\r')
+    "$FLINT" workspace exec fourfork -- sh -c 'cd /work && echo four-change > four.txt' >/dev/null 2>&1
+    diff4=$("$FLINT" workspace diff fourfork 2>&1)
+    pull4=$("$FLINT" workspace pull fourfork --branch e2e4-result 2>&1)
+    if [ "$f4_nproc" = "4" ] && echo "$diff4" | grep -q "four-change" &&
+       [ "$(git -C "$TMP/repo" show e2e4-result:four.txt 2>/dev/null)" = "four-change" ]; then
+      ok4=1
+    fi
+  fi
+fi
+if [ "$ok4" = "1" ]; then
+  pass "workspace 4-vCPU warm stop (process alive) + fork + diff + pull"
+else
+  fail "workspace 4-vCPU fork/warm stop" "nproc=$nproc4 alive=$alive4 persist=$persist4 fork_nproc=$f4_nproc pull=$pull4"
+fi
+"$FLINT" rm -f fourfork >/dev/null 2>&1
+"$FLINT" workspace rm e2ews4 --force >/dev/null 2>&1
 
 # 12. clean up -------------------------------------------------------------
 begin "rm all"
