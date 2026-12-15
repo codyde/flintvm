@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS vms (
     cmdline_extra TEXT NOT NULL DEFAULT '',
     volumes TEXT NOT NULL DEFAULT '[]',
     idle_secs INTEGER,
-    paused_reason TEXT
+    paused_reason TEXT,
+    lineage TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -178,6 +179,7 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN idle_secs INTEGER",
             "ALTER TABLE vms ADD COLUMN paused_reason TEXT",
             "ALTER TABLE snapshots ADD COLUMN idle_secs INTEGER",
+            "ALTER TABLE vms ADD COLUMN lineage TEXT",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -200,8 +202,8 @@ impl StateStore {
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+                idle_secs,paused_reason,lineage)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
                 i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -214,6 +216,7 @@ impl StateStore {
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
+                i.lineage,
             ],
         )?;
         Ok(())
@@ -226,7 +229,7 @@ impl StateStore {
                 stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
                 ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
                 workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27,
-                volumes=?28,idle_secs=?29,paused_reason=?30 WHERE id=?1",
+                volumes=?28,idle_secs=?29,paused_reason=?30,lineage=?31 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -258,6 +261,7 @@ impl StateStore {
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
                 i.idle_secs.map(|v| v as i64),
                 i.paused_reason,
+                i.lineage,
             ],
         )?;
         Ok(())
@@ -594,6 +598,7 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
                 .unwrap_or(None)
                 .map(|v| v.max(0) as u64),
             paused_reason: r.get("paused_reason").unwrap_or(None),
+            lineage: r.get("lineage").unwrap_or(None),
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
@@ -657,6 +662,8 @@ mod tests {
                     host: 8080,
                     guest: 80,
                     protocol: None,
+                    bind: None,
+                    stride: None,
                 }],
                 cmd: vec!["echo".into(), "hi".into()],
                 workdir: Some("/".into()),
@@ -672,6 +679,7 @@ mod tests {
                 last_error: None,
                 idle_secs: None,
                 paused_reason: None,
+                lineage: None,
                 timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),

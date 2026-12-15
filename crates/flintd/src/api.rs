@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -28,6 +29,29 @@ use crate::images::ProgressFn;
 use crate::manager::Daemon;
 use crate::store::VmRow;
 
+/// Strict JSON body extractor: deserialisation failures (including unknown
+/// fields via `deny_unknown_fields`) become a 400 `ApiErrorBody` naming the
+/// offending field instead of axum's default 422 plain-text rejection.
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    axum::Json<T>: FromRequest<S, Rejection = JsonRejection>,
+{
+    type Rejection = DaemonError;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::Json::<T>::from_request(req, state).await {
+            Ok(axum::Json(v)) => Ok(ApiJson(v)),
+            Err(rej) => Err(DaemonError::bad_request(format!(
+                "invalid request body: {}",
+                rej.body_text()
+            ))),
+        }
+    }
+}
+
 pub fn router(d: Arc<Daemon>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
@@ -43,6 +67,11 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/v1/vms/{key}/logs", get(logs_vm))
         .route("/v1/vms/{key}/files", get(download_file).put(upload_file))
         .route("/v1/vms/{key}/connect", post(connect_vm))
+        .route("/v1/vms/{key}/ports", get(list_vm_ports).post(add_vm_port))
+        .route(
+            "/v1/vms/{key}/ports/{host}",
+            axum::routing::delete(remove_vm_port),
+        )
         .route(
             "/v1/vms/{key}/net",
             get(net_policy_get).post(net_policy_set),
@@ -128,7 +157,7 @@ async fn list_vms(
 
 async fn create_vm(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<CreateVmRequest>,
+    ApiJson(req): ApiJson<CreateVmRequest>,
 ) -> DResult<Response> {
     let info = d.create_vm(req).await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
@@ -168,6 +197,31 @@ async fn pause_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DRes
 
 async fn resume_vm(State(d): State<Arc<Daemon>>, Path(key): Path<String>) -> DResult<Json<VmInfo>> {
     Ok(Json(d.resume_vm(&key).await?))
+}
+
+async fn list_vm_ports(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+) -> DResult<Json<PortList>> {
+    Ok(Json(d.list_vm_ports(&key)?))
+}
+
+async fn add_vm_port(
+    State(d): State<Arc<Daemon>>,
+    Path(key): Path<String>,
+    ApiJson(port): ApiJson<PortMapping>,
+) -> DResult<Json<VmInfo>> {
+    Ok(Json(d.add_vm_port(&key, port).await?))
+}
+
+async fn remove_vm_port(
+    State(d): State<Arc<Daemon>>,
+    Path((key, host)): Path<(String, String)>,
+) -> DResult<Json<VmInfo>> {
+    let host: u16 = host
+        .parse()
+        .map_err(|_| DaemonError::bad_request(format!("bad host port {host:?} (want 1-65535)")))?;
+    Ok(Json(d.remove_vm_port(&key, host).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -939,7 +993,7 @@ async fn upload_file(
 async fn snapshot_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(req): Json<CreateSnapshotRequest>,
+    ApiJson(req): ApiJson<CreateSnapshotRequest>,
 ) -> DResult<Response> {
     let snap = d
         .snapshot_vm_with_options(&key, req.name, req.labels, req.allow_secrets_in_snapshot)
@@ -979,7 +1033,7 @@ async fn delete_snapshot(
 
 async fn prune_snapshots(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<PruneSnapshotsRequest>,
+    ApiJson(req): ApiJson<PruneSnapshotsRequest>,
 ) -> DResult<Json<PruneSnapshotsResponse>> {
     let pruned = d.prune_snapshots(req.dry_run).await?;
     Ok(Json(PruneSnapshotsResponse { pruned }))
@@ -988,7 +1042,7 @@ async fn prune_snapshots(
 async fn fork_vm(
     State(d): State<Arc<Daemon>>,
     Path(key): Path<String>,
-    Json(req): Json<ForkRequest>,
+    ApiJson(req): ApiJson<ForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
     Ok(Json(d.fork_snapshot(&key, req).await?))
 }
@@ -1028,14 +1082,14 @@ async fn get_workspace_secrets(
 async fn update_workspace_secrets(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspaceSecretsUpdate>,
+    ApiJson(req): ApiJson<WorkspaceSecretsUpdate>,
 ) -> DResult<Json<WorkspaceSecretsResponse>> {
     Ok(Json(d.workspace_update_secrets(&name, req).await?))
 }
 
 async fn create_workspace(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<WorkspaceCreateRequest>,
+    ApiJson(req): ApiJson<WorkspaceCreateRequest>,
 ) -> DResult<Json<WorkspaceInfo>> {
     Ok(Json(d.create_workspace(req).await?))
 }
@@ -1067,7 +1121,7 @@ async fn start_workspace(
 async fn stop_workspace(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspaceStopRequest>,
+    ApiJson(req): ApiJson<WorkspaceStopRequest>,
 ) -> DResult<Json<WorkspaceInfo>> {
     Ok(Json(
         d.stop_workspace_with_options(&name, req.cold, req.allow_secrets_in_snapshot)
@@ -1078,7 +1132,7 @@ async fn stop_workspace(
 async fn fork_workspace(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspaceForkRequest>,
+    ApiJson(req): ApiJson<WorkspaceForkRequest>,
 ) -> DResult<Json<ForkResponse>> {
     Ok(Json(d.fork_workspace(&name, req).await?))
 }
@@ -1093,7 +1147,7 @@ async fn diff_workspace(
 async fn pull_workspace(
     State(d): State<Arc<Daemon>>,
     Path(name): Path<String>,
-    Json(req): Json<WorkspacePullRequest>,
+    ApiJson(req): ApiJson<WorkspacePullRequest>,
 ) -> DResult<Json<WorkspacePullResponse>> {
     Ok(Json(d.workspace_pull(&name, req).await?))
 }
@@ -1117,7 +1171,7 @@ pub struct PullQuery {
 async fn pull_image(
     State(d): State<Arc<Daemon>>,
     Query(q): Query<PullQuery>,
-    Json(req): Json<PullImageRequest>,
+    ApiJson(req): ApiJson<PullImageRequest>,
 ) -> DResult<Response> {
     let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
     if req.reference == "agent" {
@@ -1209,7 +1263,7 @@ async fn pull_image(
 async fn build_image(
     State(d): State<Arc<Daemon>>,
     Query(q): Query<PullQuery>,
-    Json(req): Json<BuildImageRequest>,
+    ApiJson(req): ApiJson<BuildImageRequest>,
 ) -> DResult<Response> {
     let stream = matches!(q.stream.as_deref(), Some("1" | "true" | "yes"));
     if !stream {
@@ -1250,7 +1304,7 @@ async fn build_image(
 
 async fn import_image(
     State(d): State<Arc<Daemon>>,
-    Json(req): Json<ImportImageRequest>,
+    ApiJson(req): ApiJson<ImportImageRequest>,
 ) -> DResult<Response> {
     let path = std::path::PathBuf::from(&req.path);
     let info = d

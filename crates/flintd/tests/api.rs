@@ -114,6 +114,8 @@ fn workspaces_lifecycle_secrets_fork_remove() {
                 host: 45221,
                 guest: 80,
                 protocol: None,
+                bind: None,
+                stride: None,
             }],
             net: Some("full".into()),
             env: [("FOO".to_string(), "bar".to_string())].into(),
@@ -765,6 +767,107 @@ fn raw_connect_reaches_the_guest_agent() {
         }
         other => panic!("expected pong, got {other:?}"),
     }
+    stop_daemon(&socket, handle);
+}
+
+fn raw_http(socket: &Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut raw = UnixStream::connect(socket).unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: flintd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    raw.write_all(req.as_bytes()).unwrap();
+    let mut response = String::new();
+    raw.read_to_string(&mut response).unwrap();
+    let status = response
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn unknown_request_fields_return_400_with_the_field_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, handle) = start_daemon(dir.path(), None);
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad","bogus_field":true}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "bad_request");
+    assert!(
+        v["error"].as_str().unwrap_or("").contains("bogus_field"),
+        "{body}"
+    );
+
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms",
+        r#"{"name":"bad2","ports":[{"host":18888,"guest":80,"nested_bogus":1}]}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("nested_bogus"), "{body}");
+
+    // The hatchway driver's create body is accepted verbatim.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let hatchway = format!(
+        r#"{{"image":"alpine","name":"hatch","cpus":2,"mem_mib":256,"labels":{{"hatchway.owner":"u"}},"ports":[{{"host":{port},"guest":22}}],"net":"user","start":true}}"#
+    );
+    let (status, body) = raw_http(&socket, "POST", "/v1/vms", &hatchway);
+    assert_eq!(status, 201, "body: {body}");
+
+    // Live port API: list/add/remove on a running VM.
+    let c = Client::new(&socket);
+    let p = c
+        .add_vm_port(
+            "hatch",
+            &PortMapping {
+                host: {
+                    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = probe.local_addr().unwrap().port();
+                    drop(probe);
+                    p
+                },
+                guest: 80,
+                protocol: None,
+                bind: None,
+                stride: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p.ports.len(), 2);
+    let listed = c.list_vm_ports("hatch").unwrap();
+    assert_eq!(listed.ports.len(), 2);
+    let added = listed.ports[1].host;
+    let after = c.remove_vm_port("hatch", added).unwrap();
+    assert_eq!(after.ports.len(), 1);
+    assert!(after.ports[0].host == port);
+
+    // Unknown field on an exec body is also a 400 naming it.
+    let (status, body) = raw_http(
+        &socket,
+        "POST",
+        "/v1/vms/hatch/exec",
+        r#"{"argv":["true"],"surprise":1}"#,
+    );
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("surprise"), "{body}");
+
     stop_daemon(&socket, handle);
 }
 

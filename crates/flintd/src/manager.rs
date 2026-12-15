@@ -88,10 +88,22 @@ impl Drop for ActivityGuard {
     }
 }
 
-/// Port forwards owned by one VM.
-struct Forwarders {
+/// One live host port forwarder thread.
+struct PortForwarder {
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    thread: JoinHandle<()>,
+}
+
+impl PortForwarder {
+    fn stop_and_join(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.thread.join();
+    }
+}
+
+/// Port forwards owned by one VM, keyed by host port.
+struct Forwarders {
+    ports: HashMap<u16, PortForwarder>,
 }
 
 pub struct Daemon {
@@ -399,11 +411,125 @@ impl Daemon {
         )
     }
 
+    // -- published ports ---------------------------------------------------
+
+    fn validate_port_spec(port: &flint_api::PortMapping) -> DResult<()> {
+        port.validate().map_err(|e| {
+            DaemonError::bad_request(format!("invalid port mapping {}: {e}", port.spec()))
+                .with_hint("use [ADDR:]HOST:GUEST, e.g. -p 8080:80 or -p 0.0.0.0:8080:80")
+        })
+    }
+
+    /// Expand `HOST+:GUEST` (`stride = Some(1)`) into concrete per-clone port
+    /// mappings; fixed mappings repeat (and are rejected later if count > 1).
+    fn expand_fork_ports(
+        &self,
+        ports: &[flint_api::PortMapping],
+        count: u32,
+    ) -> DResult<Vec<Vec<flint_api::PortMapping>>> {
+        let mut all = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut clone_ports = Vec::with_capacity(ports.len());
+            for p in ports {
+                let mut q = p.clone();
+                let add = (p.stride.unwrap_or(0) as u32).saturating_mul(i);
+                let host = p.host as u32 + add;
+                if host > u16::MAX as u32 {
+                    return Err(DaemonError::bad_request(format!(
+                        "port increment for {} overflows the 1-65535 host range (clone {})",
+                        p.spec(),
+                        i
+                    ))
+                    .with_hint("use a lower base host port or fewer clones"));
+                }
+                q.host = host as u16;
+                q.stride = None;
+                Self::validate_port_spec(&q)?;
+                clone_ports.push(q);
+            }
+            all.push(clone_ports);
+        }
+        Ok(all)
+    }
+
+    /// Check a fork request's concrete per-clone port lists up front: no
+    /// duplicates across clones, no conflict with another active VM, and each
+    /// host address/port is bindable right now.
+    fn validate_ports_up_front(&self, per_clone: &[Vec<flint_api::PortMapping>]) -> DResult<()> {
+        let mut seen: HashMap<u16, (usize, flint_api::PortMapping)> = HashMap::new();
+        for (i, list) in per_clone.iter().enumerate() {
+            for p in list {
+                Self::validate_port_spec(p)?;
+                if let Some((prev_i, prev)) = seen.get(&p.host) {
+                    let hint = if prev.stride.is_some() {
+                        format!(
+                            "use an incrementing pattern such as --publish {}+:{}",
+                            prev.host, prev.guest
+                        )
+                    } else if prev_i != &i {
+                        format!(
+                            "use an incrementing pattern such as --publish {}+:{} for per-clone ports",
+                            p.host, p.guest
+                        )
+                    } else {
+                        "remove the duplicate port mapping".to_string()
+                    };
+                    return Err(DaemonError::conflict(format!(
+                        "host port {} is requested more than once (clones {}, {})",
+                        p.host,
+                        prev_i + 1,
+                        i + 1
+                    ))
+                    .with_hint(hint));
+                }
+                seen.insert(p.host, (i, p.clone()));
+            }
+        }
+        let others = self.store.list_vms()?;
+        for host in seen.keys() {
+            for other in &others {
+                if !other.info.state.is_active() {
+                    continue;
+                }
+                if other.info.ports.iter().any(|p| p.host == *host) {
+                    return Err(DaemonError::conflict(format!(
+                        "host port {} is already forwarded by VM {}",
+                        host, other.info.name
+                    ))
+                    .with_hint("pick another host port, or stop that VM first"));
+                }
+            }
+        }
+        // Probe the host bindings while keeping the listeners alive until every
+        // port has been checked (so a request cannot pass by probing duplicates).
+        let mut probes = Vec::new();
+        for p in per_clone.iter().flatten() {
+            let addr = p
+                .endpoint()
+                .map_err(|e| DaemonError::bad_request(format!("invalid port {}: {e}", p.spec())))?;
+            match std::net::TcpListener::bind(addr) {
+                Ok(l) => probes.push(l),
+                Err(e) => {
+                    return Err(
+                        DaemonError::conflict(format!("cannot listen on {addr}: {e}")).with_hint(
+                            "another process is using that host port; pick a different port",
+                        ),
+                    );
+                }
+            }
+        }
+        drop(probes);
+        Ok(())
+    }
+
     // -- create / start / stop --------------------------------------------
 
     pub async fn create_vm(self: &Arc<Self>, req: CreateVmRequest) -> DResult<VmInfo> {
         if let Some(parent) = &req.parent {
             let snap = self.resolve_snapshot(parent)?;
+            let per_clone = self.expand_fork_ports(&req.ports, 1)?;
+            self.validate_ports_up_front(&per_clone)?;
+            let ports = per_clone.into_iter().next().unwrap_or_default();
             return self
                 .create_from_snapshot(
                     &snap,
@@ -416,6 +542,7 @@ impl Daemon {
                     req.net.clone(),
                     false,
                     req.idle_secs,
+                    ports,
                 )
                 .await
                 .map(|(vm, _)| vm);
@@ -461,6 +588,18 @@ impl Daemon {
         }
         let net = self.normalize_net(req.net.clone())?;
         let volumes = self.normalize_volumes(&req.volumes)?;
+        let ports: Vec<PortMapping> = req
+            .ports
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                p.stride = None;
+                p
+            })
+            .collect();
+        for p in &ports {
+            Self::validate_port_spec(p)?;
+        }
 
         // Docker semantics: with no CMD, run the image's default command. The CLI
         // falls back to a shell only when the image has none.
@@ -525,9 +664,10 @@ impl Daemon {
             exit_code: None,
             boot_ms: None,
             parent: None,
+            lineage: None,
             labels: req.labels.clone(),
             env,
-            ports: req.ports.clone(),
+            ports,
             cmd,
             workdir: image.workdir.clone(),
             user: image.user.clone(),
@@ -608,6 +748,7 @@ impl Daemon {
         net_override: Option<String>,
         keep_secrets: bool,
         idle_override: Option<u64>,
+        ports: Vec<flint_api::PortMapping>,
     ) -> DResult<(VmInfo, CloneTiming)> {
         let total_start = Instant::now();
         let requested_name = match (requested_name, name_prefix) {
@@ -639,10 +780,6 @@ impl Daemon {
             Some(n) => self.normalize_net(Some(n))?,
             None => snap.net.clone(),
         };
-        // Forked VMs start with no port forwards: two restores of one snapshot
-        // must not fight over the same host port. The user can add them later.
-        let ports = Vec::new();
-
         let id = self.unique_id();
         let dir = self.cfg.vm_dir(&id);
         std::fs::create_dir_all(dir.join("snapshots"))?;
@@ -694,6 +831,33 @@ impl Daemon {
         let console_log = dir.join("console.log");
         let vmm_log = dir.join("vmm.log");
 
+        let merged_labels = {
+            let mut merged = snap.labels.clone();
+            merged.extend(labels);
+            merged.insert(
+                "forked-from".to_string(),
+                format!("{}/{}", snap.vm_name, snap.name),
+            );
+            // Workspace closures: a fork is never the workspace itself.
+            // Remember which workspace its secrets/repo labels came from
+            // and make the secret policy explicit (default: clear).
+            let wsp = merged
+                .remove("flint.workspace")
+                .or_else(|| merged.get("flint.workspace_src").cloned());
+            if let Some(ws_name) = wsp {
+                merged.insert("flint.workspace_src".to_string(), ws_name);
+                merged.insert(
+                    "flint.secrets".to_string(),
+                    if keep_secrets { "keep" } else { "clear" }.to_string(),
+                );
+            }
+            merged
+        };
+        let lineage = if let Some(ws_name) = merged_labels.get("flint.workspace_src") {
+            format!("ws:{ws_name}")
+        } else {
+            format!("snap:{}", snap.name)
+        };
         let info = VmInfo {
             id: id.clone(),
             name,
@@ -708,28 +872,8 @@ impl Daemon {
             exit_code: None,
             boot_ms: None,
             parent: Some(snap.id.clone()),
-            labels: {
-                let mut merged = snap.labels.clone();
-                merged.extend(labels);
-                merged.insert(
-                    "forked-from".to_string(),
-                    format!("{}/{}", snap.vm_name, snap.name),
-                );
-                // Workspace closures: a fork is never the workspace itself.
-                // Remember which workspace its secrets/repo labels came from
-                // and make the secret policy explicit (default: clear).
-                let wsp = merged
-                    .remove("flint.workspace")
-                    .or_else(|| merged.get("flint.workspace_src").cloned());
-                if let Some(ws_name) = wsp {
-                    merged.insert("flint.workspace_src".to_string(), ws_name);
-                    merged.insert(
-                        "flint.secrets".to_string(),
-                        if keep_secrets { "keep" } else { "clear" }.to_string(),
-                    );
-                }
-                merged
-            },
+            lineage: Some(lineage),
+            labels: merged_labels,
             env: snap.env.clone(),
             ports,
             cmd: snap.cmd.clone(),
@@ -1540,6 +1684,8 @@ impl Daemon {
             ))
             .with_hint("pass --allow-shared-writes to fork anyway, or snapshot with a read-only share"));
         }
+        let per_clone_ports = self.expand_fork_ports(&req.ports, count)?;
+        self.validate_ports_up_front(&per_clone_ports)?;
         // Restores in parallel: the whole point of forks is that N clones take
         // about as long as one.
         let mut futures = Vec::new();
@@ -1551,6 +1697,7 @@ impl Daemon {
             let labels = req.labels.clone();
             let start = req.start;
             let idle_secs = req.idle_secs;
+            let ports = per_clone_ports.get(i as usize).cloned().unwrap_or_default();
             futures.push(async move {
                 // Stagger starts by a few ms: restoring and syncing eight
                 // guests at once oversubscribes a laptop and inflates every
@@ -1569,6 +1716,7 @@ impl Daemon {
                     None,
                     keep_secrets,
                     idle_secs,
+                    ports,
                 )
                 .await
             });
@@ -1605,7 +1753,15 @@ impl Daemon {
     }
 
     pub async fn delete_snapshot(&self, key: &str, force: bool) -> DResult<()> {
-        let snap = self.resolve_snapshot(key)?;
+        let snap = self.resolve_snapshot(key).map_err(|e| {
+            if e.status == axum::http::StatusCode::NOT_FOUND {
+                e.with_hint(
+                    "snapshots go with their VM: `flint rm VM` removes its snapshots, and `flint snapshots ls` lists current ones",
+                )
+            } else {
+                e
+            }
+        })?;
         let forks: Vec<VmInfo> = self
             .store
             .list_vms()?
@@ -1708,6 +1864,61 @@ impl Daemon {
 
     // -- port forwards -----------------------------------------------------
 
+    fn spawn_port_forwarder(
+        self: &Arc<Self>,
+        vm_id: &str,
+        vsock_uds: &Path,
+        port: &flint_api::PortMapping,
+    ) -> DResult<PortForwarder> {
+        Self::validate_port_spec(port)?;
+        let addr = port
+            .endpoint()
+            .map_err(|e| DaemonError::bad_request(format!("invalid port {}: {e}", port.spec())))?;
+        // Any port-forwarded connection counts as activity, keeps the VM
+        // awake while the client is attached, and resumes a paused VM before
+        // the forwarder talks to the guest.
+        let on_open: Option<flint_agent_client::ForwardHook> = {
+            let d_open = Arc::clone(self);
+            let id = vm_id.to_string();
+            let handle = tokio::runtime::Handle::current();
+            Some(Arc::new(move || {
+                let d = Arc::clone(&d_open);
+                let id2 = id.clone();
+                let d2 = Arc::clone(&d);
+                handle.block_on(async move {
+                    let _ = d2.ensure_awake_for_use(&id2).await;
+                });
+                d.vm_activity_begin(&id);
+            }))
+        };
+        let on_close: Option<flint_agent_client::ForwardHook> = {
+            let d_close = Arc::clone(self);
+            let id = vm_id.to_string();
+            Some(Arc::new(move || {
+                d_close.vm_activity_end(&id);
+            }))
+        };
+        let forwarder = Forwarder::bind_with_hooks(addr, vsock_uds, port.guest, on_open, on_close)
+            .map_err(|e| {
+                DaemonError::conflict(format!("cannot listen on {addr}: {e}"))
+                    .with_hint("another process is using that host port; pick a different one")
+            })?;
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_thread = Arc::clone(&flag);
+        let host = port.host;
+        let guest = port.guest;
+        let thread = std::thread::Builder::new()
+            .name(format!("fwd-{host}"))
+            .spawn(move || {
+                while !flag_thread.load(Ordering::Relaxed) {
+                    let _ = forwarder.run_for(Duration::from_millis(250));
+                }
+                tracing::debug!(host, guest, "port forwarder stopped");
+            })
+            .map_err(|e| DaemonError::internal(format!("forwarder thread: {e}")))?;
+        Ok(PortForwarder { stop: flag, thread })
+    }
+
     fn start_forwarders(self: &Arc<Self>, row: &VmRow, spec: &StartSpec) -> DResult<()> {
         if row.info.ports.is_empty() {
             return Ok(());
@@ -1715,6 +1926,7 @@ impl Daemon {
         // Refuse a host port another VM already forwards.
         let others = self.store.list_vms()?;
         for port in &row.info.ports {
+            Self::validate_port_spec(port)?;
             for other in &others {
                 if other.info.id == row.info.id || !other.info.state.is_active() {
                     continue;
@@ -1728,75 +1940,50 @@ impl Daemon {
                 }
             }
         }
-        let mut threads = Vec::new();
-        let stop = Arc::new(AtomicBool::new(false));
+        let mut started: HashMap<u16, PortForwarder> = HashMap::new();
         for port in &row.info.ports {
-            // Any port-forwarded connection counts as activity, keeps the VM
-            // awake while the client is attached, and resumes a paused VM
-            // before the forwarder talks to the guest.
-            let on_open: Option<flint_agent_client::ForwardHook> = {
-                let d_open = Arc::clone(self);
-                let vm_id = row.info.id.clone();
-                let handle = tokio::runtime::Handle::current();
-                Some(Arc::new(move || {
-                    let d = Arc::clone(&d_open);
-                    let id = vm_id.clone();
-                    let d2 = Arc::clone(&d);
-                    handle.block_on(async move {
-                        let _ = d2.ensure_awake_for_use(&id).await;
-                    });
-                    d.vm_activity_begin(&vm_id);
-                }))
-            };
-            let on_close: Option<flint_agent_client::ForwardHook> = {
-                let d_close = Arc::clone(self);
-                let vm_id = row.info.id.clone();
-                Some(Arc::new(move || {
-                    d_close.vm_activity_end(&vm_id);
-                }))
-            };
-            let forwarder = Forwarder::bind_with_hooks(
-                std::net::SocketAddr::from(([127, 0, 0, 1], port.host)),
-                &spec.vsock_uds,
-                port.guest,
-                on_open,
-                on_close,
-            )
-            .map_err(|e| {
-                DaemonError::conflict(format!("cannot listen on 127.0.0.1:{}: {e}", port.host))
-                    .with_hint("another process is using that host port; pick a different one")
-            })?;
-            let flag = Arc::clone(&stop);
-            let host = port.host;
-            let guest = port.guest;
-            let thread = std::thread::Builder::new()
-                .name(format!("fwd-{host}"))
-                .spawn(move || {
-                    while !flag.load(Ordering::Relaxed) {
-                        let _ = forwarder.run_for(Duration::from_millis(250));
+            match self.spawn_port_forwarder(&row.info.id, &spec.vsock_uds, port) {
+                Ok(pf) => {
+                    started.insert(port.host, pf);
+                }
+                Err(e) => {
+                    for (_, pf) in started {
+                        pf.stop.store(true, Ordering::Relaxed);
                     }
-                    tracing::debug!(host, guest, "port forwarder stopped");
-                })
-                .map_err(|e| DaemonError::internal(format!("forwarder thread: {e}")))?;
-            threads.push(thread);
+                    return Err(e);
+                }
+            }
         }
         self.forwarders
             .lock()
             .unwrap()
-            .insert(row.info.id.clone(), Forwarders { stop, threads });
+            .insert(row.info.id.clone(), Forwarders { ports: started });
         Ok(())
     }
 
     pub async fn stop_forwarders(&self, id: &str) {
         let fwd = self.forwarders.lock().unwrap().remove(id);
         if let Some(fwd) = fwd {
-            fwd.stop.store(true, Ordering::Relaxed);
             let _ = tokio::task::spawn_blocking(move || {
-                for t in fwd.threads {
-                    let _ = t.join();
+                for (_, pf) in fwd.ports {
+                    pf.stop_and_join();
                 }
             })
             .await;
+        }
+    }
+
+    async fn stop_port_forwarder(&self, id: &str, host: u16) {
+        let pf = {
+            let mut g = self.forwarders.lock().unwrap();
+            let pf = g.get_mut(id).and_then(|f| f.ports.remove(&host));
+            if g.get(id).is_some_and(|f| f.ports.is_empty()) {
+                g.remove(id);
+            }
+            pf
+        };
+        if let Some(pf) = pf {
+            let _ = tokio::task::spawn_blocking(move || pf.stop_and_join()).await;
         }
     }
 
@@ -1804,6 +1991,114 @@ impl Daemon {
         self.stop_forwarders(&row.info.id).await;
         let spec = self.spec_for(row)?;
         self.start_forwarders(row, &spec)
+    }
+
+    pub fn list_vm_ports(&self, key: &str) -> DResult<PortList> {
+        let row = self.resolve_vm(key)?;
+        Ok(PortList {
+            ports: row.info.ports,
+        })
+    }
+
+    /// Add a published port to a VM. On a running/paused VM the host listener
+    /// is bound immediately; on a stopped VM the mapping is persisted and
+    /// bound on the next start. The whole operation is rolled back on failure.
+    pub async fn add_vm_port(
+        self: &Arc<Self>,
+        key: &str,
+        mut port: flint_api::PortMapping,
+    ) -> DResult<VmInfo> {
+        port.stride = None;
+        Self::validate_port_spec(&port)?;
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+        if row.info.ports.iter().any(|p| p.host == port.host) {
+            return Err(DaemonError::conflict(format!(
+                "VM {} already publishes host port {}",
+                row.info.name, port.host
+            ))
+            .with_hint(format!(
+                "remove it first: `flint port rm {} {}`",
+                row.info.name, port.host
+            )));
+        }
+        let others = self.store.list_vms()?;
+        for other in &others {
+            if other.info.id == id || !other.info.state.is_active() {
+                continue;
+            }
+            if other.info.ports.iter().any(|p| p.host == port.host) {
+                return Err(DaemonError::conflict(format!(
+                    "host port {} is already forwarded by VM {}",
+                    port.host, other.info.name
+                ))
+                .with_hint("pick another host port, or stop that VM first"));
+            }
+        }
+        let forwarder = if matches!(row.info.state, VmState::Running | VmState::Paused) {
+            let spec = self.spec_for(&row)?;
+            Some(self.spawn_port_forwarder(&id, &spec.vsock_uds, &port)?)
+        } else {
+            // Persist-only for stopped/error VMs, but still reject a port that
+            // cannot be bound right now.
+            let addr = port.endpoint().map_err(|e| {
+                DaemonError::bad_request(format!("invalid port {}: {e}", port.spec()))
+            })?;
+            let probe = std::net::TcpListener::bind(addr).map_err(|e| {
+                DaemonError::conflict(format!("cannot listen on {addr}: {e}"))
+                    .with_hint("another process is using that host port; pick a different one")
+            })?;
+            drop(probe);
+            None
+        };
+        row.info.ports.push(port.clone());
+        if let Err(e) = self.store.update_vm(&row) {
+            if let Some(pf) = forwarder {
+                pf.stop_and_join();
+            }
+            return Err(e.into());
+        }
+        if let Some(pf) = forwarder {
+            self.forwarders
+                .lock()
+                .unwrap()
+                .entry(id.clone())
+                .or_insert_with(|| Forwarders {
+                    ports: HashMap::new(),
+                })
+                .ports
+                .insert(port.host, pf);
+        }
+        Ok(row.info)
+    }
+
+    /// Remove a published port from a VM, closing its listener immediately if
+    /// the VM is running/paused.
+    pub async fn remove_vm_port(self: &Arc<Self>, key: &str, host: u16) -> DResult<VmInfo> {
+        let row = self.resolve_vm(key)?;
+        let id = row.info.id.clone();
+        let guard = self.lock_for(&id);
+        let _held = guard.lock().await;
+        let mut row = self
+            .store
+            .get_vm(&id)?
+            .ok_or_else(|| DaemonError::not_found("no VM", "flint ls"))?;
+        let Some(idx) = row.info.ports.iter().position(|p| p.host == host) else {
+            return Err(DaemonError::not_found(
+                format!("VM {} has no published port {}", row.info.name, host),
+                format!("run `flint port ls {}`", row.info.name),
+            ));
+        };
+        row.info.ports.remove(idx);
+        self.store.update_vm(&row)?;
+        self.stop_port_forwarder(&id, host).await;
+        Ok(row.info)
     }
 
     // -- runtime plumbing --------------------------------------------------
@@ -2997,6 +3292,9 @@ impl Daemon {
         req: WorkspaceForkRequest,
     ) -> DResult<ForkResponse> {
         let w = self.resolve_workspace(name)?;
+        let count = req.count.unwrap_or(1).clamp(1, 32);
+        let per_clone_ports = self.expand_fork_ports(&req.ports, count)?;
+        self.validate_ports_up_front(&per_clone_ports)?;
         let row = self
             .store
             .get_vm(&w.vm_id)?
@@ -3033,7 +3331,7 @@ impl Daemon {
             )
             .await?;
         let fork_req = ForkRequest {
-            count: Some(req.count.unwrap_or(1)),
+            count: Some(count),
             name: req.name,
             name_prefix: req.name_prefix,
             labels: BTreeMap::new(),
@@ -3046,6 +3344,7 @@ impl Daemon {
                 None
             },
             idle_secs: req.idle_secs,
+            ports: req.ports,
         };
         let result = self
             .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)
@@ -4180,6 +4479,300 @@ mod tests {
         let _ = ws;
     }
 
+    fn free_port_block(n: u16) -> u16 {
+        use std::net::TcpListener;
+        let seed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = l.local_addr().unwrap().port() as usize;
+            drop(l);
+            p
+        };
+        for off in 0..4000usize {
+            let base = 20_000 + ((seed + off * 17) % 44_000);
+            if base as u32 + n as u32 >= 65_000 {
+                continue;
+            }
+            let probes: Vec<_> = (0..n)
+                .map(|i| TcpListener::bind(("127.0.0.1", (base + i as usize) as u16)))
+                .collect();
+            if probes.iter().all(Result::is_ok) {
+                drop(probes);
+                return base as u16;
+            }
+        }
+        panic!("could not find {n} free consecutive ports");
+    }
+
+    #[tokio::test]
+    async fn fork_ports_expand_per_clone_and_fail_up_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d
+            .create_vm(CreateVmRequest {
+                name: Some("web".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        d.snapshot_vm("web", Some("app-base".into()), BTreeMap::new())
+            .await
+            .unwrap();
+        let base = free_port_block(3);
+        let forks = d
+            .fork_snapshot(
+                "app-base",
+                ForkRequest {
+                    count: Some(2),
+                    name_prefix: Some("clone-".into()),
+                    ports: vec![PortMapping {
+                        host: base,
+                        guest: 3000,
+                        protocol: None,
+                        bind: None,
+                        stride: Some(1),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(forks.vms.len(), 2);
+        assert_eq!(forks.vms[0].ports[0].host, base);
+        assert_eq!(forks.vms[1].ports[0].host, base + 1);
+        assert!(forks.vms.iter().all(|v| v.ports[0].guest == 3000));
+        assert!(forks.vms.iter().all(|v| v.ports[0].stride.is_none()));
+        assert_eq!(forks.vms[0].lineage.as_deref(), Some("snap:app-base"));
+        // The listeners are actually bound on the host now.
+        assert!(std::net::TcpListener::bind(("127.0.0.1", base)).is_err());
+
+        // Fixed ports for multiple clones are rejected before any clone exists.
+        let before = d.store.list_vms().unwrap().len();
+        let err = d
+            .fork_snapshot(
+                "app-base",
+                ForkRequest {
+                    count: Some(2),
+                    name_prefix: Some("fixed-".into()),
+                    ports: vec![PortMapping {
+                        host: free_port_block(1),
+                        guest: 80,
+                        protocol: None,
+                        bind: None,
+                        stride: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err.body.hint.as_deref().unwrap_or_default().contains("+:"),
+            "{err:?}"
+        );
+        assert_eq!(d.store.list_vms().unwrap().len(), before);
+
+        // A host port held by another process fails the whole fork up front.
+        let held_base = free_port_block(2);
+        let held = std::net::TcpListener::bind(("127.0.0.1", held_base + 1)).unwrap();
+        let err = d
+            .fork_snapshot(
+                "app-base",
+                ForkRequest {
+                    count: Some(2),
+                    name_prefix: Some("held-".into()),
+                    ports: vec![PortMapping {
+                        host: held_base,
+                        guest: 80,
+                        protocol: None,
+                        bind: None,
+                        stride: Some(1),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        drop(held);
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err.body.error.contains(&(held_base + 1).to_string()),
+            "{err:?}"
+        );
+        assert_eq!(d.store.list_vms().unwrap().len(), before);
+        let _ = vm;
+    }
+
+    #[tokio::test]
+    async fn workspace_fork_ports_and_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        d.create_workspace(WorkspaceCreateRequest {
+            name: "blog".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base = free_port_block(2);
+        let forks = d
+            .fork_workspace(
+                "blog",
+                WorkspaceForkRequest {
+                    count: Some(2),
+                    name_prefix: Some("blog-".into()),
+                    ports: vec![PortMapping {
+                        host: base,
+                        guest: 8000,
+                        protocol: None,
+                        bind: None,
+                        stride: Some(1),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(forks.vms.len(), 2);
+        assert_eq!(forks.vms[0].ports[0].host, base);
+        assert_eq!(forks.vms[1].ports[0].host, base + 1);
+        assert!(
+            forks
+                .vms
+                .iter()
+                .all(|v| v.lineage.as_deref() == Some("ws:blog"))
+        );
+    }
+
+    #[tokio::test]
+    async fn live_port_add_list_remove_and_bind_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d
+            .create_vm(CreateVmRequest {
+                name: Some("ports".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let p1 = free_port_block(1);
+        let p2 = free_port_block(1);
+        let info = d
+            .add_vm_port(
+                "ports",
+                PortMapping {
+                    host: p1,
+                    guest: 80,
+                    protocol: None,
+                    bind: None,
+                    stride: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.ports.len(), 1);
+        assert_eq!(info.ports[0].host, p1);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", p1)).is_err());
+        let listed = d.list_vm_ports("ports").unwrap();
+        assert_eq!(listed.ports, info.ports);
+        let dup = d
+            .add_vm_port(
+                "ports",
+                PortMapping {
+                    host: p1,
+                    guest: 81,
+                    protocol: None,
+                    bind: None,
+                    stride: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dup.status, axum::http::StatusCode::CONFLICT);
+        let info = d
+            .add_vm_port(
+                "ports",
+                PortMapping {
+                    host: p2,
+                    guest: 81,
+                    protocol: None,
+                    bind: Some("0.0.0.0".into()),
+                    stride: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.ports.len(), 2);
+        assert_eq!(info.ports[1].bind.as_deref(), Some("0.0.0.0"));
+        let info = d.remove_vm_port("ports", p1).await.unwrap();
+        assert_eq!(info.ports.len(), 1);
+        assert_eq!(info.ports[0].host, p2);
+        // The host port is free again after removal.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", p1)).unwrap();
+        drop(probe);
+        let missing = d.remove_vm_port("ports", p1).await.unwrap_err();
+        assert_eq!(missing.status, axum::http::StatusCode::NOT_FOUND);
+        assert!(
+            missing
+                .body
+                .hint
+                .unwrap_or_default()
+                .contains("flint port ls")
+        );
+        // Stopped VMs can queue a port for their next start.
+        let stopped = d
+            .create_vm(CreateVmRequest {
+                name: Some("later".into()),
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let p3 = free_port_block(1);
+        let info = d
+            .add_vm_port(
+                "later",
+                PortMapping {
+                    host: p3,
+                    guest: 90,
+                    protocol: None,
+                    bind: None,
+                    stride: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.ports[0].host, p3);
+        assert_eq!(stopped.state, VmState::Stopped);
+        d.start_vm("later").await.unwrap();
+        assert!(std::net::TcpListener::bind(("127.0.0.1", p3)).is_err());
+        let _ = vm;
+    }
+
+    #[tokio::test]
+    async fn rm_running_hint_and_missing_snapshot_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        d.create_vm(CreateVmRequest {
+            name: Some("web-test".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let err = d.remove_vm("web-test", false).await.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(
+            err.body
+                .hint
+                .unwrap_or_default()
+                .contains("flint rm -f web-test"),
+            "hint must name the exact command"
+        );
+        let err = d.delete_snapshot("missing-name", false).await.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+        let hint = err.body.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("snapshots go with their VM"), "{hint}");
+    }
+
     #[tokio::test]
     async fn concurrent_names_are_reserved_before_insert() {
         let dir = tempfile::tempdir().unwrap();
@@ -4388,6 +4981,8 @@ mod tests {
             host: port,
             guest: 80,
             protocol: None,
+            bind: None,
+            stride: None,
         }];
         d.create_vm(CreateVmRequest {
             ports: ports.clone(),

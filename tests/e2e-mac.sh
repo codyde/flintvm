@@ -288,6 +288,104 @@ else
   fail "workspace git image"
 fi
 
+begin "fork --publish N clones + lineage"
+forkpub_ok=0
+if "$FLINT" run -d --name forkweb e2e-gitimg >/dev/null 2>&1 &&
+   "$FLINT" exec forkweb -- sh -c 'mkdir -p /www && echo forkweb-ok > /www/index.html && httpd -p 8080 -h /www' >/dev/null 2>&1 &&
+   sleep 0.2 &&
+   "$FLINT" snapshot forkweb --name web-base >/dev/null 2>&1; then
+  PUB_BASE=$(python3 - <<'PY'
+import socket
+for _ in range(500):
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); base = s.getsockname()[1]; s.close()
+    if base + 3 >= 65000:
+        continue
+    held = []
+    ok = True
+    for i in range(3):
+        t = socket.socket()
+        try:
+            t.bind(("127.0.0.1", base + i))
+            held.append(t)
+        except OSError:
+            ok = False
+            break
+    for t in held: t.close()
+    if ok:
+        print(base); break
+PY
+)
+  fork_out=$("$FLINT" fork web-base -n 3 --name-prefix pub- --publish "$PUB_BASE+:8080" 2>&1); fork_rc=$?
+  curl_ok=1
+  for i in 0 1 2; do
+    p=$((PUB_BASE + i))
+    body=$(curl -s --max-time 4 "http://127.0.0.1:$p/" 2>/dev/null)
+    [ "$body" = "forkweb-ok" ] || curl_ok=0
+  done
+  lineage_ok=1
+  "$FLINT" ls 2>/dev/null | grep -q "snap:web-base" || lineage_ok=0
+  # A conflicting publish fails the whole fork before creating any clone.
+  "$FLINT" fork web-base --name-prefix clash- --publish "$PUB_BASE+:8080" >/dev/null 2>&1; clash_rc=$?
+  clash_n=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(len([v for v in json.load(sys.stdin) if v["name"].startswith("clash-")]))')
+  if [ "$fork_rc" -eq 0 ] && echo "$fork_out" | grep -q "$PUB_BASE:8080" &&
+     echo "$fork_out" | grep -q "$((PUB_BASE + 1)):8080" &&
+     echo "$fork_out" | grep -q "$((PUB_BASE + 2)):8080" &&
+     [ "$curl_ok" = "1" ] && [ "$lineage_ok" = "1" ] &&
+     [ "$clash_rc" -ne 0 ] && [ "$clash_n" = "0" ]; then
+    forkpub_ok=1
+  fi
+fi
+if [ "$forkpub_ok" = "1" ]; then
+  pass "fork --publish N clones (8081+ per clone), curl each, lineage, port-conflict refusal"
+else
+  fail "fork --publish" "rc=$fork_rc curl=$curl_ok lineage=$lineage_ok clash_rc=$clash_rc clash_n=$clash_n"
+fi
+
+begin "live port add/rm"
+portlive_ok=0
+LIVE_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+if "$FLINT" port add forkweb "$LIVE_PORT:8080" >/dev/null 2>&1 &&
+   "$FLINT" port ls forkweb 2>/dev/null | grep -q "$LIVE_PORT:8080" &&
+   [ "$(curl -s --max-time 4 "http://127.0.0.1:$LIVE_PORT/" 2>/dev/null)" = "forkweb-ok" ] &&
+   "$FLINT" port rm forkweb "$LIVE_PORT" >/dev/null 2>&1 &&
+   ! "$FLINT" port ls forkweb 2>/dev/null | grep -q "$LIVE_PORT:8080"; then
+  curl -s --max-time 2 "http://127.0.0.1:$LIVE_PORT/" >/dev/null 2>&1; closed_rc=$?
+  if [ "$closed_rc" -ne 0 ]; then
+    portlive_ok=1
+  fi
+fi
+if [ "$portlive_ok" = "1" ]; then
+  pass "live port add/ls/rm on a running VM (curl works, then listener closes)"
+else
+  fail "live port add/rm" "port=$LIVE_PORT"
+fi
+
+begin "unknown request field -> 400"
+if python3 - "$FLINT_SOCKET" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+body = json.dumps({"name": "bad", "bogus_field": 1}).encode()
+req = (b"POST /v1/vms HTTP/1.1\r\nHost: flintd\r\nContent-Type: application/json\r\n"
+       b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+s.sendall(req)
+data = b""
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+head, _, payload = data.partition(b"\r\n\r\n")
+assert b" 400 " in head.split(b"\r\n", 1)[0], head
+j = json.loads(payload)
+assert j.get("code") == "bad_request" and "bogus_field" in j.get("error", ""), j
+PY
+then pass "unknown request field returns 400 naming the field"; else fail "unknown field 400"; fi
+
+# Clean up the fork/port test VMs to keep the memory budget free for workspaces.
+pub_names=$("$FLINT" ls --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(v["name"] for v in json.load(sys.stdin) if v["name"]=="forkweb" or v["name"].startswith("pub-")))')
+[ -n "$pub_names" ] && "$FLINT" rm -f $pub_names >/dev/null 2>&1
+
 # A small host git repo with a runnable test.
 mkdir -p "$TMP/repo" "$TMP/host"
 (
