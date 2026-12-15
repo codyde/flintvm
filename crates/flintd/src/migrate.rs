@@ -283,13 +283,15 @@ fn preflight(paths: &Paths, entries: &[String]) -> Result<(), MigrateError> {
 }
 
 /// The first path that would be overwritten when merging `src` into `dst`.
+/// Byte-identical files (a kernel or image blob fetched into both) are not
+/// conflicts: the copy already in `dst` is kept.
 fn conflict(src: &Path, dst: &Path) -> Option<PathBuf> {
     let Ok(meta) = std::fs::symlink_metadata(dst) else {
         return None;
     };
     let src_is_dir = std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
     if !(meta.is_dir() && src_is_dir) {
-        return Some(dst.to_path_buf());
+        return (!same_file_contents(src, dst)).then(|| dst.to_path_buf());
     }
     let children = std::fs::read_dir(src).ok()?;
     for child in children.flatten() {
@@ -337,6 +339,8 @@ fn merge_move(src: &Path, dst: &Path, done: &mut Vec<(PathBuf, PathBuf)>) -> std
             }
             let _ = std::fs::remove_dir(src);
         }
+        // Already there with the same bytes: keep it, the old copy stays behind.
+        Ok(_) if same_file_contents(src, dst) => {}
         Ok(_) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -345,6 +349,37 @@ fn merge_move(src: &Path, dst: &Path, done: &mut Vec<(PathBuf, PathBuf)>) -> std
         }
     }
     Ok(())
+}
+
+/// Two regular files with identical contents.
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (mut ra, mut rb) = (
+        std::io::BufReader::with_capacity(1 << 20, fa),
+        std::io::BufReader::with_capacity(1 << 20, fb),
+    );
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = match ra.read(&mut ba) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            return true;
+        }
+        if rb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
 }
 
 /// Replace `<old>/...` with `<new>/...` in every TEXT column of every table.
@@ -595,6 +630,11 @@ mod tests {
         std::fs::write(paths.new.join("logs/flintvmd.log"), b"new").unwrap();
         std::fs::write(paths.new.join("bin/flintvm"), b"new").unwrap();
         std::fs::write(paths.new.join("bin/flintvmd"), b"new").unwrap();
+        // The same kernel was already fetched into the new store.
+        std::fs::create_dir_all(paths.old.join("kernels")).unwrap();
+        std::fs::create_dir_all(paths.new.join("kernels")).unwrap();
+        std::fs::write(paths.old.join("kernels/k"), b"kernel").unwrap();
+        std::fs::write(paths.new.join("kernels/k"), b"kernel").unwrap();
         assert!(pending(&paths));
 
         let report = migrate(&paths).unwrap().expect("migrated");
