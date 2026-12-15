@@ -65,6 +65,14 @@ impl Ui {
         }
     }
 
+    /// VM state label including the pause reason (`paused (idle)`).
+    pub fn vm_state(&self, state: VmState, paused_reason: Option<&str>) -> String {
+        if state == VmState::Paused && paused_reason == Some("idle") {
+            return self.yellow("paused (idle)");
+        }
+        self.state(state)
+    }
+
     /// One-line status on stderr (suppressed by --quiet).
     pub fn status(&self, msg: &str) {
         if !self.quiet {
@@ -262,5 +270,16 @@ mod tests {
         // MEM column is right aligned: both lines end at the same column.
         let w = |s: &str| visible_len(s);
         assert_eq!(w(lines[1]), w(lines[2]));
+    }
+
+    #[test]
+    fn idle_pause_reason_is_rendered() {
+        let ui = Ui {
+            color: false,
+            quiet: false,
+        };
+        assert_eq!(ui.vm_state(VmState::Paused, Some("idle")), "paused (idle)");
+        assert_eq!(ui.vm_state(VmState::Paused, None), "paused");
+        assert_eq!(ui.vm_state(VmState::Running, None), "running");
     }
 }

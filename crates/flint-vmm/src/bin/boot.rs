@@ -428,6 +428,8 @@ struct ControlCtx {
     stop_requested: Arc<AtomicBool>,
     /// Userspace-net policy + audit log (None when the NIC is not `--net user`).
     net_policy: Option<flint_net::PolicyHandle>,
+    /// Shared userspace-net counters for the additive `stats` op.
+    net_stats: Option<Arc<flint_net::NetStats>>,
 }
 
 struct ControlReply {
@@ -546,6 +548,30 @@ fn dispatch_control(line: &str, ctx: &ControlCtx) -> ControlReply {
                 line: json_line(serde_json::json!({"ok": true})),
                 stop: true,
             },
+            "stats" => {
+                let (rx_bytes, tx_bytes, open_conns, open_flows) = match &ctx.net_stats {
+                    Some(stats) => {
+                        let s = stats.snapshot();
+                        (
+                            s.tcp_rx_bytes + s.udp_rx_bytes,
+                            s.tcp_tx_bytes + s.udp_tx_bytes,
+                            s.open_conns as u64,
+                            s.open_flows as u64,
+                        )
+                    }
+                    None => (0, 0, 0, 0),
+                };
+                ControlReply {
+                    line: json_line(serde_json::json!({
+                        "ok": true,
+                        "net_rx_bytes": rx_bytes,
+                        "net_tx_bytes": tx_bytes,
+                        "net_open_conns": open_conns,
+                        "net_open_flows": open_flows,
+                    })),
+                    stop: false,
+                }
+            }
             "net_policy" => {
                 let Some(handle) = ctx.net_policy.clone() else {
                     return ControlReply {
@@ -2371,6 +2397,7 @@ fn main() {
                 },
                 stop_requested: stop_requested.clone(),
                 net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
+                net_stats: ctx.user_net.as_ref().map(|n| n.stats_handle()),
             }),
         );
     }
@@ -3027,6 +3054,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
                 },
                 stop_requested: stop_requested.clone(),
                 net_policy: ctx.user_net.as_ref().map(|n| n.policy()),
+                net_stats: ctx.user_net.as_ref().map(|n| n.stats_handle()),
             }),
         );
     }
@@ -3316,6 +3344,8 @@ mod control_tests {
                 clone_id: None,
             },
             stop_requested: Arc::new(AtomicBool::new(false)),
+            net_policy: None,
+            net_stats: None,
         }
     }
     #[test]
@@ -3357,6 +3387,14 @@ mod control_tests {
         let r = dispatch_control("{\"op\":\"snapshot\",\"name\":\"s1\"}", &c).line;
         assert!(r.contains("\"ok\":false"), "got: {r}");
         assert!(r.contains("snapshot failed"), "got: {r}");
+    }
+    #[test]
+    fn stats_reports_net_counters() {
+        let c = ctx();
+        let r = dispatch_control("{\"op\":\"stats\"}", &c).line;
+        assert!(r.contains("\"ok\":true"), "got: {r}");
+        assert!(r.contains("\"net_rx_bytes\":0"), "got: {r}");
+        assert!(r.contains("\"net_open_conns\":0"), "got: {r}");
     }
     #[test]
     fn stop_acks_and_signals_exit() {

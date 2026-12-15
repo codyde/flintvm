@@ -209,7 +209,7 @@ async fn connect_vm(
     })?;
     let name = row.info.name.clone();
     let vm_id = row.info.id.clone();
-    d.workspace_activity_begin_vm(&vm_id);
+    d.vm_activity_begin(&vm_id);
     let act_daemon = Arc::clone(&d);
     tokio::spawn(async move {
         match on_upgrade.await {
@@ -219,7 +219,7 @@ async fn connect_vm(
             }
             Err(e) => tracing::debug!(vm = %name, "connect upgrade failed: {e}"),
         }
-        act_daemon.workspace_activity_end_vm(&vm_id);
+        act_daemon.vm_activity_end(&vm_id);
     });
     Ok(Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -321,7 +321,7 @@ async fn exec_vm(
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let activity_vm = row.info.id.clone();
-    d.workspace_activity_begin_vm(&activity_vm);
+    d.vm_activity_begin(&activity_vm);
     let activity_daemon = Arc::clone(&d);
     // `flint run` asks the daemon to clean up so the CLI can return the exit
     // code without waiting for VMM shutdown and disk removal.
@@ -424,7 +424,7 @@ async fn exec_vm(
                 }
             });
         }
-        activity_daemon.workspace_activity_end_vm(&activity_vm);
+        activity_daemon.vm_activity_end(&activity_vm);
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -493,9 +493,9 @@ async fn shell_vm(
             Ok(upgraded) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
                 let vm_id = row.info.id.clone();
-                d.workspace_activity_begin_vm(&vm_id);
+                d.vm_activity_begin(&vm_id);
                 let ended = run_shell(d2, row, exec_req, io).await;
-                d.workspace_activity_end_vm(&vm_id);
+                d.vm_activity_end(&vm_id);
                 if let Err(e) = ended {
                     tracing::debug!(vm = %name, "shell ended: {e}");
                 } else if cleanup && let Err(e) = d.remove_vm(&name, true).await {
@@ -704,13 +704,18 @@ async fn logs_vm(
     Path(key): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> DResult<Response> {
+    let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
+    if follow {
+        // Following the console is an attached view: wake a paused VM and
+        // keep it awake while the stream is open.
+        d.ensure_awake_for_use(&key).await?;
+    }
     let row = d.resolve_vm(&key)?;
     let path = if q.source.as_deref() == Some("vmm") {
         std::path::PathBuf::from(&row.info.vmm_log)
     } else {
         std::path::PathBuf::from(&row.info.console_log)
     };
-    let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
     if !path.exists() {
         std::fs::File::create(&path)?;
     }
@@ -732,11 +737,13 @@ async fn logs_vm(
     file.seek(SeekFrom::End(0)).await?;
     let d2 = Arc::clone(&d);
     let vm_id = row.info.id.clone();
+    let activity = d.activity_guard(&vm_id);
     let shutdown = d.shutdown_rx();
     let prefix =
         futures_util::stream::once(async move { Ok::<_, Infallible>(Bytes::from(history)) });
-    let body_stream =
-        futures_util::stream::unfold((file, d2, vm_id), move |(mut file, d, vm_id)| {
+    let body_stream = futures_util::stream::unfold(
+        (file, d2, vm_id, activity),
+        move |(mut file, d, vm_id, activity)| {
             let mut shutdown = shutdown.clone();
             async move {
                 loop {
@@ -763,13 +770,17 @@ async fn logs_vm(
                         }
                         Ok(n) => {
                             buf.truncate(n);
-                            return Some((Ok::<_, Infallible>(Bytes::from(buf)), (file, d, vm_id)));
+                            return Some((
+                                Ok::<_, Infallible>(Bytes::from(buf)),
+                                (file, d, vm_id, activity),
+                            ));
                         }
                         Err(_) => return None,
                     }
                 }
             }
-        });
+        },
+    );
     let stream = prefix.chain(body_stream);
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -800,6 +811,7 @@ async fn download_file(
     if !row.info.agent {
         return Err(no_agent_error(&row.info));
     }
+    let _act = d.activity_guard(&row.info.id);
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let path = q.path.clone();
@@ -893,6 +905,7 @@ async fn upload_file(
             }
         }
     });
+    let _act = d.activity_guard(&row.info.id);
     let d2 = Arc::clone(&d);
     let row2 = row.clone();
     let path = q.path.clone();

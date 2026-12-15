@@ -6,6 +6,31 @@ All notable changes to flint are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Idle auto-pause for every VM, not just workspaces.** `flint run --idle SECS`
+  and `flint fork --idle SECS` (plus `workspace fork --idle`) set a per-VM
+  timeout (`0`/`off` disables; `30s`/`30m`/`1h` accepted); forks inherit the
+  snapshot/source timeout unless overridden. The existing daemon-wide
+  `FLINT_IDLE_PAUSE_SECS` / `idle_pause_secs` config now applies to all VMs with
+  no per-VM setting, and remains **off (0) by default** because `run -d`
+  services look idle while waiting for requests. `--idle 0` opts out even with
+  a global default.
+- **Idle definition and transparent wake.** A VM is idle only with no in-flight
+  guest operation (exec/shell/connect/cp/files/workspace ops/MCP), no followed
+  console (`logs -f`, PTY/shell), no active port-forward client
+  connection, guest CPU below 5% of one core (sampled from the VMM process), and
+  no guest network bytes/open connections (additive VMM control `stats` op).
+  Idle-paused VMs show `paused (idle)` in `ls`/`inspect` (JSON `paused_reason:
+  "idle"`, plus persisted `idle_secs`), emit `vm.state` with message `paused
+  (idle)`, and resume transparently on exec, shell, `logs -f`, connect,
+  file access, port-forward connection, workspace ops, MCP calls and API guest
+  requests, emitting `vm.ready` with `resumed (idle)`.
+- **Pause semantics:** idle pause is a VMM vCPU park (no snapshot), so fork
+  copy-on-write memory and agent-held secrets are untouched; the fail-closed
+  pre-snapshot secret scrub is unchanged for snapshots/warm stops. VMM control
+  `{"op":"stats"}` exposes userspace-net byte/connection counters.
+
 ### Performance
 
 - **Cold-cache snapshot restore is now 25–34 ms p50 instead of 0.2–1.2 s.**

@@ -44,6 +44,11 @@ impl UserNet {
         self.stats.snapshot()
     }
 
+    /// Shared live counters for lightweight idle/VMM status queries.
+    pub fn stats_handle(&self) -> Arc<NetStats> {
+        self.stats.clone()
+    }
+
     /// The host resolvers guest DNS is forwarded to.
     pub fn resolvers(&self) -> &[std::net::SocketAddrV4] {
         &self.resolvers
