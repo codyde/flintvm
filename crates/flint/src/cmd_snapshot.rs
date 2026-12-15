@@ -201,6 +201,7 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         }
         None => None,
     };
+    let ports = crate::publish::parse_for_fork(&args.ports, args.count)?;
     let req = ForkRequest {
         count: Some(args.count),
         name: args.name.clone(),
@@ -213,6 +214,7 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         idle_secs: args.idle,
         network: args.network.clone(),
         aliases: args.aliases.clone(),
+        ports,
     };
     let resp = ctx
         .client
@@ -242,11 +244,21 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         }
         eprint!("{}", t.render());
     }
-    let mut t = Table::new(&["NAME", "STATE", "BOOT"]).right_align(&[2]);
+    let mut t = Table::new(&["NAME", "STATE", "PORTS", "BOOT"]).right_align(&[3]);
     for vm in vms {
+        let ports = if vm.ports.is_empty() {
+            "-".to_string()
+        } else {
+            vm.ports
+                .iter()
+                .map(|p| p.spec())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         t.row(vec![
             ctx.ui.bold(&vm.name),
             ctx.ui.state(vm.state),
+            ports,
             vm.boot_ms.map(format_ms).unwrap_or_else(|| "-".into()),
         ]);
     }

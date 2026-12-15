@@ -176,11 +176,11 @@ With a writable host mount, add `--allow-shared-writes` (all clones will see the
 same host directory); read-only mounts fork without the flag.
 
 ```
-NAME              STATE    BOOT
-task-rosy-tapir   running  103 ms
-task-clever-swan  running  104 ms
-task-quiet-moth   running  105 ms
-task-jolly-quail  running  104 ms
+NAME              STATE    PORTS  BOOT
+task-rosy-tapir   running  -      103 ms
+task-clever-swan  running  -      104 ms
+task-quiet-moth   running  -      105 ms
+task-jolly-quail  running  -      104 ms
 forked 4 VMs from workspace demo in 158 ms · secrets cleared
 ```
 
@@ -252,13 +252,27 @@ agent immediately (a paused workspace is resumed for the update). Listings and
 events contain names only; values are never printed.
 
 `flint workspace create … -p 8080:80` ties a host forward to the workspace. It
-is bound on create/start, closed on stop and re-bound on resume. A request to a
-forwarded port on an idle-paused workspace resumes it transparently:
+is bound on create/start (127.0.0.1 by default; pass `-p [ADDR:]HOST:GUEST` to
+bind another address, which prints a one-line non-loopback warning), closed on
+stop and re-bound on resume. A request to a forwarded port on an idle-paused
+workspace resumes it transparently:
 
 ```sh
 flint workspace create portws --image agent --idle 1 -p 8080:80
 curl http://127.0.0.1:8080/   # first request resumes the paused workspace
+flint port add portws 9090:9090       # live on a running VM
+flint port ls portws
+flint port rm portws 9090
 ```
+
+Workspace forks and plain forks can publish ports too:
+`flint workspace fork NAME -n 3 --publish 8081+:3000` gives clone i host port
+`8081+i` (the same pattern works on `flint fork SNAP`); the fork fails up front
+if any host port is taken and prints the mapping per clone. Forks without
+`--publish` start with no forwards so siblings never contend for a port.
+`flint ls` shows a `FROM` column (`snap:web-base` / `ws:blog`) and `flint ls
+--tree` nests forks under their source VM; `flint rm` reports any snapshots
+removed with the VM.
 
 ## Stop, resume and disk accounting
 
