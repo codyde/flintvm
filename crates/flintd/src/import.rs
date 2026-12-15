@@ -188,9 +188,14 @@ fn prepare(d: &Daemon, req: &VmImportRequest) -> DResult<(Source, Vec<Item>)> {
                 i.name
             )));
         }
-        if !Path::new(&i.vm_dir).starts_with(&dir)
-            && !Path::new(&i.vm_dir).starts_with(&req.data_dir)
-        {
+        // Compare canonical paths too: the store may have recorded `/var/…`
+        // or `/tmp/…` while `dir` is canonical (`/private/var/…` on macOS).
+        let vm_dir = Path::new(&i.vm_dir);
+        let vm_canon = std::fs::canonicalize(vm_dir).ok();
+        let inside = vm_dir.starts_with(&dir)
+            || vm_dir.starts_with(&req.data_dir)
+            || vm_canon.as_deref().is_some_and(|c| c.starts_with(&dir));
+        if !inside {
             return Err(DaemonError::conflict(format!(
                 "{}'s files ({}) are outside {}; not importing them",
                 i.name,
