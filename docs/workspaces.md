@@ -188,6 +188,8 @@ exit fails the fork and rolls back the clones. `flint snapshot` and `flint fork`
 support the same `--on-fork`/`--env` flags; snapshot records defaults for later
 forks, while fork overrides them for that clone. The hook needs a current guest
 agent (`on-fork` feature) — rebuild old images with `flint pull IMAGE --refresh`.
+Plain forks of an old-agent image (without `--on-fork`/`--env`) still work in
+VMGenID-only mode with a warning; set `FLINT_STRICT_RESEED=1` to reject them.
 
 ## Fork parallel attempts
 

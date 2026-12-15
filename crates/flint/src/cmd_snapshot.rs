@@ -224,6 +224,15 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         .map_err(CliError::from_client)?;
     let elapsed = t0.elapsed().as_millis() as u64;
     let vms = &resp.vms;
+    if let Some(vm) = vms
+        .iter()
+        .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
+    {
+        ctx.ui.warn(&format!(
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+            vm.image
+        ));
+    }
     if ctx.json {
         return ctx.by_json(vms);
     }

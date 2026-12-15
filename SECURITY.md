@@ -80,12 +80,14 @@ private keys or personal data; redact logs.
 - Snapshot/fork/warm-stop secret scrubbing fails closed unless
   `--allow-secrets-in-snapshot` is passed; see `docs/SECURITY.md` for exactly
   what is and is not removed.
-- Fork/restore RNG reseed fails closed: clones only report ready after the
-  guest agent confirms an immediate CRNG reseed (`RNDADDENTROPY` +
-  `RNDRESEEDCRNG`) and the VMGenID interrupt has fired; older agents that
-  cannot confirm this are rejected with a `flint pull IMAGE --refresh` hint
-  and the fork is rolled back. See `docs/SECURITY.md` for the guarantees and
-  residual window.
+- Restore/fork RNG reseed uses confirmed host entropy (`RNDADDENTROPY` +
+  `RNDRESEEDCRNG`) plus the kernel VMGenID interrupt. Images with an older
+  agent fall back to **VMGenID-only** by default (measured to diverge across
+  20 × 8-clone forks), get a one-line warning, and are recorded as
+  `rng_reseed: "vmgenid-only"`; set `FLINT_STRICT_RESEED=1` or config
+  `strict_reseed` to fail closed instead. Requested `--on-fork`/`--env`
+  features always fail closed when the agent lacks them. See
+  `docs/SECURITY.md` for guarantees and residual window.
 
 ## If you are unsure
 

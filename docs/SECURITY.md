@@ -114,17 +114,32 @@ three overlapping mechanisms:
 2. **VMM raw push (port 9000).** The VMM sends a fresh 32-byte host seed to the
    agent's reseed listener (`VMID` frame) and logs a confirmed push only after
    the agent acks `OK`; the agent applies `RNDADDENTROPY` and `RNDRESEEDCRNG`.
-3. **Daemon `sync` (authoritative, fail-closed).** After restore, flintd sends
+3. **Daemon `sync` (authoritative host entropy).** After restore, flintd sends
    `sync` with 64 fresh host bytes (plus hostname/secrets/hook/env). The agent
    credits the bytes and forces `RNDRESEEDCRNG`; it replies `synced` only after
-   both ioctls and any post-restore hook succeed. flintd also requires the
-   agent's `rng-reseed` feature (and `on-fork`/`fork-env` when requested);
-   images with an older `/sbin/flint-agent` are rejected with a
-   `flint pull IMAGE --refresh` hint. A fork is all-or-nothing: any clone that
-   cannot confirm reseed is removed and the whole fork returns an error rather
-   than leaving a clone that shares CRNG state. `--no-reseed` on `flint-vmm`
-   only disables mechanism 2 for debugging/benchmarks; VMGenID and flintd's
-   feature-gated `sync` remain active.
+   both ioctls and any post-restore hook succeed. When the agent advertises
+   `rng-reseed` the VM is recorded as `rng_reseed: "confirmed"`.
+
+**Old-image policy.** Images built before the reseed change bake an older
+`/sbin/flint-agent` with no `rng-reseed` feature and no port-9000 listener.
+The kernel VMGenID path still runs: the VMM writes a fresh random 128-bit
+generation ID per clone and pulses the edge SPI before vCPUs resume, and Linux
+`add_vmfork_randomness()` force-reseeds the CRNG. Measured on the M1 Pro with
+an old agent (only vice the VMM port-9000 push failing and old-agent sync
+doing no `RNDRESEEDCRNG`): 20 repetitions × 8 clones produced 16/16 unique
+`getrandom(2)` + `/dev/urandom` outputs every repetition. Therefore, by
+default old agents are allowed to fork/restore in **VMGenID-only** mode with a
+one-line warning (`clone RNG reseeded by kernel VMGenID only; rebuild the image
+(flint pull IMAGE --refresh) for host-entropy reseed`), and the clone/VM
+reports `rng_reseed: "vmgenid-only"` in `inspect --json`/`ls --json`/fork
+JSON. Set `FLINT_STRICT_RESEED=1` (or `{"strict_reseed": true}` in
+`~/.flint/config.json` / `flint daemon config set strict_reseed true`) to keep
+the old fail-closed policy and reject old agents with a
+`flint pull IMAGE --refresh` hint. Either way, `--on-fork` requires the
+`on-fork` feature and `--env` requires `fork-env`; a request the old agent
+cannot satisfy fails closed with the rebuild hint. `--no-reseed` on
+`flint-vmm` only disables mechanism 2 for debugging/benchmarks; VMGenID and
+flintd's `sync` remain active.
 
 Why `RNDADDENTROPY` alone was insufficient: once the CRNG is ready,
 `credit_init_bits()` is a no-op, so newly mixed bytes do not change CRNG output

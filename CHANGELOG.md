@@ -35,14 +35,20 @@ All notable changes to flint are documented here. The format follows
   supports virtio-vsock half-close (`OP_SHUTDOWN` flags), and drops stale
   LocalInit connections when the host disappears. Covered by 50 sequential +
   10 concurrent echo sessions.
-- **Post-restore RNG reseed is confirmed and fail-closed.** The guest agent
-  now forces an immediate CRNG reseed (`RNDADDENTROPY` + `RNDRESEEDCRNG`) and
-  only replies `synced` on success, and listens on vsock port 9000 for the
-  VMM's 37-byte VMID entropy push (acknowledged with `OK`). VMGenID's fresh
-  16-byte generation ID and edge interrupt remain the pre-resume in-kernel
-  reseed. flintd requires the agent's `rng-reseed` (and hook/env) features for
-  restores/forks; missing features fail the fork closed with a rebuild hint
-  rather than leaving clones that share CRNG state. Documented in
+- **Post-restore RNG reseed is confirmed; old images fall back to VMGenID-only
+  with a warning.** The guest agent now forces an immediate CRNG reseed
+  (`RNDADDENTROPY` + `RNDRESEEDCRNG`) and only replies `synced` on success, and
+  listens on vsock port 9000 for the VMM's 37-byte VMID entropy push
+  (acknowledged with `OK`). VMGenID's fresh 16-byte generation ID and edge
+  interrupt remain the pre-resume in-kernel reseed. Restored/forked VMs report
+  `rng_reseed: "confirmed"` in inspect/JSON. Images with an older agent lack
+  `rng-reseed`: measured 20 repetitions × 8 clones gave 16/16 unique
+  `getrandom` + `/dev/urandom` outputs every rep from VMGenID alone, so they
+  are allowed by default with a one-line warning and
+  `rng_reseed: "vmgenid-only"`; `FLINT_STRICT_RESEED=1` / config
+  `strict_reseed` keeps the previous fail-closed behavior (`flint pull IMAGE
+  --refresh` hint). Requested `--on-fork`/`--env` features still fail closed
+  when missing, and fail only when actually requested. Documented in
   `SECURITY.md`.
 
 ### Fixed
@@ -69,7 +75,9 @@ All notable changes to flint are documented here. The format follows
   test. CLI tests for streaming stdin, open-stdin exit, `exec -d`, 50+10
   connect echo, and snapshot/fork `--on-fork`/`--env` (fake backend). New
   real-HVF e2e steps cover each field report including 20 repetitions of
-  8-clone `/dev/urandom` + `getrandom` divergence.
+  8-clone `/dev/urandom` + `getrandom` divergence. Old-agent VMGenID-only
+  divergence was measured separately on the M1 (20 × 8 clones, 16/16 unique
+  every rep).
 
 - **Idle auto-pause for every VM, not just workspaces.** `flint run --idle SECS`
   and `flint fork --idle SECS` (plus `workspace fork --idle`) set a per-VM

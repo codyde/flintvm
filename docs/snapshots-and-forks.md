@@ -178,16 +178,19 @@ was restored from (as long as that parent is immutable).
   a ~1 s first reply (under investigation; medians unaffected).
   The older 0.2–1.2 s soak-warmup/first-restore figure has not been re-measured
   with prefetch.
-- **Entropy and time.** Every restore gets fresh host entropy through three
-  paths: the VMGenID interrupt (a new 16-byte generation ID injected before
+- **Entropy and time.** Every restore gets fresh entropy through three paths:
+  the VMGenID interrupt (a new 16-byte random generation ID injected before
   vCPUs resume; Linux reseeds its CRNG in the interrupt handler), the VMM's
   acknowledged raw seed push to the agent (vsock 9000), and flintd's `sync`
   op (64 host bytes with `RNDADDENTROPY` + `RNDRESEEDCRNG`). `sync` replies
-  only after the kernel accepts both ioctls; flintd requires the agent's
-  `rng-reseed` feature and **fails the fork closed** (removing all clones) if
-  reseed cannot be confirmed. Images with an older agent are refused with a
-  `flint pull IMAGE --refresh` hint. `--no-reseed` disables only the VMM push.
-  See [SECURITY.md](SECURITY.md).
+  only after the kernel accepts both ioctls, and the VM reports
+  `rng_reseed: "confirmed"`. Images with an older agent keep working via
+  VMGenID-only with a one-line warning and `rng_reseed: "vmgenid-only"`
+  (measured 20 × 8-clone forks all divergent); `FLINT_STRICT_RESEED=1` or
+  config `strict_reseed: true` makes that fail closed with a
+  `flint pull IMAGE --refresh` hint. Requested `--on-fork`/`--env` always fail
+  closed when the old agent lacks those features. `--no-reseed` disables only
+  the VMM push. See [SECURITY.md](SECURITY.md).
 - **Identity.** Each clone gets its own hostname and a distinct MAC address, but
   inherits the image's machine-id and SSH host keys. Rotate those in the image
   (or on first boot) if clones must not share them.

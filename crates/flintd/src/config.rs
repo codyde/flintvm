@@ -47,6 +47,9 @@ pub struct Config {
     /// Daemon-wide default: auto-pause idle VMs (plain VMs, forks, workspaces)
     /// after this many seconds (0 = off; per-VM `idle_secs` overrides).
     pub idle_pause_secs: u64,
+    /// Require confirmed host-entropy reseed (RNDRESEEDCRNG) on restore/fork.
+    /// Off by default: old agents fall back to VMGenID-only with a warning.
+    pub strict_reseed: bool,
     pub budget_mib: u64,
     pub host_mem_mib: u64,
     pub host: crate::host::HostInfo,
@@ -80,6 +83,9 @@ pub struct FileConfig {
     /// Auto-pause idle VMs after this many seconds; 0/absent = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_pause_secs: Option<u64>,
+    /// Reject forks/restores when the agent cannot confirm RNG reseed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_reseed: Option<bool>,
 }
 
 impl FileConfig {
@@ -209,6 +215,16 @@ impl Config {
         let idle_pause_secs = env_u64("FLINT_IDLE_PAUSE_SECS")
             .or(file.idle_pause_secs)
             .unwrap_or(0);
+        let strict_reseed = std::env::var("FLINT_STRICT_RESEED")
+            .ok()
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .or(file.strict_reseed)
+            .unwrap_or(false);
         let image_store = env_path("FLINT_IMAGE_STORE")
             .or_else(|| file.image_store.clone().map(PathBuf::from))
             .unwrap_or_else(flint_image::default_store_dir);
@@ -239,6 +255,7 @@ impl Config {
             init,
             net,
             idle_pause_secs,
+            strict_reseed,
             budget_mib,
             host_mem_mib: host.mem_mib,
             host,
@@ -260,6 +277,14 @@ mod tests {
     fn budget_is_60_percent() {
         assert_eq!(default_budget_mib(16 * 1024), 9_830);
         assert_eq!(default_budget_mib(1024), 614);
+    }
+
+    #[test]
+    fn strict_reseed_file_config_parses() {
+        let cfg: FileConfig = serde_json::from_str(r#"{"strict_reseed":true}"#).unwrap();
+        assert_eq!(cfg.strict_reseed, Some(true));
+        let off: FileConfig = serde_json::from_str(r#"{"strict_reseed":false}"#).unwrap();
+        assert_eq!(off.strict_reseed, Some(false));
     }
 
     #[test]

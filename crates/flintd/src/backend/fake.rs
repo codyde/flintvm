@@ -271,6 +271,7 @@ impl VmmBackend for FakeBackend {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            rng_reseed: Some("confirmed".into()),
         })
     }
 
@@ -1008,6 +1009,7 @@ mod tests {
             fork_env: BTreeMap::new(),
             fork_index: None,
             fork_parent: None,
+            strict_reseed: false,
         }
     }
 

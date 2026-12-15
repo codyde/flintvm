@@ -545,6 +545,7 @@ impl Daemon {
             last_error: None,
             idle_secs: req.idle_secs,
             paused_reason: None,
+            rng_reseed: None,
             timings: None,
         };
         let row = VmRow {
@@ -758,6 +759,7 @@ impl Daemon {
             last_error: None,
             idle_secs: idle_override.or(snap.idle_secs),
             paused_reason: None,
+            rng_reseed: None,
             timings: None,
         };
         // Restores take their command line from the snapshot, not from us.
@@ -903,6 +905,7 @@ impl Daemon {
         row.info.exit_code = None;
         row.info.boot_ms = None;
         row.info.agent = false;
+        row.info.rng_reseed = None;
         row.info.started_at_ms = Some(now_ms());
         row.info.stopped_at_ms = None;
         self.store.update_vm(&row)?;
@@ -957,6 +960,15 @@ impl Daemon {
                 row.info.paused_reason = None;
                 row.info.boot_ms = Some(ready.boot_ms);
                 row.info.agent = ready.agent;
+                row.info.rng_reseed = ready.rng_reseed;
+                if row.info.rng_reseed.as_deref() == Some("vmgenid-only") {
+                    tracing::warn!(
+                        vm = %row.info.name,
+                        image = %row.info.image,
+                        "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                        row.info.image
+                    );
+                }
                 self.store.update_vm(&row)?;
                 self.vm_activity_reset(&id);
                 if let Err(e) = self.start_forwarders(&row, &spec) {
@@ -2033,6 +2045,7 @@ impl Daemon {
             fork_env: row.fork_env.clone(),
             fork_index: row.fork_index,
             fork_parent,
+            strict_reseed: self.cfg.strict_reseed,
         })
     }
 

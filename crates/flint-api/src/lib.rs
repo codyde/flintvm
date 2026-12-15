@@ -216,6 +216,11 @@ pub struct VmInfo {
     /// leaves this unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_reason: Option<String>,
+    /// RNG reseed evidence for a restored/forked VM: `"confirmed"` (agent
+    /// sync applied RNDADDENTROPY + RNDRESEEDCRNG) or `"vmgenid-only"` (old
+    /// agent; kernel VMGenID reseed only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rng_reseed: Option<String>,
     /// Phase breakdown from the create call (not persisted; present on the
     /// response to `POST /v1/vms` and `flint run --timings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

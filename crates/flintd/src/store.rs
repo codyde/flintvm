@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS vms (
     paused_reason TEXT,
     on_fork TEXT,
     fork_env TEXT NOT NULL DEFAULT '{}',
-    fork_index INTEGER
+    fork_index INTEGER,
+    rng_reseed TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -192,6 +193,7 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN on_fork TEXT",
             "ALTER TABLE vms ADD COLUMN fork_env TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE vms ADD COLUMN fork_index INTEGER",
+            "ALTER TABLE vms ADD COLUMN rng_reseed TEXT",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -214,8 +216,8 @@ impl StateStore {
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
                 vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
-                idle_secs,paused_reason,on_fork,fork_env,fork_index)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
+                idle_secs,paused_reason,on_fork,fork_env,fork_index,rng_reseed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
                 i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -231,6 +233,7 @@ impl StateStore {
                 row.on_fork,
                 serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
                 row.fork_index.map(|v| v as i64),
+                i.rng_reseed,
             ],
         )?;
         Ok(())
@@ -244,7 +247,7 @@ impl StateStore {
                 ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
                 workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27,
                 volumes=?28,idle_secs=?29,paused_reason=?30,on_fork=?31,fork_env=?32,
-                fork_index=?33 WHERE id=?1",
+                fork_index=?33,rng_reseed=?34 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -279,6 +282,7 @@ impl StateStore {
                 row.on_fork,
                 serde_json::to_string(&row.fork_env).unwrap_or_else(|_| "{}".into()),
                 row.fork_index.map(|v| v as i64),
+                i.rng_reseed,
             ],
         )?;
         Ok(())
@@ -618,6 +622,7 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
                 .unwrap_or(None)
                 .map(|v| v.max(0) as u64),
             paused_reason: r.get("paused_reason").unwrap_or(None),
+            rng_reseed: r.get("rng_reseed").unwrap_or(None),
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
@@ -704,6 +709,7 @@ mod tests {
                 last_error: None,
                 idle_secs: None,
                 paused_reason: None,
+                rng_reseed: None,
                 timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),

@@ -106,18 +106,18 @@ never written into the image; they are runtime secrets.
 | `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
 | `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
 | `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
-| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [--no-start] [--timings] [--on-fork CMD] [--env K=V]` | restores in parallel; each clone gets a distinct MAC, a confirmed clock/RNG reseed (fail-closed), and the optional post-restore hook (`FLINT_FORK_INDEX`, `FLINT_VM_NAME`, `FLINT_PARENT`) plus `/run/flint/env` overrides; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--timings` prints per-clone copy/insert/spawn/ready/finalize |
+| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [--no-start] [--timings] [--on-fork CMD] [--env K=V]` | restores in parallel; each clone gets a distinct MAC, a confirmed clock/RNG reseed (or VMGenID-only with a warning for old images; `FLINT_STRICT_RESEED=1` fails closed), and the optional post-restore hook (`FLINT_FORK_INDEX`, `FLINT_VM_NAME`, `FLINT_PARENT`) plus `/run/flint/env` overrides; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
 | `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops, resumes a paused VM and keeps it awake while followed; `--vmm` shows VMM events/diagnostics |
 | `build -f Flintfile -t NAME` | build an image from a Flintfile in a throwaway VM (see below); `--no-cache`, `--cpus`, `-m`, `--disk`, `--label` |
 | `pull IMAGE [--refresh]` / `images` | OCI → ext4 with progress bars; `--refresh` deletes the cached build first (e.g. to pick up a newer guest agent); images are shared read-only bases, cloned per VM. `flint pull agent` builds/returns the bundled agent image |
-| `inspect NAME` | full details, `--json` |
+| `inspect NAME` | full details, `--json` (includes `rng_reseed: "confirmed"\|"vmgenid-only"` for restored/forked VMs) |
 | `info` | versions, host, backend, budget, capabilities, `--json` |
 | `events` | SSE stream of state changes, one line per event, `--json`; includes `net.denied` for blocked egress |
 | `net log NAME [--since N] [--limit N]` | recent egress decisions (action, protocol, destination, domain, reason, bytes) |
 | `net policy NAME [SPEC]` | print the live policy, or replace it (`full`, `none`, `dev`, `llm`, `allow:<…>`, JSON) |
 | `daemon status\|start\|stop\|restart\|install\|uninstall` | `install` writes `~/Library/LaunchAgents/com.flint.flintd.plist` |
-| `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`) |
+| `daemon config [ls\|get KEY\|set KEY VALUE]` | `vm_budget`, `kernel`, `rootfs`, `image`, `vmm_bin`, `idle_pause` (e.g. `30m`, `off`), `strict_reseed` (true rejects old agents that cannot confirm RNG reseed) |
 | `doctor` | ✓/✗ for each prerequisite with a fix line; `--json` |
 | `licenses` | bundled/linked third-party components with licenses and corresponding-source links; `--json` |
 | `completions bash\|zsh\|fish\|elvish\|powershell` | |
@@ -194,6 +194,7 @@ use `--on-fork`/`--env` to restart or reconfigure them (see
 | `FLINT_INIT` | guest init (default `/sbin/flint-init`) |
 | `FLINT_SHELL` | shell used by `run`/`shell` (default `/bin/sh`) |
 | `FLINT_BOOT_TIMEOUT_MS` | readiness timeout (default 15000) |
+| `FLINT_STRICT_RESEED` | `1`/`true` requires the guest agent to confirm `RNDADDENTROPY` + `RNDRESEEDCRNG` on restore/fork; old agents fail closed instead of falling back to VMGenID-only with a warning |
 | `FLINT_IDLE_PAUSE_SECS` | daemon-wide default for auto-pausing any idle VM (plain `run` VMs, forks, workspaces) after this many seconds (default off/0; 1800 = 30 min). Per-VM `--idle` overrides; `--idle 0` disables even when this is set. Plain VMs stay off by default because `run -d` services look idle while waiting for requests |
 
 ## API (v1, HTTP/1.1 + JSON over the unix socket)

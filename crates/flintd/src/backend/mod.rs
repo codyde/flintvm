@@ -113,6 +113,9 @@ pub struct StartSpec {
     pub fork_index: Option<u32>,
     /// Parent identifier (`vm/snapshot`) exported as FLINT_PARENT.
     pub fork_parent: Option<String>,
+    /// Reject restores when the guest agent cannot confirm an immediate CRNG
+    /// reseed (old images fall back to VMGenID-only otherwise).
+    pub strict_reseed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +130,8 @@ pub struct Ready {
     pub agent_ready_ms: Option<u64>,
     /// Capability names reported by the guest agent (empty for old agents).
     pub features: Vec<String>,
+    /// RNG reseed evidence: `"confirmed"` or `"vmgenid-only"`.
+    pub rng_reseed: Option<String>,
 }
 
 /// Userspace-net counters used by idle detection.
