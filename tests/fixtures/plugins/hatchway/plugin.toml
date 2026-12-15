@@ -1,0 +1,170 @@
+# Fixture plugin shaped like the design's hatchway example
+# (docs/design/plugins.md, "Manifest v1"): four host programs, one guest
+# image, a delegated login, Keychain items, a scoped flintvmd client and
+# remote config. Fake publisher, fake URLs, fake programs; see ../README.md.
+schema = 1
+name = "hatchway"
+version = "1.2.0"
+release = 12
+min_flintvm = "0.2.0"
+plugin_api = 1
+description = "Connect this Mac as a personal host"
+
+[publisher]
+id = "example.hatchway"
+website = "https://hatchway.example"
+minisign_key = "FIXTURE:hatchway-publisher"  # replaced by a key generated at test time
+team_id = "EXAMPLE123"
+
+[[artifacts]]
+id = "host"
+kind = "executable"
+target = "aarch64-apple-darwin"
+url = "https://hatchway.example/hatchway/releases/1.2.0/hatchway-host"
+sha256 = "127313d10d1e6b4495853634bbd1299c68ac5daff00da42e36e974d91cb9572d"
+
+[[artifacts]]
+id = "vmd-flint"
+kind = "executable"
+target = "aarch64-apple-darwin"
+url = "https://hatchway.example/hatchway/releases/1.2.0/vmd-flint"
+sha256 = "20fb9ddd8c9fadcba2107755dcc76df43ff1b185fdbefe355b8cf5154c570b1d"
+
+[[artifacts]]
+id = "vmlink"
+kind = "executable"
+target = "aarch64-apple-darwin"
+url = "https://hatchway.example/hatchway/releases/1.2.0/vmlink"
+sha256 = "6769b674286cc2b506ec724c977fb806f4f40d1ea78c32892f0c28721a267c9a"
+
+[[artifacts]]
+id = "configd"
+kind = "executable"
+target = "aarch64-apple-darwin"
+url = "https://hatchway.example/hatchway/releases/1.2.0/rungate-configd-mac"
+sha256 = "ad732b3a7a6bfe14539f39d9a476479167555a6e48496ccfef7b6f3db904a4be"
+
+[[artifacts]]
+id = "runner"
+kind = "guest-ext4"
+target = "aarch64-unknown-linux"
+url = "https://hatchway.example/hatchway/releases/1.2.0/runner-arm64.ext4"
+sha256 = "9b9ab04cdbc7ff9ea6cb97c94aca6202c8dd4881513eb0a5b720cca900ad18ff"
+size = 2048
+
+[config.host_name]
+type = "slug"
+default_from = "local-hostname"
+max_length = 32
+
+[config.max_boxes]
+type = "integer"
+min = 1
+max = 4
+default = 4
+
+[config.log_level]
+type = "enum"
+values = ["warn", "info"]
+default = "info"
+
+[auth]
+kind = "delegated-device-v1"
+artifact = "host"
+login_args = ["login", "--protocol", "1"]
+revoke_args = ["revoke", "--protocol", "1"]
+origin = "https://hatchway.example"
+scopes = ["personal-host:enrol"]
+timeout_seconds = 600
+outputs = { label = "slug", pins = "sha256-list" }
+
+[[credentials]]
+id = "runner-identity"
+writer = "auth"
+readers = ["vmlink"]
+
+[[credentials]]
+id = "model-keys"
+writer = "configd"
+readers = []
+
+[[credentials]]
+id = "telemetry-token"
+writer = "configd"
+readers = []
+
+[permissions]
+host_outbound = ["hatchway.example:443"]
+inbound = []
+reports = ["host-capacity", "box-state", "config-ack"]
+remote_config = ["llm.env", "limits.conf", "otel.env", "otel-daemons.env", "llm.upstream"]
+reload = ["vmd-flint"]
+
+[flintvmd]
+service = "vmd-flint"
+scope = "owned"
+operations = [
+  "health", "vm.list", "vm.inspect", "vm.create", "vm.start", "vm.stop",
+  "vm.remove", "vm.logs", "vm.exec", "vm.files.read", "vm.files.write",
+  "snapshot.list", "snapshot.create", "snapshot.remove", "vm.fork",
+  "guest.connect", "guest.tcp", "events.read"
+]
+events = ["vm.ready", "vm.stopped", "vm.removed"]
+guest_vsock_ports = [1024]
+guest_tcp_ports = [22]
+forward = ["127.0.0.1:auto:22"]
+max_vms = "${config.max_boxes}"
+max_cpus_per_vm = 2
+max_total_mem_mib = 4096
+images = ["runner"]
+egress = ["dev", "none"]
+
+[flintvmd.defaults]
+image = "runner"
+egress = "dev"
+env = { CI = "1" }
+
+[[files]]
+path = "config/link.toml"
+format = "toml"
+mode = "0600"
+data = { name = "${auth.label}", hub_addr = "hatchway.example:443", hub_pins = "${auth.pins}", identity_ref = "runner-identity", vmd_socket = "${run}/v.sock", configd_socket = "${run}/c.sock", applied_state = "${state}/applied.json", hub_credentials_backend = "disabled", policy = { allow_exec = true, exec_scope = "owned" } }
+
+[[services]]
+id = "configd"
+artifact = "configd"
+args = ["serve", "--socket", "${run}/c.sock", "--state", "${state}/node"]
+env = { RUST_LOG = "${config.log_level}" }
+restart = "on-failure"
+throttle_seconds = 10
+health = { kind = "report", expect = "ready", timeout_seconds = 15 }
+
+[[services]]
+id = "vmd-flint"
+artifact = "vmd-flint"
+after = ["configd"]
+args = ["--plugin-api", "1", "--listen", "${run}/v.sock", "--db", "${state}/audit.db", "--default-image", "runner", "--limits", "${state}/node/limits.json"]
+env = { RUST_LOG = "${config.log_level}" }
+restart = "on-failure"
+throttle_seconds = 10
+health = { kind = "report", expect = "daemon-ready", timeout_seconds = 20 }
+
+[[services]]
+id = "vmlink"
+artifact = "vmlink"
+after = ["vmd-flint", "configd"]
+args = ["run", "--config", "${config_dir}/link.toml"]
+env = { RUST_LOG = "${config.log_level}" }
+restart = "on-failure"
+throttle_seconds = 15
+health = { kind = "report", expect = "connected", timeout_seconds = 60 }
+
+[upgrade]
+strategy = "drain-and-replace"
+drain_seconds = 30
+retain_previous = 1
+state_schema = 1
+
+[uninstall]
+revoke = true
+retain = ["state/audit.db"]

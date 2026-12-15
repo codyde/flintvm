@@ -16,6 +16,7 @@ members = [
     "crates/flint-agent-client",
     "crates/flintd",
     "crates/flint",
+    "crates/flintvm-plugin",
 ]
 
 [workspace.package]

@@ -34,7 +34,7 @@ attached separately) and as standalone assets next to the binary tarball
 ## Rust dependencies (linked into the binaries)
 
 The Rust dependency graphs of the main workspace and the guest-agent workspace
-contain 198 third-party crates. Every license expression is composed of
+contain 262 third-party crates. Every license expression is composed of
 permissive or notice-preserving licenses; there is no GPL/AGPL dependency in the
 shipped Rust binaries. The complete list (crate, version, license expression,
 repository) is in [third_party/dependency-licenses.tsv](third_party/dependency-licenses.tsv);
@@ -50,6 +50,11 @@ Notable entries:
 - `r-efi` — MIT OR Apache-2.0 OR LGPL-2.1-or-later (flint uses the MIT/Apache
   option).
 - `smoltcp` 0.12.0 — 0BSD.
+- `minisign-verify` 0.3.2 — MIT (plugin signature verification). The
+  `minisign` signing and `rcgen` certificate crates and their dependencies are
+  used only by tests and the
+  publisher fixture tool (`flintvm-plugin` feature `fixtures`) and are not
+  linked into shipped binaries.
 - `unicode-ident` — (MIT OR Apache-2.0) AND Unicode-3.0.
 - `zlib-rs`, `miniz_oxide`, `ryu`, `dunce`, `zstd-sys` — Zlib / BSL-1.0 /
   CC0-1.0 / BSD-2-Clause / BSD-3-Clause style permissive terms.
