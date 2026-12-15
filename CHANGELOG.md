@@ -8,6 +8,24 @@ All notable changes to flint are documented here. The format follows
 
 ### Added
 
+- **`flint run -d IMAGE` runs the image's ENTRYPOINT + CMD as a supervised main
+  service, like `docker run -d`.** The guest agent (PID 1) starts and supervises
+  the process; output goes to the guest console (`flint logs`); `flint inspect`
+  reports `service: running` / `service: exited(CODE)` and its exit code/restart
+  count. The OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` (name or
+  `uid:gid` via `/etc/passwd`/`/etc/group`) and `StopSignal` are honoured;
+  `ExposedPorts` prints a `--publish` hint when not mapped. Trailing args
+  replace CMD (keeping ENTRYPOINT), `--entrypoint CMD` replaces ENTRYPOINT,
+  `--restart no|on-failure|always` supervises restarts (default `no`), and
+  `--no-cmd` boots an exec-driven VM with no service. Single-shell image CMDs
+  (`/bin/sh`, `bash`, …; alpine/ubuntu/agent) are treated as "no service" for
+  `-d`; foreground `flint run` is unchanged and `flint build`/workspace VMs never
+  start a service. Snapshots/forks restore a running service and its supervision
+  state; images with an older guest agent fail with a `flint pull IMAGE
+  --refresh` hint. Additive agent ops `service_start` / `service_status` and a
+  `"service"` entry in `AGENT_FEATURES`. E2E covers Postgres + psql, fork of a
+  running Postgres, override args/`--entrypoint`, `--no-cmd`, non-root User,
+  nginx `--publish`+curl, the ExposedPorts hint and `--restart on-failure`.
 - **Idle auto-pause for every VM, not just workspaces.** `flint run --idle SECS`
   and `flint fork --idle SECS` (plus `workspace fork --idle`) set a per-VM
   timeout (`0`/`off` disables; `30s`/`30m`/`1h` accepted); forks inherit the
@@ -133,6 +151,15 @@ All notable changes to flint are documented here. The format follows
   and non-fatal no-op paths; `cargo test -p flint-vmm` 77/77 passed and
   `tests/e2e-mac.sh` 36/36 passed (after merging main, including the 4-vCPU
   workspace warm-stop/fork/diff/pull step added by lane/vmm).
+- Service supervision tests: `crates/flint-agent` 48/48 (service lifecycle
+  running/exited status, `on-failure` restart, default SIGTERM stop, StopSignal
+  parsing, env parsing); `cargo test -p flintd -p flint -p flint-client` passed
+  (52+16+11+9+4 tests) plus `flint-proto`, `flint-api`, `flint-image`; real-HVF
+  `tests/e2e-mac.sh` **49/49 passed** on the M1 Pro (merged with `lane/cli`) with the new `run -d`
+  service steps (Postgres+psql, fork of running Postgres, override args,
+  `--entrypoint`, `--no-cmd`, non-root User + WorkingDir, nginx
+  `--publish`+curl, ExposedPorts hint, on-failure restart, stop/start cold
+  service restart).
 
 ## [0.1.3] - 2026-12-14
 

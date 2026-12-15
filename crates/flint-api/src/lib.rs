@@ -222,6 +222,104 @@ impl std::str::FromStr for PortMapping {
     }
 }
 
+/// Restart policy for the VM's supervised main service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RestartPolicy {
+    /// Do not restart (default, like `docker run`).
+    #[default]
+    #[serde(rename = "no")]
+    No,
+    /// Restart only after a non-zero exit or signal.
+    #[serde(rename = "on-failure")]
+    OnFailure,
+    /// Always restart.
+    #[serde(rename = "always")]
+    Always,
+}
+
+impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestartPolicy::No => "no",
+            RestartPolicy::OnFailure => "on-failure",
+            RestartPolicy::Always => "always",
+        }
+    }
+}
+
+impl fmt::Display for RestartPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RestartPolicy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "no" => Ok(RestartPolicy::No),
+            "on-failure" => Ok(RestartPolicy::OnFailure),
+            "always" => Ok(RestartPolicy::Always),
+            other => Err(format!(
+                "unknown restart policy {other:?} (use no, on-failure or always)"
+            )),
+        }
+    }
+}
+
+/// How the daemon configures and starts the VM's main service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ServiceSpec {
+    /// Final argv (entrypoint + cmd/args) executed as the service.
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceState {
+    Running,
+    Exited,
+}
+
+/// Last known status of the VM's supervised main service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub state: ServiceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub restarts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ServiceStatus {
+    /// Compact status shown by `flint inspect` (`running`, `exited(1)`).
+    pub fn status_text(&self) -> String {
+        match self.state {
+            ServiceState::Running => "running".to_string(),
+            ServiceState::Exited => match self.exit_code {
+                Some(code) => format!("exited({code})"),
+                None => "exited".to_string(),
+            },
+        }
+    }
+}
+
 /// `GET /v1/vms/{key}/ports` response.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortList {
@@ -263,6 +361,15 @@ pub struct VmInfo {
     pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Ports the image exposes (OCI `ExposedPorts`, informational).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    /// Main service configuration when the VM was created with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_spec: Option<ServiceSpec>,
+    /// Last known state of the main service (`running` / `exited(N)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
     /// Working directory for exec/shell (from the image config or a request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
@@ -607,6 +714,15 @@ pub struct CreateVmRequest {
     pub rootfs: Option<String>,
     #[serde(default)]
     pub cmd: Vec<String>,
+    /// Override the image ENTRYPOINT (an empty vec clears it). `None` keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
+    /// Do not run the image command as the VM's main service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_cmd: bool,
+    /// Restart policy for the main service (default `no`).
+    #[serde(default)]
+    pub restart: RestartPolicy,
     /// Boot immediately (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<bool>,
@@ -696,6 +812,14 @@ pub struct SnapshotInfo {
     /// The source VM's effective command (image default or explicit).
     #[serde(default)]
     pub cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
+    /// Main service configuration inherited by forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_spec: Option<ServiceSpec>,
+    /// Service status at snapshot time (refreshed after restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
     /// Per-VM idle auto-pause timeout of the source VM (inherited by forks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
@@ -865,6 +989,12 @@ pub struct ImageConfigInfo {
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// OCI `StopSignal` (name like `SIGTERM` or a number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    /// OCI `ExposedPorts` (e.g. `80/tcp`), informational.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_ports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -135,9 +135,19 @@ pub struct RunArgs {
     /// Image to boot (default: the daemon's default image, alpine).
     #[arg(value_name = "IMAGE")]
     pub image: Option<String>,
-    /// Command to run; without it you get a shell.
+    /// Command to run; without it you get a shell. With -d, these replace the
+    /// image CMD (the image ENTRYPOINT is kept).
     #[arg(last = true, value_name = "CMD", num_args = 0.., allow_hyphen_values = true)]
     pub cmd: Vec<String>,
+    /// Override the image ENTRYPOINT (one executable; pass "" to clear it).
+    #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
+    pub entrypoint: Option<String>,
+    /// Do not start the image command as the VM's main service (exec-driven).
+    #[arg(long)]
+    pub no_cmd: bool,
+    /// Restart policy for the main service: no, on-failure or always.
+    #[arg(long, value_name = "POLICY", default_value = "no", value_parser = parse_restart)]
+    pub restart: flint_api::RestartPolicy,
     /// Name the VM (default: a friendly random name).
     #[arg(short = 'n', long)]
     pub name: Option<String>,
@@ -180,6 +190,10 @@ pub struct RunArgs {
     /// Print a phase breakdown (image, disk, boot, exec, cleanup).
     #[arg(long)]
     pub timings: bool,
+}
+
+fn parse_restart(value: &str) -> Result<flint_api::RestartPolicy, String> {
+    value.parse()
 }
 
 #[derive(Args, Debug)]

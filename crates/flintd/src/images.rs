@@ -28,6 +28,10 @@ pub struct ResolvedImage {
     pub env: BTreeMap<String, String>,
     pub workdir: Option<String>,
     pub user: Option<String>,
+    /// OCI `StopSignal` (used to stop the supervised main service).
+    pub stop_signal: Option<String>,
+    /// OCI `ExposedPorts` (informational; `flint run -d` hints `--publish`).
+    pub exposed_ports: Vec<String>,
 }
 
 pub type ProgressFn = Arc<dyn Fn(ImageProgress) + Send + Sync>;
@@ -339,6 +343,8 @@ impl OciImageStore {
             env,
             workdir: meta.config.working_dir.clone(),
             user: meta.config.user.clone(),
+            stop_signal: meta.config.stop_signal.clone(),
+            exposed_ports: meta.config.exposed_ports.clone(),
         })
     }
 }
@@ -401,6 +407,8 @@ impl ImageStore for OciImageStore {
                 env,
                 workdir: meta.config.working_dir.clone().or(Some("/".into())),
                 user: meta.config.user.clone(),
+                stop_signal: meta.config.stop_signal.clone(),
+                exposed_ports: meta.config.exposed_ports.clone(),
             });
         }
         self.ensure_current(reference).await?;
@@ -711,6 +719,8 @@ impl ImageStore for LocalImageStore {
             env: dev_env(),
             workdir: Some("/".into()),
             user: None,
+            stop_signal: None,
+            exposed_ports: Vec::new(),
         })
     }
 
