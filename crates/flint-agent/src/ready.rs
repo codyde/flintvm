@@ -159,11 +159,11 @@ mod tests {
 
     #[test]
     fn ready_frame_body_has_the_documented_fields() {
-        let ev = Event::agent_ready_with_features("0.3.0", 42, "boot-id", AGENT_FEATURES);
+        let ev = Event::agent_ready_with_features("0.3.1", 42, "boot-id", AGENT_FEATURES);
         let frame = flint_proto::encode(&ev).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&frame[4..]).unwrap();
         assert_eq!(v["kind"], "ready");
-        assert_eq!(v["version"], "0.3.0");
+        assert_eq!(v["version"], "0.3.1");
         assert_eq!(v["uptime_ms"], 42);
         assert_eq!(v["boot_id"], "boot-id");
         assert!(v["features"]

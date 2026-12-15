@@ -103,5 +103,5 @@ under 1 GiB unless a test needs more, and clean up VMs you start.
 2. **Lanes in parallel:** VMM (flintvm-vmm), guest (agent + images), daemon + CLI (DX), docs.
 3. **Integration:** `flintvm run alpine -- echo hi` end to end; fork; snapshot; pools.
 4. **Hardening and release:** tests, soak, locked-screen gates, install script,
-   Homebrew formula, v0.3.0.
+   Homebrew formula, v0.3.1.
 5. **Stretch:** hatchway driver (in hatchway's own repo).

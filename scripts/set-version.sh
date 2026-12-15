@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.3.0
-#   scripts/set-version.sh 0.3.0 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.3.1
+#   scripts/set-version.sh 0.3.1 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and

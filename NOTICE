@@ -92,7 +92,7 @@ rust-vmm and other Rust crates
 ================================================================================
 
 flint links Rust crates from rust-vmm (https://github.com/rust-vmm), including
-vm-fdt 0.3.0 (Apache-2.0 OR BSD-3-Clause), vm-superio 0.8.2
+vm-fdt 0.3.1 (Apache-2.0 OR BSD-3-Clause), vm-superio 0.8.2
 (Apache-2.0 OR BSD-3-Clause) and related virtio/vhost building blocks, under
 their respective permissive licenses (Apache-2.0 / MIT / BSD-3-Clause).
 

@@ -1465,7 +1465,7 @@ pub fn check_compat(m: &Manifest, flintvm_version: &str) -> Result<()> {
             format!("cannot parse this flintvm's version: {e}"),
         )
     })?;
-    // Compare release numbers only: a 0.3.0-dev build satisfies min 0.3.0.
+    // Compare release numbers only: a 0.3.1-dev build satisfies min 0.3.1.
     let have_release = semver::Version::new(have.major, have.minor, have.patch);
     if have_release < need {
         return Err(Error::new(
@@ -1514,8 +1514,8 @@ mod tests {
         let order: Vec<&str> = m.start_order().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(order, ["configd", "vmd-flint", "vmlink"]);
         check(&hello()).unwrap();
-        check_compat(&m, "0.3.0").unwrap();
-        check_compat(&m, "0.3.0-dev").unwrap();
+        check_compat(&m, "0.3.1").unwrap();
+        check_compat(&m, "0.3.1-dev").unwrap();
         assert_eq!(
             check_compat(&m, "0.1.9").unwrap_err().code,
             code::FLINTVM_TOO_OLD

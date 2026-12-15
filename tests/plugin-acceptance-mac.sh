@@ -299,7 +299,7 @@ for k, val in {
 import re
 assert not re.search(r"@[A-Z0-9_]+@", t), "unfilled placeholders"
 t = t.replace('name = "hatchway"', 'name = "hatchway-acceptance"', 1)
-t = t.replace('min_flintvm = "0.3.0"', f'min_flintvm = "{flintvm}"')
+t = t.replace('min_flintvm = "0.3.1"', f'min_flintvm = "{flintvm}"')
 t = t.replace('"--hub", "https://hatchway.run"', f'"--hub", "http://127.0.0.1:{hubp}"')
 # Never adopt this Mac's real `hosts connect` enrolment (adoption stops its
 # vmlink agent): the helper looks for one in an empty directory instead.
