@@ -101,7 +101,7 @@ snapshot never leaves a half-written directory. Restore maps `memory.bin` with
 `MAP_PRIVATE`, which is what makes forks share clean pages. Diff layers store
 only dirty pages (`dirty.idx` + packed pages) against an immutable parent.
 Restore emits a vsock transport reset so each clone starts with a clean agent
-connection. 0.1 snapshots VMs with at most 2 vCPUs; more are refused.
+connection. Snapshots, forks and warm stop support VMs with at most 4 vCPUs; more are refused.
 Details and the numbers are in
 [snapshots-and-forks.md](snapshots-and-forks.md).
 

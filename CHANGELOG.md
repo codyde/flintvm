@@ -30,6 +30,13 @@ All notable changes to flint are documented here. The format follows
   copy-on-write memory and agent-held secrets are untouched; the fail-closed
   pre-snapshot secret scrub is unchanged for snapshots/warm stops. VMM control
   `{"op":"stats"}` exposes userspace-net byte/connection counters.
+- **Snapshots, forks and warm stops now support 3- and 4-vCPU VMs** (up from 2).
+  5+ vCPUs are refused with a clear error that names the 4-vCPU limit. Multi-vCPU
+  capture/restore keeps one `VcpuCheckpoint` per core (including an `offline`
+  marker for cores parked in PSCI CPU_OFF), restores all GIC redistributors and
+  per-vCPU ICC/vtimer state, re-applies device IRQ lines, and forces the vtimer
+  unmasked so idle secondary cores cannot restore with a dead timer. Workspaces
+  can be created with `--cpus` up to 4, and the MCP schema allows 4 vCPUs.
 
 ### Performance
 
@@ -60,13 +67,32 @@ All notable changes to flint are documented here. The format follows
   `mincore`: 0 resident pages, no sudo/copy), warm+cold p50/p95 at 1/2/4 vCPU
   and configurable RAM, and cold fork-8 fan-out, plus cold-restore breakdown
   fields in `Restore-breakdown` (`prefetch`).
+- **4-vCPU snapshot/restore/fork measurements** on the merged code: cold boot
+  p50 174.3 ms, warm restore p50 18.5 ms (n=50), fork-8 wall median 35.3 ms at
+  4 vCPU / 512 MiB; 30 busy + 30 idle snapshot→restore→fork cycles at 4 vCPU
+  after the merge (and 30 each at 1/2/3/4 vCPU before it) all passed
+  (`docs/benchmarks.md`).
+
+### Fixed
+
+- **PSCI CPU_OFF / CPU_ON on secondary vCPUs.** CPU_OFF previously returned
+  `NOT_SUPPORTED`, which made Linux BUG in `cpu_die()`; offline cores are now
+  parked (still participating in snapshot/pause rendezvous) and restored
+  offline, and a later CPU_ON resets the core to its architectural reset state
+  with the shared CNTVCT offset before starting it. PSCI AFFINITY_INFO reports
+  ON/OFF so hotplug does not wait for a timeout.
+- **Secondary-core vtimer restore.** Restored vCPUs are unmasked even if the
+  snapshot captured `vtimer_mask=true` mid timer activation, matching the reset
+  path and preventing a wedged timer/RCU stall on idle cores.
+- **Snapshot/fork error text** no longer mentions a stale version number.
 
 ### Tests
 
 - 8 unit tests in `crates/vmm/src/memory_prefetch.rs` for extent discovery,
   hole skipping, chunk/worker planning, asynchronous prefetch, warm-cache skip
   and non-fatal no-op paths; `cargo test -p flint-vmm` 77/77 passed and
-  `tests/e2e-mac.sh` 35/35 passed (after merging main).
+  `tests/e2e-mac.sh` 36/36 passed (after merging main, including the 4-vCPU
+  workspace warm-stop/fork/diff/pull step added by lane/vmm).
 
 ## [0.1.3] - 2026-12-14
 

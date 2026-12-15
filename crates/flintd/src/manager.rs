@@ -21,6 +21,11 @@ use crate::images::{ImageStore, LocalImageStore, OciImageStore};
 use crate::store::{StateStore, VmRow, WorkspaceRow};
 use crate::{fsutil, names};
 
+/// Highest vCPU count a snapshot, fork or warm stop supports. Snapshot state
+/// captures one `VcpuCheckpoint` per core and restores all GIC redistributors;
+/// more cores than this is refused before the VMM is asked to snapshot.
+pub const MAX_SNAPSHOT_VCPUS: u32 = 4;
+
 /// Removes a half-created VM directory if the create fails before the row is
 /// inserted (an error after insert is handled by `remove_vm`).
 struct DirGuard {
@@ -1593,12 +1598,14 @@ impl Daemon {
             ))
             .with_hint(format!("start it: `flint start {}`", row.info.name)));
         }
-        if row.info.cpus > 2 {
+        if row.info.cpus > MAX_SNAPSHOT_VCPUS {
             return Err(DaemonError::conflict(format!(
-                "VM {} has {} vCPUs; snapshots and forks support at most 2 in 1.0",
+                "VM {} has {} vCPUs; snapshots and forks support at most {MAX_SNAPSHOT_VCPUS}",
                 row.info.name, row.info.cpus
             ))
-            .with_hint("recreate it with `--cpus 2` (the default) to snapshot or fork"));
+            .with_hint(format!(
+                "recreate it with `--cpus {MAX_SNAPSHOT_VCPUS}` or fewer to snapshot or fork"
+            )));
         }
         // A snapshot carries the VM labels so forks inherit provenance.
         let mut labels = row.info.labels.clone();
@@ -1799,7 +1806,7 @@ impl Daemon {
             }
             Err(e) => return Err(e),
         };
-        // Resources are fixed by the snapshot in 1.0; accept the flags only
+        // Resources are fixed by the snapshot; accept the flags only
         // when they match so scripts can be explicit without silently differing.
         if let Some(cpus) = req.cpus
             && cpus != snap.cpus
@@ -1810,7 +1817,7 @@ impl Daemon {
                     snap.cpus,
                     if snap.cpus == 1 { "" } else { "s" }
                 ))
-                .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
+                .with_hint("fork resources are fixed by the snapshot; snapshot a VM with the size you want"));
             }
         }
         if let Some(mem) = req.mem_mib
@@ -1822,7 +1829,7 @@ impl Daemon {
                     format_mib(snap.mem_mib),
                     format_mib(mem)
                 ))
-                .with_hint("fork resources are fixed by the snapshot in 1.0; snapshot a VM with the size you want"));
+                .with_hint("fork resources are fixed by the snapshot; snapshot a VM with the size you want"));
             }
         }
         if snap.volumes.iter().any(|v| !v.read_only) && req.allow_shared_writes != Some(true) {
@@ -2872,14 +2879,14 @@ impl Daemon {
             .with_hint("pick another name, or remove the existing one first"));
         }
         if let Some(cpus) = req.cpus
-            && cpus > 2
+            && cpus > MAX_SNAPSHOT_VCPUS
         {
-            return Err(DaemonError::bad_request(
-                "workspaces support at most 2 vCPUs in 1.0",
-            )
-            .with_hint(
-                "warm stop and fork restore need the 1.0 2-vCPU snapshot limit; use `--cpus 2` (or a plain VM for more)",
-            ));
+            return Err(DaemonError::bad_request(format!(
+                "workspaces support at most {MAX_SNAPSHOT_VCPUS} vCPUs"
+            ))
+            .with_hint(format!(
+                "warm stop and fork use snapshots, which support at most {MAX_SNAPSHOT_VCPUS} vCPUs; use `--cpus {MAX_SNAPSHOT_VCPUS}` or fewer",
+            )));
         }
         for s in req.secrets.keys() {
             if !crate::workspace::valid_secret_name(s) {
@@ -3170,10 +3177,13 @@ impl Daemon {
             self.resume_vm(&row.info.id).await?;
         }
         let _act = self.activity_guard(&row.info.id);
-        if row.info.cpus > 2 {
+        if row.info.cpus > MAX_SNAPSHOT_VCPUS {
             return Err(DaemonError::conflict(format!(
-                "workspace {name} has {} vCPUs; stop/fork snapshots support at most 2 in 1.0",
+                "workspace {name} has {} vCPUs; stop/fork snapshots support at most {MAX_SNAPSHOT_VCPUS}",
                 row.info.cpus
+            ))
+            .with_hint(format!(
+                "use a workspace with at most {MAX_SNAPSHOT_VCPUS} vCPUs (or a plain VM)",
             )));
         }
         if cold {
@@ -3317,10 +3327,13 @@ impl Daemon {
             .get_vm(&w.vm_id)?
             .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
         let _act = self.activity_guard(&row.info.id);
-        if row.info.cpus > 2 {
+        if row.info.cpus > MAX_SNAPSHOT_VCPUS {
             return Err(DaemonError::conflict(format!(
-                "workspace {name} has {} vCPUs; forks support at most 2 in 1.0",
+                "workspace {name} has {} vCPUs; forks support at most {MAX_SNAPSHOT_VCPUS}",
                 row.info.cpus
+            ))
+            .with_hint(format!(
+                "use a workspace with at most {MAX_SNAPSHOT_VCPUS} vCPUs (or a plain VM)",
             )));
         }
         let snap_name = self.unique_internal_snapshot_name(&row.info.id, "ws-fork");
@@ -4653,7 +4666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshots_refuse_more_than_two_vcpus() {
+    async fn snapshots_refuse_more_than_four_vcpus() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon(dir.path());
         let vm = d
@@ -4664,18 +4677,58 @@ mod tests {
             .await
             .unwrap();
         // create clamps requested vCPUs to the host's core count, and small CI
-        // runners have 2-4 cores. Force the stored value so this test exercises
+        // runners have fewer cores. Force the stored value so this test exercises
         // the snapshot guard rather than the host's CPU count.
         let mut row = d.resolve_vm(&vm.name).unwrap();
-        row.info.cpus = 3;
+        row.info.cpus = 5;
         d.store.update_vm(&row).unwrap();
         let err = d
             .snapshot_vm(&vm.name, Some("s".into()), BTreeMap::new())
             .await
             .unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
-        assert!(err.body.error.contains("at most 2"), "{}", err.body.error);
-        assert!(err.body.hint.unwrap().contains("--cpus 2"));
+        assert!(err.body.error.contains("at most 4"), "{}", err.body.error);
+        assert!(!err.body.error.contains("1.0"), "{}", err.body.error);
+        assert!(err.body.hint.unwrap().contains("--cpus 4"));
+    }
+
+    #[tokio::test]
+    async fn snapshots_allow_four_vcpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let vm = d
+            .create_vm(CreateVmRequest {
+                cpus: Some(4),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut row = d.resolve_vm(&vm.name).unwrap();
+        row.info.cpus = 4;
+        d.store.update_vm(&row).unwrap();
+        let snap = d
+            .snapshot_vm(&vm.name, Some("s4".into()), BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(snap.cpus, 4);
+    }
+
+    #[tokio::test]
+    async fn workspaces_refuse_more_than_four_vcpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let err = d
+            .create_workspace(WorkspaceCreateRequest {
+                name: "toobig".into(),
+                image: Some("base".into()),
+                cpus: Some(5),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.body.error.contains("at most 4"), "{}", err.body.error);
+        assert!(!err.body.error.contains("1.0"), "{}", err.body.error);
     }
 
     #[tokio::test]
