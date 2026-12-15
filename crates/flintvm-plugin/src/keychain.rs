@@ -10,6 +10,9 @@
 use crate::error::{Error, Result, code};
 
 pub const SERVICE: &str = "org.flintvm.plugin";
+/// Publisher and index signing keys (`flintvm plugin sign`, `index add`):
+/// account = publisher ID, or `index`.
+pub const SIGNING_SERVICE: &str = "org.flintvm.plugin-signing";
 
 pub trait SecretStore: Send + Sync {
     fn put(&self, account: &str, value: &[u8]) -> Result<()>;
@@ -33,9 +36,23 @@ pub fn default_store() -> Result<Box<dyn SecretStore>> {
     platform()
 }
 
+/// The signing-key store: the login Keychain on macOS, none elsewhere.
+pub fn signing_store() -> Option<Box<dyn SecretStore>> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(dir) = std::env::var_os("FLINTVM_PLUGIN_TEST_KEYCHAIN").filter(|d| !d.is_empty()) {
+        return Some(Box::new(test_store::DirStore(
+            std::path::PathBuf::from(dir).join("signing"),
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    return Some(Box::new(macos::LoginKeychain(SIGNING_SERVICE)));
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn platform() -> Result<Box<dyn SecretStore>> {
-    Ok(Box::new(macos::LoginKeychain))
+    Ok(Box::new(macos::LoginKeychain(SERVICE)))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -82,7 +99,9 @@ mod macos {
     /// errSecInteractionNotAllowed, errSecAuthFailed: locked or denied.
     const LOCKED: [i32; 2] = [-25308, -25293];
 
-    pub struct LoginKeychain;
+    /// Generic-password items under one service. Items a binary adds trust
+    /// that binary; other apps are asked first.
+    pub struct LoginKeychain(pub &'static str);
 
     fn fail(what: &str, e: security_framework::base::Error) -> Error {
         if LOCKED.contains(&e.code()) {
@@ -100,17 +119,17 @@ mod macos {
 
     impl SecretStore for LoginKeychain {
         fn put(&self, account: &str, value: &[u8]) -> Result<()> {
-            passwords::set_generic_password(SERVICE, account, value).map_err(|e| fail("write", e))
+            passwords::set_generic_password(self.0, account, value).map_err(|e| fail("write", e))
         }
         fn get(&self, account: &str) -> Result<Option<Vec<u8>>> {
-            match passwords::get_generic_password(SERVICE, account) {
+            match passwords::get_generic_password(self.0, account) {
                 Ok(v) => Ok(Some(v)),
                 Err(e) if e.code() == NOT_FOUND => Ok(None),
                 Err(e) => Err(fail("read", e)),
             }
         }
         fn delete(&self, account: &str) -> Result<()> {
-            match passwords::delete_generic_password(SERVICE, account) {
+            match passwords::delete_generic_password(self.0, account) {
                 Ok(()) => Ok(()),
                 Err(e) if e.code() == NOT_FOUND => Ok(()),
                 Err(e) => Err(fail("delete", e)),

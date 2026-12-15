@@ -1071,3 +1071,25 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     let vm: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(vm["ports"][0]["bind"], "0.0.0.0");
 }
+
+#[test]
+fn a_closed_stdout_pipe_exits_quietly() {
+    use std::io::Read;
+    use std::process::Stdio;
+    // `flintvm completions zsh | head -c 10`: the reader goes away early.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
+        .args(["completions", "zsh"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 10];
+    child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(141), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
