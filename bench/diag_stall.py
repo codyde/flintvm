@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-VMM = REPO / "target" / "release" / "flint-vmm"
+VMM = REPO / "target" / "release" / "flintvm-vmm"
 STORE = Path.home() / "flint" / "work" / "bench" / "store"
 WORK = Path("/tmp/flint-stall-probe")
 WORK.mkdir(parents=True, exist_ok=True)

@@ -180,8 +180,8 @@ jobs:
             test -s "$f" || { echo "missing corresponding-source artifact: $f"; exit 1; }
           done
           tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
-          codesign --verify --strict "$RUNNER_TEMP"/flint-*-darwin-arm64/bin/flint-vmm
-          codesign -d --entitlements - "$RUNNER_TEMP"/flint-*-darwin-arm64/bin/flint-vmm 2>&1 \
+          codesign --verify --strict "$RUNNER_TEMP"/flintvm-*-darwin-arm64/bin/flintvm-vmm
+          codesign -d --entitlements - "$RUNNER_TEMP"/flintvm-*-darwin-arm64/bin/flintvm-vmm 2>&1 \
             | grep com.apple.security.hypervisor
 
       - name: Create or update the GitHub release
@@ -193,7 +193,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             # Always create a draft: a maintainer reviews the assets and
             # publishes it from the GitHub UI/CLI.
-            gh release create "$TAG" --draft --title "flint $VERSION" --generate-notes
+            gh release create "$TAG" --draft --title "flintvm $VERSION" --generate-notes
           fi
           # Never replace a tarball that is already attached: releases cut on a
           # Mac with the HVF end-to-end suite are authoritative, and this job's
@@ -209,7 +209,7 @@ jobs:
               dist/e2fsprogs-NOTICE dist/RELEASE_NOTES.md
           else
             gh release upload "$TAG" \
-              dist/flint-*.tar.gz dist/flint-*.tar.gz.sha256 \
+              dist/flintvm-*.tar.gz dist/flintvm-*.tar.gz.sha256 \
               dist/flint-kernel-*-source.tar.xz dist/flint-kernel-*-source.tar.xz.sha256 \
               dist/flint-kernel-*-source-metadata.tar.xz dist/flint-kernel-*-source-metadata.tar.xz.sha256 \
               dist/e2fsprogs-*.tar.xz dist/e2fsprogs-*.tar.xz.sha256 \

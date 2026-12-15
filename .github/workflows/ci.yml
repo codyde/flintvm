@@ -137,18 +137,18 @@ jobs:
 
       - name: Build and boot end to end
         env:
-          FLINT_ASSETS: ${{ vars.FLINT_ASSETS }}
+          FLINTVM_ASSETS: ${{ vars.FLINT_ASSETS }}
           M1_TIMEOUT: 1200s
         run: |
           rustup target add aarch64-unknown-linux-musl
           cargo build --release -p flint -p flintd -p flint-vmm-bin
-          codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm
+          codesign -s - -f --entitlements flint.entitlements target/release/flintvm-vmm
           crates/flint-agent/scripts/e2e.sh
 
       - name: CLI end-to-end (isolated data dir)
         env:
-          FLINT_ASSETS: ${{ vars.FLINT_ASSETS }}
-          FLINT_KERNEL: ${{ vars.FLINT_KERNEL }}
+          FLINTVM_ASSETS: ${{ vars.FLINT_ASSETS }}
+          FLINTVM_KERNEL: ${{ vars.FLINT_KERNEL }}
         run: |
           crates/flint-agent/scripts/build-agent.sh
-          FLINT_AGENT="$PWD/dist/flint-agent-aarch64" tests/e2e-mac.sh
+          FLINTVM_AGENT="$PWD/dist/flint-agent-aarch64" tests/e2e-mac.sh

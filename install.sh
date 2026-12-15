@@ -1,38 +1,49 @@
 #!/bin/sh
-# Install flint on Apple silicon macOS — no sudo, no package manager.
+# Install flintvm (formerly flint) on Apple silicon macOS — no sudo, no
+# package manager.
 #
 #   curl -fsSL https://flint.hatchway.run/install.sh | sh
-#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.1.3
+#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.2.0
 #
 # Installer for a local tarball (used by the release test):
 #
-#   FLINT_INSTALL_FROM=./dist/flint-0.1.3-darwin-arm64.tar.gz sh install.sh
+#   FLINTVM_INSTALL_FROM=./dist/flintvm-0.2.0-darwin-arm64.tar.gz sh install.sh
 #
-# Environment:
-#   FLINT_VERSION        version to install (default: the latest GitHub release)
-#   FLINT_PREFIX         install prefix (default: ~/.flint; bin/ and share/flint/)
-#   FLINT_INSTALL_FROM   local tarball path or URL instead of a GitHub release
-#   FLINT_REPO           GitHub repository (default: codyde/flint)
-#   FLINT_RELEASE_BASE   full release download base URL (overrides FLINT_REPO)
-#   FLINT_DIST_URL       self-hosted distribution root serving `latest` and
-#                        `v<version>/<tarball>[.sha256]` (default below); set it
-#                        to `github` to use GitHub releases of FLINT_REPO instead
-#   FLINT_ALLOW_UNVERIFIED=1  accept a tarball with no .sha256 (not recommended)
-#   FLINT_NO_MODIFY_PATH=1   skip shell setup (automatic for ~/.flint only)
+# Environment (the FLINT_* names from flint 0.1 still work as a fallback):
+#   FLINTVM_VERSION        version to install (default: the latest release)
+#   FLINTVM_PREFIX         install prefix (default: ~/.flintvm; bin/ and share/flintvm/)
+#   FLINTVM_INSTALL_FROM   local tarball path or URL instead of a release
+#   FLINTVM_REPO           GitHub repository (default: codyde/flint)
+#   FLINTVM_RELEASE_BASE   full release download base URL (overrides FLINTVM_REPO)
+#   FLINTVM_DIST_URL       self-hosted distribution root serving `latest` and
+#                          `v<version>/<tarball>[.sha256]` (default below); set it
+#                          to `github` to use GitHub releases of FLINTVM_REPO instead
+#   FLINTVM_ALLOW_UNVERIFIED=1  accept a tarball with no .sha256 (not recommended)
+#   FLINTVM_NO_MODIFY_PATH=1   skip shell setup (automatic for ~/.flintvm only)
 #
 # What it does: checks macOS 15+ on arm64, downloads the tarball, verifies its
-# sha256, installs into <prefix>/bin + <prefix>/share/flint, keeps flint-vmm's
-# hypervisor entitlement (re-signing ad hoc if needed), and prints next steps.
+# sha256, installs into <prefix>/bin + <prefix>/share/flintvm, keeps
+# flintvm-vmm's hypervisor entitlement (re-signing ad hoc if needed), moves a
+# flint 0.1 store from ~/.flint to ~/.flintvm, points the PATH lines an older
+# installer added for ~/.flint/bin at ~/.flintvm/bin, and prints next steps.
 set -eu
 
-REPO="${FLINT_REPO:-codyde/flint}"
-VERSION="${FLINT_VERSION:-}"
-PREFIX="${FLINT_PREFIX:-$HOME/.flint}"
-FROM="${FLINT_INSTALL_FROM:-}"
-ALLOW_UNVERIFIED="${FLINT_ALLOW_UNVERIFIED:-0}"
-NO_PATH="${FLINT_NO_MODIFY_PATH:-0}"
-RELEASE_BASE="${FLINT_RELEASE_BASE:-}"
-DIST_URL="${FLINT_DIST_URL-https://flint.hatchway.run/dist}"
+# FLINTVM_<name>, else the 0.1 FLINT_<name> (with a note), else unset.
+for _v in VERSION PREFIX INSTALL_FROM REPO RELEASE_BASE DIST_URL ALLOW_UNVERIFIED NO_MODIFY_PATH; do
+  if eval "[ -z \"\${FLINTVM_$_v+x}\" ] && [ -n \"\${FLINT_$_v+x}\" ]"; then
+    eval "FLINTVM_$_v=\"\$FLINT_$_v\""
+    printf 'flintvm install: note: FLINT_%s is deprecated; use FLINTVM_%s\n' "$_v" "$_v" >&2
+  fi
+done
+
+REPO="${FLINTVM_REPO:-codyde/flint}"
+VERSION="${FLINTVM_VERSION:-}"
+PREFIX="${FLINTVM_PREFIX:-$HOME/.flintvm}"
+FROM="${FLINTVM_INSTALL_FROM:-}"
+ALLOW_UNVERIFIED="${FLINTVM_ALLOW_UNVERIFIED:-0}"
+NO_PATH="${FLINTVM_NO_MODIFY_PATH:-0}"
+RELEASE_BASE="${FLINTVM_RELEASE_BASE:-}"
+DIST_URL="${FLINTVM_DIST_URL-https://flint.hatchway.run/dist}"
 [ "$DIST_URL" = "github" ] && DIST_URL=""
 
 usage() {
@@ -40,22 +51,22 @@ usage() {
   cat <<'EOF'
 
 Options (in addition to the environment above):
-  --version VERSION    same as FLINT_VERSION
-  --prefix DIR         same as FLINT_PREFIX
-  --from PATH|URL      same as FLINT_INSTALL_FROM
-  --repo OWNER/NAME    same as FLINT_REPO
+  --version VERSION    same as FLINTVM_VERSION
+  --prefix DIR         same as FLINTVM_PREFIX
+  --from PATH|URL      same as FLINTVM_INSTALL_FROM
+  --repo OWNER/NAME    same as FLINTVM_REPO
   --no-modify-path     leave shell startup files alone
   -h, --help           this help
 EOF
 }
 
 die() {
-  printf 'flint install: %s\n' "$*" >&2
+  printf 'flintvm install: %s\n' "$*" >&2
   exit 1
 }
 
 warn() {
-  printf 'flint install: %s\n' "$*" >&2
+  printf 'flintvm install: %s\n' "$*" >&2
 }
 
 note() {
@@ -83,10 +94,16 @@ case "$PREFIX" in
   "~") PREFIX="$HOME" ;;
   "~/"*) PREFIX="$HOME/${PREFIX#\~/}" ;;
 esac
+# ~/.flint is where flint 0.1 lived; it becomes a compatibility stub.
+if [ "$PREFIX" = "$HOME/.flint" ] || [ "$PREFIX" = "$HOME/.flint/" ]; then
+  # shellcheck disable=SC2088  # literal ~ in a message
+  warn "~/.flint is the flint 0.1 location; installing into ~/.flintvm instead"
+  PREFIX="$HOME/.flintvm"
+fi
 
 # --- host checks -----------------------------------------------------------
 
-[ "$(uname -s)" = Darwin ] || die "flint runs Linux microVMs on macOS; this is $(uname -s).
+[ "$(uname -s)" = Darwin ] || die "flintvm runs Linux microVMs on macOS; this is $(uname -s).
        Install it on an Apple silicon Mac (macOS 15 or newer)."
 
 ARCH="$(uname -m)"
@@ -96,29 +113,29 @@ if [ "$ARCH" != arm64 ]; then
        arch -arm64 /bin/zsh
        and run the installer again."
   fi
-  die "flint needs Apple silicon (arm64); this Mac reports $ARCH."
+  die "flintvm needs Apple silicon (arm64); this Mac reports $ARCH."
 fi
 
 MACOS="$(sw_vers -productVersion)"
 MACOS_MAJOR="${MACOS%%.*}"
-[ "$MACOS_MAJOR" -ge 15 ] || die "macOS $MACOS is too old. flint needs macOS 15 or newer
+[ "$MACOS_MAJOR" -ge 15 ] || die "macOS $MACOS is too old. flintvm needs macOS 15 or newer
        (it uses the in-kernel GIC API added in macOS 15)."
 
-command -v curl >/dev/null || die "curl is required to download flint"
-command -v tar >/dev/null || die "tar is required to unpack flint"
+command -v curl >/dev/null || die "curl is required to download flintvm"
+command -v tar >/dev/null || die "tar is required to unpack flintvm"
 command -v shasum >/dev/null || die "shasum is required to verify the download"
 
 # --- resolve version -------------------------------------------------------
 
 if [ -z "$FROM" ] && [ -z "$VERSION" ] && [ -n "$DIST_URL" ] && [ -z "$RELEASE_BASE" ]; then
-  note "finding the latest flint release"
+  note "finding the latest flintvm release"
   VERSION="$(curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$DIST_URL/latest" 2>/dev/null | tr -d '[:space:]')" || \
     die "cannot reach $DIST_URL/latest
        Check your network, or pass --version X.Y.Z."
   [ -n "$VERSION" ] || die "could not read the latest version from $DIST_URL/latest"
 fi
 if [ -z "$FROM" ] && [ -z "$VERSION" ]; then
-  note "finding the latest flint release"
+  note "finding the latest flintvm release"
   API="https://api.github.com/repos/$REPO/releases/latest"
   JSON="$(curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$API" 2>/dev/null)" || \
     die "cannot reach $API
@@ -130,14 +147,14 @@ fi
 VERSION="${VERSION#v}"
 
 if [ -n "$VERSION" ]; then
-  NAME="flint-$VERSION-darwin-arm64"
+  NAME="flintvm-$VERSION-darwin-arm64"
 else
   NAME=""
 fi
 
 # --- download --------------------------------------------------------------
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/flint-install.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/flintvm-install.XXXXXX")"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
 
@@ -183,10 +200,10 @@ case "$FROM" in
     fi
     if [ -z "$VERSION" ]; then
       case "$FILE" in
-        flint-*-darwin-arm64.tar.gz)
-          VERSION="${FILE#flint-}"
+        flintvm-*-darwin-arm64.tar.gz)
+          VERSION="${FILE#flintvm-}"
           VERSION="${VERSION%-darwin-arm64.tar.gz}"
-          NAME="flint-$VERSION-darwin-arm64"
+          NAME="flintvm-$VERSION-darwin-arm64"
           ;;
       esac
     fi
@@ -199,11 +216,11 @@ esac
 
 if [ -z "$SHA_FILE" ]; then
   if [ "$ALLOW_UNVERIFIED" = 1 ]; then
-    warn "no .sha256 next to $(basename "$TARBALL"); skipping verification (FLINT_ALLOW_UNVERIFIED=1)"
+    warn "no .sha256 next to $(basename "$TARBALL"); skipping verification (FLINTVM_ALLOW_UNVERIFIED=1)"
   else
     die "no checksum file for $(basename "$TARBALL")
        Expected $(basename "$TARBALL").sha256 beside it. Refusing to install an
-       unverified binary; set FLINT_ALLOW_UNVERIFIED=1 to override."
+       unverified binary; set FLINTVM_ALLOW_UNVERIFIED=1 to override."
   fi
 else
   WANT="$(awk 'NR==1 {print $1}' "$SHA_FILE")"
@@ -227,20 +244,24 @@ SRC=""
 for d in "$TMP/unpack"/*; do
   [ -d "$d" ] || continue
   case "$(basename "$d")" in
-    flint-*-darwin-arm64) SRC="$d"; break ;;
+    flintvm-*-darwin-arm64) SRC="$d"; break ;;
   esac
 done
 if [ -z "$SRC" ]; then
-  # FLINT_INSTALL_FROM may point at a tarball with a different directory name.
+  # FLINTVM_INSTALL_FROM may point at a tarball with a different directory name.
   for d in "$TMP/unpack"/*; do
     [ -d "$d" ] && { SRC="$d"; break; }
   done
 fi
 [ -n "$SRC" ] || die "the tarball has no top-level directory"
-for f in bin/flint bin/flintd bin/flint-vmm share/flint/vmlinux share/flint/flint-agent; do
+if [ ! -e "$SRC/bin/flintvm" ] && [ -f "$SRC/share/flint/vmlinux" ]; then
+  die "$(basename "$SRC") is a flint 0.1 tarball; this installer installs flintvm 0.2 or newer.
+       Install 0.1 releases with the installer that shipped with them."
+fi
+for f in bin/flintvm bin/flintvmd bin/flintvm-vmm share/flintvm/vmlinux share/flintvm/flint-agent; do
   [ -f "$SRC/$f" ] || die "the tarball is incomplete: missing $f"
 done
-BIN_DESC="$(file -b "$SRC/bin/flint" 2>/dev/null || true)"
+BIN_DESC="$(file -b "$SRC/bin/flintvm" 2>/dev/null || true)"
 case "$BIN_DESC" in
   *arm64*) ;;
   "") ;;
@@ -250,25 +271,33 @@ esac
 # --- install ---------------------------------------------------------------
 
 BIN_DIR="$PREFIX/bin"
-SHARE_DIR="$PREFIX/share/flint"
-DOC_DIR="$PREFIX/share/doc/flint"
+SHARE_DIR="$PREFIX/share/flintvm"
+DOC_DIR="$PREFIX/share/doc/flintvm"
 
 mkdir -p "$BIN_DIR" "$SHARE_DIR" 2>/dev/null || die "cannot create $BIN_DIR
-       Pick a writable prefix: --prefix \"\$HOME/.flint\" (default) or set FLINT_PREFIX.
-       flint installs without sudo."
+       Pick a writable prefix: --prefix \"\$HOME/.flintvm\" (default) or set FLINTVM_PREFIX.
+       flintvm installs without sudo."
 [ -w "$BIN_DIR" ] || die "$BIN_DIR is not writable.
        Pick a writable prefix with --prefix, or fix ownership of $PREFIX.
-       flint never needs sudo."
+       flintvm never needs sudo."
 
 note "installing into $PREFIX"
-for bin in flint flintd flint-vmm; do
+for bin in flintvm flintvmd flintvm-vmm; do
   install -m 0755 "$SRC/bin/$bin" "$BIN_DIR/$bin"
 done
-install -m 0644 "$SRC/share/flint/vmlinux" "$SHARE_DIR/vmlinux"
-install -m 0755 "$SRC/share/flint/flint-agent" "$SHARE_DIR/flint-agent"
+# 0.1 names, until 0.3.0: a `flint` shim that prints a note and runs flintvm,
+# and flintd / flint-vmm symlinks so existing integrations keep working.
+if [ -f "$SRC/bin/flint" ]; then
+  rm -f "$BIN_DIR/flint"
+  install -m 0755 "$SRC/bin/flint" "$BIN_DIR/flint"
+fi
+ln -sf flintvmd "$BIN_DIR/flintd"
+ln -sf flintvm-vmm "$BIN_DIR/flint-vmm"
+install -m 0644 "$SRC/share/flintvm/vmlinux" "$SHARE_DIR/vmlinux"
+install -m 0755 "$SRC/share/flintvm/flint-agent" "$SHARE_DIR/flint-agent"
 # Extra runtime data shipped beside the binaries (bundled agent Flintfile,
-# net policy presets, ...). Optional for older tarballs.
-for extra in "$SRC"/share/flint/*; do
+# net policy presets, ...).
+for extra in "$SRC"/share/flintvm/*; do
   [ -f "$extra" ] || continue
   case "$(basename "$extra")" in
     vmlinux|flint-agent) continue ;;
@@ -293,16 +322,16 @@ fi
 
 # --- signature -------------------------------------------------------------
 
-VMM="$BIN_DIR/flint-vmm"
+VMM="$BIN_DIR/flintvm-vmm"
 # Files extracted from a browser-downloaded tarball carry the quarantine bit.
-xattr -d com.apple.quarantine "$BIN_DIR/flint" "$BIN_DIR/flintd" "$VMM" 2>/dev/null || true
+xattr -d com.apple.quarantine "$BIN_DIR/flintvm" "$BIN_DIR/flintvmd" "$BIN_DIR/flint" "$VMM" 2>/dev/null || true
 
 has_entitlement() {
   codesign -d --entitlements - "$1" 2>/dev/null | grep -q com.apple.security.hypervisor
 }
 
 if ! codesign --verify --strict "$VMM" 2>/dev/null || ! has_entitlement "$VMM"; then
-  note "re-applying the ad-hoc hypervisor signature to flint-vmm"
+  note "re-applying the ad-hoc hypervisor signature to flintvm-vmm"
   ENT="$TMP/flint.entitlements"
   cat > "$ENT" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -316,9 +345,74 @@ if ! codesign --verify --strict "$VMM" 2>/dev/null || ! has_entitlement "$VMM"; 
 PLIST
   codesign -s - -f --entitlements "$ENT" "$VMM" || die "codesign failed on $VMM"
 fi
-codesign --verify --strict "$VMM" || die "flint-vmm's signature does not verify"
-has_entitlement "$VMM" || die "flint-vmm is missing com.apple.security.hypervisor;
-       flint cannot start VMs. Report this at https://github.com/$REPO/issues"
+codesign --verify --strict "$VMM" || die "flintvm-vmm's signature does not verify"
+has_entitlement "$VMM" || die "flintvm-vmm is missing com.apple.security.hypervisor;
+       flintvm cannot start VMs. Report this at https://github.com/$REPO/issues"
+
+# --- flint 0.1 -> flintvm --------------------------------------------------
+
+# Move a flint 0.1 store (~/.flint) to ~/.flintvm. flintvm does this on first
+# use too; doing it here gives the user the result (or what blocks it) now.
+MIGRATED=0
+if [ -d "$HOME/.flint" ] && [ ! -e "$HOME/.flint/MOVED_TO_FLINTVM" ]; then
+  note "moving your flint 0.1 data from ~/.flint to ~/.flintvm"
+  if "$BIN_DIR/flintvm" migrate; then
+    MIGRATED=1
+  else
+    warn "your data stays in ~/.flint for now; it moves on the next flintvm command"
+  fi
+fi
+
+# PATH lines an older installer added for ~/.flint/bin: point them at the new
+# bin directory in place (never add a second line).
+# shellcheck disable=SC2016  # Expand HOME and PATH in the user's shell.
+OLD_SH_LINE='case ":$PATH:" in *":$HOME/.flint/bin:"*) ;; *) export PATH="$HOME/.flint/bin:$PATH" ;; esac'
+# shellcheck disable=SC2016
+NEW_SH_LINE='case ":$PATH:" in *":$HOME/.flintvm/bin:"*) ;; *) export PATH="$HOME/.flintvm/bin:$PATH" ;; esac'
+# shellcheck disable=SC2016
+OLD_FISH_LINE='fish_add_path --path "$HOME/.flint/bin"'
+# shellcheck disable=SC2016
+NEW_FISH_LINE='fish_add_path --path "$HOME/.flintvm/bin"'
+
+# rewrite_rc FILE OLD NEW: replace OLD lines (and their "# flint" comment)
+# with NEW; if NEW is already there, drop OLD instead.
+rewrite_rc() {
+  [ -f "$1" ] || return 1
+  grep -Fqx "$2" "$1" 2>/dev/null || return 1
+  _drop=0
+  grep -Fqx "$3" "$1" 2>/dev/null && _drop=1
+  OLD="$2" NEW="$3" DROP="$_drop" awk '
+    { line[NR] = $0 }
+    END {
+      old = ENVIRON["OLD"]; new = ENVIRON["NEW"]; drop = ENVIRON["DROP"] == "1"
+      for (i = 1; i <= NR; i++) {
+        l = line[i]
+        if (l == "# flint" && line[i + 1] == old) {
+          if (drop) continue
+          l = "# flintvm"
+        } else if (l == old) {
+          if (drop) continue
+          l = new
+        }
+        print l
+      }
+    }' "$1" > "$TMP/rc" || return 1
+  # Write through (keeps the file's mode, owner and any symlink).
+  cat "$TMP/rc" > "$1"
+}
+
+if [ "$PREFIX" = "$HOME/.flintvm" ] && [ "$NO_PATH" != 1 ]; then
+  for rc in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bash_profile" "$HOME/.bash_login" \
+            "$HOME/.profile" "$HOME/.bashrc"; do
+    if rewrite_rc "$rc" "$OLD_SH_LINE" "$NEW_SH_LINE"; then
+      note "updated the flint PATH line in $rc to ~/.flintvm/bin"
+    fi
+  done
+  FISH_RC="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+  if rewrite_rc "$FISH_RC" "$OLD_FISH_LINE" "$NEW_FISH_LINE"; then
+    note "updated the flint PATH line in $FISH_RC to ~/.flintvm/bin"
+  fi
+fi
 
 # --- next steps ------------------------------------------------------------
 
@@ -335,12 +429,15 @@ case "$PREFIX" in
   "$HOME") DISPLAY_PREFIX="~" ;;
   "$HOME"/*) DISPLAY_PREFIX="~/${PREFIX#"$HOME"/}" ;;
 esac
-echo "flint ${VERSION:-unknown} installed in $DISPLAY_PREFIX"
-NEXT="flint doctor"
+echo "flintvm ${VERSION:-unknown} installed in $DISPLAY_PREFIX"
+if [ "$MIGRATED" = 1 ] || [ -d "$HOME/.flint" ]; then
+  echo "flint is now flintvm: use the flintvm command (flint keeps working until 0.3.0)."
+fi
+NEXT="flintvm doctor"
 # shellcheck disable=SC2016  # Expand HOME and PATH in the user's shell.
 if [ "$NEED_PATH" = 1 ]; then
   SHELL_NAME="$(basename "${SHELL:-/bin/zsh}")"
-  LINE='case ":$PATH:" in *":$HOME/.flint/bin:"*) ;; *) export PATH="$HOME/.flint/bin:$PATH" ;; esac'
+  LINE="$NEW_SH_LINE"
   RC=""
   case "$SHELL_NAME" in
     zsh) RC="${ZDOTDIR:-$HOME}/.zshrc" ;;
@@ -351,23 +448,23 @@ if [ "$NEED_PATH" = 1 ]; then
       done ;;
     fish)
       RC="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
-      LINE='fish_add_path --path "$HOME/.flint/bin"' ;;
+      LINE="$NEW_FISH_LINE" ;;
   esac
-  if [ "$PREFIX" = "$HOME/.flint" ] && [ "$NO_PATH" != 1 ] && [ -n "$RC" ]; then
+  if [ "$PREFIX" = "$HOME/.flintvm" ] && [ "$NO_PATH" != 1 ] && [ -n "$RC" ]; then
     if ! grep -Fqx "$LINE" "$RC" 2>/dev/null; then
-      note "Adding ~/.flint/bin to PATH in $RC for new terminals (--no-modify-path to skip)"
-      if ! mkdir -p "$(dirname "$RC")" || ! printf '\n# flint\n%s\n' "$LINE" >> "$RC"; then
+      note "Adding ~/.flintvm/bin to PATH in $RC for new terminals (--no-modify-path to skip)"
+      if ! mkdir -p "$(dirname "$RC")" || ! printf '\n# flintvm\n%s\n' "$LINE" >> "$RC"; then
         warn "could not update $RC; add $BIN_DIR to PATH manually"
       fi
     fi
   else
     note "Shell files unchanged. Add $BIN_DIR to PATH for future terminals."
   fi
-  if [ "$PREFIX" = "$HOME/.flint" ]; then
-    NEXT='export PATH="$HOME/.flint/bin:$PATH" && flint doctor'
-    if [ "$SHELL_NAME" = fish ]; then NEXT='fish_add_path --path "$HOME/.flint/bin"; and flint doctor'; fi
+  if [ "$PREFIX" = "$HOME/.flintvm" ]; then
+    NEXT='export PATH="$HOME/.flintvm/bin:$PATH" && flintvm doctor'
+    if [ "$SHELL_NAME" = fish ]; then NEXT='fish_add_path --path "$HOME/.flintvm/bin"; and flintvm doctor'; fi
   else
-    NEXT="'$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")/flint' doctor"
+    NEXT="'$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")/flintvm' doctor"
   fi
 fi
 printf '\nNext (in this terminal):\n  %s\n' "$NEXT"

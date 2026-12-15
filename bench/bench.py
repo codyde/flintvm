@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flint performance + soak benchmark harness (runs ON the macOS testbed).
 
-Drives the real flint-vmm binary and the real guest agent (crates/flint-agent,
+Drives the real flintvm-vmm binary and the real guest agent (crates/flint-agent,
 static aarch64-musl) over the Firecracker-style vsock UDS. Measures:
 
   cold      process start -> first agent pong, n boots, 1 and 2 vCPUs
@@ -11,7 +11,7 @@ static aarch64-musl) over the Firecracker-style vsock UDS. Measures:
   soak      500 boot->ping->stop + 500 restore->ping->stop cycles, leak checks
   net       runs tools/net-smoke.sh and records its throughput/latency numbers
 
-Every section records the host load average, the number of flint-vmm processes we
+Every section records the host load average, the number of flintvm-vmm processes we
 did NOT start, and the macOS memory-pressure level, so numbers taken on a busy
 shared testbed can be identified (and re-run).
 
@@ -43,7 +43,7 @@ PING_FRAME = struct.pack(">I", len(b'{"op":"ping"}')) + b'{"op":"ping"}'
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-DEFAULT_VMM = REPO / "target" / "release" / "flint-vmm"
+DEFAULT_VMM = REPO / "target" / "release" / "flintvm-vmm"
 DEFAULT_ASSETS = Path.home() / "flint" / "assets"
 DEFAULT_WORK = Path.home() / "flint" / "work" / "bench"
 MKE2FS = Path("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs")
@@ -87,7 +87,7 @@ def memory_free_pct():
 
 
 def other_vmms(my_pids):
-    _, out = run(["pgrep", "-f", "flint-vmm"])
+    _, out = run(["pgrep", "-f", "flint(vm)?-vmm"])
     pids = {int(x) for x in out.split() if x.isdigit()}
     return len(pids - set(my_pids))
 
@@ -418,7 +418,7 @@ class Bench:
 
     def wait_quiet(self, section=""):
         """Wait for a publishable window: 1-min load below --max-load and no
-        foreign flint-vmm processes. Returns False (and marks the section
+        foreign flintvm-vmm processes. Returns False (and marks the section
         skipped) unless --force."""
         if self.force:
             self.dirty = True
@@ -541,7 +541,7 @@ class Bench:
         args = [str(self.vmm)]
         if restore:
             args += ["--restore", restore, "--store", str(self.store)]
-            # flintd passes --no-reseed and delivers entropy through the agent
+            # flintvmd passes --no-reseed and delivers entropy through the agent
             # `sync` op instead; measurements follow that production path and keep
             # one moving part out of the restore path. See docs/benchmarks.md for
             # the cold-page-cache first-restore effect (the real source of the
@@ -1083,7 +1083,7 @@ def df_free_kb(path):
 
 def is_flint_vmm(pid):
     rc, out = run(["ps", "-p", str(pid), "-o", "comm="])
-    return rc == 0 and "flint-vmm" in out
+    return rc == 0 and "flintvm-vmm" in out
 
 
 def dir_stats(path):
@@ -1218,7 +1218,7 @@ def bench_soak(b, n):
             else:
                 samples.append(ms)
             # boot cycles stop through the control socket; restore cycles are
-            # killed, which is what `flint stop` on a parked restored guest does
+            # killed, which is what `flintvm stop` on a parked restored guest does
             # in the soak's terms and deliberately skips instance-dir cleanup.
             b.stop(p, graceful=(kind == "boot"))
             if p._flint.get("killed") and kind == "restore":
@@ -1360,13 +1360,13 @@ def main():
     ap.add_argument("--fork", default="1,2,4,8,16,32")
     ap.add_argument("--fork-reps", type=int, default=3)
     ap.add_argument("--reseed", action="store_true",
-                    help="let the VMM push a vmid reseed on restore (default: off, like flintd)")
+                    help="let the VMM push a vmid reseed on restore (default: off, like flintvmd)")
     ap.add_argument("--max-clones", type=int, default=64)
     ap.add_argument("--rebuild", action="store_true", help="rebuild agent/rootfs")
     ap.add_argument("--max-load", type=float, default=8.0,
                     help="only publish runs started below this 1-min load (0=off)")
     ap.add_argument("--max-foreign", type=int, default=0,
-                    help="max foreign flint-vmm processes allowed at start (-1=ignore)")
+                    help="max foreign flintvm-vmm processes allowed at start (-1=ignore)")
     ap.add_argument("--wait-s", type=int, default=1800, help="max seconds to wait for quiet")
     ap.add_argument("--force", action="store_true",
                     help="run even if the host is busy (results are marked dirty)")

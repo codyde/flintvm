@@ -7,19 +7,19 @@
 # attach, and a throughput + latency measurement between two VMs.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FLINT=${FLINT_BIN:-$ROOT/target/release/flint}
+FLINT=${FLINTVM_BIN:-$ROOT/target/release/flintvm}
 BASE=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${BASE%/}/flint-net-e2e.XXXXXX")
-export FLINT_DATA_DIR="$TMP/data" FLINT_SOCKET="$TMP/data/flintd.sock" FLINT_IMAGE_STORE="$TMP/images"
-export FLINT_KERNEL=${FLINT_KERNEL:-$HOME/flint/assets/vmlinux}
-export FLINT_AGENT=${FLINT_AGENT:-$HOME/flint/assets/flint-agent}
+export FLINTVM_DATA_DIR="$TMP/data" FLINTVM_SOCKET="$TMP/data/flintvmd.sock" FLINTVM_IMAGE_STORE="$TMP/images"
+export FLINTVM_KERNEL=${FLINTVM_KERNEL:-$HOME/flint/assets/vmlinux}
+export FLINTVM_AGENT=${FLINTVM_AGENT:-$HOME/flint/assets/flint-agent}
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1
-  pids=$(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null || true)
+  pids=$(pgrep -f "flintvm-vmm .*--store $TMP/data/vms" 2>/dev/null || true)
   [ -n "$pids" ] && kill -TERM $pids 2>/dev/null
   sleep 0.3
-  pids=$(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null || true)
+  pids=$(pgrep -f "flintvm-vmm .*--store $TMP/data/vms" 2>/dev/null || true)
   [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
   rm -rf "$TMP"
 }
@@ -33,7 +33,7 @@ ck_eq() { if [ "$2" = "$3" ]; then ok "$1 ($3)"; else bad "$1" "got [$2] want [$
 ck_has() { if echo "$2" | grep -q "$3"; then ok "$1"; else bad "$1" "output [$2]"; fi; }
 ck_fail() { if [ "$2" = "0" ]; then bad "$1" "unexpectedly succeeded"; else ok "$1"; fi; }
 
-echo "flint net-vm e2e: data=$FLINT_DATA_DIR"
+echo "flint net-vm e2e: data=$FLINTVM_DATA_DIR"
 
 # 1. network lifecycle + DNS + TCP/UDP + isolation --------------------------
 echo "== networks, DNS by name/alias, TCP, UDP, isolation"
@@ -145,7 +145,7 @@ ck_has "workspace fork joined network (alias wsforkdb)" "$out" "10.89.1"
 # 6. throughput + latency between two VMs ------------------------------------
 echo "== throughput + latency between two VMs"
 # Raw TCP probe (static musl). Conditions: 2 vCPU / 512 MiB Alpine VMs on
-# network app, release flint-vmm, direct VMM-to-VMM unix-socket path, 128 KiB
+# network app, release flintvm-vmm, direct VMM-to-VMM unix-socket path, 128 KiB
 # smoltcp TCP buffers, 1 MiB host unix-stream socket buffers, 64 MiB one-way
 # transfers and 2000 single-byte round trips on a loopback-like guest pair.
 if rustc --target aarch64-unknown-linux-musl -C linker=rust-lld \
