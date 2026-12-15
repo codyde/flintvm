@@ -1129,13 +1129,17 @@ mod round2_tests {
         let handle =
             thread::spawn(move || listen_ready(&uds_for_thread, 1, Duration::from_secs(5)));
 
-        for _ in 0..200 {
-            if path.exists() {
+        // The socket file appears at bind(), but connects are refused until
+        // listen(); retry the connect itself, not just the file check.
+        let mut s = None;
+        for _ in 0..500 {
+            if let Ok(c) = UnixStream::connect(&path) {
+                s = Some(c);
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let mut s = UnixStream::connect(&path).unwrap();
+        let mut s = s.expect("ready socket never accepted a connection");
         write_message(&mut s, &Event::agent_ready(AGENT_VERSION, 17, "boot-abc")).unwrap();
         drop(s);
 
