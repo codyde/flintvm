@@ -95,6 +95,7 @@ fn tool_defs() -> Value {
                     "allow_shared_writes": {"type": "boolean"},
                     "allow_secrets_in_snapshot": {"type": "boolean"},
                     "idle_secs": {"type": "integer"},
+                    "ports": {"type": "array", "items": {"type": "string"}, "description": "Per-clone publishes: [ADDR:]HOST:GUEST or HOST+:GUEST"},
                     "start": {"type": "boolean"}
                 },
                 "required": ["name"]
@@ -302,8 +303,20 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "workspace_fork" => {
             let name = s("name").ok_or("missing 'name'")?;
+            let count = args.get("count").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let port_specs: Vec<String> = args
+                .get("ports")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ports = crate::publish::parse_for_fork(&port_specs, count.unwrap_or(1))
+                .map_err(|e| e.message)?;
             let req = WorkspaceForkRequest {
-                count: args.get("count").and_then(|v| v.as_u64()).map(|v| v as u32),
+                count,
                 name: s("clone_name"),
                 name_prefix: s("name_prefix"),
                 keep_secrets: args
@@ -319,6 +332,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 idle_secs: args.get("idle_secs").and_then(|v| v.as_u64()),
+                ports,
                 start: args.get("start").and_then(|v| v.as_bool()),
             };
             let resp = ctx

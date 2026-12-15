@@ -718,6 +718,18 @@ impl Client {
         })
     }
 
+    pub fn list_vm_ports(&self, id: &str) -> Result<PortList> {
+        self.request("GET", &format!("/v1/vms/{}/ports", percent(id)))
+    }
+
+    pub fn add_vm_port(&self, id: &str, port: &PortMapping) -> Result<VmInfo> {
+        self.request_body("POST", &format!("/v1/vms/{}/ports", percent(id)), port)
+    }
+
+    pub fn remove_vm_port(&self, id: &str, host: u16) -> Result<VmInfo> {
+        self.request("DELETE", &format!("/v1/vms/{}/ports/{}", percent(id), host))
+    }
+
     pub fn fork_vm(&self, id: &str, req: &ForkRequest) -> Result<ForkResponse> {
         self.request_body("POST", &format!("/v1/vms/{}/fork", percent(id)), req)
     }

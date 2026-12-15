@@ -54,6 +54,14 @@ the host sends one `sync` with `hostname` instead of a separate `configure`.
 `127.0.0.1:<port>` in the guest, replies `{"kind":"connected"}`, and the vsock
 connection becomes a raw bidirectional byte pipe (half-close supported).
 
+Live host port changes (`flint port add/rm` and the API `POST
+/v1/vms/{key}/ports` / `DELETE /v1/vms/{key}/ports/{host}`) are daemon-managed:
+flintd opens or closes its host listener and uses this same `tcp_connect` op
+for each accepted connection, so no new guest-agent or VMM control op is
+required. The host listener binds `127.0.0.1` unless the API/CLI supplies an
+explicit IPv4 bind address; fork `HOST+:GUEST` expansion is CLI/daemon API
+behavior and never crosses the agent or VMM wire protocols.
+
 **Image config files** (written by flint-image from the OCI config; all optional):
 `/etc/flint/env` (one `KEY=VALUE` per line, no quoting; blank and `#` lines ignored;
 merged under the request `env`, request wins), `/etc/flint/workdir` (default `cwd`),

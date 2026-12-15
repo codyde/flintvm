@@ -38,6 +38,46 @@ All notable changes to flint are documented here. The format follows
   unmasked so idle secondary cores cannot restore with a dead timer. Workspaces
   can be created with `--cpus` up to 4, and the MCP schema allows 4 vCPUs.
 
+### Ports, forks and API hardening
+
+- **Forks can publish ports.** `flint fork SNAP -p/--publish [ADDR:]HOST:GUEST`
+  and `flint workspace fork --publish` assign forwards to clones (API
+  `ForkRequest.ports` / `WorkspaceForkRequest.ports`; previously silently
+  ignored). `HOST+:GUEST` (e.g. `8081+:3000`) increments the host port per
+  clone (`clone i = host + i`); the whole fork fails up front if any clone port
+  duplicates or is already taken (another VM or a host listener), and the fork
+  output prints the PORTS mapping per clone. Forks without `--publish` still
+  start with no forwards.
+- **Live port changes.** `flint port add VM [ADDR:]HOST:GUEST`, `flint port rm
+  VM HOST`, `flint port ls VM` plus `GET/POST /v1/vms/{key}/ports` and `DELETE
+  /v1/vms/{key}/ports/{host}` add/remove forwarders on running (or paused)
+  VMs immediately and persist them for stopped VMs; daemon-managed via the
+  existing agent `tcp_connect` path (no new VMM control op; documented in
+  `docs/PROTOCOL.md`).
+- **Bind address.** `--publish`/`-p` accepts `[ADDR:]HOST:GUEST`, defaulting
+  to `127.0.0.1`; binding a non-loopback address prints a one-line warning and
+  is stored as `ports[].bind` in JSON/inspect.
+- **Lineage in `ls`.** `flint ls` gained a `FROM` column (`snap:<snapshot>` /
+  `ws:<workspace>`) and `--tree` to nest forks under their source VM; `VmInfo`
+  JSON carries `lineage`.
+- **Strict request bodies.** API request types use `deny_unknown_fields` and a
+  custom JSON extractor that also validates nested objects for shared types:
+  unknown fields in requests return HTTP 400 with the field name. Shared
+  response/request types (`PortMapping`, `Volume`, `WorkspaceMount`,
+  `ImageConfigInfo`) remain lenient on deserialize so clients can read
+  responses from a newer daemon. The hatchway driver (`vmd-flint`) sends only
+  known fields, so no compatibility exceptions were needed.
+- **Papercuts.** `flint rm` reports snapshots removed with a VM (`removed N
+  snapshot(s): a, b`), `flint snapshots rm` on a missing name hints that
+  snapshots go with their VM, and removing a running VM hints the exact force
+  command with its resolved name (`flint rm -f web-test`).
+- **Tests.** Fake-backend unit tests cover fork port expansion/conflict refusal,
+  workspace fork ports/lineage, live add/list/remove/bind, lineage, snapshots/
+  running-rm hints, strict 400s (including nested fields and hatchway's create
+  body), and CLI output/warnings; macOS e2e adds fork `--publish` N clones
+  (curl each + conflict refusal + lineage), live `port add/rm`, and unknown
+  field 400.
+
 ### Performance
 
 - **Cold-cache snapshot restore: 49–53 ms → 25–34 ms p50 with snapshot files
