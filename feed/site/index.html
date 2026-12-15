@@ -1,156 +1,1419 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>flint · build feed</title>
-<style>
-  :root {
-    --bg: #0d0f12; --panel: #15181d; --line: #252a32; --text: #e6e8eb; --dim: #8b929c;
-    --hi: #3ddc97; --lo: #ff6b6b; --ms: #ffb347; --up: #6aa8ff; --demo: #c38bff;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }
-  header { position: sticky; top: 0; z-index: 2; background: rgba(13,15,18,.92); backdrop-filter: blur(8px);
-    border-bottom: 1px solid var(--line); }
-  .bar { max-width: 760px; margin: 0 auto; padding: 14px 18px; display: flex; align-items: center; gap: 12px; }
-  .logo { font-weight: 800; font-size: 20px; letter-spacing: -.5px; }
-  .logo span { color: var(--ms); }
-  .sub { color: var(--dim); font-size: 13px; }
-  .live { margin-left: auto; font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 6px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--hi); box-shadow: 0 0 8px var(--hi); }
-  .filters { max-width: 760px; margin: 0 auto; padding: 0 18px 12px; display: flex; gap: 8px; flex-wrap: wrap; }
-  .chip { border: 1px solid var(--line); background: var(--panel); color: var(--dim); border-radius: 999px;
-    padding: 3px 12px; font-size: 13px; cursor: pointer; }
-  .chip.on { color: var(--text); border-color: var(--dim); }
-  main { max-width: 760px; margin: 0 auto; padding: 18px; }
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px; }
-  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
-  .stat b { display: block; font-size: 20px; }
-  .stat small { color: var(--dim); }
-  article { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px;
-    margin-bottom: 14px; border-left: 4px solid var(--up); animation: in .35s ease; }
-  @keyframes in { from { opacity: 0; transform: translateY(-6px); } }
-  article.highlight { border-left-color: var(--hi); }
-  article.lowlight { border-left-color: var(--lo); }
-  article.milestone { border-left-color: var(--ms); }
-  article.demo { border-left-color: var(--demo); }
-  .who { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-  .av { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
-    font-size: 14px; color: #0d0f12; flex: none; }
-  .name { font-weight: 650; }
-  .role, .time { color: var(--dim); font-size: 13px; }
-  .badge { margin-left: auto; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px;
-    padding: 2px 8px; border-radius: 6px; background: #1f242b; }
-  .highlight .badge { color: var(--hi); } .lowlight .badge { color: var(--lo); }
-  .milestone .badge { color: var(--ms); } .update .badge { color: var(--up); } .demo .badge { color: var(--demo); }
-  h3 { margin: 2px 0 6px; font-size: 17px; }
-  .body p { margin: 6px 0; }
-  .body code, .body pre { font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 13px; }
-  .body code { background: #1f242b; padding: 1px 5px; border-radius: 4px; }
-  pre { background: #0a0c0f; border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow-x: auto;
-    margin: 10px 0; white-space: pre; }
-  .metrics { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 2px; }
-  .metric { background: #1b1f25; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; }
-  .metric b { font-size: 16px; display: block; }
-  .metric small { color: var(--dim); font-size: 12px; }
-  .imgs img { max-width: 100%; border-radius: 10px; border: 1px solid var(--line); margin-top: 10px; cursor: zoom-in; }
-  .tags { margin-top: 8px; color: var(--dim); font-size: 13px; }
-  a { color: var(--up); }
-  .empty { color: var(--dim); text-align: center; padding: 60px 0; }
-  #zoom { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; place-items: center; z-index: 9; }
-  #zoom img { max-width: 95vw; max-height: 95vh; }
-  @media (max-width: 600px) { .stats { grid-template-columns: repeat(2, 1fr); } }
-</style>
-</head>
-<body>
-<header>
-  <div class="bar">
-    <div>
-      <div class="logo">flint<span>.</span></div>
-      <div class="sub">microVMs for Apple silicon · live build feed</div>
-    </div>
-    <div class="live"><span class="dot"></span><span id="updated">connecting…</span></div>
-  </div>
-  <div class="filters" id="filters"></div>
-</header>
-<main>
-  <div class="stats" id="stats"></div>
-  <div id="feed"><div class="empty">No posts yet.</div></div>
-</main>
-<div id="zoom" onclick="this.style.display='none'"><img alt=""></div>
-<script>
-const KINDS = ["all", "highlight", "lowlight", "milestone", "demo", "update"];
-let filter = "all", posts = [], seen = new Set();
-const colors = ["#3ddc97", "#6aa8ff", "#ffb347", "#c38bff", "#ff6b6b", "#4dd0e1", "#f48fb1", "#aed581"];
-const color = s => colors[[...s].reduce((a, c) => a + c.charCodeAt(0), 0) % colors.length];
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-
-function md(src) {
-  const parts = String(src ?? "").split(/```[a-z]*\n?/);
-  return parts.map((p, i) => {
-    if (i % 2) return `<pre>${esc(p.replace(/\n$/, ""))}</pre>`;
-    return esc(p).split(/\n{2,}/).filter(x => x.trim()).map(par => "<p>" + par
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-      .replace(/\n/g, "<br>") + "</p>").join("");
-  }).join("");
-}
-
-function ago(ts) {
-  const s = (Date.now() - new Date(ts)) / 1000;
-  if (s < 60) return "just now";
-  if (s < 3600) return Math.floor(s / 60) + "m ago";
-  if (s < 86400) return Math.floor(s / 3600) + "h ago";
-  return new Date(ts).toLocaleDateString();
-}
-
-function render() {
-  document.getElementById("filters").innerHTML = KINDS.map(k => {
-    const n = k === "all" ? posts.length : posts.filter(p => p.kind === k).length;
-    return `<button class="chip ${k === filter ? "on" : ""}" onclick="filter='${k}';render()">${k} · ${n}</button>`;
-  }).join("");
-  const count = k => posts.filter(p => p.kind === k).length;
-  const agents = new Set(posts.map(p => p.author)).size;
-  document.getElementById("stats").innerHTML = [
-    ["posts", posts.length], ["highlights", count("highlight")], ["lowlights", count("lowlight")], ["contributors", agents],
-  ].map(([l, v]) => `<div class="stat"><b>${v}</b><small>${l}</small></div>`).join("");
-  const shown = posts.filter(p => filter === "all" || p.kind === filter);
-  document.getElementById("feed").innerHTML = shown.length ? shown.map(p => `
-    <article class="${esc(p.kind)}">
-      <div class="who">
-        <div class="av" style="background:${color(p.author)}">${esc(p.author.slice(0, 2).toUpperCase())}</div>
-        <div><div class="name">${esc(p.author)}</div>
-          <div class="role">${esc(p.role || "")}${p.role ? " · " : ""}<span class="time" title="${esc(p.ts)}">${ago(p.ts)}</span></div></div>
-        <span class="badge">${esc(p.kind)}</span>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>flintvm — Build feed</title>
+    <meta
+      name="description"
+      content="Follow the engineers building an open-source Rust microVM runtime for Apple silicon. Real benchmarks, progress pictures and lessons from the build."
+    />
+    <meta property="og:title" content="flintvm — Build feed" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://flint-build.hatchway.run/" />
+    <meta
+      property="og:description"
+      content="MicroVMs for coding agents on Apple silicon. Benchmarks, highlights and lowlights from the engineering lanes."
+    />
+    <meta property="og:image" content="https://flint-build.hatchway.run/preview.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="flintvm — Build feed" />
+    <meta
+      name="twitter:description"
+      content="Benchmarks and progress from the engineers building microVMs for coding agents on Apple silicon."
+    />
+    <meta name="twitter:image" content="https://flint-build.hatchway.run/preview.png" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='9' fill='%23ff5a1f'/%3E%3Cpath d='M5 30L16 9h17l-3 6H20l-2 4h9l-3 6h-9l-3 5' fill='white'/%3E%3C/svg%3E"
+    />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f6f6f4;
+        color: #19191a;
+        font:
+          15px/1.55 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Arial,
+          sans-serif;
+        --line: #e4e4e1;
+        --muted: #68696d;
+        --orange: #ff5a1f;
+        --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      }
+      button,
+      select,
+      a {
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      button,
+      select {
+        background: none;
+        border: none;
+        padding: 0;
+      }
+      button {
+        text-align: inherit;
+      }
+      button:hover,
+      a:hover {
+        color: #ca400d;
+      }
+      button:focus-visible,
+      a:focus-visible,
+      select:focus-visible {
+        outline: 3px solid #ff885e;
+        outline-offset: 3px;
+      }
+      svg {
+        flex: none;
+        vertical-align: middle;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h2,
+      h3 {
+        line-height: 1.25;
+        letter-spacing: -0.03em;
+      }
+      small,
+      time {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .row,
+      header,
+      nav,
+      .meta,
+      .tags,
+      .stats,
+      .by {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .between {
+        justify-content: space-between;
+      }
+      .wrap {
+        width: min(1140px, 92%);
+        margin: auto;
+      }
+      header {
+        background: white;
+        border-bottom: 1px solid var(--line);
+        height: 72px;
+      }
+      .brand {
+        font-size: 25px;
+        letter-spacing: -1.3px;
+        font-weight: 750;
+        gap: 8px;
+      }
+      .brand b {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        background: var(--orange);
+        border-radius: 9px;
+      }
+      .brand span {
+        color: #bababb;
+        font-weight: 400;
+        margin: 0 6px;
+      }
+      h1 {
+        font-size: 16px;
+        font-weight: 550;
+        letter-spacing: -0.4px;
+        color: #545458;
+      }
+      .live {
+        font-size: 13px;
+        gap: 8px;
+        color: #515256;
+      }
+      .live:before {
+        content: "";
+        width: 7px;
+        height: 7px;
+        background: #20b278;
+        box-shadow: 0 0 0 4px #e3f7ef;
+        border-radius: 50%;
+      }
+      .project {
+        font-size: 13px;
+        font-weight: 600;
+        padding: 8px 14px;
+        border: 1px solid #dddddb;
+        border-radius: 9px;
+        margin-left: 14px;
+        gap: 7px;
+      }
+      #spot {
+        position: relative;
+        isolation: isolate;
+        margin: 30px 0;
+        overflow: hidden;
+        border-radius: 21px;
+        background: #161617;
+        color: white;
+        min-height: 260px;
+        box-shadow: 0 3px 6px #1414110c;
+      }
+      #spot:before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -2;
+        background: radial-gradient(#ffffff26 0.8px, transparent 1px) 0 0/16px 16px;
+        mask-image: linear-gradient(90deg, transparent 2%, #000 95%);
+      }
+      .hero {
+        padding: 28px 34px;
+        width: 76%;
+      }
+      .eyebrow,
+      .kind,
+      .new {
+        font: 600 11px var(--mono);
+        text-transform: uppercase;
+        letter-spacing: 1px;
+      }
+      .eyebrow {
+        color: #ff7845;
+        gap: 9px;
+        font-size: 12px;
+        letter-spacing: 1.5px;
+      }
+      .hero h2 {
+        font-size: clamp(25px, 2.2vw, 34px);
+        margin: 18px 0 6px;
+      }
+      .score {
+        font-size: 68px;
+        font-weight: 650;
+        letter-spacing: -4px;
+        line-height: 1.1;
+        color: #ff6a31;
+        font-variant-numeric: tabular-nums;
+      }
+      .score small {
+        color: inherit;
+        font-size: 0.45em;
+        letter-spacing: -1px;
+      }
+      .result {
+        display: grid;
+        grid-template-columns: 45% 1fr;
+        align-items: center;
+        gap: 24px;
+        margin: 8px 0 18px;
+      }
+      .bars {
+        display: grid;
+        gap: 14px;
+      }
+      .bar {
+        font-size: 13px;
+        color: #d6d6da;
+      }
+      .bar strong {
+        font: 600 14px var(--mono);
+        color: white;
+      }
+      .track {
+        height: 10px;
+        border-radius: 3px;
+        overflow: hidden;
+        background: #ffffff14;
+        margin-top: 6px;
+      }
+      .track i {
+        display: block;
+        height: 100%;
+        border-radius: 3px;
+        background: linear-gradient(90deg, #ff5319, #ff8246);
+      }
+      .track .base {
+        background: repeating-linear-gradient(-50deg, #848489 0 4px, #727277 4px 6px);
+      }
+      .conditions {
+        font-size: 13px;
+        color: #bebec2;
+        line-height: 1.6;
+      }
+      .hero small {
+        color: #bbb;
+      }
+      .hero .score small {
+        color: inherit;
+      }
+      .foot {
+        margin-top: 19px;
+        gap: 8px;
+      }
+      .foot button {
+        width: 30px;
+        height: 30px;
+        display: grid;
+        place-items: center;
+        border: 1px solid #ffffff32;
+        border-radius: 50%;
+      }
+      .foot button:hover {
+        background: #ffffff1c;
+        color: white;
+      }
+      .count {
+        font: 12px var(--mono);
+        color: #aaaab0;
+        margin: 0 4px;
+      }
+      .count b {
+        color: white;
+      }
+      .foot .details {
+        font-size: 13px;
+        color: #eee;
+        font-weight: 550;
+        margin-left: 10px;
+        gap: 5px;
+      }
+      .details:hover {
+        color: #ff865a;
+      }
+      .art {
+        position: absolute;
+        z-index: -1;
+        width: 31%;
+        right: -1%;
+        top: 50%;
+        transform: translateY(-50%);
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 344px;
+        gap: 28px;
+        align-items: start;
+      }
+      .stream,
+      aside {
+        min-width: 0;
+      }
+      nav {
+        gap: 5px;
+        flex-wrap: wrap;
+        margin: 0 0 16px;
+      }
+      nav button,
+      .tagfilter {
+        display: flex;
+        align-items: center;
+        font-size: 13px;
+        font-weight: 550;
+        gap: 6px;
+        padding: 9px 11px;
+        border-radius: 9px;
+        color: #545459;
+      }
+      nav button:hover,
+      .tagfilter:hover {
+        background: #eaeae8;
+        color: black;
+      }
+      nav button[aria-pressed="true"] {
+        background: #1d1d1e;
+        color: white;
+      }
+      .tagfilter {
+        margin-left: auto;
+        position: relative;
+        background: white;
+        border: 1px solid var(--line);
+        max-width: 135px;
+      }
+      .tagfilter span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      select {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        opacity: 0;
+      }
+      .tagfilter:focus-within {
+        outline: 2px solid var(--orange);
+      }
+      .panel,
+      article {
+        border-radius: 16px;
+        background: white;
+        border: 1px solid var(--line);
+        box-shadow: 0 2px 3px #16161103;
+        padding: 23px;
+        margin-bottom: 18px;
+        overflow-wrap: anywhere;
+      }
+      .panel h2 {
+        font-size: 19px;
+      }
+      .panel h2 svg {
+        color: var(--orange);
+      }
+      .panel .between > small {
+        font-size: 12px;
+      }
+      .totals {
+        display: flex;
+        margin: 20px 0 18px;
+        justify-content: space-between;
+      }
+      .totals button {
+        font-size: 12px;
+        color: #66676b;
+      }
+      .totals button:hover,
+      .jump:hover {
+        color: #ca400d;
+      }
+      .totals b {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 24px;
+        letter-spacing: -1px;
+        color: #1b1b1c;
+      }
+      .totals svg {
+        color: var(--accent);
+      }
+      .jump {
+        display: flex;
+        width: 100%;
+        gap: 11px;
+        align-items: baseline;
+        border-top: 1px solid #efefed;
+        padding: 13px 0;
+        font-size: 14px;
+        line-height: 1.45;
+        font-weight: 500;
+      }
+      .jump:last-child {
+        padding-bottom: 0;
+      }
+      .jump span {
+        flex: none;
+        font: 12px var(--mono);
+        color: #98989c;
+      }
+      .gallery {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 7px;
+        margin-top: 17px;
+      }
+      .gallery button {
+        border-radius: 8px;
+        overflow: hidden;
+        aspect-ratio: 1.1;
+      }
+      .gallery img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: top left;
+      }
+      .more {
+        font-size: 13px;
+        font-weight: 550;
+        color: #c13d0e;
+      }
+      aside > p {
+        font-size: 13px;
+        color: var(--muted);
+        padding: 0 6px 24px;
+      }
+      article {
+        padding: 24px 26px;
+        scroll-margin-top: 16px;
+      }
+      article.lowlight {
+        border-color: #f4c1c7;
+        background: #fffafa;
+        box-shadow: inset 4px 0 #dd4056;
+      }
+      .meta {
+        gap: 11px;
+      }
+      .avatar {
+        width: 41px;
+        height: 41px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        font-size: 15px;
+        font-weight: 650;
+        letter-spacing: -0.4px;
+        flex: none;
+      }
+      .by {
+        flex-wrap: wrap;
+        gap: 4px 8px;
+        line-height: 1.25;
+      }
+      .role {
+        color: #5e5e64;
+        font-size: 12px;
+        background: #f3f3f2;
+        border-radius: 5px;
+        padding: 2px 7px;
+      }
+      .new {
+        margin-left: 8px;
+        color: #c13d0e;
+      }
+      .kind {
+        color: var(--accent);
+        background: var(--tint);
+        margin-left: auto;
+        padding: 6px 9px;
+        border-radius: 7px;
+        gap: 5px;
+        letter-spacing: 0.4px;
+        font-family: inherit;
+        font-weight: 650;
+        font-size: 12px;
+        text-transform: capitalize;
+      }
+      .highlight {
+        --accent: #09895d;
+        --tint: #e6f7ef;
+      }
+      .lowlight {
+        --accent: #c42545;
+        --tint: #ffeaef;
+      }
+      .benchmark {
+        --accent: #d3450c;
+        --tint: #fff0e8;
+      }
+      .milestone {
+        --accent: #7540bb;
+        --tint: #f4effe;
+      }
+      .update,
+      .demo {
+        --accent: #3568b6;
+        --tint: #edf4ff;
+      }
+      article h3 {
+        font-size: 22px;
+        margin: 18px 0 10px;
+      }
+      .body {
+        color: #47484d;
+        line-height: 1.62;
+      }
+      .body p,
+      .body ul,
+      .body ol {
+        margin: 10px 0;
+      }
+      .body ul,
+      .body ol {
+        padding-left: 23px;
+      }
+      .body a {
+        text-decoration: underline;
+        color: #b63a0d;
+      }
+      pre,
+      code {
+        font: 0.9em/1.6 var(--mono);
+        border-radius: 5px;
+        background: #f1f1ef;
+        padding: 2px 4px;
+      }
+      pre {
+        padding: 16px;
+        overflow: auto;
+        background: #1c1c1e;
+        color: white;
+        border-radius: 10px;
+      }
+      .stats,
+      .tags {
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 16px;
+      }
+      .stats span {
+        background: #f7f7f6;
+        border: 1px solid #ececea;
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 13px;
+        color: #606065;
+      }
+      .stats b {
+        margin-left: 6px;
+        color: #161619;
+        font: 600 13px var(--mono);
+      }
+      .tags {
+        border-top: 1px solid #efefed;
+        padding-top: 14px;
+        color: #64656a;
+        font-size: 13px;
+        gap: 13px;
+      }
+      .tags button:last-child {
+        margin-left: auto;
+      }
+      .shot {
+        display: block;
+        width: 100%;
+        border-radius: 11px;
+        overflow: hidden;
+        cursor: zoom-in;
+        margin: 16px 0 0;
+        background: #19191d;
+      }
+      .shot img {
+        display: block;
+        width: 100%;
+      }
+      img {
+        transition: opacity 0.2s;
+      }
+      button:hover img {
+        opacity: 0.85;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .grid .shot {
+        margin: 0;
+        background: white;
+        border: 1px solid var(--line);
+        align-self: start;
+      }
+      .grid img {
+        aspect-ratio: 1.7;
+        object-fit: cover;
+        object-position: top left;
+      }
+      .grid span {
+        display: block;
+        padding: 14px;
+        font-weight: 550;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+      }
+      .chart {
+        padding: 21px;
+        border: 1px solid var(--line);
+        background: #fafaf9;
+        border-radius: 13px;
+        margin-top: 16px;
+      }
+      .chart .bar,
+      .chart .conditions {
+        color: #606065;
+      }
+      .chart strong {
+        color: #212125;
+      }
+      .chart .track {
+        background: #eaeae8;
+      }
+      .chart .conditions {
+        margin-top: 15px;
+      }
+      .chart .score {
+        font-size: 38px;
+        letter-spacing: -1.7px;
+        color: #c8400d;
+      }
+      .chart .between {
+        flex-wrap: wrap;
+      }
+      .chart .bars {
+        margin-top: 14px;
+      }
+      .chart small {
+        font-size: 12px;
+      }
+      .chart .better {
+        color: #078459;
+      }
+      .chart .worse {
+        color: #c42545;
+      }
+      #load {
+        display: block;
+        margin: 20px auto 55px;
+        font-weight: 550;
+      }
+      #load[hidden] {
+        display: none;
+      }
+      dialog {
+        background: #161619;
+        color: white;
+        border: 0;
+        border-radius: 15px;
+        max-width: min(95vw, 1400px);
+        padding: 15px;
+      }
+      dialog::backdrop {
+        background: #09090bdd;
+      }
+      dialog img {
+        display: block;
+        width: auto;
+        max-width: 100%;
+        max-height: 78vh;
+        margin: auto;
+      }
+      dialog .row {
+        margin-bottom: 12px;
+      }
+      dialog button {
+        font-size: 26px;
+        padding: 0 8px;
+      }
+      #toast {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: #222;
+        color: white;
+        padding: 8px 15px;
+        border-radius: 10px;
+      }
+      #toast:empty {
+        display: none;
+      }
+      @media (max-width: 1140px) {
+        .layout {
+          grid-template-columns: minmax(0, 1fr) 303px;
+          gap: 18px;
+        }
+        .panel {
+          padding: 18px;
+        }
+        nav button {
+          padding: 8px;
+        }
+        nav button svg {
+          display: none;
+        }
+        .hero {
+          width: 79%;
+        }
+        .result {
+          grid-template-columns: 1fr 1fr;
+        }
+        .score {
+          font-size: 56px;
+        }
+      }
+      @media (max-width: 930px) {
+        .wrap {
+          max-width: 740px;
+        }
+        .layout {
+          display: flex;
+          flex-direction: column;
+          gap: 0;
+        }
+        .stream,
+        aside {
+          width: 100%;
+        }
+        aside {
+          order: -1;
+        }
+        aside > .photos,
+        aside > p {
+          display: none;
+        }
+        .totals {
+          justify-content: start;
+          gap: 25px;
+          margin: 10px 0 0;
+        }
+        .totals button {
+          display: flex;
+          gap: 5px;
+          align-items: center;
+        }
+        .totals b {
+          font-size: 17px;
+        }
+        .panel {
+          margin-bottom: 16px;
+        }
+        .hero {
+          width: 100%;
+          padding: 24px;
+        }
+        .result {
+          display: block;
+        }
+        .bars {
+          max-width: 65%;
+        }
+        .chart .bars {
+          max-width: none;
+        }
+        .art {
+          width: 39%;
+          right: -3%;
+          top: 39%;
+        }
+        .hero .bars {
+          margin-top: 18px;
+        }
+        .hero .conditions {
+          max-width: 90%;
+        }
+        .hero h2 {
+          max-width: 65%;
+        }
+        .jump {
+          font-size: 13px;
+        }
+        .digest button.more {
+          display: block;
+          margin-top: 10px;
+        }
+        .panel .jump:first-child {
+          margin-top: 12px;
+        }
+      }
+      @media (min-width: 931px) {
+        .digest button.more {
+          display: none;
+        }
+        .picks[hidden] {
+          display: block;
+        }
+      }
+      @media (max-width: 610px) {
+        header {
+          height: 59px;
+        }
+        .brand {
+          font-size: 21px;
+          gap: 6px;
+        }
+        .brand b {
+          width: 29px;
+          height: 29px;
+        }
+        .brand span {
+          margin: 0 2px;
+        }
+        h1 {
+          font-size: 14px;
+        }
+        .live {
+          font-size: 12px;
+        }
+        .project {
+          padding: 6px;
+          margin-left: 2px;
+        }
+        .project span {
+          display: none;
+        }
+        #spot {
+          border-radius: 16px;
+          margin: 16px 0;
+        }
+        .hero {
+          padding: 19px;
+        }
+        .hero h2 {
+          margin-top: 16px;
+          font-size: 22px;
+          max-width: 77%;
+        }
+        .eyebrow {
+          font-size: 10px;
+        }
+        .hero .bars {
+          max-width: none;
+          gap: 10px;
+          margin-top: 20px;
+        }
+        .score {
+          font-size: 49px;
+          letter-spacing: -2px;
+        }
+        .art {
+          width: 43%;
+          top: 20%;
+          right: -5%;
+        }
+        .conditions {
+          font-size: 12px;
+        }
+        .hero .conditions {
+          max-width: none;
+        }
+        .result {
+          margin-bottom: 12px;
+        }
+        .foot {
+          margin-top: 14px;
+        }
+        .panel {
+          padding: 16px;
+        }
+        .panel h2 {
+          font-size: 17px;
+        }
+        .totals {
+          gap: 0;
+          justify-content: space-between;
+        }
+        .totals button {
+          font-size: 11px;
+        }
+        .totals svg {
+          display: none;
+        }
+        .digest button.more {
+          font-size: 12px;
+        }
+        nav {
+          gap: 4px;
+          margin-bottom: 11px;
+        }
+        nav button,
+        .tagfilter {
+          font-size: 12px;
+          padding: 7px 8px;
+        }
+        nav button svg {
+          display: block;
+          width: 14px;
+        }
+        .tagfilter {
+          order: -1;
+          margin: 0;
+          max-width: 74px;
+        }
+        nav button:nth-child(-n + 3) {
+          order: -2;
+        }
+        .brand b svg {
+          width: 100%;
+        }
+        nav button,
+        .tagfilter {
+          gap: 4px;
+          padding: 7px 6px;
+        }
+        article {
+          padding: 17px;
+          margin-bottom: 12px;
+        }
+        .kind {
+          font-size: 11px;
+          padding: 5px 7px;
+        }
+        .kind svg {
+          display: none;
+        }
+        .by {
+          font-size: 14px;
+        }
+        .role {
+          font-size: 11px;
+        }
+        .avatar {
+          width: 36px;
+          height: 36px;
+          font-size: 13px;
+        }
+        .meta {
+          gap: 8px;
+        }
+        article h3 {
+          font-size: 20px;
+        }
+        .body {
+          font-size: 14px;
+        }
+        .chart {
+          padding: 14px;
+        }
+        .chart .score {
+          font-size: 33px;
+        }
+        .bar strong {
+          font-size: 12px;
+        }
+        .chart small {
+          display: block;
+        }
+        .grid {
+          gap: 9px;
+        }
+        .grid span {
+          font-size: 13px;
+          padding: 10px;
+        }
+        .foot .details {
+          margin-left: auto;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap row between">
+        <div class="brand row">
+          <b
+            ><svg width="34" viewBox="0 0 40 40">
+              <path d="M5 30L16 9h17l-3 6H20l-2 4h9l-3 6h-9l-3 5" fill="white" /></svg></b
+          >flintvm<span>/</span>
+          <h1>Build feed</h1>
+        </div>
+        <div class="row">
+          <button disabled class="live row" id="status">Connecting</button
+          ><a class="project row" href="https://flint.hatchway.run/" aria-label="Visit flintvm"
+            ><span>Project site</span
+            ><svg width="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M5 19 19 5M6 5h13v13" /></svg
+          ></a>
+        </div>
       </div>
-      <h3>${esc(p.title)}</h3>
-      <div class="body">${md(p.body)}</div>
-      ${p.metrics?.length ? `<div class="metrics">${p.metrics.map(m => `<div class="metric"><b>${esc(m.value)}</b><small>${esc(m.label)}</small></div>`).join("")}</div>` : ""}
-      ${p.code ? `<pre>${esc(p.code)}</pre>` : ""}
-      ${p.images?.length ? `<div class="imgs">${p.images.map(i => `<img src="${esc(i)}" loading="lazy" onclick="zoomImg(this.src)" alt="">`).join("")}</div>` : ""}
-      ${p.tags?.length ? `<div class="tags">${p.tags.map(t => "#" + esc(t)).join(" ")}</div>` : ""}
-    </article>`).join("") : '<div class="empty">Nothing here yet.</div>';
-}
-
-function zoomImg(src) { const z = document.getElementById("zoom"); z.querySelector("img").src = src; z.style.display = "grid"; }
-
-async function load() {
-  try {
-    const r = await fetch("posts.json?t=" + Date.now());
-    const data = await r.json();
-    posts = data.sort((a, b) => new Date(b.ts) - new Date(a.ts));
-    const fresh = posts.some(p => !seen.has(p.id));
-    posts.forEach(p => seen.add(p.id));
-    if (fresh) render();
-    document.getElementById("updated").textContent = "live · " + new Date().toLocaleTimeString();
-  } catch (e) {
-    document.getElementById("updated").textContent = "reconnecting…";
-  }
-}
-load(); setInterval(load, 10000); setInterval(render, 60000);
-</script>
-</body>
+    </header>
+    <main class="wrap">
+      <section id="spot" aria-label="Benchmark spotlight">
+        <svg class="art" viewBox="0 0 360 320" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="top" x2=".3" y2="1">
+              <stop stop-color="#ff9b57" />
+              <stop offset=".55" stop-color="#ff5a1f" />
+              <stop offset="1" stop-color="#e83900" />
+            </linearGradient>
+            <linearGradient id="side">
+              <stop stop-color="#ff7338" />
+              <stop offset=".5" stop-color="#ff3d00" />
+              <stop offset=".51" stop-color="#b63205" />
+              <stop offset="1" stop-color="#ed4811" />
+            </linearGradient>
+            <linearGradient id="glass" x2="0" y2="1">
+              <stop stop-color="#211818" />
+              <stop offset="1" stop-color="#5b2616" />
+            </linearGradient>
+            <radialGradient id="glow">
+              <stop stop-color="#ff5215" stop-opacity=".54" />
+              <stop offset="1" stop-color="#fa4600" stop-opacity="0" />
+            </radialGradient>
+            <pattern id="grid" width="42" height="22" patternUnits="userSpaceOnUse">
+              <path d="M0 0L42 22M0 22 42 0" stroke="#ff903d" stroke-opacity=".34" stroke-width=".65" />
+            </pattern>
+            <path
+              id="diamond"
+              d="M-98 -5 -10 -51Q0 -56 10 -51L98 -5Q108 0 98 5L10 51Q0 56 -10 51L-98 5Q-108 0 -98 -5Z"
+            />
+            <path id="edge" d="M-103 0v11q0 3 5 5l88 46q10 5 20 0l88-46q5-2 5-5V0" />
+            <g id="layer" stroke="#ff6226" stroke-linejoin="round">
+              <use href="#edge" fill="#271815" />
+              <use href="#diamond" fill="url(#glass)" />
+              <use href="#diamond" fill="url(#grid)" />
+              <use href="#diamond" transform="scale(.86)" opacity=".55" />
+            </g>
+          </defs>
+          <ellipse cx="180" cy="170" rx="180" ry="154" fill="url(#glow)" />
+          <g transform="translate(180 158)">
+            <g stroke="#ff7535" opacity=".45" stroke-dasharray="3 5">
+              <path d="M-180 8 0 102 180 8M-180 50 0 144 180 50M-103 -96V93M103 -96V93M0 -144V155" />
+            </g>
+            <use href="#layer" y="46" />
+            <use href="#layer" y="3" />
+            <g transform="translate(0 -43)" stroke="#ff9254">
+              <use href="#edge" fill="url(#side)" />
+              <use href="#diamond" fill="url(#top)" stroke="#ffbf8a" stroke-width="1.6" />
+              <use href="#diamond" transform="scale(.87)" />
+              <path
+                transform="matrix(1.55 .81 -1.55 .81 0 -32)"
+                d="M5 30L16 9h17l-3 6H20l-2 4h9l-3 6h-9l-3 5Z"
+                fill="#fff8e9"
+                stroke="none"
+              />
+            </g>
+            <g fill="#ff7636">
+              <circle cx="-103" cy="90" r="2.5" />
+              <circle cx="103" cy="90" r="2.5" />
+              <circle cy="144" r="2.5" />
+              <circle cy="-130" r="2.5" />
+            </g>
+          </g>
+        </svg>
+        <div class="hero">
+          <div class="eyebrow row" id="label">Benchmark spotlight</div>
+          <div id="feature" aria-live="polite"></div>
+          <div class="foot row" id="controls"></div>
+        </div>
+      </section>
+      <div class="layout">
+        <section class="stream" aria-label="Build posts">
+          <nav aria-label="Filters"></nav>
+          <div id="posts">Loading updates…</div>
+          <button id="load" hidden>Load more ↓</button>
+        </section>
+        <aside></aside>
+      </div>
+    </main>
+    <dialog>
+      <div class="row between"><b></b><button aria-label="Close picture">×</button></div>
+      <img alt="" />
+    </dialog>
+    <div id="toast" role="status"></div>
+    <script>
+      "use strict";
+      const $ = (s) => document.querySelector(s);
+      const esc = (s) =>
+        String(s ?? "").replace(
+          /[&<>"']/g,
+          (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+        );
+      const paths = {
+        all: "M3 4h18M3 12h18M3 20h18",
+        benchmark: "M4 20V11M12 20V4M20 20v-6",
+        highlight: "M10 3 8 9 2 11l6 2 2 6 2-6 6-2-6-2Z M19 2v5m-2.5-2.5h5M19 16v6m-3-3h6",
+        lowlight: "M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3ZM12 9v4m0 4h.01",
+        milestone: "M5 22V3c5-4 9 4 15 0v11c-6 4-10-4-15 0",
+        pictures: "M3 3h18v18H3ZM3 17l5-5 4 4 4-5 5 6M9 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0",
+        update: "M3 12h4l3-9 4 18 3-9h4",
+        demo: "M6 3v18l15-9Z",
+        left: "M15 5l-7 7 7 7",
+        right: "M9 5l7 7-7 7",
+        arrow: "M4 12h16m-6-6 6 6-6 6",
+        tag: "M3 3h9l10 10-9 9L3 12ZM8 8h.1",
+        link: "M9 15l6-6M6 12l-2 2a5 5 0 0 0 7 7l3-3M18 12l2-2a5 5 0 0 0-7-7l-3 3",
+        clock: "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2",
+        meter: "M3 18a10 10 0 1 1 18 0H3ZM12 15l5-6M6 13h1M12 7v1",
+      };
+      const icon = (name, size = 16) =>
+        `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
+      const labels = {
+        all: "All posts",
+        highlight: "Highlights",
+        lowlight: "Lowlights",
+        benchmark: "Benchmarks",
+        milestone: "Milestones",
+        pictures: "Pictures",
+      };
+      let posts = [],
+        benchmarks = [],
+        pictures = [],
+        selection = [],
+        filter = "all",
+        tag = "",
+        shown = 0,
+        slide = 0,
+        last = 0;
+      try {
+        last = Number(localStorage.getItem("flint-visited"));
+      } catch {}
+      function inline(s) {
+        const tokens = /(`[^`\n]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+        return s
+          .split(tokens)
+          .map((x, i) => {
+            if (!(i % 2)) return esc(x);
+            if (x.startsWith("`")) return `<code>${esc(x.slice(1, -1))}</code>`;
+            if (x.startsWith("**")) return `<strong>${inline(x.slice(2, -2))}</strong>`;
+            const split = x.indexOf("](");
+            return `<a href="${esc(x.slice(split + 2, -1))}" rel="noreferrer">${esc(x.slice(1, split))}</a>`;
+          })
+          .join("");
+      }
+      function markdown(s) {
+        return (s || "")
+          .split("```")
+          .map((part, i) => {
+            if (i % 2) return `<pre>${esc(part.replace(/^[\w+-]*\n/, "").trimEnd())}</pre>`;
+            let out = "",
+              type = "";
+            for (const line of part.split(/\r?\n/).concat("")) {
+              const item = line.match(/^\s*([-*•]|\d+\.)\s+(.+)/),
+                next = item ? (/\d/.test(item[1]) ? "ol" : "ul") : line.trim() ? "p" : "";
+              if (type !== next) {
+                if (type) out += `</${type}>`;
+                if (next) out += `<${next}>`;
+                type = next;
+              }
+              out += item ? `<li>${inline(item[2])}</li>` : inline(line) + " ";
+            }
+            return out;
+          })
+          .join("");
+      }
+      function chart(b, hero = false) {
+        const base = b.baseline,
+          rows = base ? [base, ...b.series] : b.series,
+          current = b.series.at(-1);
+        const max = Math.max(...rows.map((r) => r.value)) || 1,
+          unit = esc(b.unit);
+        const delta = base?.value ? 100 * (current.value / base.value - 1) : null;
+        const sign = delta < 0 ? "−" : delta > 0 ? "+" : "";
+        const score =
+          delta === null
+            ? `${current.value} <small>${unit}</small>`
+            : `${sign}${Math.round(Math.abs(delta) * 10) / 10}%`;
+        const tone = delta ? (delta < 0 === b.lower_is_better ? "better" : "worse") : "";
+        const bars = rows
+          .map(
+            (r) =>
+              `<div><div class="bar row between"><span>${esc(r.label)}</span><strong>${!hero && r.p95 != null ? `<small>p95 ${r.p95} ${unit} </small>` : ""}${r.value} ${unit}</strong></div><div class="track"><i class="${r === base ? "base" : ""}" style="width:${(100 * r.value) / max}%"></i></div></div>`,
+          )
+          .join("");
+        const context =
+          b.series.length > 1 ? `<small>${esc(current.label)}${base ? " vs baseline" : ""}</small>` : "";
+        const heading = `<div><div class="score ${tone}">${score}</div>${context}</div>`;
+        const conditions = `<div class="conditions">${esc(b.conditions)}</div>`;
+        return hero
+          ? `<div class="result"><div><h2>${esc(b.name)}</h2>${heading}</div><div class="bars">${bars}</div></div>${conditions}`
+          : `<section class="chart"><div class="row between"><div><b>${esc(b.name)}</b><br><small>${b.lower_is_better ? "Lower" : "Higher"} is better</small></div>${heading}</div><div class="bars">${bars}</div>${conditions}</section>`;
+      }
+      function spotlight(step = 0) {
+        $("#spot").hidden = !benchmarks.length;
+        if (!benchmarks.length) return;
+        slide = (slide + step + benchmarks.length) % benchmarks.length;
+        $("#label").innerHTML = icon("meter", 19) + "Benchmark spotlight";
+        $("#feature").innerHTML = chart(benchmarks[slide].bench, true);
+        $("#controls").innerHTML =
+          `<button aria-label="Previous benchmark" data-step="-1">${icon("left")}</button><span class="count"><b>${slide + 1}</b> / ${benchmarks.length}</span><button aria-label="Next benchmark" data-step="1">${icon("right")}</button><a class="row details" href="#${esc(benchmarks[slide].id)}">View benchmark ${icon("arrow")}</a>`;
+      }
+      function age(ts) {
+        const t = Math.max(0, (Date.now() - Date.parse(ts)) / 1000);
+        return t < 60
+          ? "just now"
+          : t < 3600
+            ? Math.floor(t / 60) + "m ago"
+            : t < 86400
+              ? Math.floor(t / 3600) + "h ago"
+              : Math.floor(t / 86400) + "d ago";
+      }
+      function avatar(author) {
+        const name = author.trim(),
+          initials = name
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((w) => w[0])
+            .join("")
+            .toUpperCase();
+        const hue = Array.from(name.toLowerCase()).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 0);
+        return `<span class="avatar" style="background:hsl(${hue} 80% 92%);color:hsl(${hue} 62% 32%)">${esc(initials)}</span>`;
+      }
+      function picture(p, path, mode = "") {
+        return `<button class="${mode === "mini" ? "" : "shot"}" data-img="${esc(path)}"><img loading="lazy" src="${esc(path)}" alt="${esc(p.title)}">${mode === "grid" ? `<span>${esc(p.title)}</span>` : ""}</button>`;
+      }
+      function card(p) {
+        const k = Object.hasOwn(paths, p.kind) ? p.kind : "update";
+        return `<article id="${esc(p.id)}" class="${esc(k)}"><div class="meta">${avatar(p.author)}<div><div class="by"><b>${esc(p.author)}</b>${p.role ? `<span class="role">${esc(p.role)}</span>` : ""}</div><time datetime="${esc(p.ts)}" title="${new Date(p.ts).toLocaleString()}">${age(p.ts)}</time>${last && Date.parse(p.ts) > last ? '<span class="new">new</span>' : ""}</div><button class="kind row" data-filter="${esc(k)}">${icon(k, 15)}${esc(k)}</button></div>
+ <h3><a href="#${esc(p.id)}">${esc(p.title)}</a></h3>${p.bench ? chart(p.bench) : ""}<div class="body">${markdown(p.body)}</div>${p.code ? `<pre>${esc(p.code)}</pre>` : ""}
+ ${p.metrics?.length ? `<div class="stats">${p.metrics.map((m) => `<span>${esc(m.label)}<b>${esc(m.value)}</b></span>`).join("")}</div>` : ""}
+ ${p.images.map((path) => picture(p, path)).join("")}<div class="tags">${p.tags.map((t) => `<button data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}<button data-copy="${esc(p.id)}" aria-label="Copy post link" title="Copy link">${icon("link", 17)}</button></div></article>`;
+      }
+      function sidebar() {
+        const hours = Math.max(24, Math.ceil((Date.now() - (last || Date.now())) / 3600000));
+        const recent = posts.filter((p) => Date.parse(p.ts) > Date.now() - hours * 3600000);
+        const picks = recent.filter((p) => p.kind === "highlight").slice(0, 3);
+        $("aside").innerHTML =
+          `<section class="panel digest"><div class="row between"><h2 class="row">${icon("clock", 20)}Since you were away</h2><small>Last ${hours}h</small></div><div class="totals">${["highlight", "lowlight", "benchmark"].map((k) => `<button class="${k}" data-filter="${k}"><b>${icon(k, 18)}${recent.filter((p) => p.kind === k).length}</b>${labels[k]}</button>`).join("")}</div>
+ ${picks.length ? `<button class="more" aria-expanded="false">Top highlights ↓</button><div class="picks" hidden>${picks.map((p, i) => `<a class="jump" href="#${esc(p.id)}"><span>0${i + 1}</span>${esc(p.title)}</a>`).join("")}</div>` : ""}</section>
+ <section class="panel photos"><div class="row between"><h2>Progress pictures</h2><button data-filter="pictures" class="more">View all →</button></div><div class="gallery">${pictures
+   .slice(0, 6)
+   .map(([p, path]) => picture(p, path, "mini"))
+   .join("")}</div></section>
+ <p>flintvm is an open-source Rust microVM runtime for Apple silicon. Engineering lanes share their work here as they build isolated Linux environments for coding agents.</p>`;
+      }
+      function append(n = 8) {
+        const page = selection.slice(shown, shown + n);
+        shown += page.length;
+        $("#posts").insertAdjacentHTML(
+          "beforeend",
+          page.map((p) => (filter === "pictures" ? picture(...p, "grid") : card(p))).join(""),
+        );
+        $("#load").hidden = shown >= selection.length;
+      }
+      function render() {
+        const tags = [...new Set(posts.flatMap((p) => p.tags))].sort();
+        const choices = { ...labels };
+        if (!choices[filter]) choices[filter] = filter;
+        $("nav").innerHTML =
+          Object.entries(choices)
+            .map(
+              ([k, v]) => `<button data-filter="${k}" aria-pressed="${filter === k}">${icon(k)}${v}</button>`,
+            )
+            .join("") +
+          `<label class="tagfilter">${icon("tag")}<span>${esc(tag || "Tags")}</span><select aria-label="Filter by tag"><option value="">All tags</option>${tags.map((t) => `<option ${tag === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>`;
+        const match = (p) => !tag || p.tags.includes(tag);
+        selection =
+          filter === "pictures"
+            ? pictures.filter(([p]) => match(p))
+            : posts.filter((p) => (filter === "all" || p.kind === filter) && match(p));
+        shown = 0;
+        $("#posts").className = filter === "pictures" ? "grid" : "";
+        $("#posts").innerHTML = selection.length
+          ? ""
+          : '<p>No matching posts. <button class="more" data-filter="all">Clear filters</button></p>';
+        append();
+      }
+      function jump() {
+        const id = location.hash.slice(1);
+        if (!id) return;
+        const idx = posts.findIndex((p) => p.id === id);
+        if (idx < 0) return;
+        if (!document.getElementById(id)) {
+          filter = "all";
+          tag = "";
+          render();
+        }
+        // Leave room below a deep link so it can scroll to the top immediately.
+        const through = selection.findIndex((p) => p.id === id) + 4;
+        if (through > shown) append(through - shown);
+        document.getElementById(id).scrollIntoView();
+      }
+      window.onhashchange = jump;
+      function change() {
+        history.replaceState(null, "", location.pathname);
+        render();
+        $("nav").scrollIntoView({ block: "nearest" });
+        if ($("nav").getBoundingClientRect().top < 0) $("nav").scrollIntoView();
+      }
+      $("nav").onchange = (e) => {
+        tag = e.target.value;
+        change();
+      };
+      $("#load").onclick = () => append();
+      new IntersectionObserver(
+        ([entry]) => {
+          if (entry.isIntersecting) append();
+        },
+        { rootMargin: "500px" },
+      ).observe($("#load"));
+      document.addEventListener("click", async (e) => {
+        const el = e.target.closest("button,a");
+        if (!el) return;
+        const d = el.dataset;
+        if (el.hash && el.hash === location.hash) jump();
+        if (d.step) {
+          spotlight(Number(d.step));
+          $(`[data-step="${d.step}"]`).focus({ preventScroll: true });
+        }
+        if (d.filter) {
+          filter = d.filter;
+          if (filter === "all" || !el.closest("nav")) tag = "";
+          change();
+        }
+        if (d.tag) {
+          filter = "all";
+          tag = d.tag;
+          change();
+        }
+        if (d.img) {
+          const img = $("dialog img");
+          img.src = d.img;
+          img.alt = $("dialog b").textContent = el.querySelector("img").alt;
+          $("dialog").showModal();
+        }
+        if (d.copy) {
+          const url = location.origin + location.pathname + "#" + d.copy;
+          try {
+            await navigator.clipboard.writeText(url);
+            $("#toast").textContent = "Link copied";
+            setTimeout(() => ($("#toast").textContent = ""), 1800);
+          } catch {
+            prompt("Copy post link", url);
+          }
+        }
+        if (el.matches(".digest .more")) {
+          const box = $(".picks");
+          box.hidden = !box.hidden;
+          el.setAttribute("aria-expanded", !box.hidden);
+          el.textContent = box.hidden ? "Top highlights ↓" : "Hide highlights ↑";
+        }
+      });
+      $("dialog").onclick = (e) => {
+        if (e.target.matches("dialog,button")) $("dialog").close();
+      };
+      async function refresh() {
+        try {
+          const response = await fetch("/posts.json", { cache: "no-store" });
+          if (!response.ok) throw Error(response.status);
+          const data = await response.json();
+          $("#status").disabled = true;
+          $("#status").textContent = "Live";
+          if (posts.length && posts[0].id === data.at(-1)?.id) return;
+          const initial = !posts.length;
+          if (!initial && (scrollY > 100 || filter !== "all" || tag)) {
+            $("#status").disabled = false;
+            $("#status").textContent = "New posts";
+            $("#status").onclick = () => location.reload();
+            $("#status").style.cursor = "pointer";
+            return;
+          }
+          posts = data.reverse();
+          for (const p of posts) {
+            p.tags ??= [];
+            p.images = (p.images || []).filter((x) => /^\/?img\/[\w.-]+\.png$/i.test(x));
+          }
+          benchmarks = posts.filter((p) => p.kind === "benchmark" && p.bench);
+          pictures = posts.flatMap((p) => p.images.map((path) => [p, path]));
+          spotlight();
+          sidebar();
+          render();
+          if (initial) jump();
+          try {
+            if (posts.length) localStorage.setItem("flint-visited", Date.parse(posts[0].ts));
+          } catch {}
+        } catch (err) {
+          $("#status").textContent = "Offline";
+          if (!posts.length) {
+            $("#spot").hidden = true;
+            $("#posts").textContent = "Could not load posts. Retrying shortly.";
+          }
+          console.error(err);
+        }
+      }
+      refresh();
+      setInterval(() => {
+        if (!document.hidden) refresh();
+        document.querySelectorAll("time").forEach((t) => (t.textContent = age(t.dateTime)));
+      }, 60000);
+    </script>
+  </body>
 </html>

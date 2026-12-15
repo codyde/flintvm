@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Post to the flint build feed.
 
-  post --author NAME --role ROLE --kind highlight|lowlight|milestone|update|demo \
+  post --author NAME --role ROLE --kind highlight|lowlight|milestone|update|demo|benchmark \
        --title TITLE [--body TEXT | --body-file F] [--code-file F] \
-       [--metric "label=value" ...] [--image PNG ...] [--tag T ...]
+       [--metric "label=value" ...] [--image PNG ...] [--tag T ...] [--bench-file JSON]
 
 Body supports **bold**, `code`, [links](https://...) and ``` fenced blocks.
 Images are uploaded to the feed box and shown inline.
@@ -15,7 +15,8 @@ BOX = os.environ.get("FLINT_FEED_BOX", "flint-feed")
 ap = argparse.ArgumentParser()
 ap.add_argument("--author", required=True)
 ap.add_argument("--role", default="")
-ap.add_argument("--kind", required=True, choices=["highlight", "lowlight", "milestone", "update", "demo"])
+ap.add_argument("--kind", required=True, choices=["highlight", "lowlight", "milestone", "update", "demo", "benchmark"])
+ap.add_argument("--bench-file", help="Benchmark JSON: name, unit, lower_is_better, conditions, series, optional baseline")
 ap.add_argument("--title", required=True)
 ap.add_argument("--body", default="")
 ap.add_argument("--body-file")
@@ -27,6 +28,14 @@ a = ap.parse_args()
 
 body = open(a.body_file).read() if a.body_file else a.body
 post = {"author": a.author, "role": a.role, "kind": a.kind, "title": a.title, "body": body, "tags": a.tag}
+if (a.kind == "benchmark") != bool(a.bench_file):
+    ap.error("--bench-file is required exclusively for benchmark posts")
+if a.bench_file:
+    try:
+        with open(a.bench_file) as f:
+            post["bench"] = json.load(f)
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
 if a.code_file:
     post["code"] = open(a.code_file).read()[-6000:]
 post["metrics"] = [dict(zip(("label", "value"), m.split("=", 1))) for m in a.metric if "=" in m]
