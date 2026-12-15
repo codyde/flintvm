@@ -254,3 +254,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - Hero lead: "Give each agent a fleet of computers. Create new ones. Fork a workspace into parallel attempts. Pull the winner back as a Git branch — your checkout never moves." (user copy; each clause maps to flint run/workspace create, workspace fork, workspace pull --branch, which fetches into the host repo without switching branches — docs/workspaces.md).
 - Hero lead trimmed (user): removed "Pull the winner back as a Git branch — your checkout never moves."
 - Mobile: installer command stays on one line (horizontal scroll + right-edge fade) instead of breaking mid-word; copy button copies the full command.
+- Social title (og:title, twitter:title): "flintvm — A Fleet of VMs in your Mac" (user request).
