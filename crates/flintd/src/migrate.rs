@@ -390,6 +390,10 @@ fn rewrite_db(db: &Path, old: &Path, new: &Path) -> rusqlite::Result<usize> {
     let new_dir = new.display().to_string();
     let old_prefix = format!("{old_dir}/");
     let new_prefix = format!("{new_dir}/");
+    // Kernel and agent paths into the old install prefix: share/flint is
+    // share/flintvm now.
+    let old_share = format!("{old_dir}/share/flint/");
+    let new_share = format!("{new_dir}/share/flintvm/");
     let tx = conn.transaction()?;
     let tables: Vec<String> = {
         let mut stmt = tx.prepare(
@@ -413,9 +417,9 @@ fn rewrite_db(db: &Path, old: &Path, new: &Path) -> rusqlite::Result<usize> {
             let (t, c) = (quote_ident(table), quote_ident(column));
             changed += tx.execute(
                 &format!(
-                    "UPDATE {t} SET {c} = replace({c}, ?1, ?2) WHERE typeof({c}) = 'text' AND instr({c}, ?1) > 0"
+                    "UPDATE {t} SET {c} = replace(replace({c}, ?1, ?2), ?3, ?4) WHERE typeof({c}) = 'text' AND instr({c}, ?3) > 0"
                 ),
-                [&old_prefix, &new_prefix],
+                [&old_share, &new_share, &old_prefix, &new_prefix],
             )?;
             changed += tx.execute(
                 &format!("UPDATE {t} SET {c} = ?2 WHERE {c} = ?1"),
@@ -509,7 +513,11 @@ fn rewrite_file(path: &Path, old_prefix: &str, new_prefix: &str) -> bool {
     if !text.contains(old_prefix) {
         return false;
     }
-    let updated = text.replace(old_prefix, new_prefix);
+    let old_share = format!("{old_prefix}share/flint/");
+    let new_share = format!("{new_prefix}share/flintvm/");
+    let updated = text
+        .replace(&old_share, &new_share)
+        .replace(old_prefix, new_prefix);
     let tmp = path.with_extension("json.migrate");
     let perms = std::fs::metadata(path).map(|m| m.permissions());
     let ok = std::fs::write(&tmp, updated).is_ok()
@@ -605,7 +613,7 @@ mod tests {
             "INSERT INTO vms VALUES ('abc', ?1, ?2, 2, ?3)",
             [
                 format!("{o}/vms/abc"),
-                format!("{o}/kernels/k"),
+                format!("{o}/share/flint/vmlinux"),
                 format!("[{{\"host\":\"{o}/workspaces/demo\"}},{{\"host\":\"{o}vm/x\"}}]"),
             ],
         )
@@ -653,7 +661,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(vm_dir, format!("{n}/vms/abc"));
-        assert_eq!(kernel, format!("{n}/kernels/k"));
+        assert_eq!(kernel, format!("{n}/share/flintvm/vmlinux"));
         // Only whole `~/.flint/` prefixes are rewritten.
         assert!(volumes.contains(&format!("{n}/workspaces/demo")));
         assert!(volumes.contains(&format!("{o}vm/x")));

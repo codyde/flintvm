@@ -2969,11 +2969,25 @@ impl Daemon {
             restore = Some(snap.name.clone());
             fork_parent = Some(format!("{}/{}", snap.vm_name, snap.name));
         }
+        // The recorded kernel can disappear (a Homebrew upgrade removes the old
+        // keg; the 0.2 rename moved ~/.flint): cold-boot with the current one.
+        let mut kernel = PathBuf::from(&info.kernel);
+        if !kernel.is_file()
+            && let Some(current) = self.cfg.kernel.as_ref().filter(|k| k.is_file())
+        {
+            tracing::warn!(
+                vm = %info.name,
+                missing = %kernel.display(),
+                using = %current.display(),
+                "recorded kernel is gone; using the current kernel"
+            );
+            kernel = current.clone();
+        }
         Ok(StartSpec {
             vm_id: info.id.clone(),
             name: info.name.clone(),
             image: info.image.clone(),
-            kernel: PathBuf::from(&info.kernel),
+            kernel,
             rootfs: PathBuf::from(&info.rootfs),
             cpus: info.cpus,
             mem_mib: info.mem_mib,
