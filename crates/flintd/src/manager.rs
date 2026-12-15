@@ -180,27 +180,31 @@ fn map_agent_service_event(ev: AgentEvent) -> Option<ServiceStatus> {
     }
 }
 
-fn connect_agent_for_service(
-    uds: &Path,
-    image: &str,
-) -> Result<AgentClient, ServiceCallError> {
-    let mut client = AgentClient::connect_timeout(uds, Duration::from_secs(5))?;
+/// Open one fresh agent connection with a bounded timeout (one op per conn).
+fn connect_agent(uds: &Path) -> Result<AgentClient, ServiceCallError> {
+    let client = AgentClient::connect_timeout(uds, Duration::from_secs(5))?;
     client.set_timeout(Some(Duration::from_secs(5)))?;
+    Ok(client)
+}
+
+/// Check the guest agent's feature list on its own connection.
+fn check_service_feature(uds: &Path) -> Result<(), ServiceCallError> {
+    let mut client = connect_agent(uds)?;
     let pong = client.ping()?;
     if !pong.features.iter().any(|f| f == "service") {
         return Err(ServiceCallError::Unsupported);
     }
-    let _ = image;
-    Ok(client)
+    Ok(())
 }
 
 /// Blocking service ops (called from `spawn_blocking`).
 fn blocking_start_service(
     uds: &Path,
-    image: &str,
+    _image: &str,
     spec: &ServiceSpec,
 ) -> Result<ServiceStatus, ServiceCallError> {
-    let mut client = connect_agent_for_service(uds, image)?;
+    check_service_feature(uds)?;
+    let mut client = connect_agent(uds)?;
     client.send(&AgentRequest::ServiceStart {
         argv: spec.argv.clone(),
         env: spec.env.clone(),
@@ -220,21 +224,9 @@ fn blocking_start_service(
     };
     drop(client);
     // Query status on a fresh connection (one operation per connection).
-    match blocking_service_status(uds, image) {
+    match blocking_service_status(uds, _image) {
         Ok(Some(status)) => Ok(status),
-        Ok(None) => Ok(ServiceStatus {
-            state: if pid.is_some() {
-                ServiceState::Running
-            } else {
-                ServiceState::Exited
-            },
-            pid,
-            exit_code: None,
-            signal: None,
-            restarts: 0,
-            error: None,
-        }),
-        Err(ServiceCallError::Io(_)) => Ok(ServiceStatus {
+        Ok(None) | Err(ServiceCallError::Io(_)) => Ok(ServiceStatus {
             state: if pid.is_some() {
                 ServiceState::Running
             } else {
@@ -250,11 +242,17 @@ fn blocking_start_service(
     }
 }
 
-fn blocking_service_status(uds: &Path, image: &str) -> Result<Option<ServiceStatus>, ServiceCallError> {
-    let mut client = connect_agent_for_service(uds, image)?;
+fn blocking_service_status(
+    uds: &Path,
+    _image: &str,
+) -> Result<Option<ServiceStatus>, ServiceCallError> {
+    let mut client = connect_agent(uds)?;
     client.send(&AgentRequest::ServiceStatus)?;
-    let ev = client.recv()?;
-    Ok(map_agent_service_event(ev))
+    match client.recv() {
+        Ok(ev) => Ok(map_agent_service_event(ev)),
+        Err(e) if e.to_string().contains("UNSUPPORTED") => Err(ServiceCallError::Unsupported),
+        Err(e) => Err(ServiceCallError::Io(e)),
+    }
 }
 
 /// RAII in-flight activity marker for synchronous/async daemon operations.
@@ -1129,7 +1127,7 @@ impl Daemon {
                     );
                     return Err(e);
                 }
-                if row.info.agent && row.info.service_spec.is_some() {
+                if ready.agent && row.info.service_spec.is_some() {
                     if spec.restore.is_none() {
                         match self.service_start_on_agent(&row, &spec).await {
                             Ok(status) => row.info.service = Some(status),
@@ -1148,8 +1146,7 @@ impl Daemon {
                                 return Err(e);
                             }
                         }
-                    } else if let Ok(Some(status)) =
-                        self.service_status_on_agent(&row, &spec).await
+                    } else if let Ok(Some(status)) = self.service_status_on_agent(&row, &spec).await
                     {
                         row.info.service = Some(status);
                     }
@@ -1492,9 +1489,10 @@ impl Daemon {
         };
         let uds = start.vsock_uds.clone();
         let image = row.info.image.clone();
-        let res = tokio::task::spawn_blocking(move || blocking_start_service(&uds, &image, &service))
-            .await
-            .map_err(|e| DaemonError::internal(format!("service task: {e}")))?;
+        let res =
+            tokio::task::spawn_blocking(move || blocking_start_service(&uds, &image, &service))
+                .await
+                .map_err(|e| DaemonError::internal(format!("service task: {e}")))?;
         match res {
             Ok(status) => Ok(status),
             Err(ServiceCallError::Unsupported) => Err(DaemonError::unavailable(

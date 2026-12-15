@@ -701,6 +701,207 @@ fi
 "$FLINT" rm -f fourfork >/dev/null 2>&1
 "$FLINT" workspace rm e2ews4 --force >/dev/null 2>&1
 
+# 11c. run -d main service (OCI ENTRYPOINT+CMD) ----------------------------
+begin "run -d postgres:17-alpine service + psql"
+pg_ok=0
+pg_row=
+if "$FLINT" run -d --name e2e-pg -e POSTGRES_PASSWORD=flint postgres:17-alpine >/dev/null 2>&1; then
+  for _ in $(seq 1 60); do
+    pg_row=$("$FLINT" exec e2e-pg -- psql -U postgres -tAc 'select 42' 2>/dev/null | tr -d ' \r\n')
+    [ "$pg_row" = "42" ] && { pg_ok=1; break; }
+    sleep 0.5
+  done
+fi
+if [ "$pg_ok" = "1" ] &&
+   "$FLINT" --json inspect e2e-pg 2>/dev/null | python3 -c '
+import json,sys
+v=json.load(sys.stdin)
+assert v["service"]["state"]=="running", v.get("service")
+assert v["cmd"]==["docker-entrypoint.sh","postgres"], v.get("cmd")
+' &&
+   "$FLINT" logs e2e-pg 2>/dev/null | grep -q "ready to accept connections"; then
+  pass "run -d postgres:17-alpine (service running, psql row, logs)"
+else
+  fail "run -d postgres service" "row=$pg_row inspectsvc=$("$FLINT" --json inspect e2e-pg 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("service"))' 2>/dev/null)"
+fi
+
+begin "override args + fork running postgres"
+args_ok=0
+fork_ok=0
+pg_args_row=
+fork_row=
+fork_state=
+if "$FLINT" run -d --name e2e-pg-args -e POSTGRES_PASSWORD=flint postgres:17-alpine -- postgres -c fsync=off >/dev/null 2>&1; then
+  for _ in $(seq 1 60); do
+    pg_args_row=$("$FLINT" exec e2e-pg-args -- psql -U postgres -tAc 'select 44' 2>/dev/null | tr -d ' \r\n')
+    [ "$pg_args_row" = "44" ] && { args_ok=1; break; }
+    sleep 0.5
+  done
+  if [ "$args_ok" = "1" ] &&
+     "$FLINT" --json inspect e2e-pg-args 2>/dev/null | python3 -c '
+import json,sys
+v=json.load(sys.stdin)
+assert v["cmd"]==["docker-entrypoint.sh","postgres","-c","fsync=off"], v.get("cmd")
+assert v["service"]["state"]=="running", v.get("service")
+'; then :; else args_ok=0; fi
+fi
+if "$FLINT" snapshot e2e-pg --name pg-warm >/dev/null 2>&1 &&
+   "$FLINT" fork pg-warm --name e2e-pg-fork >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    fork_row=$("$FLINT" exec e2e-pg-fork -- psql -U postgres -tAc 'select 43' 2>/dev/null | tr -d ' \r\n')
+    [ "$fork_row" = "43" ] && break
+    sleep 0.3
+  done
+  fork_state=$("$FLINT" --json inspect e2e-pg-fork 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v.get("service") or {}).get("state"))' 2>/dev/null)
+  [ "$fork_row" = "43" ] && [ "$fork_state" = "running" ] && fork_ok=1
+fi
+if [ "$args_ok" = "1" ]; then
+  pass "override trailing args keep ENTRYPOINT (postgres -c fsync=off)"
+else
+  fail "override args" "row=$pg_args_row"
+fi
+if [ "$fork_ok" = "1" ]; then
+  pass "fork of running postgres (service restored running)"
+else
+  fail "fork postgres service" "row=$fork_row state=${fork_state:-none}"
+fi
+
+begin "stop + start restarts supervised service"
+restart_cold_ok=0
+cold_row=
+if "$FLINT" stop e2e-pg >/dev/null 2>&1 && "$FLINT" start e2e-pg >/dev/null 2>&1; then
+  for _ in $(seq 1 60); do
+    cold_row=$("$FLINT" exec e2e-pg -- psql -U postgres -tAc 'select 45' 2>/dev/null | tr -d ' \r\n')
+    [ "$cold_row" = "45" ] && { restart_cold_ok=1; break; }
+    sleep 0.5
+  done
+  cold_state=$("$FLINT" --json inspect e2e-pg 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v.get("service") or {}).get("state"))' 2>/dev/null)
+  [ "$cold_state" = "running" ] || restart_cold_ok=0
+fi
+if [ "$restart_cold_ok" = "1" ]; then
+  pass "flint stop + start cold-boots the service again"
+else
+  fail "stop + start service" "row=$cold_row state=${cold_state:-none}"
+fi
+"$FLINT" rm -f e2e-pg e2e-pg-args e2e-pg-fork >/dev/null 2>&1
+
+begin "run -d --entrypoint override"
+entry_ok=0
+entry_logs=
+if "$FLINT" run -d --name e2e-entry --entrypoint /bin/sh alpine -- -c 'echo entry-ok; sleep 30' >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    entry_logs=$("$FLINT" logs e2e-entry 2>/dev/null)
+    echo "$entry_logs" | grep -q "entry-ok" && break
+    sleep 0.2
+  done
+  if echo "$entry_logs" | grep -q "entry-ok" &&
+     "$FLINT" --json inspect e2e-entry 2>/dev/null | python3 -c '
+import json,sys
+v=json.load(sys.stdin)
+assert v["cmd"][:2]==["/bin/sh","-c"], v.get("cmd")
+assert v["service"]["state"]=="running", v.get("service")
+'; then entry_ok=1; fi
+fi
+if [ "$entry_ok" = "1" ]; then
+  pass "--entrypoint overrides image ENTRYPOINT"
+else
+  fail "--entrypoint override" "logs=$(echo "$entry_logs" | tail -2 | tr '\n' ' ')"
+fi
+"$FLINT" rm -f e2e-entry >/dev/null 2>&1
+
+begin "run -d --no-cmd leaves no service"
+nocmd_ok=0
+svc=
+procs=
+if "$FLINT" run -d --name e2e-nocmd --no-cmd -e POSTGRES_PASSWORD=flint postgres:17-alpine >/dev/null 2>&1; then
+  svc=$("$FLINT" --json inspect e2e-nocmd 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print(v.get("service"))')
+  procs=$("$FLINT" exec e2e-nocmd -- sh -c 'ps -ef | grep -c "[p]ostgres" || true' 2>/dev/null | tr -d ' \r\n')
+  if [ "$svc" = "None" ] && [ "$procs" = "0" ]; then nocmd_ok=1; fi
+fi
+if [ "$nocmd_ok" = "1" ]; then
+  pass "--no-cmd boots exec-driven VM with no service"
+else
+  fail "--no-cmd" "service=$svc procs=$procs"
+fi
+"$FLINT" rm -f e2e-nocmd >/dev/null 2>&1
+
+begin "image with non-root User"
+nonroot_ok=0
+nr_logs=
+nr_uid=
+cold_state=
+cat > "$TMP/nonroot.Flintfile" <<'FLINTFILE'
+FROM alpine
+USER nobody
+WORKDIR /tmp
+CMD ["/bin/sh", "-c", "echo nonroot-uid=$(id -u) cwd=$(pwd); sleep 30"]
+FLINTFILE
+if "$FLINT" build -f "$TMP/nonroot.Flintfile" -t e2e-nonroot >/dev/null 2>&1 &&
+   "$FLINT" run -d --name e2e-nonroot e2e-nonroot >/dev/null 2>&1; then
+  nr_logs=
+  for _ in $(seq 1 30); do
+    nr_logs=$("$FLINT" logs e2e-nonroot 2>/dev/null)
+    echo "$nr_logs" | grep -q "nonroot-uid=65534 cwd=/tmp" && break
+    sleep 0.2
+  done
+  nr_uid=$("$FLINT" exec e2e-nonroot -- id -u 2>/dev/null | tr -d ' \r\n')
+  if echo "$nr_logs" | grep -q "nonroot-uid=65534 cwd=/tmp" && [ "$nr_uid" = "65534" ]; then
+    nonroot_ok=1
+  fi
+fi
+if [ "$nonroot_ok" = "1" ]; then
+  pass "service runs as image non-root User + WorkingDir (nobody/65534, /tmp)"
+else
+  fail "non-root User" "uid=$nr_uid logs=$(echo "$nr_logs" | tail -2 | tr '\n' ' ')"
+fi
+"$FLINT" rm -f e2e-nonroot >/dev/null 2>&1
+
+begin "nginx:alpine --publish + curl"
+NGINX_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+nginx_ok=0
+nginx_body=
+if "$FLINT" run -d --name e2e-nginx -p "$NGINX_PORT:80" nginx:alpine >/dev/null 2>&1; then
+  for _ in $(seq 1 40); do
+    nginx_body=$(curl -s --max-time 3 "http://127.0.0.1:$NGINX_PORT/" 2>/dev/null)
+    echo "$nginx_body" | grep -q "Welcome to nginx" && { nginx_ok=1; break; }
+    sleep 0.3
+  done
+fi
+if [ "$nginx_ok" = "1" ]; then
+  pass "nginx:alpine service with --publish + curl"
+else
+  fail "nginx service" "body=$(echo "$nginx_body" | head -c 120)"
+fi
+"$FLINT" rm -f e2e-nginx >/dev/null 2>&1
+
+begin "ExposedPorts --publish hint"
+hint_out=$("$FLINT" run -d --name e2e-hint --no-cmd nginx:alpine 2>&1)
+if echo "$hint_out" | grep -q -- "--publish" && echo "$hint_out" | grep -q "80/tcp"; then
+  pass "ExposedPorts hint suggests --publish"
+else
+  fail "ExposedPorts hint" "$(echo "$hint_out" | tail -2 | tr '\n' ' ')"
+fi
+"$FLINT" rm -f e2e-hint >/dev/null 2>&1
+
+begin "restart policy on-failure"
+restart_ok=0
+ticks=0
+restarts=0
+if "$FLINT" run -d --name e2e-restart --restart on-failure alpine -- sh -c 'echo tick >> /tmp/ticks; exit 1' >/dev/null 2>&1; then
+  sleep 1.5
+  ticks=$("$FLINT" exec e2e-restart -- sh -c 'wc -l < /tmp/ticks' 2>/dev/null | tr -d ' \r\n')
+  restarts=$("$FLINT" --json inspect e2e-restart 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v.get("service") or {}).get("restarts",0))')
+  if [ "${ticks:-0}" -ge 2 ] 2>/dev/null && [ "${restarts:-0}" -ge 1 ] 2>/dev/null; then
+    restart_ok=1
+  fi
+fi
+if [ "$restart_ok" = "1" ]; then
+  pass "restart on-failure restarts a failing service"
+else
+  fail "restart policy" "ticks=$ticks restarts=${restarts:-0}"
+fi
+"$FLINT" rm -f e2e-restart >/dev/null 2>&1
+
 # 12. clean up -------------------------------------------------------------
 begin "rm all"
 "$FLINT" workspace rm e2ews --force >/dev/null 2>&1

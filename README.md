@@ -48,6 +48,11 @@ boot and gigabytes of disk. flint closes the gap:
   surviving snapshot restore.
 - **Egress policy.** Per-VM network allowlists with `dev`/`llm` presets, DNS
   name filtering and an audit log.
+- **`docker run -d` services.** `flint run -d IMAGE` runs the OCI ENTRYPOINT+CMD
+  as a supervised main service (Env, WorkingDir, User, StopSignal, logs via
+  `flint logs`, status/exit code in `flint inspect`), with `--entrypoint`,
+  trailing-arg overrides, `--no-cmd` and `--restart`; snapshots and forks
+  restore the service running.
 
 ## Ten-second demo
 
@@ -156,7 +161,10 @@ flint doctor                       # every prerequisite, with a fix for each
 flint run                          # boot the default image, open a shell
 flint run alpine -- uname -a       # run a command, exit with its status
 flint run --name web -p 8080:80 nginx
-flint run -d --name web alpine     # boot in the background
+flint run -d --name web alpine     # boot in the background (shell CMD = no service)
+flint run -d --name pg -e POSTGRES_PASSWORD=flint postgres:17-alpine  # ENTRYPOINT+CMD as a service
+flint exec pg -- psql -U postgres -tAc 'select version()'   # psql via exec
+flint logs pg --tail 20             # service stdout/stderr on the console log
 flint run --net dev -- pip install requests   # egress allowlist (registries, git)
 flint run --net none -- ip addr    # no egress at all; forwards still work
 flint ls                           # NAME STATE IMAGE CPUS MEM PORTS AGE ID

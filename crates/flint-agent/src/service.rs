@@ -331,7 +331,11 @@ fn monitor(mut status_r: OwnedFd, resolved: Arc<Resolved>) {
             let mut st = lock_state();
             st.status = Status::exited(code, signal, st.restarts, None);
             global().1.notify_all();
-            let restart = st.runtime.as_ref().map(|r| r.restart).unwrap_or(Restart::No);
+            let restart = st
+                .runtime
+                .as_ref()
+                .map(|r| r.restart)
+                .unwrap_or(Restart::No);
             let should = !st.stopping && restart.should_restart(code, signal);
             (should, st.restarts)
         };
@@ -347,7 +351,10 @@ fn monitor(mut status_r: OwnedFd, resolved: Arc<Resolved>) {
             return;
         }
         match spawn_child(&resolved) {
-            Ok(Spawned { pid, status_r: next_r }) => {
+            Ok(Spawned {
+                pid,
+                status_r: next_r,
+            }) => {
                 status_r = next_r;
                 started_at = Instant::now();
                 let mut st = lock_state();
@@ -464,8 +471,7 @@ fn spawn_child(resolved: &Resolved) -> io::Result<Spawned> {
         .env
         .iter()
         .map(|(k, v)| {
-            CString::new(format!("{k}={v}"))
-                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+            CString::new(format!("{k}={v}")).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
         })
         .collect::<io::Result<_>>()?;
     let cwd = resolved
@@ -495,12 +501,8 @@ fn spawn_child(resolved: &Resolved) -> io::Result<Spawned> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: pipe2 returned two fresh, uniquely owned descriptors.
-    let (status_r, status_w) = unsafe {
-        (
-            OwnedFd::from_raw_fd(fds[0]),
-            OwnedFd::from_raw_fd(fds[1]),
-        )
-    };
+    let (status_r, status_w) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
 
     let cred = resolved.cred;
     let child = {
@@ -913,7 +915,10 @@ mod tests {
                 if pred(&s) {
                     return s;
                 }
-                assert!(Instant::now() < deadline, "timeout waiting for {what}: {s:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout waiting for {what}: {s:?}"
+                );
                 thread::sleep(Duration::from_millis(10));
             }
         };

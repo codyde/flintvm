@@ -340,9 +340,7 @@ fn dispatch(out: &Arc<Out>, rd: &mut BufReader<UnixStream>, req: Request) -> std
                 restart,
                 stop_signal,
             })?;
-            out.send(&Event::ServiceStarted {
-                pid: status.pid,
-            });
+            out.send(&Event::ServiceStarted { pid: status.pid });
             Ok(())
         }
         Request::ServiceStatus => {

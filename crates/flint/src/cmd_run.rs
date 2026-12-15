@@ -31,10 +31,13 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
     let labels = crate::parse_kv(&args.labels)?;
     let volumes = parse_volumes(&args.volumes)?;
 
-    let entrypoint = args
-        .entrypoint
-        .as_ref()
-        .map(|s| if s.is_empty() { Vec::new() } else { vec![s.clone()] });
+    let entrypoint = args.entrypoint.as_ref().map(|s| {
+        if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.clone()]
+        }
+    });
     let req = CreateVmRequest {
         image: args.image.clone(),
         name: args.name.clone(),
