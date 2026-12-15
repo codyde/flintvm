@@ -1,5 +1,8 @@
-# Fixture plugin: a minimal, unrelated publisher. One LaunchAgent that
-# serves a status page on loopback. Not a real program; see ../README.md.
+# Fixture plugin: a minimal, unrelated fake publisher (hello.example). One
+# LaunchAgent serves a status page on loopback; a device login stores one
+# brokered token. FIXTURE:… values are filled in at test time (see
+# ../README.md); `--test-tls` is the fixture program's way to reach the
+# loopback test server and is not part of any real publisher's contract.
 schema = 1
 name = "hello-agent"
 version = "0.1.0"
@@ -19,8 +22,8 @@ id = "hello-agent"
 kind = "executable"
 target = "aarch64-apple-darwin"
 url = "https://hello.example/hello-agent/artifacts/hello-agent"
-sha256 = "94ccb3240e983523258f875268b0108a2c3da6058fcd12cb050ef2adcd4824f4"
-size = 105
+sha256 = "FIXTURE:sha256(hello-agent/artifacts/hello-agent)"
+size = FIXTURE:size(hello-agent/artifacts/hello-agent)
 
 [config.title]
 type = "slug"
@@ -32,13 +35,29 @@ type = "enum"
 values = ["hello", "howdy"]
 default = "hello"
 
+[auth]
+kind = "delegated-device-v1"
+artifact = "hello-agent"
+login_args = ["login", "--protocol", "1", "--origin", "https://hello.example", "--test-tls", "FIXTURE:test-tls"]
+revoke_args = ["revoke", "--protocol", "1", "--origin", "https://hello.example", "--test-tls", "FIXTURE:test-tls"]
+origin = "https://hello.example"
+scopes = ["status-page:enrol"]
+timeout_seconds = 60
+outputs = { label = "slug" }
+
+[[credentials]]
+id = "hello-token"
+writer = "auth"
+readers = ["web"]
+
 [permissions]
+host_outbound = ["hello.example:443"]
 inbound = ["127.0.0.1:47800"]
 
 [[files]]
 path = "config/hello.toml"
 format = "toml"
-data = { listen = "127.0.0.1:47800", title = "${config.title}", greeting = "${config.greeting}", state_dir = "${state}" }
+data = { listen = "127.0.0.1:47800", title = "${config.title}", greeting = "${config.greeting}", label = "${auth.label}", state_dir = "${state}" }
 
 [[services]]
 id = "web"
@@ -54,4 +73,5 @@ strategy = "stop-and-replace"
 state_schema = 1
 
 [uninstall]
+revoke = true
 retain = ["state/visits.log"]

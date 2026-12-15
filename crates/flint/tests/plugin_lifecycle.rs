@@ -1,0 +1,1178 @@
+//! Plugin milestone 2, end to end through the real `flintvm` binary: install
+//! with consent, the launcher, the delegated login against a mock device
+//! server, Keychain brokering (test store), health-gated activation,
+//! upgrade/rollback, auth, reconcile and removal. Then the exit test: kill
+//! the installer at every journal step and resume with one remote record.
+//!
+//! `harness = false`: this test binary is also the hello-agent fixture
+//! program. The installer downloads a copy of it as the plugin's artifact and
+//! the launcher runs it as `serve`, `login` or `revoke`; we dispatch on argv
+//! because flintvm gives plugin programs a clean environment.
+//!
+//! Jobs run under the test-hooks fake launchd (plain processes) and secrets
+//! go to a directory-backed test store, so nothing touches this machine's
+//! real launchd or Keychain.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use flintvm_plugin::fixtures::World;
+use serde_json::Value;
+
+const HELLO_URL: &str = "https://hello.example/hello-agent/plugin.toml";
+const MANIFEST: &str = "hello-agent/plugin.toml";
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/plugins")
+}
+
+struct Lab {
+    world: World,
+    home: tempfile::TempDir,
+    port: u16,
+    /// The prepared manifest as first signed; every edit starts from it.
+    base: String,
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+impl Lab {
+    fn new() -> Self {
+        let me = std::env::current_exe().unwrap();
+        let world = World::prepare_with(&fixtures(), Some(&me)).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let base = world
+            .read(MANIFEST)
+            .replace("127.0.0.1:47800", &format!("127.0.0.1:{port}"));
+        let lab = Self {
+            world,
+            home,
+            port,
+            base,
+        };
+        lab.publish(|t| t.to_string());
+        lab
+    }
+
+    /// Publish the hello manifest (on this lab's port) after `edit`.
+    fn publish(&self, edit: impl Fn(&str) -> String) {
+        self.world
+            .publish_file(MANIFEST, &edit(&self.base), "hello-publisher")
+            .unwrap();
+    }
+
+    fn data(&self) -> PathBuf {
+        self.home.path().join("data")
+    }
+    fn agents(&self) -> PathBuf {
+        self.home.path().join("LaunchAgents")
+    }
+    fn launchd(&self) -> PathBuf {
+        self.home.path().join("launchd")
+    }
+    fn keychain(&self) -> PathBuf {
+        self.home.path().join("keychain")
+    }
+    fn root(&self) -> PathBuf {
+        self.data().join("plugins/hello-agent")
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_flintvm"));
+        c.args(args)
+            .env("FLINTVM_DATA_DIR", self.data())
+            .env("FLINTVM_PLUGIN_CA_FILE", &self.world.tls.ca_file)
+            .env("FLINTVM_PLUGIN_RESOLVE", self.world.resolve())
+            .env("FLINTVM_PLUGIN_TEST_LAUNCHD", self.launchd())
+            .env("FLINTVM_PLUGIN_TEST_LAUNCH_AGENTS", self.agents())
+            .env("FLINTVM_PLUGIN_TEST_KEYCHAIN", self.keychain())
+            .env("FLINTVM_PLUGIN_TEST_NATIVE", "1")
+            .env("FLINTVM_NO_BROWSER", "1")
+            .env("NO_COLOR", "1")
+            .env_remove("FLINTVM_PLUGIN_CRASH_AT")
+            .stdin(std::process::Stdio::null());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert!(
+            o.status.success(),
+            "flintvm {args:?} failed:\n{}\n{}",
+            text(&o.stdout),
+            text(&o.stderr)
+        );
+        text(&o.stdout)
+    }
+
+    fn fails(&self, args: &[&str], code: &str) -> String {
+        let o = self.run(args);
+        let err = text(&o.stderr);
+        assert!(
+            !o.status.success(),
+            "flintvm {args:?} should fail with {code}:\n{err}"
+        );
+        assert!(
+            err.contains(&format!("error[{code}]")),
+            "expected {code}:\n{err}"
+        );
+        err
+    }
+
+    fn key(&self) -> String {
+        self.world
+            .public_file("hello-publisher")
+            .display()
+            .to_string()
+    }
+
+    fn digest(&self, extra: &[&str]) -> String {
+        let key = self.key();
+        let mut args = vec![
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--plan",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let v: Value = serde_json::from_str(&self.ok(&args)).unwrap();
+        v["digest"].as_str().unwrap().to_string()
+    }
+
+    fn install(&self) -> String {
+        let d = self.digest(&[]);
+        let key = self.key();
+        self.ok(&[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--accept-plan-digest",
+            &d,
+        ])
+    }
+
+    fn install_crashing_at(&self, step: &str) -> Output {
+        let d = self.digest(&[]);
+        let key = self.key();
+        self.cmd(&[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--accept-plan-digest",
+            &d,
+        ])
+        .env("FLINTVM_PLUGIN_CRASH_AT", step)
+        .output()
+        .unwrap()
+    }
+
+    fn page(&self) -> Option<Value> {
+        http_get(self.port, Duration::from_secs(5))
+    }
+
+    fn status(&self) -> Value {
+        serde_json::from_str(&self.ok(&["plugin", "status", "hello-agent", "--json"])).unwrap()
+    }
+
+    fn live_jobs(&self) -> usize {
+        std::fs::read_dir(self.launchd())
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".pid"))
+                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                    .filter_map(|p| p.trim().parse::<i32>().ok())
+                    .filter(|pid| unsafe { libc::kill(*pid, 0) } == 0)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn token(&self) -> Option<String> {
+        let rd = std::fs::read_dir(self.keychain()).ok()?;
+        rd.flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .find(|v| v.starts_with("hello_tok_"))
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        // Never leave fixture processes behind, whatever a test did.
+        if let Ok(rd) = std::fs::read_dir(self.launchd()) {
+            for e in rd.flatten() {
+                if let Some(pid) = std::fs::read_to_string(e.path())
+                    .ok()
+                    .and_then(|p| p.trim().parse::<i32>().ok())
+                {
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn http_get(port: u16, timeout: Duration) -> Option<Value> {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if let Some((_, body)) = buf.split_once("\r\n\r\n") {
+                return serde_json::from_str(body).ok();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(files_under(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+// ---- tests -------------------------------------------------------------------
+
+fn install_runs_and_rm_removes_everything() {
+    let lab = Lab::new();
+    let out = lab.install();
+    assert!(
+        out.contains("✓ Installed hello-agent 0.1.0 · enrolled as"),
+        "{out}"
+    );
+    let page = lab.page().expect("status page");
+    assert_eq!(page["has_token"], true);
+    assert_eq!(page["greeting"], "hello");
+    let label = page["label"].as_str().unwrap().to_string();
+    {
+        let d = lab.world.device.state();
+        assert_eq!(
+            (d.approvals, d.records.len()),
+            (1, 1),
+            "one approval, one record"
+        );
+    }
+    let st = lab.status();
+    assert_eq!(st["state"], "active");
+    assert_eq!(st["outputs"]["label"], label.as_str());
+    assert_eq!(st["services"][0]["loaded"], true);
+    assert_eq!(st["services"][0]["health"]["state"], "ready");
+    assert_eq!(st["credentials"][0]["stored"], true);
+    assert!(
+        lab.agents()
+            .join("org.flintvm.plugin.hello-agent.web.plist")
+            .is_file()
+    );
+    assert!(
+        lab.agents()
+            .join("org.flintvm.plugins.reconcile.plist")
+            .is_file()
+    );
+    let ls = lab.ok(&["plugin", "ls"]);
+    assert!(
+        ls.contains("hello-agent") && ls.contains("active") && ls.contains(&label),
+        "{ls}"
+    );
+    let logs = lab.ok(&["plugin", "logs", "hello-agent", "--service", "web"]);
+    assert!(logs.contains("hello-agent listening on"), "{logs}");
+
+    // Installing the same release again verifies and changes nothing.
+    let again = lab.install();
+    assert!(again.contains("Verified hello-agent"), "{again}");
+    assert_eq!(lab.world.device.state().approvals, 1);
+
+    let out = lab.ok(&["plugin", "rm", "hello-agent"]);
+    assert!(out.contains("remote identity revoked"), "{out}");
+    assert!(out.contains("1 Keychain item deleted"), "{out}");
+    assert!(out.contains("kept"), "visits.log is retained: {out}");
+    assert!(lab.page().is_none() || http_get(lab.port, Duration::from_millis(300)).is_none());
+    assert_eq!(lab.live_jobs(), 0);
+    assert!(
+        lab.world.device.state().records.is_empty(),
+        "remote record revoked"
+    );
+    assert!(lab.token().is_none(), "Keychain item deleted");
+    assert!(
+        files_under(&lab.agents()).is_empty(),
+        "no plists left: {:?}",
+        files_under(&lab.agents())
+    );
+    let left = files_under(&lab.root());
+    assert_eq!(
+        left,
+        vec![lab.root().join("state/visits.log")],
+        "only retained data"
+    );
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    assert!(!lab.root().exists());
+    assert!(lab.ok(&["plugin", "ls"]).contains("No plugins installed."));
+}
+
+fn consent_is_required_and_bound_to_the_digest() {
+    let lab = Lab::new();
+    let key = lab.key();
+    let err = lab.fails(
+        &["plugin", "install", HELLO_URL, "--publisher-key", &key],
+        "consent_required",
+    );
+    assert!(err.contains("--accept-plan-digest sha256:"), "{err}");
+    assert!(
+        !lab.root().exists(),
+        "declined consent leaves nothing behind"
+    );
+    lab.fails(
+        &[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--accept-plan-digest",
+            "sha256:00",
+        ],
+        "digest_mismatch",
+    );
+    assert!(!lab.root().exists());
+    assert_eq!(
+        lab.world.device.state().starts,
+        0,
+        "no login before consent"
+    );
+
+    // The digest is portable: it binds the signed bytes, key and --set
+    // values, not this machine's paths or hostname.
+    let a = lab.digest(&[]);
+    let b = {
+        let mut c = lab.cmd(&[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--plan",
+            "--json",
+        ]);
+        c.env("FLINTVM_DATA_DIR", lab.home.path().join("elsewhere"));
+        let v: Value = serde_json::from_slice(&c.output().unwrap().stdout).unwrap();
+        v["digest"].as_str().unwrap().to_string()
+    };
+    assert_eq!(a, b, "same digest from another data directory");
+    assert_ne!(
+        a,
+        lab.digest(&["--set", "greeting=howdy"]),
+        "--set changes the digest"
+    );
+}
+
+/// The exit test: kill the installer right after each durable step, then
+/// resume. Always exactly one remote record; one browser approval whenever
+/// the crash came after enrolment was recorded.
+fn crash_at_every_step_then_resume() {
+    for step in [
+        "consented",
+        "staged",
+        "login-verify",
+        "login-put",
+        "enrolled",
+        "configured",
+        "started",
+        "active",
+    ] {
+        let lab = Lab::new();
+        let o = lab.install_crashing_at(step);
+        assert_eq!(
+            o.status.code(),
+            Some(86),
+            "{step}: expected an injected crash:\n{}",
+            text(&o.stderr)
+        );
+        let out = lab.install();
+        assert!(out.contains("✓"), "{step}: resume failed: {out}");
+        let page = lab
+            .page()
+            .unwrap_or_else(|| panic!("{step}: no status page after resume"));
+        assert_eq!(page["has_token"], true, "{step}");
+        let d = lab.world.device.state();
+        assert_eq!(
+            d.records.len(),
+            1,
+            "{step}: one remote record, got {:?}",
+            d.records
+        );
+        let after_enrol = matches!(step, "enrolled" | "configured" | "started" | "active");
+        if after_enrol {
+            assert_eq!(d.approvals, 1, "{step}: no second browser approval");
+        } else {
+            assert!(d.approvals <= 2, "{step}: {} approvals", d.approvals);
+        }
+        drop(d);
+        assert_eq!(lab.live_jobs(), 1, "{step}: exactly one running job");
+        assert!(
+            !lab.root().join("journal.json").exists(),
+            "{step}: journal cleared"
+        );
+        assert_eq!(lab.status()["state"], "active", "{step}");
+        lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+        assert!(
+            lab.world.device.state().records.is_empty(),
+            "{step}: revoked on rm"
+        );
+        assert_eq!(lab.live_jobs(), 0, "{step}");
+        eprintln!(
+            "  crash at {step}: resumed, 1 record, {} approval(s)",
+            lab.world.device.state().approvals
+        );
+    }
+}
+
+fn removal_survives_a_crash() {
+    let lab = Lab::new();
+    lab.install();
+    let o = lab
+        .cmd(&["plugin", "rm", "hello-agent"])
+        .env("FLINTVM_PLUGIN_CRASH_AT", "rm-booted-out")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(86));
+    assert_eq!(lab.live_jobs(), 0, "jobs were stopped before the crash");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    assert!(!lab.root().exists());
+    assert!(lab.world.device.state().records.is_empty());
+    assert!(lab.token().is_none());
+}
+
+fn failed_health_check_stops_jobs_and_resumes_without_relogin() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.root().join("state")).unwrap();
+    // A fresh install creates state/ itself; pre-create it with the switch.
+    std::fs::write(lab.root().join("state/FAIL"), "").unwrap();
+    let key = lab.key();
+    let d = lab.digest(&[]);
+    let err = lab.fails(
+        &[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--accept-plan-digest",
+            &d,
+        ],
+        "service_unready",
+    );
+    assert!(err.contains("web did not report \"ready\""), "{err}");
+    assert!(err.contains("Enrolment retained"), "{err}");
+    assert_eq!(lab.live_jobs(), 0, "failed jobs are stopped");
+    assert_eq!(lab.status()["state"], "failed");
+    let logs = lab.ok(&["plugin", "logs", "hello-agent", "--service", "web"]);
+    assert!(logs.contains("failing on purpose"), "{logs}");
+    std::fs::remove_file(lab.root().join("state/FAIL")).unwrap();
+    let out = lab.install();
+    assert!(out.contains("Resumed"), "{out}");
+    assert!(lab.page().is_some());
+    let d = lab.world.device.state();
+    assert_eq!(
+        (d.approvals, d.records.len()),
+        (1, 1),
+        "resume reused the enrolment"
+    );
+}
+
+fn credentials_never_leak() {
+    let lab = Lab::new();
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_LEAK_TOKEN = \"1\"",
+        )
+    });
+    lab.install();
+    assert!(lab.page().is_some());
+    let token = lab.token().expect("token in the store");
+    std::thread::sleep(Duration::from_millis(300));
+    let logs = lab.ok(&["plugin", "logs", "hello-agent"]);
+    assert!(logs.contains("leaking token=[redacted]"), "{logs}");
+    assert!(logs.contains("stderr leak [redacted]"), "{logs}");
+    // Not in any file flintvm wrote: logs, health, config, receipt, plists.
+    for f in files_under(&lab.data())
+        .into_iter()
+        .chain(files_under(&lab.agents()))
+    {
+        let bytes = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(&token),
+            "token found in {}",
+            f.display()
+        );
+    }
+    // Not in the launcher's or the program's argv or environment.
+    #[cfg(target_os = "linux")]
+    for pid in std::fs::read_dir("/proc").unwrap().flatten() {
+        let p = pid.path();
+        for f in ["cmdline", "environ"] {
+            if let Ok(b) = std::fs::read(p.join(f)) {
+                assert!(
+                    !String::from_utf8_lossy(&b).contains(&token),
+                    "token in {}/{f}",
+                    p.display()
+                );
+            }
+        }
+    }
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+}
+
+fn auth_logout_and_login() {
+    let lab = Lab::new();
+    lab.install();
+    let out = lab.ok(&["plugin", "auth", "hello-agent", "logout"]);
+    assert!(out.contains("remote identity revoked"), "{out}");
+    assert_eq!(lab.live_jobs(), 0);
+    assert!(lab.token().is_none());
+    assert!(lab.world.device.state().records.is_empty());
+    let st = lab.status();
+    assert_eq!(st["state"], "needs-auth");
+    assert_eq!(st["next"], "flintvm plugin auth hello-agent login");
+    let out = lab.ok(&["plugin", "auth", "hello-agent", "status"]);
+    assert!(out.contains("not logged in"), "{out}");
+
+    let out = lab.ok(&["plugin", "auth", "hello-agent", "login"]);
+    assert!(out.contains("Logged in"), "{out}");
+    assert_eq!(lab.page().unwrap()["has_token"], true);
+    assert_eq!(lab.world.device.state().records.len(), 1);
+    assert_eq!(lab.status()["state"], "active");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+}
+
+fn upgrade_rollback_and_new_grants() {
+    let lab = Lab::new();
+    lab.install();
+    let release = |n: u32| move |t: &str| t.replace("release = 3", &format!("release = {n}"));
+
+    // Release 4: same grants (only an env value changed) → no prompt needed.
+    lab.publish(|t| release(4)(t).replace("HELLO_LOG = \"info\"", "HELLO_LOG = \"debug\""));
+    let plan = lab.ok(&["plugin", "upgrade", "hello-agent", "--plan"]);
+    assert!(plan.contains("grants unchanged"), "{plan}");
+    assert_eq!(lab.status()["release"], 3, "--plan changes nothing");
+    let out = lab.ok(&["plugin", "upgrade", "hello-agent"]);
+    assert!(out.contains("Upgraded hello-agent"), "{out}");
+    assert_eq!(lab.status()["release"], 4);
+    assert!(lab.page().is_some());
+    assert!(
+        lab.root().join("releases/3").is_dir(),
+        "previous release retained"
+    );
+    assert_eq!(lab.world.device.state().approvals, 1, "no new login");
+
+    // Release 5 adds a network destination: needs consent.
+    lab.publish(|t| {
+        release(5)(t)
+            .replace("HELLO_LOG = \"info\"", "HELLO_LOG = \"debug\"")
+            .replace(
+                "host_outbound = [\"hello.example:443\"]",
+                "host_outbound = [\"hello.example:443\", \"telemetry.example:443\"]",
+            )
+    });
+    let plan = lab.ok(&["plugin", "upgrade", "hello-agent", "--plan"]);
+    assert!(
+        plan.contains("+ network destination telemetry.example:443"),
+        "{plan}"
+    );
+    lab.fails(&["plugin", "upgrade", "hello-agent"], "consent_required");
+    assert_eq!(lab.status()["release"], 4, "kept 4 running");
+    let digest = plan
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("digest "))
+        .unwrap()
+        .to_string();
+    lab.ok(&[
+        "plugin",
+        "upgrade",
+        "hello-agent",
+        "--accept-plan-digest",
+        &digest,
+    ]);
+    assert_eq!(lab.status()["release"], 5);
+    assert!(
+        !lab.root().join("releases/3").exists(),
+        "only one previous release kept"
+    );
+
+    // Release 6 fails its health check → rolled back to 5, still serving.
+    lab.publish(|t| {
+        release(6)(t)
+            .replace(
+                "HELLO_LOG = \"info\"",
+                "HELLO_LOG = \"info\", HELLO_FAIL = \"1\"",
+            )
+            .replace(
+                "host_outbound = [\"hello.example:443\"]",
+                "host_outbound = [\"hello.example:443\", \"telemetry.example:443\"]",
+            )
+    });
+    let err = lab.fails(&["plugin", "upgrade", "hello-agent"], "upgrade_failed");
+    assert!(err.contains("kept 0.1.0 running"), "{err}");
+    let st = lab.status();
+    assert_eq!(
+        (st["release"].as_u64(), st["state"].as_str()),
+        (Some(5), Some("active"))
+    );
+    assert!(lab.page().is_some(), "the old release serves again");
+    assert_eq!(lab.live_jobs(), 1);
+
+    // An older release is never accepted.
+    lab.publish(release(2));
+    lab.fails(&["plugin", "upgrade", "hello-agent"], "downgrade_refused");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+}
+
+fn reconcile_restores_jobs_and_removes_orphans() {
+    let lab = Lab::new();
+    lab.install();
+    // Lose the job (as after a crash or logout/login without the plist).
+    let pid_file = lab.launchd().join("org.flintvm.plugin.hello-agent.web.pid");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    std::fs::remove_file(&pid_file).unwrap();
+    std::fs::write(
+        lab.agents().join("org.flintvm.plugin.ghost.web.plist"),
+        "orphan",
+    )
+    .unwrap();
+    std::fs::write(lab.agents().join("com.example.other.plist"), "not ours").unwrap();
+    let out = lab.ok(&["plugin", "reconcile"]);
+    assert!(
+        out.contains("started 1") && out.contains("removed 1 orphan job"),
+        "{out}"
+    );
+    assert!(lab.page().is_some(), "job restarted");
+    assert!(
+        !lab.agents()
+            .join("org.flintvm.plugin.ghost.web.plist")
+            .exists()
+    );
+    assert!(
+        lab.agents().join("com.example.other.plist").exists(),
+        "never touches other jobs"
+    );
+    let out = lab.ok(&["plugin", "reconcile"]);
+    assert!(out.contains("started 0"), "{out}");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+}
+
+fn launcher_refuses_a_changed_program() {
+    let lab = Lab::new();
+    lab.install();
+    let pid_file = lab.launchd().join("org.flintvm.plugin.hello-agent.web.pid");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    std::fs::remove_file(&pid_file).unwrap();
+    // Wait for the program to exit so its file can be written.
+    let exe = lab.root().join("releases/3/hello-agent");
+    std::thread::sleep(Duration::from_millis(800));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut f = std::fs::OpenOptions::new().append(true).open(&exe).unwrap();
+    f.write_all(b"tampered").unwrap();
+    drop(f);
+    lab.ok(&["plugin", "reconcile"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    let st = lab.status();
+    let h = &st["services"][0]["health"];
+    assert_eq!(h["state"], "refused", "{st}");
+    assert!(
+        h["detail"].as_str().unwrap().contains("not the signed"),
+        "{st}"
+    );
+    assert!(http_get(lab.port, Duration::from_millis(500)).is_none());
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+}
+
+// ---- hatchway contract (opt-in) ----------------------------------------------
+//
+// hatchway's `packaging/flintvm-plugin/CONTRACT.md` pins the wire details of
+// the auth hook and service channel. Two opt-in checks, so flint's CI never
+// needs a hatchway checkout:
+//
+// * FLINTVM_PLUGIN_CONTRACT_DIR=<rungate>/packaging/flintvm-plugin/contract
+//   replays each recorded transcript as a scripted helper against flintvm's
+//   real auth driver and broker, checking every frame flintvm sends.
+// * FLINTVM_PLUGIN_CONTRACT_BIN=<dir with hatchway-host, hatchway-host-mockhub>
+//   runs the real helper against hatchway's mock hub: install, kill at each
+//   step, resume, exactly one enrolment; then removal revokes it.
+
+const FAKE_PIN: &str = "sha256:abababababababababababababababababababababababababababababababab";
+const FAKE_PEM: &str = "-----BEGIN TEST IDENTITY-----\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n-----END TEST IDENTITY-----\n";
+
+fn substitute_transcript(v: &Value, hub: &str) -> Value {
+    match v {
+        Value::String(s) => Value::String(
+            s.replace("<HUB>", hub)
+                .replace("<HUB_PIN>", FAKE_PIN)
+                .replace("<runner-identity PEM>", FAKE_PEM),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(|x| substitute_transcript(x, hub)).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, x)| (k.clone(), substitute_transcript(x, hub)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The scripted helper: replay a transcript's helper frames and check the
+/// manager's frames (op, code, credential) against the recording.
+fn contract_replay(path: &str) -> i32 {
+    use flintvm_plugin::frame;
+    use std::os::fd::FromRawFd;
+    let t: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let fd: i32 = std::env::var("FLINTVM_PLUGIN_FD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-1);
+    if fd < 3 {
+        eprintln!("contract mismatch: no FLINTVM_PLUGIN_FD socket");
+        return 3;
+    }
+    let mut w = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    let mut r = w.try_clone().unwrap();
+    for f in t["frames"].as_array().unwrap() {
+        let want = &f["frame"];
+        if f["from"] == "flintvm" {
+            let got = match frame::read_frame(&mut r) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("contract mismatch: expected {want}, channel: {e}");
+                    return 3;
+                }
+            };
+            for k in ["op", "code", "credential"] {
+                if want.get(k).is_some() && got.get(k) != want.get(k) {
+                    eprintln!("contract mismatch: expected {k}={} in {got}", want[k]);
+                    return 3;
+                }
+            }
+            if (want["op"] == "login" || want["op"] == "revoke")
+                && !got["installation"]
+                    .as_str()
+                    .is_some_and(|i| i.starts_with("i_"))
+            {
+                eprintln!("contract mismatch: no installation in {got}");
+                return 3;
+            }
+        } else {
+            frame::write_frame(
+                &mut w,
+                &substitute_transcript(want, "https://hello.example"),
+            )
+            .unwrap();
+        }
+    }
+    t["exit"].as_i64().unwrap_or(0) as i32
+}
+
+impl Lab {
+    /// The hello manifest as a contract fixture: the login program and the
+    /// identity credential shaped like hatchway's.
+    fn publish_contract(&self, login: &Path, revoke: &Path) {
+        let (login, revoke) = (login.display().to_string(), revoke.display().to_string());
+        self.publish(move |t| {
+            t.replace(
+                "login_args = [\"login\", \"--protocol\", \"1\", \"--origin\", \"https://hello.example\", \"--test-tls\",",
+                &format!("login_args = [\"contract-replay\", \"{login}\", \"--test-tls\","),
+            )
+            .replace(
+                "revoke_args = [\"revoke\", \"--protocol\", \"1\", \"--origin\", \"https://hello.example\", \"--test-tls\",",
+                &format!("revoke_args = [\"contract-replay\", \"{revoke}\", \"--test-tls\","),
+            )
+            .replace("id = \"hello-token\"\nwriter = \"auth\"\nreaders = [\"web\"]", "id = \"runner-identity\"\nwriter = \"auth\"\nreaders = []")
+            .replace("outputs = { label = \"slug\" }", "outputs = { label = \"slug\", pins = \"sha256-list\" }")
+        });
+    }
+
+    fn auth_log(&self) -> String {
+        std::fs::read_to_string(self.root().join("logs/auth.log")).unwrap_or_default()
+    }
+
+    fn identity(&self) -> Option<String> {
+        std::fs::read_dir(self.keychain())
+            .ok()?
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .find(|v| v.contains("TEST IDENTITY") || v.contains("BEGIN"))
+    }
+}
+
+fn contract_transcripts() {
+    let Some(dir) = std::env::var_os("FLINTVM_PLUGIN_CONTRACT_DIR") else {
+        eprintln!(
+            "  skipped: set FLINTVM_PLUGIN_CONTRACT_DIR to hatchway's packaging/flintvm-plugin/contract"
+        );
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let t = |n: &str| dir.join(format!("{n}.json"));
+    let clean = |lab: &Lab, s: &str| {
+        assert!(
+            !lab.auth_log().contains("contract mismatch"),
+            "{s}: {}",
+            lab.auth_log()
+        )
+    };
+
+    // login-new, then revoke on removal.
+    let lab = Lab::new();
+    lab.publish_contract(&t("login-new"), &t("revoke"));
+    lab.install();
+    clean(&lab, "login-new");
+    assert_eq!(
+        lab.identity().as_deref(),
+        Some(FAKE_PEM),
+        "identity stored by the broker"
+    );
+    let st = lab.status();
+    assert_eq!(st["outputs"]["label"], "alice-studio");
+    assert_eq!(st["outputs"]["pins"][0], FAKE_PIN);
+    let out = lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    assert!(out.contains("remote identity revoked"), "{out}");
+    clean(&lab, "revoke");
+    assert!(lab.identity().is_none());
+    eprintln!("  login-new, revoke: ok");
+
+    // login-resume: an earlier attempt stored the identity, then died.
+    let lab = Lab::new();
+    lab.publish_contract(&t("login-new"), &t("revoke"));
+    assert_eq!(lab.install_crashing_at("login-put").status.code(), Some(86));
+    lab.publish_contract(&t("login-resume"), &t("revoke"));
+    let out = lab.install();
+    assert!(out.contains("enrolled as alice-studio"), "{out}");
+    clean(&lab, "login-resume");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    eprintln!("  login-resume: ok");
+
+    for (scenario, code, env) in [
+        ("login-denied", "grant_denied", None),
+        ("login-old-hub", "hub_unsupported", None),
+        (
+            "login-keychain-locked",
+            "keychain_locked",
+            Some("FLINTVM_PLUGIN_TEST_KEYCHAIN_LOCKED"),
+        ),
+    ] {
+        let lab = Lab::new();
+        lab.publish_contract(&t(scenario), &t("revoke"));
+        let d = lab.digest(&[]);
+        let key = lab.key();
+        let mut c = lab.cmd(&[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--accept-plan-digest",
+            &d,
+        ]);
+        if let Some(e) = env {
+            c.env(e, "1");
+        }
+        let o = c.output().unwrap();
+        let err = text(&o.stderr);
+        assert!(!o.status.success(), "{scenario}");
+        assert!(
+            err.contains("error[auth_failed]") && err.contains(&format!("[{code}]")),
+            "{scenario}: {err}"
+        );
+        clean(&lab, scenario);
+        assert!(lab.identity().is_none(), "{scenario}: nothing stored");
+        assert!(
+            !lab.root().join("receipt.json").exists(),
+            "{scenario}: not installed"
+        );
+        lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+        eprintln!("  {scenario}: ok ({code})");
+    }
+}
+
+struct MockHub {
+    child: std::process::Child,
+    url: String,
+}
+
+impl MockHub {
+    fn start(bin: &Path) -> Self {
+        use std::io::BufRead;
+        let mut child = Command::new(bin.join("hatchway-host-mockhub"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        Self {
+            child,
+            url: v["url"].as_str().unwrap().to_string(),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.url.rsplit(':').next().unwrap().parse().unwrap()
+    }
+
+    fn state(&self) -> Value {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /api/mock/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        let body = buf.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    fn runners(&self) -> usize {
+        self.state()["runners"]
+            .as_object()
+            .map(|o| o.len())
+            .unwrap_or(usize::MAX)
+    }
+}
+
+impl Drop for MockHub {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Lab {
+    /// The hello manifest with hatchway-host as its login program, against
+    /// the mock hub, with hatchway's identity credential and outputs.
+    fn publish_real_helper(&self, bin: &Path, hub: &MockHub, legacy: &Path) {
+        let bytes = std::fs::read(bin.join("hatchway-host")).unwrap();
+        let sha = flintvm_plugin::trust::sha256_hex(&bytes);
+        self.world
+            .replace_artifact("hello-agent/artifacts/hatchway-host", &bytes);
+        let (url, port, legacy) = (hub.url.clone(), hub.port(), legacy.display().to_string());
+        self.publish(move |t| {
+            let auth_start = t.find("[auth]").unwrap();
+            let auth_end = t.find("[[credentials]]").unwrap();
+            let auth = format!(
+                "[config.host_name]\ntype = \"slug\"\ndefault = \"studio\"\n\n\
+                 [auth]\nkind = \"delegated-device-v1\"\nartifact = \"host\"\n\
+                 login_args = [\"login\", \"--protocol\", \"1\", \"--hub\", \"{url}\", \"--legacy-dir\", \"{legacy}\"]\n\
+                 revoke_args = [\"revoke\", \"--protocol\", \"1\", \"--hub\", \"{url}\"]\n\
+                 origin = \"https://127.0.0.1:{port}\"\nscopes = [\"personal-host:enrol\"]\ntimeout_seconds = 60\n\
+                 outputs = {{ label = \"slug\", pins = \"sha256-list\" }}\n\n"
+            );
+            let t = format!("{}{}{}", &t[..auth_start], auth, &t[auth_end..]);
+            t.replace(
+                "[config.title]",
+                &format!(
+                    "[[artifacts]]\nid = \"host\"\nkind = \"executable\"\ntarget = \"aarch64-apple-darwin\"\n\
+                     url = \"https://hello.example/hello-agent/artifacts/hatchway-host\"\nsha256 = \"{sha}\"\n\n[config.title]"
+                ),
+            )
+            .replace("id = \"hello-token\"\nwriter = \"auth\"\nreaders = [\"web\"]", "id = \"runner-identity\"\nwriter = \"auth\"\nreaders = []")
+            .replace(
+                "host_outbound = [\"hello.example:443\"]",
+                &format!("host_outbound = [\"hello.example:443\", \"127.0.0.1:{port}\"]"),
+            )
+        });
+    }
+}
+
+fn real_hatchway_host_helper() {
+    let Some(bin) = std::env::var_os("FLINTVM_PLUGIN_CONTRACT_BIN") else {
+        eprintln!(
+            "  skipped: set FLINTVM_PLUGIN_CONTRACT_BIN to a dir with hatchway-host and hatchway-host-mockhub"
+        );
+        return;
+    };
+    let bin = PathBuf::from(bin);
+    // SAFETY: single-threaded test runner; read by the flintvm children.
+    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_LOOPBACK_HTTP", "1") };
+    for step in [
+        None,
+        Some("consented"),
+        Some("staged"),
+        Some("login-verify"),
+        Some("login-put"),
+        Some("enrolled"),
+        Some("configured"),
+        Some("started"),
+        Some("active"),
+    ] {
+        let lab = Lab::new();
+        let hub = MockHub::start(&bin);
+        let legacy = lab.home.path().join("no-legacy-host");
+        std::fs::create_dir_all(&legacy).unwrap();
+        lab.publish_real_helper(&bin, &hub, &legacy);
+        if let Some(step) = step {
+            let o = lab.install_crashing_at(step);
+            assert_eq!(o.status.code(), Some(86), "{step}: {}", text(&o.stderr));
+        }
+        let out = lab.install();
+        assert!(
+            out.contains("enrolled as alice-studio"),
+            "{step:?}: {out}\n{}",
+            lab.auth_log()
+        );
+        assert_eq!(
+            hub.runners(),
+            1,
+            "{step:?}: exactly one enrolment: {}",
+            hub.state()
+        );
+        assert!(
+            lab.identity().is_some_and(|p| p.contains("BEGIN")),
+            "{step:?}: identity brokered"
+        );
+        let st = lab.status();
+        assert_eq!(st["state"], "active", "{step:?}");
+        assert!(
+            st["outputs"]["pins"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        let out = lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+        assert!(
+            out.contains("remote identity revoked"),
+            "{step:?}: {out}\n{}",
+            lab.auth_log()
+        );
+        assert_eq!(hub.runners(), 0, "{step:?}: revoked on the hub");
+        assert!(lab.identity().is_none());
+        eprintln!(
+            "  real helper, crash at {}: resumed, 1 enrolment, revoked",
+            step.unwrap_or("(none)")
+        );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Running as the hello-agent fixture program?
+    if matches!(
+        args.first().map(String::as_str),
+        Some("serve" | "login" | "revoke")
+    ) {
+        std::process::exit(flintvm_plugin::fixtures::hello_agent::run(&args));
+    }
+    if args.first().map(String::as_str) == Some("contract-replay") {
+        std::process::exit(contract_replay(&args[1]));
+    }
+    let tests: &[(&str, fn())] = &[
+        (
+            "install_runs_and_rm_removes_everything",
+            install_runs_and_rm_removes_everything,
+        ),
+        (
+            "consent_is_required_and_bound_to_the_digest",
+            consent_is_required_and_bound_to_the_digest,
+        ),
+        (
+            "crash_at_every_step_then_resume",
+            crash_at_every_step_then_resume,
+        ),
+        ("removal_survives_a_crash", removal_survives_a_crash),
+        (
+            "failed_health_check_stops_jobs_and_resumes_without_relogin",
+            failed_health_check_stops_jobs_and_resumes_without_relogin,
+        ),
+        ("credentials_never_leak", credentials_never_leak),
+        ("auth_logout_and_login", auth_logout_and_login),
+        (
+            "upgrade_rollback_and_new_grants",
+            upgrade_rollback_and_new_grants,
+        ),
+        (
+            "reconcile_restores_jobs_and_removes_orphans",
+            reconcile_restores_jobs_and_removes_orphans,
+        ),
+        (
+            "launcher_refuses_a_changed_program",
+            launcher_refuses_a_changed_program,
+        ),
+        ("contract_transcripts", contract_transcripts),
+        ("real_hatchway_host_helper", real_hatchway_host_helper),
+    ];
+    let filter = args.iter().find(|a| !a.starts_with('-'));
+    let mut failed = Vec::new();
+    let mut ran = 0;
+    for (name, f) in tests {
+        if filter.is_some_and(|f| !name.contains(f.as_str())) {
+            continue;
+        }
+        ran += 1;
+        let t = Instant::now();
+        eprintln!("test {name} ...");
+        match std::panic::catch_unwind(f) {
+            Ok(()) => eprintln!("test {name} ... ok ({:.1}s)", t.elapsed().as_secs_f32()),
+            Err(_) => {
+                eprintln!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+    eprintln!(
+        "\ntest result: {}. {} passed; {} failed",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        ran - failed.len(),
+        failed.len()
+    );
+    if !failed.is_empty() {
+        eprintln!("failures: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}

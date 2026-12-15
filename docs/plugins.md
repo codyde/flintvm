@@ -1,18 +1,18 @@
 # Plugins
 
-**Status: preview, milestone 1 of 5 (contract and dry run).** `flintvm plugin
-install … --plan` resolves, verifies and shows the full plan for a plugin.
-It does **not** install or run anything yet. Installation, login, the scoped
-daemon API and upgrades follow in later milestones; the design is in
-[design/plugins.md](design/plugins.md).
+**Status: preview, milestone 2 of 5 (local lifecycle).** `flintvm plugin`
+installs, runs, logs in, upgrades and removes plugins as per-user
+LaunchAgents with Keychain-brokered credentials. Not yet: the scoped
+flintvmd listener that lets a plugin manage VMs (milestone 3), Developer ID
+and notarization checks (milestones 4-5) and the public index (milestone 5).
+The design is in [design/plugins.md](design/plugins.md).
 
 A flintvm plugin is native software from a publisher you trust, such as a
 connector that links this Mac to a hosted service. The publisher hosts one
 signed TOML manifest that pins every program by URL, SHA-256 and
 architecture and declares every job, file, network destination, VM grant
 and Keychain item. flintvm verifies it, compiles it into a plan you can
-read, and (from milestone 2) installs exactly that plan as per-user
-LaunchAgents. No `sudo`, no install scripts, no `curl | sh`.
+read, and installs exactly that plan as per-user LaunchAgents. No `sudo`, no install scripts, no `curl | sh`.
 
 flintvm has no built-in knowledge of any plugin or publisher. A short name
 is only a lookup in a signed index.
@@ -40,9 +40,7 @@ flintvm plugin install https://example.com/flintvm/plugin.toml \
 ```
 
 `--publisher-key` takes the `RW…` key or the path to a minisign `.pub` file.
-Without `--plan` you get the short consent screen, and in this release the
-command then stops with `error[install_unavailable]` (exit 1) because
-installing is not available yet.
+`--plan` changes nothing. Drop it to install (below).
 
 ### Review a plugin by name
 
@@ -78,7 +76,7 @@ grants nothing".
 | `Keys` | each Keychain item, who writes it and who may read it |
 | `Settings` | each setting's value and where it came from (default, local hostname, `--set`) |
 | `Never` | what this plugin cannot do through flintvm |
-| `Digest` | `sha256:` of the plan; later releases can pin it for unattended installs |
+| `Digest` | the consent digest (below); `--accept-plan-digest` takes it |
 
 `--set KEY=VALUE` changes a declared setting (typed and range-checked).
 `--json` prints the plan, its digest and the verified artifacts as JSON.
@@ -101,6 +99,75 @@ zero-width characters show as `\u{…}`.
 6. Every artifact is downloaded into a private temporary directory, checked
    for size, SHA-256 and type (arm64 Mach-O executable or ext4 disk), and the
    directory is deleted.
+
+### Install
+
+```sh
+flintvm plugin install https://example.com/flintvm/plugin.toml --publisher-key RW…
+```
+
+flintvm verifies everything as above, shows the consent summary and asks
+`Install and enable at login? [y/N]`. Then it:
+
+1. downloads and verifies the programs into `~/.flintvm/plugins/NAME/releases/<release>/`;
+2. runs the publisher's login program, if any: you see
+   `Open https://…/device and confirm code ABCD-EFGH` (the browser opens on a
+   Mac desktop session) and approve once. The program hands its secrets to
+   flintvm, which stores them in your login Keychain;
+3. writes config files and one LaunchAgent per service
+   (`~/Library/LaunchAgents/org.flintvm.plugin.NAME.SERVICE.plist`);
+4. starts the services in order and waits for each to report ready.
+
+```text
+✓ Installed hello-agent 0.1.0 · enrolled as studio-1 · web ready
+  flintvm plugin status hello-agent
+```
+
+The services start again at every login. Running the same install again
+verifies and repairs; it never enrols twice.
+
+**If it is interrupted** (Ctrl-C, a crash, a closed laptop), run the same
+command again: it resumes from the last completed step with the same
+installation, so the publisher sees one installation. A login that finished
+is never repeated; one interrupted mid-login asks you to approve again. If a
+service doesn't become ready, its jobs are stopped and the enrolment kept;
+`flintvm plugin logs NAME` shows why and `install` resumes.
+
+**Unattended installs** (scripts, provisioning) can't answer the prompt.
+Review the plan, then pass its digest:
+
+```sh
+flintvm plugin install URL --publisher-key KEY --plan          # ends with the digest
+flintvm plugin install URL --publisher-key KEY --accept-plan-digest sha256:…
+```
+
+The **consent digest** binds exactly three things: the signed manifest bytes
+(their SHA-256), the publisher key that verified them, and your `--set`
+values. Every grant in the plan follows from those, and none of them depends
+on the machine, so one reviewed digest installs the same release the same way
+on every Mac. A new release, a different key or a different `--set` gives a
+different digest and is refused (`digest_mismatch`): a digest can never
+accept grants you didn't review. Paths, the hostname-derived defaults and the
+URL the bytes were served from are not part of it.
+
+### Run, inspect, log in, upgrade, remove
+
+| Command | What it does |
+|---|---|
+| `flintvm plugin ls` | installed plugins: version, release, publisher, state, enrolled identity |
+| `flintvm plugin status NAME` | each job (loaded, pid, last report), Keychain items (stored or missing, never values), retained data, what to do next |
+| `flintvm plugin logs NAME [--service ID] [--tail N] [-f]` | service output, launcher and login logs; credential values are replaced by `[redacted]` |
+| `flintvm plugin auth NAME [login\|status\|logout]` | `logout` stops the jobs, revokes the remote identity and deletes the Keychain items (files stay); `login` signs in again with the same installation and restarts |
+| `flintvm plugin upgrade NAME [--plan]` | installs the publisher's newer release from the pinned URL and key. No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If the new release doesn't become healthy, the previous one is restored. Never installs an older release |
+| `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs and config. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip) |
+| `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone. A small `org.flintvm.plugins.reconcile` agent runs it at login |
+
+`~/.flintvm/plugins/NAME/` holds `receipt.json` (the active release, pinned
+key and digest, public login outputs), `journal.json` while an install or
+upgrade is in progress, `releases/`, `config/`, `state/` (the plugin's own
+data), `logs/`, `health/` and `r/` (sockets). Plugins install into
+`~/.flintvm` only: launchd starts them at login without your shell's
+environment, so a custom `FLINTVM_DATA_DIR` is refused (`data_dir_unsupported`).
 
 ### Errors
 
@@ -125,7 +192,15 @@ Failures print `error[CODE]: message` and a `hint:` and exit 1; with
 | `artifact_hash_mismatch`, `artifact_size_mismatch`, `artifact_arch_mismatch` | a downloaded program is not what the manifest pins |
 | `index_unavailable`, `index_invalid`, `index_expired`, `index_rollback`, `index_mismatch`, `plugin_not_found` | short-name lookup problems |
 | `setting_invalid` | a `--set` key or value is not allowed |
-| `install_unavailable` | you asked to install; this release only plans |
+| `consent_required`, `consent_declined`, `digest_mismatch` | no terminal to ask (pass `--accept-plan-digest`), you said no, or the digest is for another plan |
+| `use_upgrade` | a newer release of an installed plugin: `flintvm plugin upgrade NAME` |
+| `plugin_busy` | another flintvm command is changing this plugin |
+| `not_installed`, `data_dir_unsupported` | no such plugin; plugins live in `~/.flintvm` |
+| `auth_failed`, `auth_protocol`, `needs_auth` | the login program failed (its code is in brackets, e.g. `[grant_denied]`), broke the protocol, or the plugin needs `auth NAME login` |
+| `keychain_unavailable`, `keychain_failed` | the login Keychain is locked or refused; there is no plaintext fallback |
+| `launchd_failed`, `service_unready` | a job could not be loaded (log in to the desktop first), or didn't report ready in time; `plugin logs` shows why |
+| `upgrade_failed` | the new release failed and the previous one was restored |
+| `artifact_changed` | an installed program or manifest no longer matches what was verified |
 
 ## For publishers
 
@@ -290,11 +365,77 @@ in the flintvm plugin index: name, manifest URL, publisher key and a
 The index is signed, versioned and expires; the project owner operates it.
 The format is in [tests/fixtures/plugins/index.toml](../tests/fixtures/plugins/index.toml).
 
+### 7. Running under flintvm: the plugin channel
+
+Every program flintvm starts (services and the login/revoke program) gets a
+**clean environment** (fixed `PATH`, `HOME`, `LANG`, plus the manifest's
+`env`) and **one inherited, connected Unix socket** whose descriptor number is
+in `FLINTVM_PLUGIN_FD`. Both directions carry the same frames: a
+big-endian `u32` length, then that many bytes of JSON, at most 64 KiB.
+
+```text
+→ {"op":"get","credential":C}             ← {"op":"value","credential":C,"value":V}
+→ {"op":"put","credential":C,"value":V}   ← {"op":"put_ok","credential":C}
+→ {"op":"delete","credential":C}          ← {"op":"delete_ok","credential":C,"existed":true}
+                                          ← or {"op":"error","code":E,"message":M}
+→ {"op":"report","status":S[,"detail":D]} (one-way: never answered)
+```
+
+* Requests get exactly one answer each, in order; reports are never answered.
+* The `[[credentials]]` table is enforced: a **reader** may `get`; the
+  **writer** may `put`, `delete` and `get` back what it wrote (to roll back).
+  Codes: `not_found`, `denied`, `keychain_locked`, `keychain_failed`,
+  `protocol`, and `unsupported` for `{"op":"daemon"}` until milestone 3.
+* `report` drives health: install, upgrade and `status` wait for the status
+  your manifest's `health.expect` names (`ready`, `connected`, …). Report
+  `degraded`/`hub-offline`/`error` when things go wrong; `heartbeat` refreshes
+  the last-seen time.
+* Never print secret values: flintvm replaces any value that crossed the
+  channel with `[redacted]` in your logs, but only those it knows.
+* The launcher stays your parent: it forwards SIGTERM, records exit codes, and
+  stops restarting after five starts in two minutes (`crash-loop`). Exit 0
+  means "don't restart" for `restart = "on-failure"`.
+
+This is the contract hatchway's programs are written to (its
+`packaging/flintvm-plugin/CONTRACT.md` records the same frames).
+
+### 8. The login hook
+
+`[auth]` names a program and `login_args`/`revoke_args`. flintvm runs it on
+the same channel (with `FLINTVM_PLUGIN_FD`; programs should fall back to
+stdin/stdout when it is absent) and its stdout/stderr go to
+`logs/auth.log`:
+
+```text
+login:  → {"op":"login","protocol":1,"installation":"i_…","config":{…your settings…}}
+        ← {"op":"get","credential":"<id>"}            resume: an earlier attempt's secret?
+        ← {"op":"verify","uri":"https://…","code":"ABCD-EFGH","expires_in":600}
+        ← {"op":"put","credential":"<id>","value":"…"}   → {"op":"put_ok","credential":"<id>"}
+        ← {"op":"enrolled","outputs":{"label":"…","pins":["sha256:…"]}}
+revoke: → {"op":"revoke","protocol":1,"installation":"i_…","outputs":{…}}
+        ← {"op":"get","credential":"<id>"} → value     ← {"op":"revoked","label":"…","already":false}
+failure ← {"op":"error","code":"…","message":"…","hint":"…"}, then exit 1
+```
+
+* `verify.uri` must be on `[auth].origin`; flintvm shows the code and opens
+  the browser, never your program. One `verify` per login.
+* `put` a secret before telling your server about it, and `get` it first on
+  login: the **installation ID is stable across resumes**, so a resumed
+  install should reuse its stored identity and enrol idempotently. That is
+  what keeps "one remote record" true when an install is killed.
+* `outputs` are public, typed by `[auth].outputs` (`slug` or `sha256-list`),
+  and fill `${auth.*}` in `[[files]]`.
+* Exit 0 after `enrolled`/`revoked`, 1 after `error`.
+
+The repository's fake publisher (`hello-agent` in
+`crates/flintvm-plugin/src/fixtures/hello_agent.rs`) is a complete, small
+example of both roles.
+
 ## What is not here yet
 
-Milestone 2 adds installation: the per-install journal, generation switch,
-core launcher, login reconciliation, the Keychain broker and the delegated
-login protocol, Developer ID and notarization checks, and the receipts that
-`plugin ls` reads. Later milestones add the restricted flintvmd listener
-(milestone 3), health, logs, upgrade, revocation and removal (milestone 4),
-and the public index (milestone 5).
+Milestone 3 adds the restricted flintvmd listener and the `daemon` channel
+request (scoped VM access, image registration, mediated guest TCP, filtered
+events); milestone 4 adds Developer ID/notarization checks, revocation
+feeds and the publisher-side health probes; milestone 5 the public index.
+Key rotation is not supported yet: a changed publisher key is refused
+(`key_changed`); remove and reinstall to trust a new key.

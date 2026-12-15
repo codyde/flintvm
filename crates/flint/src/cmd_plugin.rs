@@ -1,11 +1,16 @@
-//! `flintvm plugin …`: resolve, verify and plan publisher-hosted plugins.
-//! Milestone 1 stops at the plan: nothing is executed or installed.
+//! `flintvm plugin …`: install, run and remove publisher plugins as
+//! per-user LaunchAgents. The lifecycle lives in `flintvm_plugin`; this file
+//! is the command line: arguments, consent, progress and output.
 
+use std::io::{BufRead, IsTerminal, Read, Seek, Write};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use flintvm_plugin::fetch::{FetchOptions, HttpsFetcher};
+use flintvm_plugin::lifecycle::{self, Machine, Ui};
+use flintvm_plugin::plan::Plan;
 use flintvm_plugin::render::{self, Style};
+use flintvm_plugin::text::escape;
 use flintvm_plugin::{IndexSource, Request};
 
 use crate::Ctx;
@@ -13,12 +18,15 @@ use crate::error::CliError;
 
 #[derive(Args, Debug)]
 #[command(after_help = "Examples:\n  \
-    flintvm plugin install hello-agent --plan\n  \
     flintvm plugin install https://example.com/flintvm/plugin.toml --publisher-key RW… --plan\n  \
-    flintvm plugin install hatchway --set host_name=studio --plan --json\n  \
-    flintvm plugin ls\n\n\
-    Plugins are native programs from a publisher you trust. `install --plan` shows\n\
-    exactly what would be installed, computed from the signed manifest.\n\
+    flintvm plugin install https://example.com/flintvm/plugin.toml --publisher-key RW…\n  \
+    flintvm plugin status hello-agent\n  \
+    flintvm plugin logs hello-agent --service web -f\n  \
+    flintvm plugin upgrade hello-agent --plan\n  \
+    flintvm plugin rm hello-agent\n\n\
+    Plugins are native programs from a publisher you trust. They run as you, at login,\n\
+    as LaunchAgents started through flintvm. `install --plan` shows exactly what would\n\
+    be installed, computed from the signed manifest.\n\
     Docs: https://flint.hatchway.run/ (docs/plugins.md)")]
 pub struct PluginArgs {
     #[command(subcommand)]
@@ -27,12 +35,46 @@ pub struct PluginArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum PluginCmd {
-    /// Resolve, verify and show the install plan for a plugin (this release
-    /// stops at the plan; installation arrives in a later release).
+    /// Verify a plugin, show its plan, ask, then install and start it
+    /// (resumes an interrupted install; repairs an installed one).
     Install(InstallArgs),
     /// List installed plugins (no network).
     #[command(visible_alias = "list")]
     Ls,
+    /// Show a plugin's jobs, health, identity, credentials and next step.
+    Status { name: String },
+    /// Show a plugin's service logs (redacted).
+    Logs(LogsArgs),
+    /// Log in again, check, or log out (revoke and forget keys; files stay).
+    Auth {
+        name: String,
+        #[arg(value_enum, default_value = "login")]
+        action: AuthAction,
+    },
+    /// Install the publisher's newer release; asks again only for new grants.
+    Upgrade(UpgradeArgs),
+    /// Stop and remove a plugin: jobs, programs, config, Keychain items.
+    #[command(visible_alias = "remove")]
+    Rm(RmArgs),
+    /// Make LaunchAgents match installed plugins (runs at login).
+    Reconcile,
+    /// Run one plugin service (what each LaunchAgent runs).
+    #[command(hide = true)]
+    Launch {
+        #[arg(long)]
+        plugin: String,
+        #[arg(long)]
+        release: u64,
+        #[arg(long)]
+        service: String,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Debug)]
+pub enum AuthAction {
+    Login,
+    Status,
+    Logout,
 }
 
 #[derive(Args, Debug)]
@@ -48,9 +90,49 @@ pub struct InstallArgs {
     /// definitions) without executing or installing anything.
     #[arg(long)]
     pub plan: bool,
+    /// Install without asking if the plan's consent digest is exactly this
+    /// (shown by --plan). A different release or --set gives a different digest.
+    #[arg(long, value_name = "DIGEST")]
+    pub accept_plan_digest: Option<String>,
     /// Set a declared plugin setting, KEY=VALUE (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub sets: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct LogsArgs {
+    pub name: String,
+    /// One service (default: all, plus the launcher and login logs).
+    #[arg(long, value_name = "ID")]
+    pub service: Option<String>,
+    /// Show the last N lines of each log.
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub tail: usize,
+    /// Keep printing new lines.
+    #[arg(short, long)]
+    pub follow: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct UpgradeArgs {
+    pub name: String,
+    /// Show the new release and what it adds; change nothing.
+    #[arg(long)]
+    pub plan: bool,
+    /// Accept new grants without asking if the digest matches.
+    #[arg(long, value_name = "DIGEST")]
+    pub accept_plan_digest: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct RmArgs {
+    pub name: String,
+    /// Also delete the data the plugin keeps on removal (asks first).
+    #[arg(long)]
+    pub purge: bool,
+    /// Don't ask before --purge.
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 fn plugin_error(e: flintvm_plugin::Error) -> CliError {
@@ -72,19 +154,36 @@ fn local_hostname() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
-    match args.cmd {
-        PluginCmd::Install(a) => install(ctx, a),
-        PluginCmd::Ls => ls(ctx),
-    }
+fn launcher_path() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flintvm"))
 }
 
-fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
-    let data_dir = flint_api::data_dir();
-    let sets = flintvm_plugin::plan::parse_sets(&a.sets).map_err(plugin_error)?;
+fn machine() -> Result<Machine, CliError> {
+    // LaunchAgents start at login without this shell's environment, so a
+    // custom data directory would not follow them. v1 refuses it rather than
+    // persisting an override (docs/design/plugins.md).
+    if !flintvm_plugin::launchd::is_fake()
+        && std::env::var_os("FLINTVM_DATA_DIR").is_some()
+        && flint_api::data_dir() != flint_api::default_data_dir()
+    {
+        return Err(CliError::new(
+            "plugins live in ~/.flintvm/plugins; a custom FLINTVM_DATA_DIR is not supported for plugin installs",
+        )
+        .code("data_dir_unsupported")
+        .hint("unset FLINTVM_DATA_DIR for flintvm plugin commands"));
+    }
+    Machine::new(
+        flint_api::data_dir(),
+        launcher_path(),
+        local_hostname(),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .map_err(plugin_error)
+}
+
+fn fetcher(ctx: &Ctx) -> Result<HttpsFetcher, CliError> {
     let opts = FetchOptions::from_env().map_err(plugin_error)?;
     let overrides = opts.describe();
-    let progress = !ctx.json && !ctx.quiet;
     // Always shown, even with -q: these change what is trusted.
     if !overrides.is_empty() && !ctx.json {
         eprintln!(
@@ -93,8 +192,130 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
             overrides.join("; ")
         );
     }
-    let fetcher = HttpsFetcher::new(&opts).map_err(plugin_error)?;
-    let launcher = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("flintvm"));
+    HttpsFetcher::new(&opts).map_err(plugin_error)
+}
+
+struct CliUi<'a> {
+    ctx: &'a Ctx,
+}
+
+impl CliUi<'_> {
+    fn interactive(&self) -> bool {
+        !self.ctx.json && std::io::stdin().is_terminal()
+    }
+
+    fn ask(&self, question: &str) -> bool {
+        eprint!("{question} [y/N] ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes")
+    }
+}
+
+impl Ui for CliUi<'_> {
+    fn say(&mut self, msg: &str) {
+        if !self.ctx.json && !self.ctx.quiet {
+            eprintln!("{}", self.ctx.ui.dim(&escape(msg)));
+        }
+    }
+
+    fn consent(
+        &mut self,
+        plan: &Plan,
+        digest: &str,
+        new_grants: Option<&[String]>,
+    ) -> flintvm_plugin::Result<bool> {
+        if !self.interactive() {
+            return Err(flintvm_plugin::Error::new(
+                flintvm_plugin::error::code::CONSENT_REQUIRED,
+                format!(
+                    "{} needs your consent and there is no terminal to ask",
+                    plan.plugin.name
+                ),
+            )
+            .hint(format!(
+                "review the plan with --plan, then rerun with --accept-plan-digest {digest}"
+            )));
+        }
+        let style = Style::from_env();
+        match new_grants {
+            None => {
+                eprint!("{}", render::summary(plan, &style));
+                eprintln!("Plan digest {digest} (details: --plan)");
+                Ok(self.ask("Install and enable at login?"))
+            }
+            Some(grants) => {
+                eprintln!(
+                    "{} {} adds:",
+                    escape(&plan.plugin.name),
+                    escape(&plan.plugin.version)
+                );
+                for g in grants {
+                    eprintln!("  + {}", escape(g));
+                }
+                eprintln!("Plan digest {digest}");
+                Ok(self.ask("Accept these changes?"))
+            }
+        }
+    }
+
+    fn verify(&mut self, uri: &str, code: &str, expires_in: u64) {
+        // Codes go to the terminal only, never to --json output or CI logs.
+        let open = std::io::stderr().is_terminal()
+            && cfg!(target_os = "macos")
+            && std::env::var_os("FLINTVM_NO_BROWSER").is_none();
+        let opened = open
+            && std::process::Command::new("/usr/bin/open")
+                .arg(uri)
+                .status()
+                .is_ok_and(|s| s.success());
+        let mins = expires_in.div_ceil(60).max(1);
+        if opened {
+            eprintln!(
+                "Opening {} — confirm code {} (expires in {mins} min)",
+                escape(uri),
+                self.ctx.ui.bold(&escape(code))
+            );
+        } else {
+            eprintln!(
+                "Open {} and confirm code {} (expires in {mins} min)",
+                escape(uri),
+                self.ctx.ui.bold(&escape(code))
+            );
+        }
+    }
+}
+
+pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
+    match args.cmd {
+        PluginCmd::Install(a) => install(ctx, a),
+        PluginCmd::Ls => ls(ctx),
+        PluginCmd::Status { name } => status(ctx, &name),
+        PluginCmd::Logs(a) => logs(ctx, a),
+        PluginCmd::Auth { name, action } => auth(ctx, &name, action),
+        PluginCmd::Upgrade(a) => upgrade(ctx, a),
+        PluginCmd::Rm(a) => remove(ctx, a),
+        PluginCmd::Reconcile => reconcile(ctx),
+        PluginCmd::Launch {
+            plugin,
+            release,
+            service,
+        } => {
+            let mc = machine()?;
+            Ok(flintvm_plugin::launcher::launch(
+                &mc, &plugin, release, &service,
+            ))
+        }
+    }
+}
+
+fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
+    let data_dir = flint_api::data_dir();
+    let sets = flintvm_plugin::plan::parse_sets(&a.sets).map_err(plugin_error)?;
+    let fetcher = fetcher(ctx)?;
+    let launcher = launcher_path();
+    let agents = flintvm_plugin::launchd::agents_dir();
     let req = Request {
         source: &a.source,
         publisher_key: a.publisher_key.as_deref(),
@@ -103,61 +324,83 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
         launcher: &launcher,
         local_hostname: local_hostname(),
         flintvm_version: env!("CARGO_PKG_VERSION"),
+        launch_agents_dir: &agents,
         index: IndexSource::from_env().map_err(plugin_error)?,
         now: flintvm_plugin::index::now_unix(),
         stage: true,
         staging_parent: None,
     };
-    let mut say = |msg: &str| {
-        if progress {
-            eprintln!("{}", ctx.ui.dim(&flintvm_plugin::text::escape(msg)));
-        }
-    };
-    let mut outcome = flintvm_plugin::resolve(&req, &fetcher, &mut say).map_err(plugin_error)?;
-    outcome.overrides = overrides;
-
-    let not_yet = "installation arrives in a later flintvm release; nothing was executed, installed or started";
-    if ctx.json {
-        let mut v = serde_json::to_value(&outcome).unwrap_or_default();
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("dry_run".into(), true.into());
-            obj.insert("installed".into(), false.into());
-            obj.insert("note".into(), not_yet.into());
-        }
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-    } else {
-        let style = Style::from_env();
-        if a.plan {
-            print!("{}", render::full(&outcome.plan, &outcome.digest, &style));
+    if a.plan {
+        let progress = !ctx.json && !ctx.quiet;
+        let mut say = |msg: &str| {
+            if progress {
+                eprintln!("{}", ctx.ui.dim(&escape(msg)));
+            }
+        };
+        let mut outcome =
+            flintvm_plugin::resolve(&req, &fetcher, &mut say).map_err(plugin_error)?;
+        outcome.overrides = FetchOptions::from_env()
+            .map(|o| o.describe())
+            .unwrap_or_default();
+        if ctx.json {
+            let mut v = serde_json::to_value(&outcome).unwrap_or_default();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("dry_run".into(), true.into());
+            }
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        } else {
+            print!(
+                "{}",
+                render::full(&outcome.plan, &outcome.digest, &Style::from_env())
+            );
             println!(
                 "{:<11}{} of {} artifacts downloaded to a private temporary directory, verified (size, sha256, type) and discarded",
                 "Verified",
                 outcome.verified.len(),
                 outcome.plan.artifacts.len()
             );
-        } else {
-            print!("{}", render::summary(&outcome.plan, &style));
-            let n = outcome.verified.len();
+            println!();
             println!(
-                "Verified {n} artifact{}: sha256 and architecture match the signed manifest.",
-                if n == 1 { "" } else { "s" }
+                "Dry run: nothing was executed, installed or started. To install without a prompt:\n  flintvm plugin install {} --accept-plan-digest {}",
+                escape(&a.source),
+                outcome.digest
             );
         }
-        println!();
-        println!("Dry run: {not_yet}.");
-    }
-    if a.plan {
         return Ok(0);
     }
-    Err(CliError::new(format!(
-        "{} was verified but not installed: {not_yet}",
-        outcome.plan.plugin.name
-    ))
-    .code("install_unavailable")
-    .hint(format!(
-        "review the full plan with: flintvm plugin install {} --plan",
-        flintvm_plugin::text::escape(&a.source)
-    )))
+    let mc = machine()?;
+    let mut ui = CliUi { ctx };
+    let s = lifecycle::install(
+        &mc,
+        &req,
+        a.accept_plan_digest.as_deref(),
+        &fetcher,
+        &mut ui,
+    )
+    .map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    let label = s
+        .outputs
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(|l| format!(" · enrolled as {}", escape(l)))
+        .unwrap_or_default();
+    let verb = match s.outcome {
+        "repaired" => "Verified",
+        "resumed" => "Resumed and installed",
+        _ => "Installed",
+    };
+    println!(
+        "{} {verb} {} {}{label} · {} ready",
+        ctx.ui.green("✓"),
+        escape(&s.name),
+        escape(&s.version),
+        s.services.join(", ")
+    );
+    println!("  flintvm plugin status {}", escape(&s.name));
+    Ok(0)
 }
 
 fn ls(ctx: &Ctx) -> Result<i32, CliError> {
@@ -173,16 +416,407 @@ fn ls(ctx: &Ctx) -> Result<i32, CliError> {
         }
         return Ok(0);
     }
-    let mut table = crate::ui::Table::new(&["NAME", "VERSION", "RELEASE", "PUBLISHER", "STATE"]);
+    let mut table = crate::ui::Table::new(&[
+        "NAME",
+        "VERSION",
+        "RELEASE",
+        "PUBLISHER",
+        "STATE",
+        "IDENTITY",
+    ]);
     for r in receipts {
         table.row(vec![
-            flintvm_plugin::text::escape(&r.name),
-            flintvm_plugin::text::escape(&r.version),
+            escape(&r.name),
+            escape(&r.version),
             r.release.to_string(),
-            flintvm_plugin::text::escape(&r.publisher_id),
-            flintvm_plugin::text::escape(&r.state),
+            escape(&r.publisher_id),
+            r.state.as_str().to_string(),
+            r.outputs
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(escape)
+                .unwrap_or_else(|| "-".into()),
         ]);
     }
     print!("{}", table.render());
+    Ok(0)
+}
+
+fn ago(ms: u64) -> String {
+    let now = flintvm_plugin::launcher::now_ms();
+    let s = now.saturating_sub(ms) / 1000;
+    match s {
+        0..=59 => format!("{s}s ago"),
+        60..=3599 => format!("{}m ago", s / 60),
+        _ => format!("{}h ago", s / 3600),
+    }
+}
+
+fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let st = lifecycle::status(&mc, name).map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&st);
+    }
+    let state = match st.state {
+        flintvm_plugin::state::InstallState::Active => ctx.ui.green("active"),
+        other => ctx.ui.yellow(other.as_str()),
+    };
+    println!(
+        "{} {} (release {}) · {state} · {} · key {}",
+        escape(&st.name),
+        escape(&st.version),
+        st.release,
+        escape(&st.publisher_id),
+        st.key_id
+    );
+    let label = st
+        .outputs
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(|l| format!(" · enrolled as {}", escape(l)))
+        .unwrap_or_default();
+    println!("installation {}{label}", st.installation);
+    for s in &st.services {
+        let run = match (s.loaded, s.pid) {
+            (true, Some(pid)) => format!("running pid {pid}"),
+            (true, None) => "loaded, not running".into(),
+            (false, _) => "not loaded".into(),
+        };
+        let health = s
+            .health
+            .as_ref()
+            .map(|h| {
+                format!(
+                    "{}{} since {} (last report {})",
+                    escape(&h.state),
+                    h.detail
+                        .as_deref()
+                        .map(|d| format!(": {}", escape(d)))
+                        .unwrap_or_default(),
+                    ago(h.since_ms),
+                    ago(h.at_ms)
+                )
+            })
+            .unwrap_or_else(|| "no report".into());
+        println!("  {:<10} {run} · {health}", escape(&s.service));
+    }
+    for c in &st.credentials {
+        let readers = if c.readers.is_empty() {
+            "nobody".to_string()
+        } else {
+            c.readers.join(", ")
+        };
+        println!(
+            "  key {:<14} {} ({}), read by {readers}",
+            escape(&c.id),
+            if c.stored { "stored" } else { "missing" },
+            st.keychain
+        );
+    }
+    if !st.retained.is_empty() {
+        println!("  kept on removal: {}", st.retained.join(", "));
+    }
+    if let Some(i) = &st.interrupted {
+        println!("  {} an {i} was interrupted", ctx.ui.yellow("note:"));
+    }
+    if let Some(n) = &st.next {
+        println!("  next: {n}");
+    }
+    Ok(0)
+}
+
+fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for p in [path.with_extension("log.1"), path.to_path_buf()] {
+        if let Ok(f) = std::fs::File::open(&p) {
+            lines.extend(
+                std::io::BufReader::new(f)
+                    .lines()
+                    .map_while(Result::ok)
+                    .map(|l| escape(&l)),
+            );
+        }
+    }
+    let skip = lines.len().saturating_sub(n);
+    lines.split_off(skip)
+}
+
+fn logs(ctx: &Ctx, a: LogsArgs) -> Result<i32, CliError> {
+    let store = flintvm_plugin::state::Store::new(&flint_api::data_dir());
+    if !flintvm_plugin::text::is_id(&a.name)
+        || store.receipt(&a.name).map_err(plugin_error)?.is_none()
+            && !store.layout(&a.name).logs().is_dir()
+    {
+        return Err(
+            CliError::new(format!("{} is not installed", escape(&a.name)))
+                .code("not_installed")
+                .hint("flintvm plugin ls lists installed plugins"),
+        );
+    }
+    let layout = store.layout(&a.name);
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    match &a.service {
+        Some(s) => {
+            let p = layout.log(s);
+            if !p.exists() {
+                return Err(CliError::new(format!(
+                    "{} has no log for service {}",
+                    escape(&a.name),
+                    escape(s)
+                ))
+                .code("service_unknown"));
+            }
+            files.push((s.clone(), p));
+        }
+        None => {
+            if let Ok(rd) = std::fs::read_dir(layout.logs()) {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .strip_suffix(".log")
+                            .map(str::to_string)
+                    })
+                    .collect();
+                names.sort();
+                files = names
+                    .into_iter()
+                    .map(|n| (n.clone(), layout.log(&n)))
+                    .collect();
+            }
+        }
+    }
+    let prefix = files.len() > 1;
+    for (name, path) in &files {
+        for l in tail_lines(path, a.tail) {
+            if prefix {
+                println!("{} {l}", ctx.ui.dim(&format!("{name:>10} |")));
+            } else {
+                println!("{l}");
+            }
+        }
+    }
+    if a.follow {
+        let mut pos: Vec<u64> = files
+            .iter()
+            .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .collect();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            for (i, (name, path)) in files.iter().enumerate() {
+                let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if len < pos[i] {
+                    pos[i] = 0; // rotated
+                }
+                if len > pos[i]
+                    && let Ok(mut f) = std::fs::File::open(path)
+                {
+                    let _ = f.seek(std::io::SeekFrom::Start(pos[i]));
+                    let mut buf = String::new();
+                    let _ = f.read_to_string(&mut buf);
+                    for l in buf.lines() {
+                        if prefix {
+                            println!("{} {}", ctx.ui.dim(&format!("{name:>10} |")), escape(l));
+                        } else {
+                            println!("{}", escape(l));
+                        }
+                    }
+                    pos[i] = len;
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn auth(ctx: &Ctx, name: &str, action: AuthAction) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let mut ui = CliUi { ctx };
+    match action {
+        AuthAction::Login => {
+            let outputs = lifecycle::auth_login(&mc, name, &mut ui).map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&outputs);
+            }
+            let label = outputs.get("label").and_then(|v| v.as_str()).unwrap_or("-");
+            println!(
+                "{} Logged in · enrolled as {} · services restarted",
+                ctx.ui.green("✓"),
+                escape(label)
+            );
+        }
+        AuthAction::Status => {
+            let st = lifecycle::status(&mc, name).map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&serde_json::json!({
+                    "state": st.state, "outputs": st.outputs, "credentials": st.credentials,
+                }));
+            }
+            let label = st.outputs.get("label").and_then(|v| v.as_str()).map(escape);
+            match label {
+                Some(l) => println!(
+                    "{} is enrolled as {l} ({})",
+                    escape(name),
+                    st.state.as_str()
+                ),
+                None => println!("{} is not logged in ({})", escape(name), st.state.as_str()),
+            }
+            for c in &st.credentials {
+                println!(
+                    "  {} {}",
+                    escape(&c.id),
+                    if c.stored { "stored" } else { "missing" }
+                );
+            }
+        }
+        AuthAction::Logout => {
+            let remote = lifecycle::auth_logout(&mc, name, &mut ui).map_err(plugin_error)?;
+            if ctx.json {
+                return ctx.by_json(&serde_json::json!({ "remote": remote }));
+            }
+            println!(
+                "{} Logged out: jobs stopped, Keychain items deleted, remote identity {}",
+                ctx.ui.green("✓"),
+                escape(&remote)
+            );
+            println!(
+                "  flintvm plugin auth {} login   # to reconnect",
+                escape(name)
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let fetcher = fetcher(ctx)?;
+    let mut ui = CliUi { ctx };
+    let s = lifecycle::upgrade(
+        &mc,
+        &a.name,
+        a.plan,
+        a.accept_plan_digest.as_deref(),
+        &fetcher,
+        &mut ui,
+    )
+    .map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    match s.outcome {
+        "up-to-date" => println!(
+            "{} {} (release {}) is up to date",
+            escape(&s.name),
+            escape(&s.from_version),
+            s.from_release
+        ),
+        "planned" => {
+            println!(
+                "{} {} → {} (release {} → {})",
+                escape(&s.name),
+                escape(&s.from_version),
+                escape(&s.to_version),
+                s.from_release,
+                s.to_release
+            );
+            if s.new_grants.is_empty() {
+                println!("  grants unchanged; upgrading will not ask again");
+            } else {
+                for g in &s.new_grants {
+                    println!("  + {}", escape(g));
+                }
+            }
+            println!("  digest {}", s.digest);
+        }
+        _ => println!(
+            "{} Upgraded {} {} → {} · healthy",
+            ctx.ui.green("✓"),
+            escape(&s.name),
+            escape(&s.from_version),
+            escape(&s.to_version)
+        ),
+    }
+    Ok(0)
+}
+
+fn remove(ctx: &Ctx, a: RmArgs) -> Result<i32, CliError> {
+    if a.purge && !a.yes {
+        if ctx.json || !std::io::stdin().is_terminal() {
+            return Err(CliError::new("--purge deletes the plugin's retained data")
+                .code("consent_required")
+                .hint("add --yes to confirm"));
+        }
+        let ui = CliUi { ctx };
+        if !ui.ask(&format!(
+            "Delete {}'s retained data as well?",
+            escape(&a.name)
+        )) {
+            return Err(CliError::new("nothing was removed").code("consent_declined"));
+        }
+    }
+    let mc = machine()?;
+    let mut ui = CliUi { ctx };
+    let s = lifecycle::remove(&mc, &a.name, a.purge, &mut ui).map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    println!(
+        "{} Removed {} · stopped {} job{} · remote identity {} · {} Keychain item{} deleted",
+        ctx.ui.green("✓"),
+        escape(&s.name),
+        s.stopped.len(),
+        if s.stopped.len() == 1 { "" } else { "s" },
+        escape(&s.remote),
+        s.keychain_items_deleted,
+        if s.keychain_items_deleted == 1 {
+            ""
+        } else {
+            "s"
+        },
+    );
+    if s.remote.starts_with("failed") {
+        println!(
+            "  {} the publisher may still list this Mac; remove it there",
+            ctx.ui.yellow("note:")
+        );
+    }
+    for r in &s.retained {
+        println!(
+            "  kept {} (flintvm plugin rm {} --purge deletes it)",
+            escape(r),
+            escape(&s.name)
+        );
+    }
+    Ok(0)
+}
+
+fn reconcile(ctx: &Ctx) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let s = lifecycle::reconcile(&mc).map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    if !ctx.quiet {
+        println!(
+            "started {} · rewrote {} · stopped {} · removed {} orphan job{}{}",
+            s.started.len(),
+            s.rewritten.len(),
+            s.stopped.len(),
+            s.removed_orphans.len(),
+            if s.removed_orphans.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            if s.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" · skipped {}", s.skipped.join(", "))
+            }
+        );
+    }
     Ok(0)
 }

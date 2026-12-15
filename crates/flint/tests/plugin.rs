@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use flintvm_plugin::fixtures::{FixtureServer, World};
+use flintvm_plugin::fixtures::World;
 
 const HELLO_URL: &str = "https://hello.example/hello-agent/plugin.toml";
 const HATCHWAY_URL: &str = "https://hatchway.example/hatchway/plugin.toml";
@@ -16,18 +16,14 @@ fn fixtures() -> PathBuf {
 
 struct Env {
     world: World,
-    server: FixtureServer,
     dir: tempfile::TempDir,
 }
 
 impl Env {
     fn new() -> Self {
         let world = World::prepare(&fixtures()).unwrap();
-        let server = FixtureServer::start(&world.tls).unwrap();
-        server.put_dir(world.dir.path()).unwrap();
         Self {
             world,
-            server,
             dir: tempfile::tempdir().unwrap(),
         }
     }
@@ -44,7 +40,7 @@ impl Env {
     }
 
     fn flintvm(&self, args: &[&str]) -> Output {
-        let addr = self.server.addr();
+        let addr = self.world.server.addr();
         Command::new(env!("CARGO_BIN_EXE_flintvm"))
             .args(args)
             .env("FLINTVM_DATA_DIR", self.dir.path().join("data"))
@@ -55,6 +51,19 @@ impl Env {
                 format!("hello.example:443={addr},hatchway.example:443={addr}"),
             )
             .env("NO_COLOR", "1")
+            .env(
+                "FLINTVM_PLUGIN_TEST_LAUNCHD",
+                self.dir.path().join("launchd"),
+            )
+            .env(
+                "FLINTVM_PLUGIN_TEST_LAUNCH_AGENTS",
+                self.dir.path().join("agents"),
+            )
+            .env(
+                "FLINTVM_PLUGIN_TEST_KEYCHAIN",
+                self.dir.path().join("keychain"),
+            )
+            .stdin(std::process::Stdio::null())
             .env_remove("FLINTVM_PLUGIN_INDEX")
             .env_remove("FLINTVM_PLUGIN_INDEX_KEY")
             .output()
@@ -98,7 +107,7 @@ fn plan_by_url_prints_the_computed_plan() {
         "model-keys: written by configd, read by nobody (stored only)",
         "No \"full\" guest egress",
         "Verified   5 of 5 artifacts",
-        "Dry run: installation arrives in a later flintvm release",
+        "Dry run: nothing was executed, installed or started.",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?} in:\n{stdout}");
     }
@@ -122,7 +131,7 @@ fn plan_by_url_prints_the_computed_plan() {
 }
 
 #[test]
-fn install_without_plan_shows_consent_and_stops() {
+fn install_without_a_terminal_needs_the_reviewed_digest() {
     let env = Env::new();
     let out = env.flintvm(&[
         "plugin",
@@ -132,21 +141,14 @@ fn install_without_plan_shows_consent_and_stops() {
         &env.key("hello-publisher"),
     ]);
     assert_eq!(out.status.code(), Some(1));
-    let stdout = text(&out.stdout);
-    assert!(stdout.contains("hello-agent 0.1.0 · release 3"), "{stdout}");
-    assert!(
-        stdout.contains("Agents     web; restart on failure"),
-        "{stdout}"
-    );
+    assert!(text(&out.stdout).is_empty());
     let stderr = text(&out.stderr);
     assert!(
-        stderr.contains("error[install_unavailable]: hello-agent was verified but not installed"),
+        stderr.contains("error[consent_required]: hello-agent needs your consent"),
         "{stderr}"
     );
-    assert!(
-        stderr.contains("hint: review the full plan with: flintvm plugin install"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("--accept-plan-digest sha256:"), "{stderr}");
+    assert!(!env.dir.path().join("data/plugins/hello-agent").exists());
 }
 
 #[test]
@@ -164,7 +166,6 @@ fn json_plan_and_json_errors() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["dry_run"], true);
-    assert_eq!(v["installed"], false);
     assert_eq!(v["plan"]["plugin"]["name"], "hello-agent");
     assert_eq!(
         v["plan"]["agents"][0]["label"],
@@ -205,7 +206,7 @@ fn json_plan_and_json_errors() {
 fn tampered_manifest_fails_with_a_coded_error() {
     let env = Env::new();
     let original = env.world.read("hello-agent/plugin.toml");
-    env.server.put(
+    env.world.server.put(
         "/hello-agent/plugin.toml",
         original.replace("release = 3", "release = 4"),
     );
@@ -223,9 +224,13 @@ fn tampered_manifest_fails_with_a_coded_error() {
     assert!(stderr.contains("hint: do not install it"), "{stderr}");
     assert!(out.stdout.is_empty());
     assert!(
-        !env.server.hits().iter().any(|h| h.contains("artifacts")),
+        !env.world
+            .server
+            .hits()
+            .iter()
+            .any(|h| h.contains("artifacts")),
         "{:?}",
-        env.server.hits()
+        env.world.server.hits()
     );
 }
 
@@ -236,7 +241,7 @@ fn short_names_need_an_index() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("error[index_unavailable]"));
 
-    let addr = env.server.addr();
+    let addr = env.world.server.addr();
     let out = Command::new(env!("CARGO_BIN_EXE_flintvm"))
         .args([
             "plugin",
@@ -278,7 +283,7 @@ fn ls_is_empty_and_help_explains() {
     let help = text(&out.stdout);
     assert!(help.contains("install") && help.contains("ls"), "{help}");
     assert!(
-        help.contains("flintvm plugin install hello-agent --plan"),
+        help.contains("--publisher-key RW… --plan") && help.contains("flintvm plugin rm"),
         "{help}"
     );
     let out = env.flintvm(&["plugin", "install", "--help"]);

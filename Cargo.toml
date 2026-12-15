@@ -23,3 +23,8 @@ members = [
 version = "0.2.0"
 license = "Apache-2.0"
 edition = "2024"
+
+# Plugin programs are re-hashed on every launch; keep that fast in debug
+# builds and tests too.
+[profile.dev.package.sha2]
+opt-level = 3

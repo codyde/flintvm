@@ -193,6 +193,11 @@ fn detect(a: &Artifact, file: &mut File, bytes: u64) -> Result<String> {
         .hint("the publisher shipped the wrong build for this target; nothing was installed")
     };
     match a.kind {
+        ArtifactKind::Executable
+            if crate::hooks::native_executables() && head.starts_with(b"\x7fELF") =>
+        {
+            Ok("native test executable (test-hooks)".into())
+        }
         ArtifactKind::Executable => describe_macho(&head).map_err(mismatch),
         ArtifactKind::GuestExt4 => {
             let magic = head

@@ -8,6 +8,21 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ### Added
 
+- **Plugins, milestone 2 (local lifecycle).** `flintvm plugin install` now
+  installs: after consent (an interactive prompt, or `--accept-plan-digest`
+  with a portable digest of the signed manifest, key and `--set` values) it
+  stages the release, runs the publisher's login program once over a framed
+  channel (browser approval, secrets straight to the login Keychain), writes
+  config and one LaunchAgent per service, and starts the services through
+  `flintvm plugin launch`, which re-verifies the program's SHA-256 and gives
+  it a clean environment plus one channel (`FLINTVM_PLUGIN_FD`) for brokered
+  `get`/`put`/`delete` and health `report`s. Installs are journaled under a
+  lock and resume after a crash at any step with the same installation (one
+  remote record). New: `plugin status`, `logs` (redacted), `auth
+  login|status|logout`, `upgrade [--plan]` (consent only for new grants,
+  rollback on a failed health check), `rm [--purge]` (revokes, deletes
+  Keychain items and plists) and `reconcile` (run at login). The channel
+  matches hatchway's plugin contract.
 - **Plugins, milestone 1 (contract and dry run).** `flintvm plugin install
   NAME|URL --plan` fetches a publisher's minisign-signed TOML manifest over
   HTTPS, verifies the signature before reading any field, validates it against
@@ -21,8 +36,7 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
   and its digest. Short names resolve through a signed, expiring index
   (`FLINTVM_PLUGIN_INDEX`; no public index yet). Nothing is executed or
   installed; without `--plan` the consent summary is shown and the command
-  exits with `error[install_unavailable]`. `flintvm plugin ls` lists installed
-  plugins (none yet). See [docs/plugins.md](docs/plugins.md).
+  exited with `error[install_unavailable]` in milestone 1. See [docs/plugins.md](docs/plugins.md).
 - New crate `crates/flintvm-plugin`; publisher tooling `scripts/plugin-sign.sh`
   (keygen, sign, verify, hash, check, throwaway TLS) and
   `scripts/plugin-serve.sh` (serve the fixture plugins over loopback HTTPS with

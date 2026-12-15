@@ -1,19 +1,30 @@
-//! flintvm plugins, milestone 1: the contract and a dry run.
+//! flintvm plugins: the manifest contract, signed resolution, install plans
+//! and (milestone 2) the local lifecycle: install, launch, login, upgrade and
+//! removal of per-user LaunchAgents with Keychain-brokered credentials.
 //!
 //! A plugin is a publisher-hosted, minisign-signed TOML manifest (schema 1)
 //! that pins every host program and guest image by URL, SHA-256 and target,
 //! and declares every job, file, network destination, VM grant and Keychain
 //! item it needs. This crate verifies such a manifest, validates it strictly
-//! and compiles it into a plan a person can review. It never executes
-//! publisher code and installs nothing; see `docs/design/plugins.md`.
+//! and compiles it into a plan a person can review; the lifecycle then
+//! installs exactly that plan. See `docs/design/plugins.md` and `docs/plugins.md`.
 //!
 //! flintvm has no knowledge of any particular plugin or publisher: a short
 //! name is only a lookup in a signed index.
 
+pub mod auth;
+pub mod broker;
 pub mod error;
 pub mod fetch;
+pub mod frame;
+pub mod fsx;
+pub mod hooks;
 pub mod index;
 pub mod interp;
+pub mod keychain;
+pub mod launchd;
+pub mod launcher;
+pub mod lifecycle;
 pub mod manifest;
 pub mod plan;
 pub mod render;

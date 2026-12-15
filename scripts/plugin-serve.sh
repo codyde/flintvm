@@ -4,5 +4,6 @@
 #   scripts/plugin-serve.sh [--timeout SECS] [DIR]
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-exec cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p flintvm-plugin \
-  --features fixtures --example serve -- "$@"
+cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p flintvm-plugin \
+  --features fixtures --example hello-agent --example serve
+exec "${CARGO_TARGET_DIR:-$ROOT/target}/debug/examples/serve" "$@"

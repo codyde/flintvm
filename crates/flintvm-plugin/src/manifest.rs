@@ -1455,7 +1455,18 @@ mod tests {
     use super::*;
 
     const HATCHWAY: &str = include_str!("../../../tests/fixtures/plugins/hatchway/plugin.toml");
-    const HELLO: &str = include_str!("../../../tests/fixtures/plugins/hello-agent/plugin.toml");
+    const HELLO_TEMPLATE: &str =
+        include_str!("../../../tests/fixtures/plugins/hello-agent/plugin.toml");
+
+    /// The template with its test-time placeholders filled with dummies.
+    fn hello() -> String {
+        HELLO_TEMPLATE
+            .replace(
+                "FIXTURE:sha256(hello-agent/artifacts/hello-agent)",
+                &"0".repeat(64),
+            )
+            .replace("FIXTURE:size(hello-agent/artifacts/hello-agent)", "105")
+    }
 
     fn check(text: &str) -> Result<Manifest> {
         let m = parse(text.as_bytes())?;
@@ -1472,7 +1483,7 @@ mod tests {
         let m = check(HATCHWAY).unwrap();
         let order: Vec<&str> = m.start_order().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(order, ["configd", "vmd-flint", "vmlink"]);
-        check(HELLO).unwrap();
+        check(&hello()).unwrap();
         check_compat(&m, "0.2.0").unwrap();
         check_compat(&m, "0.2.0-dev").unwrap();
         assert_eq!(
@@ -1537,13 +1548,17 @@ mod tests {
 
     #[test]
     fn size_limits() {
-        let big = format!("{HELLO}\n# {}\n", "x".repeat(MAX_MANIFEST_BYTES as usize));
+        let big = format!(
+            "{}\n# {}\n",
+            hello(),
+            "x".repeat(MAX_MANIFEST_BYTES as usize)
+        );
         assert_eq!(
             parse(big.as_bytes()).unwrap_err().code,
             code::MANIFEST_TOO_LARGE
         );
         let many: String = (0..20).map(|i| format!("\n[[artifacts]]\nid = \"a{i}\"\nkind = \"executable\"\ntarget = \"aarch64-apple-darwin\"\nurl = \"https://hello.example/a{i}\"\nsha256 = \"{}\"\n", "0".repeat(64))).collect();
-        let e = err(&format!("{HELLO}{many}"));
+        let e = err(&format!("{}{many}", hello()));
         assert!(e.message.contains("the limit is 16"), "{e}");
     }
 }

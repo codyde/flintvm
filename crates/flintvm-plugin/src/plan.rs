@@ -24,9 +24,33 @@ pub const PLAN_SCHEMA: u32 = 1;
 /// Darwin `sockaddr_un.sun_path` is 104 bytes including the NUL.
 pub const SUN_PATH_MAX: usize = 104;
 
+/// Exactly what a consent digest binds: the signed manifest bytes, the key
+/// that verified them and the explicit `--set` values. Every grant in a plan
+/// is a pure function of these, and none of them depends on the machine, so
+/// one reviewed digest installs the same release identically on every Mac.
+/// Paths, the hostname-derived defaults, the launcher path and the URL the
+/// bytes came from are deliberately left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Consent {
+    pub schema: u32,
+    pub name: String,
+    pub manifest_sha256: String,
+    pub publisher_key: String,
+    pub settings: BTreeMap<String, String>,
+}
+
+impl Consent {
+    /// `sha256:<hex>` of the canonical JSON of this record.
+    pub fn digest(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        format!("sha256:{}", crate::trust::sha256_hex(&bytes))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
     pub plan_schema: u32,
+    pub consent: Consent,
     pub plugin: PluginInfo,
     pub publisher: PublisherInfo,
     pub source: SourceInfo,
@@ -219,6 +243,11 @@ pub struct Inputs<'a> {
     pub local_hostname: Option<String>,
     /// `--set key=value`, in command-line order.
     pub sets: &'a [(String, String)],
+    /// Where per-service LaunchAgent plists go (`~/Library/LaunchAgents`).
+    pub launch_agents_dir: &'a Path,
+    /// Public outputs of a completed login (label, pins). Empty before
+    /// enrolment: `${auth.*}` then stays literal and is listed as pending.
+    pub auth_outputs: &'a BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,6 +387,7 @@ struct Vars {
     state: String,
     config_dir: String,
     settings: BTreeMap<String, Value>,
+    auth: BTreeMap<String, serde_json::Value>,
 }
 
 impl Vars {
@@ -381,8 +411,14 @@ impl Vars {
             match p {
                 Piece::Lit(l) => out.push_str(l),
                 Piece::Ref(r @ Ref::Auth(_)) => {
-                    pending.push(r.to_string());
-                    out.push_str(&r.to_string());
+                    let Ref::Auth(key) = r else { unreachable!() };
+                    match self.auth.get(key).and_then(|v| v.as_str()) {
+                        Some(v) => out.push_str(v),
+                        None => {
+                            pending.push(r.to_string());
+                            out.push_str(&r.to_string());
+                        }
+                    }
                 }
                 Piece::Ref(r) => {
                     out.push_str(&self.get(r).map(|v| v.as_string()).unwrap_or_default());
@@ -418,8 +454,14 @@ impl Vars {
         Ok(match v {
             toml::Value::String(s) => match interp::whole_ref(s) {
                 Some(r @ Ref::Auth(_)) => {
-                    pending.push(r.to_string());
-                    toml::Value::String(r.to_string())
+                    let Ref::Auth(key) = &r else { unreachable!() };
+                    match self.auth.get(key).and_then(json_to_toml) {
+                        Some(v) => v,
+                        None => {
+                            pending.push(r.to_string());
+                            toml::Value::String(r.to_string())
+                        }
+                    }
                 }
                 Some(r @ Ref::Config(_)) => match self.get(&r) {
                     Some(Value::Int(i)) => toml::Value::Integer(i),
@@ -444,6 +486,67 @@ impl Vars {
     }
 }
 
+fn json_to_toml(v: &serde_json::Value) -> Option<toml::Value> {
+    match v {
+        serde_json::Value::String(s) => Some(toml::Value::String(s.clone())),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .map(json_to_toml)
+            .collect::<Option<Vec<_>>>()
+            .map(toml::Value::Array),
+        _ => None,
+    }
+}
+
+/// Check a login helper's public outputs against `[auth].outputs`: only
+/// declared names, each of its declared type. Returns them normalized.
+pub fn validate_outputs(
+    m: &Manifest,
+    outputs: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    let declared = m.auth.as_ref().map(|a| &a.outputs);
+    let bad = |msg: String| Error::new(code::AUTH_PROTOCOL, msg);
+    let mut out = BTreeMap::new();
+    for (k, v) in outputs {
+        let Some(kind) = declared.and_then(|d| d.get(k)) else {
+            return Err(bad(format!(
+                "the login helper returned undeclared output {:?}",
+                text::escape(k)
+            )));
+        };
+        let ok = match kind {
+            OutputKind::Slug => v
+                .as_str()
+                .is_some_and(|s| text::is_slug(s) && s.len() <= 63),
+            OutputKind::Sha256List => v.as_array().is_some_and(|a| {
+                !a.is_empty()
+                    && a.len() <= 16
+                    && a.iter().all(|p| {
+                        p.as_str()
+                            .and_then(|p| p.strip_prefix("sha256:"))
+                            .is_some_and(|h| {
+                                h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())
+                            })
+                    })
+            }),
+        };
+        if !ok {
+            return Err(bad(format!(
+                "the login helper's output {k:?} is not a valid {kind:?}"
+            )));
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    if let Some(d) = declared {
+        for k in d.keys() {
+            if !out.contains_key(k) {
+                return Err(bad(format!("the login helper did not return output {k:?}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -462,6 +565,7 @@ fn launch_agent_plist(
     launcher_argv: &[String],
     restart: Restart,
     throttle: u32,
+    launcher_log: &str,
 ) -> Result<String> {
     use plist::{Dictionary, Value as P};
     let mut d = Dictionary::new();
@@ -482,6 +586,9 @@ fn launch_agent_plist(
     d.insert("KeepAlive".into(), keep_alive);
     d.insert("ThrottleInterval".into(), P::Integer(throttle.into()));
     d.insert("ProcessType".into(), P::String("Background".into()));
+    // Only the launcher's own messages; service output goes to logs/<id>.log, redacted.
+    d.insert("StandardOutPath".into(), P::String(launcher_log.into()));
+    d.insert("StandardErrorPath".into(), P::String(launcher_log.into()));
     let mut buf = Vec::new();
     P::Dictionary(d).to_writer_xml(&mut buf).map_err(|e| {
         Error::new(
@@ -505,6 +612,7 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect(),
+        auth: inp.auth_outputs.clone(),
     };
     let exe = |artifact: &str| path_str(&release_dir.join(artifact));
 
@@ -568,7 +676,7 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
     let mut agents = Vec::new();
     for s in m.start_order() {
         let label = format!("org.flintvm.plugin.{}.{}", m.name, s.id);
-        let plist_path = path_str(&root.join("agents").join(format!("{label}.plist")));
+        let plist_path = path_str(&inp.launch_agents_dir.join(format!("{label}.plist")));
         let launcher_argv = vec![
             launcher.clone(),
             "plugin".into(),
@@ -596,7 +704,8 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let throttle = s.throttle_seconds.unwrap_or(10);
-        let plist = launch_agent_plist(&label, &launcher_argv, s.restart, throttle)?;
+        let launcher_log = path_str(&root.join("logs").join("launcher.log"));
+        let plist = launch_agent_plist(&label, &launcher_argv, s.restart, throttle, &launcher_log)?;
         files.push(PlanFile {
             path: plist_path.clone(),
             kind: "launch-agent",
@@ -812,6 +921,13 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
 
     Ok(Plan {
         plan_schema: PLAN_SCHEMA,
+        consent: Consent {
+            schema: 1,
+            name: m.name.clone(),
+            manifest_sha256: inp.source.manifest_sha256.clone(),
+            publisher_key: inp.key.base64().to_string(),
+            settings: inp.sets.iter().cloned().collect(),
+        },
         plugin: PluginInfo {
             name: m.name.clone(),
             version: m.version.clone(),
@@ -878,7 +994,7 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
 fn negative_capabilities(m: &Manifest, root: &str) -> Vec<String> {
     let mut never = vec![
         "No sudo, admin prompt or system LaunchDaemon; jobs run as you, only while you are logged in".to_string(),
-        format!("No files outside {root}/ and none in ~/Library/LaunchAgents"),
+        format!("No files outside {root}/ except one LaunchAgent plist per service (org.flintvm.plugin.{}.*)", m.name),
         "No install scripts, shell wrappers or post-install hooks; only the signed programs above run".to_string(),
         "No access granted to workspace secrets, your SSH keys or other plugins' data".to_string(),
     ];
@@ -910,11 +1026,119 @@ fn negative_capabilities(m: &Manifest, root: &str) -> Vec<String> {
     never
 }
 
-/// `sha256:<hex>` over the canonical JSON of the plan: the digest a
-/// non-interactive install will be able to pin (milestone 2).
+/// The consent digest for a plan (see [`Consent`]).
 pub fn digest(plan: &Plan) -> String {
-    let bytes = serde_json::to_vec(plan).unwrap_or_default();
-    format!("sha256:{}", crate::trust::sha256_hex(&bytes))
+    plan.consent.digest()
+}
+
+/// The grants a plan asks for, as comparable strings. An upgrade whose new
+/// set is a subset of the old one needs no new consent. Program hashes,
+/// versions, env values and paths are not grants.
+pub fn grants(p: &Plan) -> std::collections::BTreeSet<String> {
+    let mut g = std::collections::BTreeSet::new();
+    for d in &p.network.host_outbound {
+        g.insert(format!("network destination {d}"));
+    }
+    for d in &p.network.inbound {
+        g.insert(format!("listens on {d}"));
+    }
+    for d in &p.network.downloads {
+        g.insert(format!("downloads from {d}"));
+    }
+    for a in &p.agents {
+        g.insert(format!("background job {}", a.service));
+        for c in &a.reads_credentials {
+            g.insert(format!("{} reads Keychain item {c}", a.service));
+        }
+        for c in &a.writes_credentials {
+            g.insert(format!("{} writes Keychain item {c}", a.service));
+        }
+        if a.flintvmd_client {
+            g.insert(format!("{} is the flintvmd client", a.service));
+        }
+    }
+    if let Some(a) = &p.auth {
+        g.insert(format!("login origin {}", a.origin));
+        for s in &a.scopes {
+            g.insert(format!("login scope {s}"));
+        }
+        for c in &a.writes_credentials {
+            g.insert(format!("login writes Keychain item {c}"));
+        }
+    }
+    for k in &p.keychain {
+        g.insert(format!("Keychain item {}", k.id));
+    }
+    for r in &p.remote.reports {
+        g.insert(format!("reports {r}"));
+    }
+    for r in &p.remote.remote_config {
+        g.insert(format!("remote config {r}"));
+    }
+    for r in &p.remote.reload {
+        g.insert(format!("remote reload {r}"));
+    }
+    if let Some(v) = &p.vms {
+        for o in &v.operations {
+            g.insert(format!("flintvmd operation {o}"));
+        }
+        for e in &v.events {
+            g.insert(format!("flintvmd event {e}"));
+        }
+        for e in &v.egress {
+            g.insert(format!("guest egress {e}"));
+        }
+        for port in &v.guest_vsock_ports {
+            g.insert(format!("guest vsock port {port}"));
+        }
+        for port in &v.guest_tcp_ports {
+            g.insert(format!("guest tcp port {port}"));
+        }
+        for f in &v.forward {
+            g.insert(format!("forward {f}"));
+        }
+        for i in &v.images {
+            g.insert(format!("guest image {}", i.id));
+        }
+        g.insert(format!("up to {} VMs", v.max_vms));
+        g.insert(format!("up to {} CPUs per VM", v.max_cpus_per_vm));
+        g.insert(format!("up to {} MiB of VM memory", v.max_total_mem_mib));
+    }
+    g
+}
+
+/// Grants in `new` that `old` did not have. VM limits count as new when
+/// they rise.
+pub fn new_grants(old: &Plan, new: &Plan) -> Vec<String> {
+    let (og, ng) = (grants(old), grants(new));
+    let mut out: Vec<String> = ng
+        .difference(&og)
+        .filter(|g| !g.starts_with("up to "))
+        .cloned()
+        .collect();
+    if let Some(nv) = &new.vms {
+        let (om, oc, omem) = old
+            .vms
+            .as_ref()
+            .map(|v| (v.max_vms, v.max_cpus_per_vm, v.max_total_mem_mib))
+            .unwrap_or((0, 0, 0));
+        if nv.max_vms > om {
+            out.push(format!("up to {} VMs (was {om})", nv.max_vms));
+        }
+        if nv.max_cpus_per_vm > oc {
+            out.push(format!(
+                "up to {} CPUs per VM (was {oc})",
+                nv.max_cpus_per_vm
+            ));
+        }
+        if nv.max_total_mem_mib > omem {
+            out.push(format!(
+                "up to {} MiB of VM memory (was {omem})",
+                nv.max_total_mem_mib
+            ));
+        }
+    }
+    out
 }
 
 /// The directory a plugin would occupy (for messages).
@@ -938,8 +1162,14 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let xml =
-            launch_agent_plist("org.flintvm.plugin.x.web", &argv, Restart::OnFailure, 10).unwrap();
+        let xml = launch_agent_plist(
+            "org.flintvm.plugin.x.web",
+            &argv,
+            Restart::OnFailure,
+            10,
+            "/l&og",
+        )
+        .unwrap();
         assert!(xml.contains("a&amp;b/&lt;odd&gt;"));
         assert!(!xml.contains("]]>/"));
         let back: plist::Value = plist::from_bytes(xml.as_bytes()).unwrap();
@@ -951,7 +1181,7 @@ mod tests {
             .map(|v| v.as_string().unwrap())
             .collect();
         assert_eq!(args, argv.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(dict.len(), 6, "only the keys flintvm generates: {xml}");
+        assert_eq!(dict.len(), 8, "only the keys flintvm generates: {xml}");
     }
 
     #[test]
@@ -964,6 +1194,7 @@ mod tests {
                 "name".to_string(),
                 Value::Str("a\"\n[evil]\nx = 1".into()),
             )]),
+            auth: BTreeMap::new(),
         };
         let mut pending = Vec::new();
         let data: toml::Value = toml::from_str::<toml::Table>(
@@ -985,6 +1216,7 @@ mod tests {
             state: "/s".into(),
             config_dir: "/c".into(),
             settings: BTreeMap::from([("n".to_string(), Value::Int(4))]),
+            auth: BTreeMap::new(),
         };
         let mut pending = Vec::new();
         let data: toml::Value = toml::from_str::<toml::Table>(
@@ -1007,6 +1239,7 @@ mod tests {
             state: "/s".into(),
             config_dir: "/c".into(),
             settings: BTreeMap::new(),
+            auth: BTreeMap::new(),
         };
         let err = vars
             .string("services.a.args[1]", "${run}/c.sock", &mut Vec::new())

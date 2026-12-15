@@ -10,6 +10,11 @@ description = "flintvm CLI: microVMs on Apple silicon that feel like docker run"
 name = "flintvm"
 path = "src/main.rs"
 
+[features]
+# Fault injection and fakes for plugin lifecycle testing (never in releases):
+# cargo build -p flint --features plugin-test-hooks
+plugin-test-hooks = ["flintvm-plugin/test-hooks"]
+
 [dependencies]
 flint-api = { path = "../flint-api" }
 flint-client = { path = "../flint-client" }
@@ -23,6 +28,10 @@ serde_json = "1"
 
 [dev-dependencies]
 flintd = { path = "../flintd" }
-flintvm-plugin = { path = "../flintvm-plugin", features = ["fixtures"] }
+flintvm-plugin = { path = "../flintvm-plugin", features = ["fixtures", "test-hooks"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+
+[[test]]
+name = "plugin_lifecycle"
+harness = false

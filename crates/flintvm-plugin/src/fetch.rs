@@ -144,44 +144,50 @@ pub struct HttpsFetcher {
     agent: ureq::Agent,
 }
 
+/// An HTTPS-only, redirect-free agent honouring the testing overrides.
+pub fn build_agent(opts: &FetchOptions) -> Result<ureq::Agent> {
+    let mut tls = ureq::tls::TlsConfig::builder();
+    if let Some(pem) = &opts.ca_pem {
+        let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(pem)
+            .filter_map(|item| match item {
+                Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
+                _ => None,
+            })
+            .collect();
+        if certs.is_empty() {
+            return Err(Error::new(
+                code::FETCH_FAILED,
+                "FLINTVM_PLUGIN_CA_FILE contains no PEM certificates",
+            ));
+        }
+        tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
+    }
+    let config = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(format!("flintvm-plugin/{}", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(30 * 60)))
+        .tls_config(tls.build())
+        .build();
+    let resolver = OverrideResolver {
+        map: opts.resolve.clone(),
+        inner: Default::default(),
+    };
+    Ok(ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        resolver,
+    ))
+}
+
 impl HttpsFetcher {
     pub fn new(opts: &FetchOptions) -> Result<Self> {
-        let mut tls = ureq::tls::TlsConfig::builder();
-        if let Some(pem) = &opts.ca_pem {
-            let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(pem)
-                .filter_map(|item| match item {
-                    Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            if certs.is_empty() {
-                return Err(Error::new(
-                    code::FETCH_FAILED,
-                    "FLINTVM_PLUGIN_CA_FILE contains no PEM certificates",
-                ));
-            }
-            tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
-        }
-        let config = ureq::Agent::config_builder()
-            .https_only(true)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(format!("flintvm-plugin/{}", env!("CARGO_PKG_VERSION")))
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_global(Some(Duration::from_secs(30 * 60)))
-            .tls_config(tls.build())
-            .build();
-        let resolver = OverrideResolver {
-            map: opts.resolve.clone(),
-            inner: Default::default(),
-        };
-        let agent = ureq::Agent::with_parts(
-            config,
-            ureq::unversioned::transport::DefaultConnector::default(),
-            resolver,
-        );
-        Ok(Self { agent })
+        Ok(Self {
+            agent: build_agent(opts)?,
+        })
     }
 }
 

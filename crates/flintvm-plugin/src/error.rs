@@ -85,4 +85,22 @@ pub mod code {
     pub const PLUGIN_NOT_FOUND: &str = "plugin_not_found";
 
     pub const STATE_INVALID: &str = "state_invalid";
+
+    // Milestone 2: local lifecycle.
+    pub const PLUGIN_BUSY: &str = "plugin_busy";
+    pub const NOT_INSTALLED: &str = "not_installed";
+    pub const CONSENT_REQUIRED: &str = "consent_required";
+    pub const CONSENT_DECLINED: &str = "consent_declined";
+    pub const DIGEST_MISMATCH: &str = "digest_mismatch";
+    pub const USE_UPGRADE: &str = "use_upgrade";
+    pub const AUTH_FAILED: &str = "auth_failed";
+    pub const AUTH_PROTOCOL: &str = "auth_protocol";
+    pub const NEEDS_AUTH: &str = "needs_auth";
+    pub const KEYCHAIN_UNAVAILABLE: &str = "keychain_unavailable";
+    pub const KEYCHAIN_FAILED: &str = "keychain_failed";
+    pub const LAUNCHD_FAILED: &str = "launchd_failed";
+    pub const SERVICE_UNREADY: &str = "service_unready";
+    pub const UPGRADE_FAILED: &str = "upgrade_failed";
+    pub const ARTIFACT_CHANGED: &str = "artifact_changed";
+    pub const SERVICE_UNKNOWN: &str = "service_unknown";
 }
