@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
@@ -631,7 +632,40 @@ class Stress:
             shutil.rmtree(self.b.store / "snapshots" / snap_name, ignore_errors=True)
 
 
+def kill_spawned(pids, grace=2.0):
+    """Terminate and reap every child process group we started (no orphans)."""
+    for pid in list(pids):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            done, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if done == 0:
+            time.sleep(0.05)
+    for pid in list(pids):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for _ in range(20):
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                time.sleep(0.02)
+        except ChildProcessError:
+            break
+
+
 def main():
+    def _on_signal(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
     ap = argparse.ArgumentParser()
     ap.add_argument("--cycles", type=int, default=30)
     ap.add_argument("--cpus", default="1,2,3,4")
@@ -655,12 +689,8 @@ def main():
                 st.run_cycles(nvpu, mode, args.cycles)
         st.run_cpu_off()
     finally:
-        # Never leave our VMs behind.
-        for pid in list(st.b.spawned):
-            try:
-                os.killpg(os.getpgid(pid), 15)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # Never leave our VMs behind, even on SIGTERM / Ctrl-C.
+        kill_spawned(list(st.b.spawned))
         leftovers = []
         inst = st.b.store / "instances"
         if inst.exists() and any(inst.iterdir()):

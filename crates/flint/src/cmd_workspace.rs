@@ -127,8 +127,9 @@ pub struct WorkspaceCreateArgs {
     /// Secret: NAME=@file, NAME=env:VAR, or NAME=value (repeatable, stored 0600 by flintd).
     #[arg(long = "secret", value_name = "NAME=SOURCE")]
     pub secrets: Vec<String>,
-    /// Auto-pause after this many idle seconds (0 disables).
-    #[arg(long, value_name = "SECS")]
+    /// Auto-pause after this many idle seconds (0 disables; omit uses the
+    /// daemon default, which is off).
+    #[arg(long, value_name = "SECS", value_parser = crate::parse_idle_secs)]
     pub idle: Option<u64>,
     /// Host repo to pull a --repo URL workspace into (default: current repo).
     #[arg(long, value_name = "PATH", hide = true)]
@@ -180,6 +181,10 @@ pub struct WorkspaceForkArgs {
     /// cleared. The snapshot (and any fork from it) will contain them.
     #[arg(long)]
     pub allow_secrets_in_snapshot: bool,
+    /// Override the idle auto-pause timeout inherited from the workspace
+    /// (0 disables).
+    #[arg(long, value_name = "SECS", value_parser = crate::parse_idle_secs)]
+    pub idle: Option<u64>,
     /// Create without starting.
     #[arg(long)]
     pub no_start: bool,
@@ -420,7 +425,7 @@ fn ls(ctx: &Ctx, args: WorkspaceLsArgs) -> Result<i32, CliError> {
         };
         let mut row = vec![
             ctx.ui.bold(&w.name),
-            ctx.ui.state(w.state),
+            ctx.ui.vm_state(w.state, w.paused_reason.as_deref()),
             short_image(&w.image),
             w.cpus.to_string(),
             format_mib(w.mem_mib),
@@ -451,7 +456,14 @@ fn inspect(ctx: &Ctx, args: WorkspaceName) -> Result<i32, CliError> {
     let mut lines: Vec<(String, String)> = vec![
         ("name".into(), w.name.clone()),
         ("vm".into(), w.vm_id.clone()),
-        ("state".into(), w.state.to_string()),
+        (
+            "state".into(),
+            if w.state == VmState::Paused && w.paused_reason.as_deref() == Some("idle") {
+                "paused (idle)".into()
+            } else {
+                w.state.to_string()
+            },
+        ),
         ("image".into(), w.image.clone()),
         ("cpus".into(), w.cpus.to_string()),
         ("memory".into(), format_mib(w.mem_mib)),
@@ -584,6 +596,7 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         keep_secrets: args.keep_secrets,
         allow_shared_writes: args.allow_shared_writes,
         allow_secrets_in_snapshot: args.allow_secrets_in_snapshot,
+        idle_secs: args.idle,
         start: Some(!args.no_start),
     };
     let resp = ctx

@@ -94,6 +94,7 @@ fn tool_defs() -> Value {
                     "keep_secrets": {"type": "boolean"},
                     "allow_shared_writes": {"type": "boolean"},
                     "allow_secrets_in_snapshot": {"type": "boolean"},
+                    "idle_secs": {"type": "integer"},
                     "start": {"type": "boolean"}
                 },
                 "required": ["name"]
@@ -140,6 +141,28 @@ fn resolve_secret(v: &str) -> Result<String, String> {
         std::env::var(var).map_err(|_| format!("environment variable {var} is not set"))
     } else {
         Ok(v.to_string())
+    }
+}
+
+/// Wake a workspace, fork or plain VM for an MCP tool call: paused VMs resume
+/// transparently; stopped workspaces warm-start, other stopped VMs start.
+fn wake_for_tool(ctx: &Ctx, name: &str) -> Result<(), String> {
+    let vm = ctx.client.get_vm(name).map_err(|e| e.to_string())?;
+    match vm.state {
+        flint_api::VmState::Running => Ok(()),
+        flint_api::VmState::Paused => {
+            ctx.client.resume_vm(name).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        flint_api::VmState::Stopped => match ctx.client.start_workspace(name) {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.status(), Some(404) | Some(400)) => {
+                ctx.client.start_vm(name).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        other => Err(format!("VM {name} is {other}")),
     }
 }
 
@@ -224,9 +247,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         }
         "workspace_exec" => {
             let name = s("name").ok_or("missing 'name'")?;
-            ctx.client
-                .start_workspace(&name)
-                .map_err(|e| e.to_string())?;
+            wake_for_tool(ctx, &name)?;
             let argv: Vec<String> = if let Some(a) = args.get("argv").and_then(|v| v.as_array()) {
                 a.iter()
                     .filter_map(|v| v.as_str())
@@ -261,9 +282,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
         "workspace_read_file" => {
             let name = s("name").ok_or("missing 'name'")?;
             let path = s("path").ok_or("missing 'path'")?;
-            ctx.client
-                .start_workspace(&name)
-                .map_err(|e| e.to_string())?;
+            wake_for_tool(ctx, &name)?;
             let data = ctx
                 .client
                 .download(&name, &path)
@@ -275,9 +294,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
             let path = s("path").ok_or("missing 'path'")?;
             let content = s("content").ok_or("missing 'content'")?;
             let mode = args.get("mode").and_then(|v| v.as_u64()).unwrap_or(0o644) as u32;
-            ctx.client
-                .start_workspace(&name)
-                .map_err(|e| e.to_string())?;
+            wake_for_tool(ctx, &name)?;
             ctx.client
                 .upload(&name, &path, mode, content.as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -301,6 +318,7 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> Result<String, String> {
                     .get("allow_secrets_in_snapshot")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                idle_secs: args.get("idle_secs").and_then(|v| v.as_u64()),
                 start: args.get("start").and_then(|v| v.as_bool()),
             };
             let resp = ctx

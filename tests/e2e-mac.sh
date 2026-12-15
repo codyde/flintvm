@@ -47,14 +47,16 @@ export FLINT_AGENT
 
 cleanup() {
   "$FLINT" daemon stop >/dev/null 2>&1
-  # Kill anything still holding a VM store under our temp data dir.
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -TERM "$pid" 2>/dev/null
+  # Kill anything still holding a VM store under our temp data dir. Check the
+  # per-VM pid files too so a daemon-less or orphaned VMM cannot survive.
+  pids=""
+  for pf in "$TMP"/data/vms/*/pid; do
+    [ -f "$pf" ] && pids="$pids $(cat "$pf" 2>/dev/null)"
   done
+  pids="$pids $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null)"
+  for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
   sleep 0.3
-  for pid in $(pgrep -f "flint-vmm .*--store $TMP/data/vms" 2>/dev/null); do
-    kill -KILL "$pid" 2>/dev/null
-  done
+  for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -536,6 +538,76 @@ if "$FLINT" workspace create portws --image e2e-gitimg --idle 1 -p "$HOST_PORT:8
 else
   fail "workspace ports/idle" "create or httpd failed"
 fi
+
+begin "plain VM + fork idle auto-pause"
+idle_ok=0
+idlebase_state=
+fork_state=
+fork_after=
+resumed=
+if "$FLINT" run -d --name idlebase --net none --idle 1 alpine >/dev/null 2>&1 &&
+   "$FLINT" snapshot idlebase --name idlebase-snap >/dev/null 2>&1 &&
+   "$FLINT" fork idlebase-snap --name idlefork --idle 3 >/dev/null 2>&1; then
+  sleep 4.5
+  idlebase_state=$("$FLINT" --json inspect idlebase 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"], w.get("paused_reason"))')
+  fork_state=$("$FLINT" --json inspect idlefork 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"], w.get("paused_reason"))')
+  ls_out=$("$FLINT" ls 2>/dev/null)
+  resumed=$("$FLINT" exec idlefork -- sh -c 'echo idle-resumed' 2>/dev/null)
+  fork_after=$("$FLINT" --json inspect idlefork 2>/dev/null | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w["state"])')
+  if [ "$idlebase_state" = "paused idle" ] && [ "$fork_state" = "paused idle" ] &&
+     echo "$ls_out" | grep -q "paused (idle)" &&
+     [ "$resumed" = "idle-resumed" ] && [ "$fork_after" = "running" ]; then
+    idle_ok=1
+  fi
+fi
+if [ "$idle_ok" = "1" ]; then
+  pass "plain VM + fork --idle pauses (paused (idle)), exec resumes"
+else
+  fail "plain/fork idle" "base=$idlebase_state fork=$fork_state after=$fork_after resumed=$resumed"
+fi
+"$FLINT" rm -f idlebase idlefork >/dev/null 2>&1
+
+begin "port-forward client keeps idle VM running"
+FWD_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+fwd_ok=0
+active_state=
+after_close=
+fwd_create_rc=
+fwd_httpd_rc=
+fwd_create_out=
+fwd_httpd_out=
+fwd_create_out=$("$FLINT" run -d --name fwdidle --idle 1 -p "$FWD_PORT:8080" e2e-gitimg 2>&1); fwd_create_rc=$?
+fwd_httpd_out=$("$FLINT" exec fwdidle -- sh -c 'mkdir -p /www && echo fwd-ok > /www/index.html && httpd -p 8080 -h /www' 2>&1); fwd_httpd_rc=$?
+if [ "$fwd_create_rc" -eq 0 ] && [ "$fwd_httpd_rc" -eq 0 ]; then
+  rm -f "$TMP/fwd-connected"
+  python3 - "$FWD_PORT" "$TMP/fwd-connected" <<'PY' &
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+open(sys.argv[2], "w").write("ok")
+time.sleep(2.5)
+s.close()
+PY
+  hold_pid=$!
+  for _ in $(seq 1 40); do
+    [ -f "$TMP/fwd-connected" ] && break
+    sleep 0.05
+  done
+  sleep 2.2
+  active_state=$("$FLINT" --json inspect fwdidle 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  wait "$hold_pid" 2>/dev/null
+  # After the client disconnects the VM is idle again and pauses.
+  sleep 2.0
+  after_close=$("$FLINT" --json inspect fwdidle 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+  if [ "$active_state" = "running" ] && [ "$after_close" = "paused" ]; then
+    fwd_ok=1
+  fi
+fi
+if [ "$fwd_ok" = "1" ]; then
+  pass "active port-forward client keeps VM running; disconnecting lets it pause"
+else
+  fail "port-forward idle" "active=$active_state after_close=$after_close create_rc=$fwd_create_rc httpd_rc=$fwd_httpd_rc create=$(echo "$fwd_create_out" | tail -1) httpd=$(echo "$fwd_httpd_out" | tail -1)"
+fi
+"$FLINT" rm -f fwdidle >/dev/null 2>&1
 
 begin "flint mcp workspace tools"
 mcp_out=$(python3 - "$FLINT" <<'PY'

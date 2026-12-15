@@ -121,6 +121,15 @@ pub struct Ready {
     pub features: Vec<String>,
 }
 
+/// Userspace-net counters used by idle detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetActivity {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub open_conns: u64,
+    pub open_flows: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotOutcome {
     pub path: PathBuf,
@@ -163,6 +172,17 @@ pub trait VmmBackend: Send + Sync {
         crate::control::request(&spec.control_sock, value, std::time::Duration::from_secs(3))
             .await
             .map_err(|e| DaemonError::internal(format!("VMM control socket: {e}")))
+    }
+
+    /// Total CPU time consumed by the VM process in milliseconds, if known.
+    /// Used by idle detection so a busy guest is not paused.
+    fn cpu_time_ms(&self, _spec: &StartSpec, _pid: u32) -> Option<u64> {
+        None
+    }
+
+    /// Guest network counters, if the backend can report them.
+    async fn net_activity(&self, _spec: &StartSpec) -> Option<NetActivity> {
+        None
     }
 
     /// True while the VM's process (and therefore the guest) is alive.

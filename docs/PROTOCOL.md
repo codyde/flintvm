@@ -98,6 +98,7 @@ Line-delimited JSON, one reply line per request line:
 |---|---|
 | `{"op":"info"}` | `{"ok":true,"state":"running"|"paused","vcpus":N,"mem_mib":N,"pid":N,"restored_from":str?}` |
 | `{"op":"pause"}` / `{"op":"resume"}` | `{"ok":true}` |
+| `{"op":"stats"}` | `{"ok":true,"net_rx_bytes":N,"net_tx_bytes":N,"net_open_conns":N,"net_open_flows":N}` (additive; zeros when the NIC is not `--net user`; used by idle detection) |
 | `{"op":"snapshot","name":str}` | `{"ok":true,"path":str,"ms":N}` (guest is paused during capture, resumed after) |
 | `{"op":"stop"}` | `{"ok":true}`, then the process exits |
 

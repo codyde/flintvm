@@ -43,8 +43,8 @@ pub async fn serve(cfg: Config) -> DResult<()> {
     let daemon = Daemon::new(cfg.clone())?;
     daemon.reconcile().await?;
 
-    // Idle workspaces: pause after their timeout (default off unless config or
-    // the workspace sets one). Next exec/shell/connect/port use resumes them.
+    // Idle VMs: pause after their timeout (default off unless config or the VM
+    // sets one). Next guest request/console/port use resumes them.
     let idle_daemon = Arc::clone(&daemon);
     let mut idle_shutdown = daemon.shutdown_rx();
     tokio::spawn(async move {

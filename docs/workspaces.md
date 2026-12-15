@@ -288,11 +288,22 @@ NAME  SIZE       SNAPSHOTS
 demo  189.7 MiB          2
 ```
 
-Idle auto-pause is off by default; enable it per workspace with `--idle 30m`, or
-globally with `FLINT_IDLE_PAUSE_SECS=1800` / `flint daemon config set idle_pause
-30m`. The next exec, shell, connect, file op or forwarded connection resumes a
-paused workspace transparently. Workspaces with up to 4 vCPUs warm-stop, resume
-with running processes intact, and fork; 5+ vCPUs are refused.
+Idle auto-pause applies to every VM kind (plain `run` VMs, `fork` clones and
+workspaces) and is off by default; enable it per VM/workspace with `--idle 30m`
+(`0` disables), or globally with `FLINT_IDLE_PAUSE_SECS=1800` /
+`flint daemon config set idle_pause 30m`. Forks inherit the source VM's setting
+unless `--idle` overrides it. The default stays off for plain VMs because a
+`run -d` service waiting for requests looks idle; a fleet of throwaway forks is
+the case to set `--idle` (or the global default).
+
+"Idle" means no explicit guest use (exec, shell, `logs -f`, connect, file
+ops, workspace ops, MCP calls), no followed console or active port-forward
+client, no guest CPU above the 5% threshold, and no guest network bytes/open
+connections. Paused VMs show `paused (idle)` in `flint ls` / `inspect` and
+resume transparently on the next guest request or forwarded connection. Idle
+pause is a vCPU park, not a snapshot: memory, fork copy-on-write pages and
+agent-held secrets are untouched. Workspaces with up to 4 vCPUs warm-stop,
+resume with running processes intact, and fork; 5+ vCPUs are refused.
 
 ## Driving workspaces from an agent: `flint mcp`
 
