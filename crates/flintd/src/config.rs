@@ -44,7 +44,8 @@ pub struct Config {
     /// Guest init command in the kernel cmdline.
     pub init: String,
     pub net: String,
-    /// Auto-pause idle workspaces after this many seconds (0 = off).
+    /// Daemon-wide default: auto-pause idle VMs (plain VMs, forks, workspaces)
+    /// after this many seconds (0 = off; per-VM `idle_secs` overrides).
     pub idle_pause_secs: u64,
     pub budget_mib: u64,
     pub host_mem_mib: u64,
@@ -76,7 +77,7 @@ pub struct FileConfig {
     pub image_store: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
-    /// Auto-pause idle workspaces after this many seconds; 0/absent = off.
+    /// Auto-pause idle VMs after this many seconds; 0/absent = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_pause_secs: Option<u64>,
 }

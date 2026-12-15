@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use flint_agent_client::{AgentClient, ReadyListener};
 use serde_json::json;
 
-use super::{Ready, SnapshotOutcome, StartSpec, VmmBackend, tail_of};
+use super::{NetActivity, Ready, SnapshotOutcome, StartSpec, VmmBackend, tail_of};
 use crate::config::Config;
 use crate::control;
 use crate::error::{DResult, DaemonError};
@@ -97,6 +97,47 @@ pub(crate) fn pid_is_flint_vmm(pid: u32) -> bool {
         }
     }
     true
+}
+
+/// Total CPU time of `pid` in milliseconds (user + system). Best effort.
+#[cfg(target_os = "macos")]
+fn process_cpu_time_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some((info.ri_user_time + info.ri_system_time) / 1_000_000)
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_time_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After comm: state(3), ppid(4), ... utime(14), stime(15) => indices 11, 12.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let tck = if tck > 0 { tck as u64 } else { 100 };
+    Some((utime + stime).saturating_mul(1000) / tck)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cpu_time_ms(_pid: u32) -> Option<u64> {
+    None
 }
 
 fn signal(pid: u32, sig: i32) {
@@ -749,6 +790,33 @@ impl VmmBackend for ProcessBackend {
             kind,
             parent,
             ms,
+        })
+    }
+
+    fn cpu_time_ms(&self, _spec: &StartSpec, pid: u32) -> Option<u64> {
+        process_cpu_time_ms(pid)
+    }
+
+    async fn net_activity(&self, spec: &StartSpec) -> Option<NetActivity> {
+        if matches!(spec.net.as_deref(), None | Some("none")) {
+            return None;
+        }
+        let reply = control::request(
+            &spec.control_sock,
+            &json!({"op": "stats"}),
+            Duration::from_millis(750),
+        )
+        .await
+        .ok()?;
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        let g = |k: &str| reply.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        Some(NetActivity {
+            rx_bytes: g("net_rx_bytes"),
+            tx_bytes: g("net_tx_bytes"),
+            open_conns: g("net_open_conns"),
+            open_flows: g("net_open_flows"),
         })
     }
 

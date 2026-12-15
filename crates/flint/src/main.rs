@@ -106,6 +106,9 @@ pub enum Cmd {
     Images(ImagesArgs),
     /// Show a VM's console log.
     Logs(LogsArgs),
+    /// Attach to a VM's console (follow the console log; resumes a paused VM).
+    #[command(visible_alias = "console")]
+    Attach(LogsArgs),
     /// Show full details of a VM.
     Inspect(NamesArgs),
     /// Show daemon, host and version information.
@@ -165,6 +168,10 @@ pub struct RunArgs {
     /// Share a host directory into the guest: HOST:GUEST[:ro] (repeatable).
     #[arg(short = 'v', long = "volume", value_name = "HOST:GUEST[:ro]")]
     pub volumes: Vec<String>,
+    /// Auto-pause this VM after N idle seconds (0 disables; omit uses the
+    /// daemon default, which is off).
+    #[arg(long, value_name = "SECS", value_parser = parse_idle_secs)]
+    pub idle: Option<u64>,
     /// Boot in the background and print the VM name.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -373,6 +380,10 @@ pub struct ForkArgs {
     /// Must match the snapshot's memory.
     #[arg(short = 'm', long, value_name = "SIZE")]
     pub mem: Option<String>,
+    /// Auto-pause each clone after N idle seconds (0 disables; default:
+    /// inherit the snapshot/source VM's setting; omit uses daemon default).
+    #[arg(long, value_name = "SECS", value_parser = parse_idle_secs)]
+    pub idle: Option<u64>,
     /// Create but do not boot the clones.
     #[arg(long)]
     pub no_start: bool,
@@ -607,6 +618,10 @@ fn run(cli: Cli) -> Result<i32, CliError> {
         Cmd::Pull(args) => cmd_system::pull(&ctx(true)?, args),
         Cmd::Images(args) => cmd_system::images(&ctx(true)?, args),
         Cmd::Logs(args) => cmd_exec::logs(&ctx(true)?, args),
+        Cmd::Attach(mut args) => {
+            args.follow = true;
+            cmd_exec::logs(&ctx(true)?, args)
+        }
         Cmd::Info => cmd_system::info(&ctx(true)?),
         Cmd::Events => cmd_system::events(&ctx(true)?),
         Cmd::Net(args) => cmd_net::net(&ctx(true)?, args),
@@ -630,8 +645,30 @@ fn run(cli: Cli) -> Result<i32, CliError> {
     }
 }
 
+/// Parse `--idle` seconds: `3`, `30s`, `30m`, `1h`, `0`/`off`.
+pub(crate) fn parse_idle_secs(s: &str) -> Result<u64, String> {
+    let v = s.trim();
+    let lower = v.to_ascii_lowercase();
+    if lower == "off" || lower == "none" || lower == "0" {
+        return Ok(0);
+    }
+    let (num, mult) = if let Some(n) = lower.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let n: u64 = num.trim().parse().map_err(|_| {
+        format!("bad idle duration {s:?}: use seconds (e.g. 300), 30m, 1h, or 0/off")
+    })?;
+    Ok(n.saturating_mul(mult))
+}
+
 /// Parse `KEY=VAL` (or inherit `KEY` from the environment) arguments.
-pub fn parse_kv(items: &[String]) -> Result<std::collections::BTreeMap<String, String>, CliError> {
+fn parse_kv(items: &[String]) -> Result<std::collections::BTreeMap<String, String>, CliError> {
     let mut out = std::collections::BTreeMap::new();
     for item in items {
         match item.split_once('=') {
@@ -701,6 +738,12 @@ mod tests {
             }
             _ => panic!("expected run"),
         }
+        let cli = Cli::try_parse_from(["flint", "run", "alpine", "--idle", "30m"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Run(a) if a.idle == Some(1800)));
+        let cli = Cli::try_parse_from(["flint", "fork", "base", "--idle", "0"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Fork(a) if a.idle == Some(0)));
+        let cli = Cli::try_parse_from(["flint", "attach", "web"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Attach(a) if a.name == "web"));
     }
 
     #[test]

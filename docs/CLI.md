@@ -87,8 +87,8 @@ never written into the image; they are runtime secrets.
 
 | Command | Notes |
 |---|---|
-| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--net full\|none\|dev\|llm\|allow:<…>`, `--label`, `-t`, `-d`, `--keep` |
-| `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error` or `--filter label=k=v`, `--json` (array) |
+| `run [IMAGE] [-- CMD]` | `-n/--name`, `--cpus`, `-m/--mem 1g`, `-e K=V`, `-p host:guest`, `--net full\|none\|dev\|llm\|allow:<…>`, `--label`, `--idle SECS` (0/off disables, 30m/1h accepted; default off), `-t`, `-d`, `--keep` |
+| `ls` / `ps` | `--running`, `--filter running\|paused\|stopped\|error` or `--filter label=k=v`, `--json` (array). Idle-paused VMs show `paused (idle)` and JSON `paused_reason: "idle"`; `idle_secs` is the per-VM override |
 | `exec NAME -- CMD` | streams stdout/stderr, propagates the exit code, `-t` for a TTY, `-w` cwd, `-u` user |
 | `shell NAME [-- SHELL]` | interactive PTY, resize forwarded (Ctrl-] detaches) |
 | `connect NAME PORT` | raw stdio ↔ guest vsock port (like `nc`); 5252 is flint-agent |
@@ -101,14 +101,14 @@ never written into the image; they are runtime secrets.
 | `workspace ls [--size]` / `inspect NAME` / `rm NAME [--force]` | list workspaces (`--json` array; `--size` adds allocated disk), inspect (secret names only), remove (refuses if forks reference it unless `--force`) |
 | `workspace exec NAME -- CMD` / `workspace shell NAME` | starts/resumes the workspace first; also works on forks |
 | `workspace stop NAME [--cold] [--allow-secrets-in-snapshot]` / `workspace start NAME` | default warm stop snapshots memory+disk (~20 ms resume, processes intact); `--cold` keeps only the disk; refuses if managed secrets cannot be confirmed cleared unless overridden |
-| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--allow-secrets-in-snapshot] [--no-start]` | parallel clones from the workspace's current state; secrets are scrubbed and confirmed cleared before the internal snapshot (fail-closed unless `--allow-secrets-in-snapshot`); clones get secrets cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely) |
+| `workspace fork NAME [-n N] [--name-prefix P] [--keep-secrets] [--allow-shared-writes] [--allow-secrets-in-snapshot] [--idle SECS] [--no-start]` | parallel clones from the workspace's current state; secrets are scrubbed and confirmed cleared before the internal snapshot (fail-closed unless `--allow-secrets-in-snapshot`); clones get secrets cleared by default; writable host mounts are refused unless `--allow-shared-writes` (read-only shares fork freely); `--idle` overrides the inherited timeout |
 | `workspace diff NAME` / `workspace pull NAME [--branch B]` | clone mode: git diff in the guest vs the base commit; pull commits the guest tree into a host branch (never touches the host working tree). With a `--mount …:/work` live workspace, `pull` reports that the host directory is already the source of truth |
 | `workspace secrets set NAME K=V…` / `unset NAME K…` / `ls NAME` | live-update secrets (persisted 0600, pushed to the running agent); listings show names only |
 | `workspace gc` | delete orphan `ws-fork-*` snapshots and stale secret dirs, report allocated disk per workspace |
 | `mcp` | stdio MCP server exposing workspace tools (`workspace_create`, `workspace_exec`, `workspace_read_file`, `workspace_write_file`, `workspace_fork`, `workspace_diff`, `workspace_pull`, `workspace_rm`) |
-| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--timings` prints per-clone copy/insert/spawn/ready/finalize |
+| `fork SOURCE [-n N] [--name X] [--name-prefix P] [--label k=v] [--cpus N] [-m SIZE] [--idle SECS] [--no-start] [--timings]` | restores in parallel; each clone gets a distinct MAC and a clock/RNG reseed; cpus/memory must match the snapshot; `--idle` overrides the snapshot's idle timeout (0 disables; omitted inherits); `--timings` prints per-clone copy/insert/spawn/ready/finalize |
 | `images import NAME DISK [--label k=v]` / `images rm NAME` | register a prebuilt arm64 ext4 (magic + size validated) as a runnable image |
-| `logs NAME [-f] [--tail N] [--vmm]` | guest console; `-f` follows until the VM stops; `--vmm` shows VMM events/diagnostics |
+| `logs NAME [-f] [--tail N] [--vmm]` / `attach NAME` (alias `console`) | guest console; `-f` follows until the VM stops and resumes a paused VM (attached console stays awake); `attach` is `logs -f`; `--vmm` shows VMM events/diagnostics |
 | `build -f Flintfile -t NAME` | build an image from a Flintfile in a throwaway VM (see below); `--no-cache`, `--cpus`, `-m`, `--disk`, `--label` |
 | `pull IMAGE [--refresh]` / `images` | OCI → ext4 with progress bars; `--refresh` deletes the cached build first (e.g. to pick up a newer guest agent); images are shared read-only bases, cloned per VM. `flint pull agent` builds/returns the bundled agent image |
 | `inspect NAME` | full details, `--json` |
@@ -170,14 +170,14 @@ Every read command supports `--json`. Global flags: `--socket PATH`, `--no-color
 | `FLINT_INIT` | guest init (default `/sbin/flint-init`) |
 | `FLINT_SHELL` | shell used by `run`/`shell` (default `/bin/sh`) |
 | `FLINT_BOOT_TIMEOUT_MS` | readiness timeout (default 15000) |
-| `FLINT_IDLE_PAUSE_SECS` | auto-pause idle workspaces after this many seconds (default off/0; 1800 = 30 min); per-workspace `--idle` overrides |
+| `FLINT_IDLE_PAUSE_SECS` | daemon-wide default for auto-pausing any idle VM (plain `run` VMs, forks, workspaces) after this many seconds (default off/0; 1800 = 30 min). Per-VM `--idle` overrides; `--idle 0` disables even when this is set. Plain VMs stay off by default because `run -d` services look idle while waiting for requests |
 
 ## API (v1, HTTP/1.1 + JSON over the unix socket)
 
 ```
 GET  /v1/info                      host, versions, capabilities, budget
 GET  /v1/vms                       {"vms": [...]}; `?label=k=v` filters (repeatable)
-POST /v1/vms                       create (and boot unless start=false)
+POST /v1/vms                       create (and boot unless start=false); optional idle_secs
 GET/DELETE /v1/vms/{key}           ?force=1 to remove a running VM
 POST /v1/vms/{key}/start|stop|pause|resume
 POST /v1/vms/{key}/exec            streams NDJSON: {"stream":"stdout","data":b64}, {"exit":N}; body may set env/cwd/user/stdin/image_exec
@@ -186,7 +186,7 @@ GET  /v1/vms/{key}/shell           HTTP upgrade to a raw bidirectional stream
 GET  /v1/vms/{key}/logs            ?follow=1&tail=N
 GET/PUT /v1/vms/{key}/files?path=  guest agent file access
 POST /v1/vms/{key}/snapshots       {"name": "...", "labels": {...}, "allow_secrets_in_snapshot": false}
-POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "start": true}
+POST /v1/vms/{key}/fork            {"count": N, "name": "...", "name_prefix": "...", "labels": {...}, "cpus": N, "mem_mib": N, "idle_secs"?: N, "start": true}
                                    → {"vms": [...], "timings": [{name, total_ms, chain_copy_ms, db_insert_ms, spawn_ms, vmm_running_ms, agent_sync_ms, finalize_ms}]}
 GET  /v1/snapshots?vm=NAME&label=k=v   list
 POST /v1/snapshots/prune           {"dry_run": false} → {"pruned": ["vm/name", ...]}
@@ -197,7 +197,7 @@ GET/DELETE /v1/workspaces/{name}  inspect / remove (?force=1 survives forks)
 GET/POST /v1/workspaces/{name}/secrets   names only / {set:{...}, unset:[names]} → names
 POST /v1/workspaces/{name}/start  start or resume (warm restore or cold boot)
 POST /v1/workspaces/{name}/stop   {"cold": false, "allow_secrets_in_snapshot": false} → warm snapshot+stop; {"cold": true} keeps disk only
-POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "allow_secrets_in_snapshot", "start"} → {"vms": [...]}
+POST /v1/workspaces/{name}/fork   {"count", "name_prefix", "clone_name"/"name", "keep_secrets", "allow_shared_writes", "allow_secrets_in_snapshot", "idle_secs"?, "start"} → {"vms": [...]}
 POST /v1/workspaces/{name}/diff   {"diff": "...", "base_commit": "..."}
 POST /v1/workspaces/{name}/pull   {"branch"?} → {"branch", "commit", "host_repo"}
 GET  /v1/images                    POST /v1/images/pull[?stream=1] (NDJSON progress; "agent" builds the bundled image)
@@ -224,17 +224,17 @@ One JSON object per `data:` line:
 |---|---|
 | `vm.created` | a new VM record (cold boot or `--no-start`) |
 | `vm.starting` | boot started |
-| `vm.ready` | guest+agent ready, adoption after restart, resume |
+| `vm.ready` | guest+agent ready, adoption after restart, resume (`message: "resumed (idle)"` for an idle wake) |
 | `vm.stopped` | stopped by user or reconciled after a daemon restart |
 | `vm.exited` | the VM process exited on its own (`state: stopped`, message has the code) |
 | `vm.removed` | record and files deleted |
 | `vm.forked` | a clone was created from a snapshot (`snapshot` names it) |
 | `vm.error` | boot/forward failure (see `last_error`) |
-| `vm.state` | pause/resume transitions |
+| `vm.state` | pause transitions; idle auto-pause has `state: "paused"` and `message: "paused (idle)"` |
 | `workspace.created` | a workspace finished creating and booted (`labels.flint.workspace`) |
 | `workspace.started` | a stopped workspace cold-booted or warm-restored (`message` says which) |
 | `workspace.stopped` | a workspace stopped, warm snapshot or `--cold` (`message`) |
-| `workspace.paused` / `workspace.resumed` | idle auto-pause or explicit pause/resume; resume is also emitted on transparent wake |
+| `workspace.paused` / `workspace.resumed` | idle auto-pause (`message` mentions idle) or explicit pause/resume; resume is also emitted on transparent wake |
 | `workspace.forked` | `workspace fork` created clones (`snapshot` names the source checkpoint) |
 | `workspace.removed` | workspace metadata and secrets deleted |
 | `snapshot.created` / `snapshot.removed` | snapshot lifecycle (`snapshot` field) |
@@ -314,11 +314,25 @@ flint workspace rm demo
 - **Disk report:** `flint workspace ls --size` and `flint workspace gc` show
   allocated bytes (APFS `st_blocks`) for the VM dir, snapshots and stored
   secrets. Logical sizes are larger because RAM/disk snapshots are sparse files.
-- **Idle handling:** with `FLINT_IDLE_PAUSE_SECS` (or config `idle_pause_secs`,
-  or per-workspace `--idle N`) a workspace with no exec/shell/connect/port
-  traffic for N seconds is paused (VMM control pause, <1 ms). The next exec,
-  shell, connect, file op or forwarded connection resumes it transparently.
-  Default is off; 1800 = 30 minutes is the recommended setting.
+- **Idle handling (all VMs):** `--idle N` on `flint run`, `flint fork`,
+  `flint workspace create` and `flint workspace fork` sets a per-VM timeout
+  (`0`/`off` disables; `30s`/`30m`/`1h` accepted); forks inherit the snapshot's
+  value unless `--idle` overrides it. `FLINT_IDLE_PAUSE_SECS` /
+  `flint daemon config set idle_pause 30m` is the daemon-wide default for VMs
+  with no per-VM setting. **The default is off (0):** plain `run -d` services
+  (web servers, databases) look idle while waiting for requests, so auto-pause
+  is opt-in per VM or globally; `--idle 0` opts a VM out even when a global
+  default is set. A VM is idle only when it has no in-flight guest operation
+  (exec/shell/connect/cp/files/workspace ops), no attached console (`logs -f`/
+  `attach`/shell/PTY), no active port-forward client connection, no guest CPU
+  above 5% of one core (sampled from the VMM process), and no guest network
+  bytes/open connections in the last tick. Idle pause is a VMM vCPU park
+  (control `pause`, no snapshot and no state loss; <1 ms), safe for forks
+  sharing copy-on-write snapshot memory and for agent-held secrets (memory is
+  untouched, so the fail-closed scrub rules for snapshots/warm stops do not
+  apply). The next `exec`, `shell`, `attach`/console, `connect`, file op,
+  workspace op, MCP call, API guest request, or inbound port-forward connection
+  resumes it transparently and emits `vm.ready` (`resumed (idle)`).
 - **Live mounts (`--mount HOST:GUEST[:ro]`):** wired to virtio-fs and persisted
   with the workspace (`VmInfo.volumes`, `flint.mounts=`); mounts are present at
   create, cold start and warm restore (the VMM requires matching shares on
@@ -358,7 +372,7 @@ Tools: `workspace_create` (name, image, repo, cpus, mem, mounts, ports, net,
 env, secrets, host_repo, idle_secs), `workspace_exec` (name, command or argv,
 cwd), `workspace_read_file` (name, path), `workspace_write_file` (name, path,
 content, mode), `workspace_fork` (name, count, name_prefix, clone_name,
-keep_secrets, allow_shared_writes, allow_secrets_in_snapshot, start), `workspace_diff` (name),
+keep_secrets, allow_shared_writes, allow_secrets_in_snapshot, idle_secs, start), `workspace_diff` (name),
 `workspace_pull` (name, branch),
 `workspace_rm` (name, force). Secret values given as strings may use `@file` or
 `env:VAR` and are resolved in the MCP server process.

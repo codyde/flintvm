@@ -66,7 +66,7 @@ pub fn ls(ctx: &Ctx, args: crate::LsArgs) -> Result<i32, CliError> {
         };
         let mut cells = vec![
             ctx.ui.bold(&vm.name),
-            ctx.ui.state(vm.state),
+            ctx.ui.vm_state(vm.state, vm.paused_reason.as_deref()),
             vm.image.clone(),
             vm.cpus.to_string(),
             format_mib(vm.mem_mib),
@@ -190,7 +190,7 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
         ("name", ui.bold(&vm.name)),
         ("id", vm.id.clone()),
         ("image", vm.image.clone()),
-        ("state", ui.state(vm.state)),
+        ("state", ui.vm_state(vm.state, vm.paused_reason.as_deref())),
         ("cpus", vm.cpus.to_string()),
         ("memory", format_mib(vm.mem_mib)),
         (
@@ -206,6 +206,16 @@ pub fn inspect(ctx: &Ctx, args: crate::NamesArgs) -> Result<i32, CliError> {
     }
     if let Some(code) = vm.exit_code {
         lines.push(("exit", code.to_string()));
+    }
+    if let Some(secs) = vm.idle_secs {
+        lines.push((
+            "idle",
+            if secs == 0 {
+                "off".into()
+            } else {
+                format!("{secs}s")
+            },
+        ));
     }
     lines.push((
         "agent",

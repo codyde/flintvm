@@ -8,6 +8,7 @@ pub struct CliError {
     pub hint: Option<String>,
     pub exit: i32,
     /// HTTP status from the daemon, when the error came from the API.
+    #[allow(dead_code)]
     pub status: Option<u16>,
 }
 
@@ -26,6 +27,7 @@ impl CliError {
         self
     }
 
+    #[allow(dead_code)]
     pub fn exit(mut self, code: i32) -> Self {
         self.exit = code;
         self

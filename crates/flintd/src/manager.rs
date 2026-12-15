@@ -61,9 +61,31 @@ impl Drop for NameGuard<'_> {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct WorkspaceActivity {
+struct VmActivity {
+    /// Last explicit guest use (exec/shell/console/forward/file/workspace op)
+    /// or last observed CPU/network activity, in epoch ms.
     last_ms: i64,
+    /// In-flight guest operations + attached consoles/forwarded connections.
     busy: usize,
+    cpu_ms: Option<u64>,
+    cpu_sample_ms: i64,
+    net_rx: Option<u64>,
+    net_tx: Option<u64>,
+}
+
+/// Guest CPU above this percentage of one core counts as activity.
+const IDLE_CPU_BUSY_PERCENT: u64 = 5;
+
+/// RAII in-flight activity marker for synchronous/async daemon operations.
+pub(crate) struct ActivityGuard {
+    daemon: Arc<Daemon>,
+    vm_id: String,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.daemon.vm_activity_end(&self.vm_id);
+    }
 }
 
 /// Port forwards owned by one VM.
@@ -84,9 +106,10 @@ pub struct Daemon {
     /// Names handed to a create but not inserted yet. Concurrent forks check
     /// and insert separately; without this two clones can pick one name.
     reserved_names: Mutex<HashSet<String>>,
-    /// In-memory workspace activity: last use (ms) and in-flight operations.
-    /// Kept beside the DB so idle-pause checks never need a write lock.
-    workspace_activity: Mutex<HashMap<String, WorkspaceActivity>>,
+    /// In-memory per-VM activity: last use (ms), in-flight operations and
+    /// last CPU/network samples. Keyed by VM id; kept beside the DB so
+    /// idle-pause checks never need a write lock.
+    vm_activity: Mutex<HashMap<String, VmActivity>>,
     forwarders: Mutex<HashMap<String, Forwarders>>,
     shutdown: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -138,7 +161,7 @@ impl Daemon {
             seq: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
             reserved_names: Mutex::new(HashSet::new()),
-            workspace_activity: Mutex::new(HashMap::new()),
+            vm_activity: Mutex::new(HashMap::new()),
             forwarders: Mutex::new(HashMap::new()),
             shutdown: Notify::new(),
             shutdown_tx,
@@ -392,6 +415,7 @@ impl Daemon {
                     req.start,
                     req.net.clone(),
                     false,
+                    req.idle_secs,
                 )
                 .await
                 .map(|(vm, _)| vm);
@@ -516,6 +540,8 @@ impl Daemon {
             vmm_log: vmm_log.display().to_string(),
             agent: false,
             last_error: None,
+            idle_secs: req.idle_secs,
+            paused_reason: None,
             timings: None,
         };
         let row = VmRow {
@@ -581,6 +607,7 @@ impl Daemon {
         start: Option<bool>,
         net_override: Option<String>,
         keep_secrets: bool,
+        idle_override: Option<u64>,
     ) -> DResult<(VmInfo, CloneTiming)> {
         let total_start = Instant::now();
         let requested_name = match (requested_name, name_prefix) {
@@ -717,6 +744,8 @@ impl Daemon {
             vmm_log: vmm_log.display().to_string(),
             agent: snap.agent,
             last_error: None,
+            idle_secs: idle_override.or(snap.idle_secs),
+            paused_reason: None,
             timings: None,
         };
         // Restores take their command line from the snapshot, not from us.
@@ -854,6 +883,7 @@ impl Daemon {
         }
         row.info.state = VmState::Starting;
         row.info.last_error = None;
+        row.info.paused_reason = None;
         row.info.pid = None;
         row.info.exit_code = None;
         row.info.boot_ms = None;
@@ -909,9 +939,11 @@ impl Daemon {
                 }
                 let finalize_start = Instant::now();
                 row.info.state = VmState::Running;
+                row.info.paused_reason = None;
                 row.info.boot_ms = Some(ready.boot_ms);
                 row.info.agent = ready.agent;
                 self.store.update_vm(&row)?;
+                self.vm_activity_reset(&id);
                 if let Err(e) = self.start_forwarders(&row, &spec) {
                     let _ = self.backend.stop(&spec, pid).await;
                     row.info.state = VmState::Error;
@@ -1055,6 +1087,7 @@ impl Daemon {
         self.stop_forwarders(&id).await;
         row.info.state = VmState::Stopped;
         row.info.stopped_at_ms = Some(now_ms());
+        row.info.paused_reason = None;
         row.info.pid = None;
         row.info.exit_code = self.backend.exit_code(pid).await;
         self.store.update_vm(&row)?;
@@ -1068,6 +1101,14 @@ impl Daemon {
     }
 
     pub async fn pause_vm(self: &Arc<Self>, key: &str) -> DResult<VmInfo> {
+        self.pause_vm_with_reason(key, None).await
+    }
+
+    async fn pause_vm_with_reason(
+        self: &Arc<Self>,
+        key: &str,
+        reason: Option<&str>,
+    ) -> DResult<VmInfo> {
         let row = self.resolve_vm(key)?;
         let id = row.info.id.clone();
         let guard = self.lock_for(&id);
@@ -1086,15 +1127,30 @@ impl Daemon {
         }
         let spec = self.spec_for(&row)?;
         self.backend.pause(&spec, row.info.pid.unwrap_or(0)).await?;
+        let idle = reason == Some("idle");
         row.info.state = VmState::Paused;
+        row.info.paused_reason = reason.map(str::to_string);
         self.store.update_vm(&row)?;
-        self.emit("vm.state", Some(&row.info), Some(VmState::Paused), None);
+        self.emit(
+            "vm.state",
+            Some(&row.info),
+            Some(VmState::Paused),
+            if idle {
+                Some("paused (idle)".into())
+            } else {
+                None
+            },
+        );
         if self.store.get_workspace_by_vm(&id)?.is_some() {
             self.emit(
                 "workspace.paused",
                 Some(&row.info),
                 Some(VmState::Paused),
-                Some("paused (memory preserved; next use resumes)".into()),
+                Some(if idle {
+                    "paused (idle; memory preserved; next use resumes)".into()
+                } else {
+                    "paused (memory preserved; next use resumes)".into()
+                }),
             );
         }
         Ok(row.info)
@@ -1117,24 +1173,32 @@ impl Daemon {
                     .with_hint(format!("start it: `flint start {}`", row.info.name)));
             }
         }
+        let was_idle = row.info.paused_reason.as_deref() == Some("idle");
         let spec = self.spec_for(&row)?;
         self.backend
             .resume(&spec, row.info.pid.unwrap_or(0))
             .await?;
         row.info.state = VmState::Running;
+        row.info.paused_reason = None;
         self.store.update_vm(&row)?;
+        self.vm_activity_reset(&id);
+        let msg = if was_idle {
+            "resumed (idle)"
+        } else {
+            "resumed"
+        };
         self.emit(
             "vm.ready",
             Some(&row.info),
             Some(VmState::Running),
-            Some("resumed".into()),
+            Some(msg.into()),
         );
         if self.store.get_workspace_by_vm(&id)?.is_some() {
             self.emit(
                 "workspace.resumed",
                 Some(&row.info),
                 Some(VmState::Running),
-                Some("resumed".into()),
+                Some(msg.into()),
             );
         }
         Ok(row.info)
@@ -1177,10 +1241,10 @@ impl Daemon {
             let _ = std::fs::remove_dir_all(&dir);
         }
         self.store.delete_vm(&id)?;
+        self.vm_activity.lock().unwrap().remove(&id);
         if let Some(w) = self.store.get_workspace_by_vm(&id)? {
             self.store.delete_workspace(&w.name)?;
             crate::workspace::remove_secrets(&self.cfg, &w.name);
-            self.workspace_activity.lock().unwrap().remove(&w.name);
             self.emit(
                 "workspace.removed",
                 Some(&row.info),
@@ -1376,6 +1440,7 @@ impl Daemon {
             workdir: row.info.workdir.clone(),
             user: row.info.user.clone(),
             cmd: row.info.cmd.clone(),
+            idle_secs: self.configured_idle_secs(&row.info),
         };
         self.store.insert_snapshot(&snap)?;
         self.emit(
@@ -1485,6 +1550,7 @@ impl Daemon {
             let prefix = req.name_prefix.clone();
             let labels = req.labels.clone();
             let start = req.start;
+            let idle_secs = req.idle_secs;
             futures.push(async move {
                 // Stagger starts by a few ms: restoring and syncing eight
                 // guests at once oversubscribes a laptop and inflates every
@@ -1502,6 +1568,7 @@ impl Daemon {
                     start,
                     None,
                     keep_secrets,
+                    idle_secs,
                 )
                 .await
             });
@@ -1663,31 +1730,30 @@ impl Daemon {
         }
         let mut threads = Vec::new();
         let stop = Arc::new(AtomicBool::new(false));
-        let is_workspace = self.store.get_workspace_by_vm(&row.info.id)?.is_some();
         for port in &row.info.ports {
-            // Workspace port traffic counts as activity and resumes a paused
-            // workspace before the forwarder talks to the guest.
-            let (on_open, on_close) = if is_workspace {
+            // Any port-forwarded connection counts as activity, keeps the VM
+            // awake while the client is attached, and resumes a paused VM
+            // before the forwarder talks to the guest.
+            let on_open: Option<flint_agent_client::ForwardHook> = {
                 let d_open = Arc::clone(self);
-                let d_close = Arc::clone(self);
                 let vm_id = row.info.id.clone();
-                let vm_id2 = vm_id.clone();
                 let handle = tokio::runtime::Handle::current();
-                let open: flint_agent_client::ForwardHook = Arc::new(move || {
+                Some(Arc::new(move || {
                     let d = Arc::clone(&d_open);
                     let id = vm_id.clone();
                     let d2 = Arc::clone(&d);
                     handle.block_on(async move {
                         let _ = d2.ensure_awake_for_use(&id).await;
                     });
-                    d.workspace_activity_begin_vm(&vm_id);
-                });
-                let close: flint_agent_client::ForwardHook = Arc::new(move || {
-                    d_close.workspace_activity_end_vm(&vm_id2);
-                });
-                (Some(open), Some(close))
-            } else {
-                (None, None)
+                    d.vm_activity_begin(&vm_id);
+                }))
+            };
+            let on_close: Option<flint_agent_client::ForwardHook> = {
+                let d_close = Arc::clone(self);
+                let vm_id = row.info.id.clone();
+                Some(Arc::new(move || {
+                    d_close.vm_activity_end(&vm_id);
+                }))
             };
             let forwarder = Forwarder::bind_with_hooks(
                 std::net::SocketAddr::from(([127, 0, 0, 1], port.host)),
@@ -2024,6 +2090,7 @@ impl Daemon {
                     let mut row = row.clone();
                     if row.info.state != VmState::Running {
                         row.info.state = VmState::Running;
+                        row.info.paused_reason = None;
                         self.store.update_vm(&row)?;
                         self.emit(
                             "vm.ready",
@@ -2253,6 +2320,7 @@ impl Daemon {
             env: w.env.clone(),
             secrets: w.secret_names.clone(),
             idle_secs: w.idle_secs,
+            paused_reason: vm.info.paused_reason.clone(),
             created_at_ms: w.created_at_ms,
             last_used_at_ms: w.last_used_at_ms,
             state_snapshot: w.state_snapshot.clone(),
@@ -2393,65 +2461,93 @@ impl Daemon {
 
     fn workspace_touch(&self, ws_name: &str) {
         let now = now_ms();
-        {
-            let mut g = self.workspace_activity.lock().unwrap();
-            let e = g.entry(ws_name.to_string()).or_default();
-            e.last_ms = now;
+        if let Ok(Some(w)) = self.store.get_workspace(ws_name) {
+            let mut g = self.vm_activity.lock().unwrap();
+            g.entry(w.vm_id).or_default().last_ms = now;
         }
         let _ = self.store.touch_workspace(ws_name, now);
     }
 
-    /// Mark a workspace VM as active (used by transparent resume/exec hooks).
+    /// Mark any VM as active (updates workspace last-used too when applicable).
+    pub fn vm_touch(&self, vm_id: &str) {
+        let now = now_ms();
+        {
+            let mut g = self.vm_activity.lock().unwrap();
+            g.entry(vm_id.to_string()).or_default().last_ms = now;
+        }
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
+            let _ = self.store.touch_workspace(&w.name, now);
+        }
+    }
+
+    /// Mark a workspace VM as active (compat helper).
     pub fn workspace_touch_vm(&self, vm_id: &str) {
-        if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
-            self.workspace_touch(&w.name);
-        }
+        self.vm_touch(vm_id);
     }
 
-    /// Begin an in-flight workspace operation (exec/shell/connect/port traffic).
-    pub fn workspace_activity_begin_vm(&self, vm_id: &str) {
+    /// Begin an in-flight guest operation (exec/shell/connect/file/console/port
+    /// traffic/workspace operation).
+    pub fn vm_activity_begin(&self, vm_id: &str) {
+        let now = now_ms();
+        {
+            let mut g = self.vm_activity.lock().unwrap();
+            let e = g.entry(vm_id.to_string()).or_default();
+            e.last_ms = now;
+            e.busy += 1;
+        }
         if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
-            let now = now_ms();
-            {
-                let mut g = self.workspace_activity.lock().unwrap();
-                let e = g.entry(w.name.clone()).or_default();
-                e.last_ms = now;
-                e.busy += 1;
-            }
             let _ = self.store.touch_workspace(&w.name, now);
         }
     }
 
-    pub fn workspace_activity_end_vm(&self, vm_id: &str) {
+    pub fn vm_activity_end(&self, vm_id: &str) {
+        let now = now_ms();
+        {
+            let mut g = self.vm_activity.lock().unwrap();
+            let e = g.entry(vm_id.to_string()).or_default();
+            e.busy = e.busy.saturating_sub(1);
+            e.last_ms = now;
+        }
         if let Ok(Some(w)) = self.store.get_workspace_by_vm(vm_id) {
-            let now = now_ms();
-            {
-                let mut g = self.workspace_activity.lock().unwrap();
-                let e = g.entry(w.name.clone()).or_default();
-                e.busy = e.busy.saturating_sub(1);
-                e.last_ms = now;
-            }
             let _ = self.store.touch_workspace(&w.name, now);
         }
     }
 
-    /// Transparently wake a paused workspace before an exec/shell/connect/file
-    /// operation. Stopped workspaces are left for the caller's normal error
-    /// ("start it"), because restoring memory takes longer than a request retry.
+    pub(crate) fn activity_guard(self: &Arc<Self>, vm_id: &str) -> ActivityGuard {
+        self.vm_activity_begin(vm_id);
+        ActivityGuard {
+            daemon: Arc::clone(self),
+            vm_id: vm_id.to_string(),
+        }
+    }
+
+    fn vm_activity_reset(&self, vm_id: &str) {
+        let now = now_ms();
+        let mut g = self.vm_activity.lock().unwrap();
+        let e = g.entry(vm_id.to_string()).or_default();
+        e.last_ms = now;
+        e.cpu_ms = None;
+        e.cpu_sample_ms = 0;
+        e.net_rx = None;
+        e.net_tx = None;
+    }
+
+    /// Transparently wake a paused VM before an exec/shell/connect/file/console
+    /// operation. Stopped VMs are left for the caller's normal error ("start
+    /// it"), because restoring memory takes longer than a request retry.
     pub async fn ensure_awake_for_use(self: &Arc<Self>, key: &str) -> DResult<()> {
         let row = match self.resolve_vm(key) {
             Ok(r) => r,
             Err(_) => return Ok(()),
         };
-        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&row.info.id) {
-            match row.info.state {
-                VmState::Paused => {
-                    self.resume_vm(&row.info.id).await?;
-                    self.workspace_touch(&w.name);
-                }
-                VmState::Running => self.workspace_touch(&w.name),
-                _ => {}
+        match row.info.state {
+            VmState::Paused => {
+                self.resume_vm(&row.info.id).await?;
             }
+            VmState::Running => {
+                self.vm_touch(&row.info.id);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2570,6 +2666,7 @@ impl Daemon {
             labels,
             net: Some(vm_net),
             start: Some(false),
+            idle_secs: req.idle_secs,
             ..Default::default()
         };
         let vm = self.create_vm(vm_req).await?;
@@ -2617,6 +2714,7 @@ impl Daemon {
         }
         // Start + populate /work. Any failure rolls the whole workspace back.
         let result = async {
+            let _act = self.activity_guard(&vm_id);
             self.start_vm(&vm_id).await?;
             let uds = self.cfg.run_dir.join(&vm_id).join("vsock.sock");
             let mode = w.repo_mode.clone();
@@ -2769,6 +2867,7 @@ impl Daemon {
         if row.info.state == VmState::Paused {
             self.resume_vm(&row.info.id).await?;
         }
+        let _act = self.activity_guard(&row.info.id);
         if row.info.cpus > 2 {
             return Err(DaemonError::conflict(format!(
                 "workspace {name} has {} vCPUs; stop/fork snapshots support at most 2 in 1.0",
@@ -2881,6 +2980,7 @@ impl Daemon {
         } else {
             self.store.delete_workspace(name)?;
             crate::workspace::remove_secrets(&self.cfg, name);
+            self.vm_activity.lock().unwrap().remove(&w.vm_id);
             self.emit(
                 "workspace.removed",
                 None,
@@ -2888,7 +2988,6 @@ impl Daemon {
                 Some(format!("workspace {name} removed")),
             );
         }
-        self.workspace_activity.lock().unwrap().remove(name);
         Ok(())
     }
 
@@ -2915,6 +3014,7 @@ impl Daemon {
             .store
             .get_vm(&w.vm_id)?
             .ok_or_else(|| DaemonError::internal("workspace VM missing"))?;
+        let _act = self.activity_guard(&row.info.id);
         if row.info.cpus > 2 {
             return Err(DaemonError::conflict(format!(
                 "workspace {name} has {} vCPUs; forks support at most 2 in 1.0",
@@ -2945,6 +3045,7 @@ impl Daemon {
             } else {
                 None
             },
+            idle_secs: req.idle_secs,
         };
         let result = self
             .fork_snapshot_with_secrets(&snap.id, fork_req, keep_secrets)
@@ -3037,6 +3138,7 @@ impl Daemon {
         req: WorkspaceSecretsUpdate,
     ) -> DResult<WorkspaceSecretsResponse> {
         let mut w = self.resolve_workspace(name)?;
+        let _act = self.activity_guard(&w.vm_id);
         for k in req.set.keys().chain(req.unset.iter()) {
             if !crate::workspace::valid_secret_name(k) {
                 return Err(DaemonError::bad_request(format!(
@@ -3155,8 +3257,14 @@ impl Daemon {
                     self.start_workspace(&w.name).await?;
                 }
             }
-        } else if row.info.state == VmState::Paused {
-            self.resume_vm(&row.info.id).await?;
+        } else {
+            match row.info.state {
+                VmState::Running => {}
+                VmState::Paused => {
+                    self.resume_vm(&row.info.id).await?;
+                }
+                _ => {}
+            }
         }
         let row = self.store.get_vm(&row.info.id)?.ok_or_else(|| {
             DaemonError::not_found(format!("VM {key} disappeared"), "run `flint ls`")
@@ -3168,11 +3276,13 @@ impl Daemon {
             ))
             .with_hint(format!("start it first: `flint start {}`", row.info.name)));
         }
+        self.vm_touch(&row.info.id);
         Ok(row)
     }
 
     pub async fn workspace_diff(self: &Arc<Self>, key: &str) -> DResult<WorkspaceDiffResponse> {
         let row = self.wake_for_repo_op(key).await?;
+        let _act = self.activity_guard(&row.info.id);
         let (host_repo, base, workdir) = self.workspace_git_meta(&row);
         let _ = host_repo;
         let base = base.ok_or_else(|| {
@@ -3269,6 +3379,7 @@ impl Daemon {
         req: WorkspacePullRequest,
     ) -> DResult<WorkspacePullResponse> {
         let row = self.wake_for_repo_op(key).await?;
+        let _act = self.activity_guard(&row.info.id);
         let (host_repo_opt, base, workdir) = self.workspace_git_meta(&row);
         if let Some(v) = self.mount_covering_workdir(&row, &workdir) {
             return Err(DaemonError::conflict(format!(
@@ -3463,48 +3574,114 @@ impl Daemon {
         })
     }
 
-    /// Background tick: pause workspaces idle longer than their timeout.
+    /// Explicit per-VM idle timeout, with a legacy workspace-row fallback.
+    /// `None` means "use the daemon default".
+    fn configured_idle_secs(&self, vm: &VmInfo) -> Option<u64> {
+        if let Some(secs) = vm.idle_secs {
+            return Some(secs);
+        }
+        if let Ok(Some(w)) = self.store.get_workspace_by_vm(&vm.id) {
+            return w.idle_secs;
+        }
+        None
+    }
+
+    /// Effective idle timeout for a VM in seconds (0 = never): configured
+    /// per-VM value, else the daemon default.
+    fn effective_idle_secs(&self, vm: &VmInfo) -> u64 {
+        self.configured_idle_secs(vm)
+            .unwrap_or(self.cfg.idle_pause_secs)
+    }
+
+    /// Background tick: pause any running VM that has been idle past its
+    /// timeout. Idle means no explicit guest use (exec/shell/connect/files/
+    /// console/port connections/workspace ops), no meaningful guest CPU, and no
+    /// guest network traffic. Busy/attached operations are never paused.
     pub async fn idle_tick(self: &Arc<Self>) {
-        let wslist = match self.store.list_workspaces() {
-            Ok(w) => w,
+        let rows = match self.store.list_vms() {
+            Ok(r) => r,
             Err(_) => return,
         };
-        if wslist.is_empty() {
+        if rows.is_empty() {
             return;
         }
         let now = now_ms();
-        let default_secs = self.cfg.idle_pause_secs;
-        for w in wslist {
-            let secs = w.idle_secs.unwrap_or(default_secs);
+        for row in rows {
+            let vm = row.info.clone();
+            if vm.state != VmState::Running {
+                continue;
+            }
+            let secs = self.effective_idle_secs(&vm);
             if secs == 0 {
                 continue;
             }
-            let row = match self.store.get_vm(&w.vm_id) {
-                Ok(Some(r)) => r,
-                _ => continue,
-            };
-            if row.info.state != VmState::Running {
-                continue;
-            }
-            let (last, busy) = {
-                let g = self.workspace_activity.lock().unwrap();
-                match g.get(&w.name) {
-                    Some(a) => (a.last_ms, a.busy),
-                    None => (w.last_used_at_ms, 0),
-                }
+            let busy = {
+                let g = self.vm_activity.lock().unwrap();
+                g.get(&vm.id).map(|a| a.busy).unwrap_or(0)
             };
             if busy > 0 {
                 continue;
             }
-            if now.saturating_sub(last) >= (secs as i64) * 1000 {
-                match self.pause_vm(&row.info.id).await {
+            let pid = vm.pid.unwrap_or(0);
+            let spec = self.spec_for(&row).ok();
+            let cpu = spec.as_ref().and_then(|s| self.backend.cpu_time_ms(s, pid));
+            let net = match &spec {
+                Some(s) => self.backend.net_activity(s).await,
+                None => None,
+            };
+            let mut active = false;
+            let last = {
+                let mut g = self.vm_activity.lock().unwrap();
+                let e = g.entry(vm.id.clone()).or_default();
+                if e.last_ms == 0 {
+                    e.last_ms = vm.started_at_ms.unwrap_or(now);
+                }
+                if let Some(cpu_ms) = cpu {
+                    if let Some(prev) = e.cpu_ms {
+                        let wall = now.saturating_sub(e.cpu_sample_ms);
+                        let delta = cpu_ms.saturating_sub(prev);
+                        if wall > 0
+                            && delta.saturating_mul(100)
+                                >= (wall as u64).saturating_mul(IDLE_CPU_BUSY_PERCENT)
+                        {
+                            active = true;
+                        }
+                    }
+                    e.cpu_ms = Some(cpu_ms);
+                    e.cpu_sample_ms = now;
+                }
+                if let Some(n) = net {
+                    if let (Some(prx), Some(ptx)) = (e.net_rx, e.net_tx) {
+                        let growth = n
+                            .rx_bytes
+                            .saturating_sub(prx)
+                            .saturating_add(n.tx_bytes.saturating_sub(ptx));
+                        if growth > 0 || n.open_conns > 0 || n.open_flows > 0 {
+                            active = true;
+                        }
+                    } else if n.open_conns > 0 || n.open_flows > 0 {
+                        active = true;
+                    }
+                    e.net_rx = Some(n.rx_bytes);
+                    e.net_tx = Some(n.tx_bytes);
+                }
+                if active {
+                    e.last_ms = now;
+                }
+                e.last_ms
+            };
+            if active {
+                continue;
+            }
+            if now.saturating_sub(last) >= (secs as i64).saturating_mul(1000) {
+                match self.pause_vm_with_reason(&vm.id, Some("idle")).await {
                     Ok(_) => tracing::info!(
-                        workspace = %w.name,
+                        vm = %vm.name,
                         idle_secs = secs,
-                        "auto-paused idle workspace"
+                        "auto-paused idle VM"
                     ),
                     Err(e) => tracing::debug!(
-                        workspace = %w.name,
+                        vm = %vm.name,
                         "idle pause skipped: {}",
                         e.body.error
                     ),
@@ -3746,6 +3923,12 @@ mod tests {
         }
     }
 
+    fn force_idle(d: &Daemon, vm_id: &str) {
+        let mut g = d.vm_activity.lock().unwrap();
+        let e = g.entry(vm_id.to_string()).or_default();
+        e.last_ms = now_ms() - 10_000;
+    }
+
     #[tokio::test]
     async fn idle_workspaces_auto_pause_and_resume_transparently() {
         let dir = tempfile::tempdir().unwrap();
@@ -3763,30 +3946,238 @@ mod tests {
         assert_eq!(ws.state, VmState::Running);
 
         // An in-flight operation keeps it awake even past the timeout.
-        d.workspace_activity_begin_vm(&ws.vm_id);
-        {
-            let mut g = d.workspace_activity.lock().unwrap();
-            g.get_mut("idle").unwrap().last_ms = now_ms() - 10_000;
-        }
+        d.vm_activity_begin(&ws.vm_id);
+        force_idle(&d, &ws.vm_id);
         d.idle_tick().await;
         assert_eq!(d.inspect_workspace("idle").unwrap().state, VmState::Running);
-        d.workspace_activity_end_vm(&ws.vm_id);
+        d.vm_activity_end(&ws.vm_id);
 
         // Idle past the timeout: pause (in-memory, <1 ms in the VMM).
-        {
-            let mut g = d.workspace_activity.lock().unwrap();
-            g.get_mut("idle").unwrap().last_ms = now_ms() - 10_000;
-        }
+        force_idle(&d, &ws.vm_id);
         d.idle_tick().await;
-        assert_eq!(d.inspect_workspace("idle").unwrap().state, VmState::Paused);
+        let paused = d.inspect_workspace("idle").unwrap();
+        assert_eq!(paused.state, VmState::Paused);
+        assert_eq!(paused.paused_reason.as_deref(), Some("idle"));
 
         // Next use resumes without the caller doing anything.
         d.ensure_awake_for_use("idle").await.unwrap();
-        assert_eq!(d.inspect_workspace("idle").unwrap().state, VmState::Running);
+        let resumed = d.inspect_workspace("idle").unwrap();
+        assert_eq!(resumed.state, VmState::Running);
+        assert_eq!(resumed.paused_reason, None);
         assert_eq!(
             d.store.get_vm(&ws.vm_id).unwrap().unwrap().info.state,
             VmState::Running
         );
+    }
+
+    #[tokio::test]
+    async fn idle_plain_vm_pauses_with_events_and_fork_inherits_or_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.idle_pause_secs = 0; // plain VM default is off unless configured
+        let d = Daemon::new(cfg).unwrap();
+        let mut rx = d.subscribe();
+
+        // Default (None + daemon default 0): never auto-pauses.
+        let default_vm = d
+            .create_vm(CreateVmRequest {
+                name: Some("never".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        force_idle(&d, &default_vm.id);
+        d.idle_tick().await;
+        assert_eq!(d.resolve_vm("never").unwrap().info.state, VmState::Running);
+
+        let vm = d
+            .create_vm(CreateVmRequest {
+                name: Some("plain".into()),
+                idle_secs: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(vm.idle_secs, Some(1));
+        force_idle(&d, &vm.id);
+        d.idle_tick().await;
+        let paused = d.resolve_vm("plain").unwrap().info;
+        assert_eq!(paused.state, VmState::Paused);
+        assert_eq!(paused.paused_reason.as_deref(), Some("idle"));
+        let mut saw_idle_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.kind == "vm.state" && ev.state == Some(VmState::Paused) {
+                assert_eq!(ev.message.as_deref(), Some("paused (idle)"));
+                saw_idle_event = true;
+            }
+        }
+        assert!(saw_idle_event, "expected vm.state paused (idle) event");
+
+        // exec-like use resumes transparently and clears the reason.
+        d.ensure_awake_for_use("plain").await.unwrap();
+        assert_eq!(d.resolve_vm("plain").unwrap().info.state, VmState::Running);
+        assert_eq!(d.resolve_vm("plain").unwrap().info.paused_reason, None);
+
+        // Snapshot carries the idle timeout; forks inherit it unless overridden.
+        let snap = d
+            .snapshot_vm("plain", Some("base".into()), BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(snap.idle_secs, Some(1));
+        let inherited = d
+            .fork_snapshot(
+                "base",
+                ForkRequest {
+                    name: Some("inherited".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .vms;
+        assert_eq!(inherited[0].idle_secs, Some(1));
+        let overridden = d
+            .fork_snapshot(
+                "base",
+                ForkRequest {
+                    name: Some("override".into()),
+                    idle_secs: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .vms;
+        assert_eq!(overridden[0].idle_secs, Some(0));
+        force_idle(&d, &overridden[0].id);
+        d.idle_tick().await;
+        assert_eq!(
+            d.resolve_vm("override").unwrap().info.state,
+            VmState::Running
+        );
+
+        // Some(0) opts out even when the daemon default is enabled.
+        let mut cfg2 = config(dir.path());
+        cfg2.idle_pause_secs = 1;
+        let d2 = Daemon::new(cfg2).unwrap();
+        let off = d2
+            .create_vm(CreateVmRequest {
+                name: Some("off".into()),
+                idle_secs: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        force_idle(&d2, &off.id);
+        d2.idle_tick().await;
+        assert_eq!(d2.resolve_vm("off").unwrap().info.state, VmState::Running);
+    }
+
+    #[tokio::test]
+    async fn idle_activity_cpu_and_network_prevent_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.idle_pause_secs = 0;
+        let d = Daemon::new(cfg).unwrap();
+        let vm = d
+            .create_vm(CreateVmRequest {
+                name: Some("busy".into()),
+                idle_secs: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // In-flight operation (exec/shell/console/forward) keeps it running.
+        d.vm_activity_begin(&vm.id);
+        force_idle(&d, &vm.id);
+        d.idle_tick().await;
+        assert_eq!(d.resolve_vm("busy").unwrap().info.state, VmState::Running);
+        d.vm_activity_end(&vm.id);
+
+        // Guest CPU above the threshold keeps it running.
+        d.vm_activity_reset(&vm.id);
+        d.idle_tick().await; // sample baseline
+        crate::backend::fake::set_fake_cpu_busy(&vm.id, true);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        force_idle(&d, &vm.id);
+        d.idle_tick().await;
+        assert_eq!(d.resolve_vm("busy").unwrap().info.state, VmState::Running);
+        crate::backend::fake::set_fake_cpu_busy(&vm.id, false);
+
+        // Network traffic / an open guest connection keeps it running.
+        d.vm_activity_reset(&vm.id);
+        d.idle_tick().await; // sample baseline
+        crate::backend::fake::set_fake_net_activity(&vm.id, 100, 200, 0);
+        force_idle(&d, &vm.id);
+        d.idle_tick().await;
+        assert_eq!(d.resolve_vm("busy").unwrap().info.state, VmState::Running);
+        crate::backend::fake::set_fake_net_activity(&vm.id, 100, 200, 1);
+        force_idle(&d, &vm.id);
+        d.idle_tick().await;
+        assert_eq!(d.resolve_vm("busy").unwrap().info.state, VmState::Running);
+        crate::backend::fake::clear_fake_activity(&vm.id);
+
+        // With no activity left, the same VM pauses.
+        force_idle(&d, &vm.id);
+        d.idle_tick().await;
+        assert_eq!(d.resolve_vm("busy").unwrap().info.state, VmState::Paused);
+    }
+
+    #[tokio::test]
+    async fn idle_pause_preserves_fork_memory_and_secrets_without_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let ws = d
+            .create_workspace(WorkspaceCreateRequest {
+                name: "secidle".into(),
+                idle_secs: Some(1),
+                secrets: BTreeMap::from([("API_KEY".to_string(), "s3cret".to_string())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let fork = d
+            .fork_workspace(
+                "secidle",
+                WorkspaceForkRequest {
+                    count: Some(1),
+                    name: Some("secfork".into()),
+                    keep_secrets: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let clone = &fork.vms[0];
+        assert_eq!(clone.idle_secs, Some(1), "workspace fork inherits idle");
+        force_idle(&d, &clone.id);
+        d.idle_tick().await;
+        let paused = d.resolve_vm("secfork").unwrap().info;
+        assert_eq!(paused.state, VmState::Paused);
+        assert_eq!(paused.paused_reason.as_deref(), Some("idle"));
+        // Pausing is a vCPU park, not a snapshot: no new snapshot on the fork.
+        assert!(
+            d.store.list_snapshots(Some(&clone.id)).unwrap().is_empty(),
+            "idle pause must not create a snapshot"
+        );
+        // Resume and verify the secret is intact.
+        d.ensure_awake_for_use("secfork").await.unwrap();
+        assert_eq!(
+            d.resolve_vm("secfork").unwrap().info.state,
+            VmState::Running
+        );
+        let row = d.resolve_vm("secfork").unwrap();
+        let out = d
+            .connect_agent(&row)
+            .unwrap()
+            .run(
+                vec!["printenv".into(), "API_KEY".into()],
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(out.stdout, b"s3cret\n");
+        let _ = ws;
     }
 
     #[tokio::test]

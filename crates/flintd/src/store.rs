@@ -91,7 +91,9 @@ CREATE TABLE IF NOT EXISTS vms (
     agent INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     cmdline_extra TEXT NOT NULL DEFAULT '',
-    volumes TEXT NOT NULL DEFAULT '[]'
+    volumes TEXT NOT NULL DEFAULT '[]',
+    idle_secs INTEGER,
+    paused_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -114,6 +116,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     labels TEXT NOT NULL DEFAULT '{}',
     agent INTEGER NOT NULL DEFAULT 0,
     volumes TEXT NOT NULL DEFAULT '[]',
+    idle_secs INTEGER,
     UNIQUE(vm_id, name)
 );
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -172,6 +175,9 @@ impl StateStore {
             "ALTER TABLE vms ADD COLUMN last_error TEXT",
             "ALTER TABLE vms ADD COLUMN volumes TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE snapshots ADD COLUMN volumes TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE vms ADD COLUMN idle_secs INTEGER",
+            "ALTER TABLE vms ADD COLUMN paused_reason TEXT",
+            "ALTER TABLE snapshots ADD COLUMN idle_secs INTEGER",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -193,8 +199,9 @@ impl StateStore {
         self.conn.lock().unwrap().execute(
             "INSERT INTO vms (id,name,image,state,cpus,mem_mib,created_at_ms,started_at_ms,
                 stopped_at_ms,pid,exit_code,boot_ms,parent,labels,env,ports,cmd,kernel,rootfs,
-                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
+                vm_dir,console_log,vmm_log,workdir,user,net,agent,last_error,cmdline_extra,volumes,
+                idle_secs,paused_reason)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
             params![
                 i.id, i.name, i.image, i.state.as_str(), i.cpus, i.mem_mib, i.created_at_ms,
                 i.started_at_ms, i.stopped_at_ms, i.pid, i.exit_code, i.boot_ms, i.parent,
@@ -205,6 +212,8 @@ impl StateStore {
                 i.kernel, i.rootfs, i.vm_dir, i.console_log, i.vmm_log, i.workdir, i.user, i.net,
                 i.agent as i64, i.last_error, row.cmdline_extra,
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
+                i.idle_secs.map(|v| v as i64),
+                i.paused_reason,
             ],
         )?;
         Ok(())
@@ -217,7 +226,7 @@ impl StateStore {
                 stopped_at_ms=?8,pid=?9,exit_code=?10,boot_ms=?11,parent=?12,labels=?13,env=?14,
                 ports=?15,cmd=?16,kernel=?17,rootfs=?18,vm_dir=?19,console_log=?20,vmm_log=?21,
                 workdir=?22,user=?23,net=?24,agent=?25,last_error=?26,cmdline_extra=?27,
-                volumes=?28 WHERE id=?1",
+                volumes=?28,idle_secs=?29,paused_reason=?30 WHERE id=?1",
             params![
                 i.id,
                 i.name,
@@ -247,6 +256,8 @@ impl StateStore {
                 i.last_error,
                 row.cmdline_extra,
                 serde_json::to_string(&i.volumes).unwrap_or_else(|_| "[]".into()),
+                i.idle_secs.map(|v| v as i64),
+                i.paused_reason,
             ],
         )?;
         Ok(())
@@ -425,8 +436,8 @@ impl StateStore {
     pub fn insert_snapshot(&self, s: &SnapshotInfo) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO snapshots (id,name,vm_id,vm_name,created_at_ms,path,kind,parent,size_bytes,
-                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent,volumes)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                mem_mib,cpus,image,net,env,workdir,user,cmd,labels,agent,volumes,idle_secs)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![
                 s.id, s.name, s.vm_id, s.vm_name, s.created_at_ms, s.path, s.kind, s.parent,
                 s.size_bytes as i64, s.mem_mib as i64, s.cpus, s.image, s.net,
@@ -435,7 +446,8 @@ impl StateStore {
                 serde_json::to_string(&s.cmd).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&s.labels).unwrap_or_else(|_| "{}".into()),
                 s.agent as i64,
-                serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into())
+                serde_json::to_string(&s.volumes).unwrap_or_else(|_| "[]".into()),
+                s.idle_secs.map(|v| v as i64)
             ],
         )?;
         Ok(())
@@ -577,6 +589,11 @@ fn map_vm(r: &rusqlite::Row<'_>) -> rusqlite::Result<VmRow> {
                 .unwrap_or_default(),
             agent: r.get::<_, i64>("agent")? != 0,
             last_error: r.get("last_error")?,
+            idle_secs: r
+                .get::<_, Option<i64>>("idle_secs")
+                .unwrap_or(None)
+                .map(|v| v.max(0) as u64),
+            paused_reason: r.get("paused_reason").unwrap_or(None),
             timings: None,
         },
         cmdline_extra: r.get("cmdline_extra")?,
@@ -607,6 +624,10 @@ fn map_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotInfo> {
             .unwrap_or_default(),
         labels: json_map(r.get::<_, String>("labels").unwrap_or_default()),
         agent: r.get::<_, i64>("agent").unwrap_or(0) != 0,
+        idle_secs: r
+            .get::<_, Option<i64>>("idle_secs")
+            .unwrap_or(None)
+            .map(|v| v.max(0) as u64),
     })
 }
 
@@ -649,6 +670,8 @@ mod tests {
                 vmm_log: "/v.log".into(),
                 agent: false,
                 last_error: None,
+                idle_secs: None,
+                paused_reason: None,
                 timings: None,
             },
             cmdline_extra: "init=/sbin/flint-init".into(),
@@ -698,6 +721,7 @@ mod tests {
             user: None,
             cmd: vec!["/bin/sh".into()],
             labels: [("suite".into(), "test".into())].into(),
+            idle_secs: None,
         };
         s.insert_snapshot(&snap).unwrap();
         assert!(
