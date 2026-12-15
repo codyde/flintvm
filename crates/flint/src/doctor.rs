@@ -1,4 +1,4 @@
-//! `flint doctor`: every prerequisite, with a fix for anything missing.
+//! `flintvm doctor`: every prerequisite, with a fix for anything missing.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,35 +63,80 @@ fn data_dir() -> PathBuf {
 }
 
 fn find_vmm() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("FLINT_VMM") {
+    if let Some(p) = flint_api::env::var("VMM") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let p = dir.join("flint-vmm");
+    for dir in flint_api::exe_dirs() {
+        let p = dir.join("flintvm-vmm");
         if p.is_file() {
             return Some(p);
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            let p = dir.join("flint-vmm");
+            let p = dir.join("flintvm-vmm");
             if p.is_file() {
                 return Some(p);
             }
         }
     }
-    for rel in ["target/release/flint-vmm", "target/debug/flint-vmm"] {
+    for rel in ["target/release/flintvm-vmm", "target/debug/flintvm-vmm"] {
         let p = std::env::current_dir().ok()?.join(rel);
         if p.is_file() {
             return Some(p);
         }
     }
     None
+}
+
+/// A leftover or not-yet-moved `~/.flint` from flint 0.1, and its launchd job.
+fn legacy_checks() -> Vec<Check> {
+    use flint_api::legacy::{Paths, migrated, pending, tilde};
+    let paths = Paths::default_for_user();
+    let mut checks = Vec::new();
+    let old = tilde(&paths.old);
+    if pending(&paths) {
+        checks.push(Check::soft(
+            "old ~/.flint",
+            false,
+            format!(
+                "{old} from flint 0.1 has not moved to {} yet",
+                tilde(&paths.new)
+            ),
+            Some(
+                "stop its VMs with `flint stop --all`; the next flintvm command moves the data"
+                    .into(),
+            ),
+        ));
+    } else if migrated(&paths) {
+        checks.push(Check::soft(
+            "old ~/.flint",
+            false,
+            format!(
+                "{old} is left over from flint 0.1 (data moved to {})",
+                tilde(&paths.new)
+            ),
+            Some(format!(
+                "it only holds links to the new binaries; once no shell PATH or integration uses {old}/bin, remove it: rm -rf {old}"
+            )),
+        ));
+    }
+    let plist = flint_api::legacy::launch_agent_path();
+    if plist.exists() {
+        checks.push(Check::soft(
+            "old launchd job",
+            false,
+            format!("{} still starts the old flintd", tilde(&plist)),
+            Some(format!(
+                "replace it: `flintvm daemon install` (then `rm {}` if it is still there)",
+                tilde(&plist)
+            )),
+        ));
+    }
+    checks
 }
 
 fn human(bytes: u64) -> String {
@@ -128,8 +173,7 @@ fn aarch64_static_elf(path: &Path) -> bool {
 }
 
 fn find_agent() -> Option<PathBuf> {
-    let explicit = std::env::var("FLINT_AGENT")
-        .ok()
+    let explicit = flint_api::env::var("AGENT")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut candidates = Vec::new();
@@ -161,7 +205,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ),
-            "flint runs Linux microVMs on Apple silicon Macs with macOS 15 or newer",
+            "flintvm runs Linux microVMs on Apple silicon Macs with macOS 15 or newer",
         ));
     } else {
         checks.push(Check::fail(
@@ -184,7 +228,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         checks.push(Check::fail(
             "Apple silicon",
             format!("{arch} host"),
-            "flint needs an Apple silicon Mac (M1 or newer); there is no x86 backend",
+            "flintvm needs an Apple silicon Mac (M1 or newer); there is no x86 backend",
         ));
     }
 
@@ -192,13 +236,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     let vmm = find_vmm();
     match &vmm {
         Some(path) => checks.push(Check::ok(
-            "flint-vmm",
+            "flintvm-vmm",
             crate::cmd_vm::shorten(&path.display().to_string()),
         )),
         None => checks.push(Check::fail(
-            "flint-vmm",
+            "flintvm-vmm",
             "not found",
-            "cargo build --release -p flint-vmm-bin && codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm",
+            "cargo build --release -p flint-vmm-bin && codesign -s - -f --entitlements flint.entitlements target/release/flintvm-vmm",
         )),
     }
     if let Some(path) = &vmm {
@@ -230,8 +274,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
     let daemon = Client::new(socket).info().ok();
 
     // Guest kernel --------------------------------------------------------
-    let explicit_kernel = std::env::var("FLINT_KERNEL")
-        .ok()
+    let explicit_kernel = flint_api::env::var("KERNEL")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let asset = KernelAsset::from_env();
@@ -270,13 +313,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         Some(path) => checks.push(Check::fail(
             "kernel",
             format!("{} is not an arm64 Linux Image", path.display()),
-            "set FLINT_KERNEL to an uncompressed arm64 Image (magic ARM\\x64 at 0x38)",
+            "set FLINTVM_KERNEL to an uncompressed arm64 Image (magic ARM\\x64 at 0x38)",
         )),
         None => checks.push(Check::fail(
             "kernel",
-            "flint kernel not installed",
+            "flintvm kernel not installed",
             format!(
-                "`flint pull alpine` fetches {} {}, or set FLINT_KERNEL to an arm64 Image",
+                "`flintvm pull alpine` fetches {} {}, or set FLINTVM_KERNEL to an arm64 Image",
                 asset.file_name, asset.version
             ),
         )),
@@ -305,13 +348,12 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         None => checks.push(Check::fail(
             "flint-agent",
             "not found (needed to build images)",
-            "crates/flint-agent/scripts/build-agent.sh, then set FLINT_AGENT or install it at <prefix>/share/flint/flint-agent (or ~/.flint/assets/flint-agent)",
+            "crates/flint-agent/scripts/build-agent.sh, then set FLINTVM_AGENT or install it at <prefix>/share/flintvm/flint-agent (or ~/.flintvm/assets/flint-agent)",
         )),
     }
 
     // Images --------------------------------------------------------------
-    let image_store = std::env::var("FLINT_IMAGE_STORE")
-        .ok()
+    let image_store = flint_api::env::var("IMAGE_STORE")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(flint_image::default_store_dir);
@@ -342,7 +384,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         Err(e) => checks.push(Check::fail(
             "images",
             format!("cannot open {}: {e}", image_store.display()),
-            "check permissions on ~/.flint/images",
+            "check permissions on ~/.flintvm/images",
         )),
     }
 
@@ -358,7 +400,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         Err(e) => checks.push(Check::fail(
             "e2fsprogs",
             format!("{e}"),
-            "reinstall flint for bundled tools; source builds need e2fsprogs",
+            "reinstall flintvm for bundled tools; source builds need e2fsprogs",
         )),
     }
 
@@ -384,10 +426,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         }
     }
 
+    // Pre-0.2 ~/.flint ------------------------------------------------------
+    checks.extend(legacy_checks());
+
     // Daemon --------------------------------------------------------------
     match &daemon {
         Some(info) => checks.push(Check::ok(
-            "flintd",
+            "flintvmd",
             format!(
                 "{} ({}) on {}",
                 info.version,
@@ -396,13 +441,13 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
             ),
         )),
         None if socket.exists() => checks.push(Check::soft(
-            "flintd",
+            "flintvmd",
             false,
             format!("not responding on {}", socket.display()),
-            Some("check `flint daemon status`".into()),
+            Some("check `flintvm daemon status`".into()),
         )),
         None => checks.push(Check::soft(
-            "flintd",
+            "flintvmd",
             true,
             "idle · starts automatically when needed",
             None,
@@ -426,7 +471,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
         println!("{}", serde_json::to_string_pretty(&items).unwrap());
     } else {
         let ui = &ctx.ui;
-        println!("{}", ui.bold("flint doctor"));
+        println!("{}", ui.bold("flintvm doctor"));
         let name_width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
         for c in &checks {
             let (mark, name) = if c.ok && c.soft {
@@ -457,7 +502,7 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
             println!(
                 "\n{}",
                 ui.yellow(&format!(
-                    "{} check{} {} attention (flint can run, optional features may not)",
+                    "{} check{} {} attention (flintvm can run, optional features may not)",
                     soft_failures,
                     if soft_failures == 1 { "" } else { "s" },
                     if soft_failures == 1 { "needs" } else { "need" }
@@ -481,9 +526,9 @@ pub fn run(ctx: &Ctx, socket: &Path) -> Result<i32, CliError> {
             );
         }
         if hard_failures == 0 {
-            println!("Next: flint run alpine -- uname -a");
+            println!("Next: flintvm run alpine -- uname -a");
         } else {
-            println!("After the fixes: flint doctor");
+            println!("After the fixes: flintvm doctor");
         }
     }
     let hard_failures = checks.iter().filter(|c| !c.ok && !c.soft).count();

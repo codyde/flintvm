@@ -1,4 +1,4 @@
-//! `flint workspace ...`: persistent agent workspaces (named VM + repo in
+//! `flintvm workspace ...`: persistent agent workspaces (named VM + repo in
 //! /work, warm stop/resume, secrets, forks, diff/pull).
 
 use std::collections::BTreeMap;
@@ -131,7 +131,7 @@ pub struct WorkspaceCreateArgs {
     /// Env var for the workspace, KEY=VAL or KEY (repeatable).
     #[arg(short = 'e', long = "env", value_name = "KEY[=VAL]")]
     pub env: Vec<String>,
-    /// Secret: NAME=@file, NAME=env:VAR, or NAME=value (repeatable, stored 0600 by flintd).
+    /// Secret: NAME=@file, NAME=env:VAR, or NAME=value (repeatable, stored 0600 by flintvmd).
     #[arg(long = "secret", value_name = "NAME=SOURCE")]
     pub secrets: Vec<String>,
     /// Auto-pause after this many idle seconds (0 disables; omit uses the
@@ -368,7 +368,8 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
     let ws = match ctx.client.create_workspace(&req) {
         Err(e)
             if e.status() == Some(404)
-                && e.hint().is_some_and(|h| h.starts_with("run `flint pull ")) =>
+                && e.hint()
+                    .is_some_and(|h| h.starts_with("run `flintvm pull ")) =>
         {
             crate::cmd_system::pull_missing(ctx, req.image.as_deref())?;
             ctx.client
@@ -409,7 +410,7 @@ fn create(ctx: &Ctx, args: WorkspaceCreateArgs) -> Result<i32, CliError> {
             ctx.ui.dim(&meta)
         ));
         ctx.ui.status(&ctx.ui.dim(&format!(
-            "Open {}: flint workspace shell {}",
+            "Open {}: flintvm workspace shell {}",
             ws.workdir, ws.name
         )));
     }
@@ -428,7 +429,7 @@ fn ls(ctx: &Ctx, args: WorkspaceLsArgs) -> Result<i32, CliError> {
         println!(
             "{}",
             ctx.ui
-                .dim("no workspaces — create one with `flint workspace create NAME`")
+                .dim("no workspaces — create one with `flintvm workspace create NAME`")
         );
         return Ok(0);
     }
@@ -653,7 +654,7 @@ fn fork(ctx: &Ctx, args: WorkspaceForkArgs) -> Result<i32, CliError> {
         .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
     {
         ctx.ui.warn(&format!(
-            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
             vm.image
         ));
     }

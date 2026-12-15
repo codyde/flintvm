@@ -262,7 +262,7 @@ async fn not_found() -> impl IntoResponse {
         StatusCode::NOT_FOUND,
         Json(
             ApiErrorBody::new("no such endpoint", "not_found")
-                .with_hint("the API lives under /v1; see `flint info`"),
+                .with_hint("the API lives under /v1; see `flintvm info`"),
         ),
     )
 }
@@ -304,7 +304,7 @@ async fn get_network(
         .ok_or_else(|| {
             DaemonError::not_found(
                 format!("no network named {name:?}"),
-                "run `flint network ls`",
+                "run `flintvm network ls`",
             )
         })?;
     info.vms.sort();
@@ -425,7 +425,7 @@ async fn connect_vm(
         .cloned()
         .ok_or_else(|| {
             DaemonError::bad_request("connect requires an HTTP upgrade")
-                .with_hint("for example `curl --unix-socket ~/.flint/flintd.sock -X POST 'http://localhost/v1/vms/NAME/connect?port=5252' -H 'Connection: Upgrade' -H 'Upgrade: flint-connect'`")
+                .with_hint("for example `curl --unix-socket ~/.flintvm/flintvmd.sock -X POST 'http://localhost/v1/vms/NAME/connect?port=5252' -H 'Connection: Upgrade' -H 'Upgrade: flint-connect'`")
         })?;
     let port = q.port;
     let spec = d.spec_for(&row)?;
@@ -434,7 +434,7 @@ async fn connect_vm(
     let mut guest = d.backend.connect_guest(&spec, port).await.map_err(|e| {
         DaemonError::unavailable(
             format!("cannot connect to guest port {port} on VM {}: {e}", row.info.name),
-            "check that a service is listening on that guest vsock port (5252 is flint-agent); this is vsock, not TCP — publish TCP services with `flint run -p HOST:GUEST`",
+            "check that a service is listening on that guest vsock port (5252 is flint-agent); this is vsock, not TCP — publish TCP services with `flintvm run -p HOST:GUEST`",
         )
     })?;
     let name = row.info.name.clone();
@@ -466,7 +466,7 @@ async fn connect_vm(
 fn no_agent_error(info: &VmInfo) -> DaemonError {
     DaemonError::unavailable(
         format!("VM {} has no reachable guest agent", info.name),
-        "the console is available with `flint logs NAME`; if the image was built without flint-agent, pull it again",
+        "the console is available with `flintvm logs NAME`; if the image was built without flint-agent, pull it again",
     )
 }
 
@@ -515,7 +515,7 @@ async fn exec_vm(
     }
     if req.argv.is_empty() && !req.image_exec {
         return Err(DaemonError::bad_request("exec needs an argv")
-            .with_hint("for example `flint exec NAME -- uname -a`"));
+            .with_hint("for example `flintvm exec NAME -- uname -a`"));
     }
     for (k, v) in &row.info.env {
         req.env.entry(k.clone()).or_insert_with(|| v.clone());
@@ -536,7 +536,7 @@ async fn exec_vm(
         if req.image_exec {
             return Err(
                 DaemonError::bad_request("detached exec needs an explicit command")
-                    .with_hint("for example `flint exec -d NAME -- sleep 3600`"),
+                    .with_hint("for example `flintvm exec -d NAME -- sleep 3600`"),
             );
         }
         let spec = d.spec_for(&row)?;
@@ -562,7 +562,7 @@ async fn exec_vm(
                 DaemonError::unavailable(
                     format!("the guest agent in image {image} does not support detached exec"),
                     format!(
-                        "image built by an older flint; rebuild it: `flint pull {image} --refresh` (or re-import an updated disk)"
+                        "image built by an older flintvm; rebuild it: `flintvm pull {image} --refresh` (or re-import an updated disk)"
                     ),
                 )
             } else {
@@ -601,7 +601,7 @@ async fn exec_vm(
     let activity_vm = row.info.id.clone();
     d.vm_activity_begin(&activity_vm);
     let activity_daemon = Arc::clone(&d);
-    // `flint run` asks the daemon to clean up so the CLI can return the exit
+    // `flintvm run` asks the daemon to clean up so the CLI can return the exit
     // code without waiting for VMM shutdown and disk removal.
     let cleanup = req.cleanup;
     let cleanup_daemon = Arc::clone(&d);
@@ -745,7 +745,7 @@ async fn shell_vm(
         .cloned()
         .ok_or_else(|| {
             DaemonError::bad_request("shell requires an HTTP upgrade")
-                .with_hint("use `flint shell NAME`")
+                .with_hint("use `flintvm shell NAME`")
         })?;
     let raw = axum::body::to_bytes(body, 1024 * 1024)
         .await
@@ -871,7 +871,7 @@ where
                     }
                     Ok(Some(AgentEvent::Error { message, code })) => {
                         let _ = out_tx.send(Some(Bytes::from(format!(
-                            "\r\n[flint] {message} ({code})\r\n"
+                            "\r\n[flintvm] {message} ({code})\r\n"
                         ))));
                         break;
                     }

@@ -154,7 +154,7 @@ fn list(ctx: &Ctx, vm: Option<&str>, labels: &BTreeMap<String, String>) -> Resul
     if snapshots.is_empty() {
         ctx.ui.say(
             &ctx.ui
-                .dim("no snapshots — take one with `flint snapshot NAME --name clean`"),
+                .dim("no snapshots — take one with `flintvm snapshot NAME --name clean`"),
         );
         return Ok(0);
     }
@@ -233,7 +233,7 @@ pub fn fork(ctx: &Ctx, args: crate::ForkArgs) -> Result<i32, CliError> {
         .find(|v| v.rng_reseed.as_deref() == Some("vmgenid-only"))
     {
         ctx.ui.warn(&format!(
-            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+            "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
             vm.image
         ));
     }

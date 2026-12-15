@@ -1,5 +1,5 @@
 //! Daemon configuration: paths, backend selection, images and the memory
-//! budget. Values come from flags, then environment, then `~/.flint/config.json`.
+//! budget. Values come from flags, then environment, then `~/.flintvm/config.json`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub struct Config {
     pub vmm_bin: Option<PathBuf>,
     pub image: String,
     pub kernel: Option<PathBuf>,
-    /// Release/install asset directory (`$FLINT_ASSETS` or configured).
+    /// Release/install asset directory (`$FLINTVM_ASSETS` or configured).
     pub assets_dir: Option<PathBuf>,
     /// Local dev rootfs (only used by the fake backend / dev image store).
     pub rootfs: Option<PathBuf>,
@@ -57,7 +57,7 @@ pub struct Config {
     pub fake_boot_ms: u64,
 }
 
-/// Optional on-disk config, `~/.flint/config.json`.
+/// Optional on-disk config, `~/.flintvm/config.json`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,15 +104,13 @@ impl FileConfig {
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// `FLINTVM_<suffix>` (or the legacy `FLINT_<suffix>`) as a path.
+fn env_path(suffix: &str) -> Option<PathBuf> {
+    flint_api::env::non_empty(suffix).map(PathBuf::from)
 }
 
-fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+fn env_u64(suffix: &str) -> Option<u64> {
+    flint_api::env::var(suffix).and_then(|v| v.trim().parse().ok())
 }
 
 /// 60% of host RAM, the default ceiling for VM memory.
@@ -120,7 +118,7 @@ pub fn default_budget_mib(host_mem_mib: u64) -> u64 {
     (host_mem_mib * flint_api::DEFAULT_BUDGET_PERCENT / 100).max(512)
 }
 
-/// flint-vmm requires absolute paths (its sandbox resolves against them).
+/// flintvm-vmm requires absolute paths (its sandbox resolves against them).
 fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
@@ -130,23 +128,20 @@ impl Config {
     /// flags; everything else can be set with env or the config file.
     pub fn resolve(fake: bool, data_dir: Option<PathBuf>) -> Self {
         let data_dir = data_dir
-            .or_else(|| env_path("FLINT_DATA_DIR"))
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-                PathBuf::from(home).join(".flint")
-            });
+            .or_else(|| env_path("DATA_DIR"))
+            .unwrap_or_else(flint_api::default_data_dir);
         let data_dir = absolute(data_dir);
         let file = FileConfig::load(&data_dir);
         let host = crate::host::detect();
-        let fake = fake || std::env::var("FLINT_FAKE_VMM").is_ok_and(|v| v == "1");
+        let fake = fake || flint_api::env::var("FAKE_VMM").is_some_and(|v| v == "1");
         let backend = if fake {
             BackendKind::Fake
         } else {
             BackendKind::Process
         };
         let socket =
-            absolute(env_path("FLINT_SOCKET").unwrap_or_else(|| data_dir.join("flintd.sock")));
-        let assets_dir = env_path("FLINT_ASSETS")
+            absolute(env_path("SOCKET").unwrap_or_else(|| data_dir.join(flint_api::SOCKET_NAME)));
+        let assets_dir = env_path("ASSETS")
             .or_else(|| file.assets_dir.clone().map(PathBuf::from))
             .map(absolute);
         let asset = |name: &str| {
@@ -156,9 +151,9 @@ impl Config {
                 .filter(|p| p.is_file())
                 .or_else(|| flint_api::find_asset(name))
         };
-        // Kernel: explicit override, then the pinned flint kernel if installed
+        // Kernel: explicit override, then the pinned flintvm kernel if installed
         // (no network at startup), then release/install assets, then legacy.
-        let kernel = env_path("FLINT_KERNEL")
+        let kernel = env_path("KERNEL")
             .or_else(|| file.kernel.clone().map(PathBuf::from))
             .or_else(|| {
                 let kernel_asset = flint_image::assets::KernelAsset::from_env();
@@ -182,14 +177,14 @@ impl Config {
                 p.exists().then_some(p)
             })
             .map(absolute);
-        let rootfs = env_path("FLINT_ROOTFS")
+        let rootfs = env_path("ROOTFS")
             .or_else(|| file.rootfs.clone().map(PathBuf::from))
             .or_else(|| {
                 let p = data_dir.join("assets/alpine.ext4");
                 p.exists().then_some(p)
             })
             .map(absolute);
-        let agent = env_path("FLINT_AGENT")
+        let agent = env_path("AGENT")
             .or_else(|| file.agent.clone().map(PathBuf::from))
             .or_else(|| asset("flint-agent"))
             .or_else(|| {
@@ -197,26 +192,23 @@ impl Config {
                 p.exists().then_some(p)
             })
             .map(absolute);
-        let init = std::env::var("FLINT_INIT")
-            .ok()
+        let init = flint_api::env::var("INIT")
             .filter(|s| !s.is_empty())
             .or(file.init)
             .unwrap_or_else(|| "/sbin/flint-agent".to_string());
-        let budget_mib = env_u64("FLINT_VM_BUDGET_MIB")
-            .or_else(|| env_u64("FLINT_VM_BUDGET"))
+        let budget_mib = env_u64("VM_BUDGET_MIB")
+            .or_else(|| env_u64("VM_BUDGET"))
             .or(file.vm_budget_mib)
             .unwrap_or_else(|| default_budget_mib(host.mem_mib));
-        let fake_boot_ms = env_u64("FLINT_FAKE_BOOT_MS").unwrap_or(30);
-        let net = std::env::var("FLINT_NET")
-            .ok()
+        let fake_boot_ms = env_u64("FAKE_BOOT_MS").unwrap_or(30);
+        let net = flint_api::env::var("NET")
             .filter(|s| !s.is_empty())
             .or(file.net.clone())
             .unwrap_or_else(|| "user".to_string());
-        let idle_pause_secs = env_u64("FLINT_IDLE_PAUSE_SECS")
+        let idle_pause_secs = env_u64("IDLE_PAUSE_SECS")
             .or(file.idle_pause_secs)
             .unwrap_or(0);
-        let strict_reseed = std::env::var("FLINT_STRICT_RESEED")
-            .ok()
+        let strict_reseed = flint_api::env::var("STRICT_RESEED")
             .map(|v| {
                 matches!(
                     v.trim().to_ascii_lowercase().as_str(),
@@ -225,10 +217,10 @@ impl Config {
             })
             .or(file.strict_reseed)
             .unwrap_or(false);
-        let image_store = env_path("FLINT_IMAGE_STORE")
+        let image_store = env_path("IMAGE_STORE")
             .or_else(|| file.image_store.clone().map(PathBuf::from))
             .unwrap_or_else(flint_image::default_store_dir);
-        let run_dir = env_path("FLINT_RUN_DIR").unwrap_or_else(|| {
+        let run_dir = env_path("RUN_DIR").unwrap_or_else(|| {
             let uid = unsafe { libc::getuid() };
             PathBuf::from(format!("/tmp/flint-{uid}"))
         });
@@ -241,10 +233,10 @@ impl Config {
             socket,
             data_dir,
             backend,
-            vmm_bin: env_path("FLINT_VMM")
+            vmm_bin: env_path("VMM")
                 .or_else(|| file.vmm_bin.clone().map(PathBuf::from))
                 .map(absolute),
-            image: env_path("FLINT_IMAGE")
+            image: env_path("IMAGE")
                 .map(|p| p.display().to_string())
                 .or(file.image)
                 .unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
@@ -259,7 +251,7 @@ impl Config {
             budget_mib,
             host_mem_mib: host.mem_mib,
             host,
-            boot_timeout: Duration::from_millis(env_u64("FLINT_BOOT_TIMEOUT_MS").unwrap_or(30_000)),
+            boot_timeout: Duration::from_millis(env_u64("BOOT_TIMEOUT_MS").unwrap_or(30_000)),
             fake_boot_ms,
         }
     }

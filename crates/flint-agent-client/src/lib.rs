@@ -19,7 +19,7 @@
 //! ```
 //!
 //! `flint-agent-client` (same crate, binary) is the CLI used by the E2E script
-//! and can be reused by the CLI lane for `flint exec` / `flint cp`.
+//! and can be reused by the CLI lane for `flintvm exec` / `flintvm cp`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -783,7 +783,7 @@ fn copy_until_eof<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<u64> {
 
 /// Listens on a local TCP port and forwards each connection to the guest's
 /// 127.0.0.1:<guest_port> through a fresh vsock connection.
-/// Called when a forwarded connection starts and ends (used by flintd for
+/// Called when a forwarded connection starts and ends (used by flintvmd for
 /// workspace activity tracking and transparent resume).
 pub type ForwardHook = Arc<dyn Fn() + Send + Sync>;
 

@@ -24,7 +24,7 @@ pub async fn request(path: &Path, value: &Value, timeout: Duration) -> std::io::
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "flint-vmm closed the control socket",
+                "flintvm-vmm closed the control socket",
             ));
         }
         serde_json::from_str(reply.trim()).map_err(std::io::Error::other)

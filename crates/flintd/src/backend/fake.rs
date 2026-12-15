@@ -428,7 +428,7 @@ fn serve_agent(stream: UnixStream, ctx: GuestCtx) {
     }
     let _ = wr.flush();
     if port != flint_proto::AGENT_PORT {
-        // Raw TCP-like echo service for `flint connect NAME PORT` tests.
+        // Raw TCP-like echo service for `flintvm connect NAME PORT` tests.
         let mut buf = [0u8; 8192];
         loop {
             match rd.get_mut().read(&mut buf) {
@@ -740,7 +740,10 @@ fn shell_session(
     ctx: &GuestCtx,
     env: &BTreeMap<String, String>,
 ) {
-    let prompt = format!("\r\nWelcome to flint (fake guest)\r\n{}:~# ", ctx.hostname);
+    let prompt = format!(
+        "\r\nWelcome to flintvm (fake guest)\r\n{}:~# ",
+        ctx.hostname
+    );
     let _ = write_message(wr, &Event::stdout(prompt.as_bytes()));
     let mut line = String::new();
     loop {
@@ -815,12 +818,12 @@ fn fs_path(ctx: &GuestCtx, path: &str) -> Option<PathBuf> {
 fn default_file(ctx: &GuestCtx, path: &str) -> Option<String> {
     match path {
         "/etc/os-release" => Some(format!(
-            "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21 (flint {})\"\n",
+            "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21 (flintvm {})\"\n",
             ctx.image
         )),
         "/etc/hostname" => Some(format!("{}\n", ctx.hostname)),
         "/proc/version" => {
-            Some("Linux version 6.6.30-flint (flint@build) #1 SMP PREEMPT aarch64\n".into())
+            Some("Linux version 6.6.30-flint (flintvm@build) #1 SMP PREEMPT aarch64\n".into())
         }
         "/etc/alpine-release" => Some("3.21.0\n".into()),
         _ => None,

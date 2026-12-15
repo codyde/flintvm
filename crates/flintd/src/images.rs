@@ -22,7 +22,7 @@ pub struct ResolvedImage {
     pub disk: PathBuf,
     /// Entrypoint + Cmd from the image config.
     pub command: Vec<String>,
-    /// The OCI entrypoint and cmd separately, for `flint build` inheritance.
+    /// The OCI entrypoint and cmd separately, for `flintvm build` inheritance.
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -30,7 +30,7 @@ pub struct ResolvedImage {
     pub user: Option<String>,
     /// OCI `StopSignal` (used to stop the supervised main service).
     pub stop_signal: Option<String>,
-    /// OCI `ExposedPorts` (informational; `flint run -d` hints `--publish`).
+    /// OCI `ExposedPorts` (informational; `flintvm run -d` hints `--publish`).
     pub exposed_ports: Vec<String>,
 }
 
@@ -47,7 +47,7 @@ pub trait ImageStore: Send + Sync {
         path: &std::path::Path,
         labels: BTreeMap<String, String>,
     ) -> Result<ImageInfo, DaemonError>;
-    /// Root directory that holds image data (for `flint info` / doctor).
+    /// Root directory that holds image data (for `flintvm info` / doctor).
     fn root(&self) -> String;
     async fn list(&self) -> Result<Vec<ImageInfo>, DaemonError>;
     async fn resolve(&self, reference: &str) -> Result<ResolvedImage, DaemonError>;
@@ -99,7 +99,7 @@ struct ImportedMeta {
     config: ImageConfigInfo,
 }
 
-/// Validate a name usable with `flint run NAME`.
+/// Validate a name usable with `flintvm run NAME`.
 pub fn validate_import_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 63 {
         return Err("image name must be 1-63 characters".into());
@@ -179,7 +179,7 @@ impl OciImageStore {
             }
             return Err(DaemonError::unavailable(
                 format!("guest kernel not found at {}", k.display()),
-                "set FLINT_KERNEL or `flint daemon config set kernel /path/to/vmlinux`; `flint doctor` checks it",
+                "set FLINTVM_KERNEL or `flintvm daemon config set kernel /path/to/vmlinux`; `flintvm doctor` checks it",
             ));
         }
         // No explicit kernel: prefer an already installed pinned kernel (even if
@@ -191,8 +191,8 @@ impl OciImageStore {
         }
         flint_image::assets::ensure_default_kernel().map_err(|e| {
             DaemonError::unavailable(
-                format!("could not prepare the flint kernel: {e}"),
-                "set FLINT_KERNEL to an arm64 Linux Image, or make the kernel release reachable",
+                format!("could not prepare the flintvm kernel: {e}"),
+                "set FLINTVM_KERNEL to an arm64 Linux Image, or make the kernel release reachable",
             )
         })
     }
@@ -202,7 +202,7 @@ impl OciImageStore {
             Some(a) if a.is_file() => Ok(a.clone()),
             _ => Err(DaemonError::unavailable(
                 "flint-agent is not built, so images cannot be prepared",
-                "run `crates/flint-agent/scripts/build-agent.sh` and set FLINT_AGENT to dist/flint-agent-aarch64 (or copy it to ~/.flint/assets/flint-agent)",
+                "run `crates/flint-agent/scripts/build-agent.sh` and set FLINTVM_AGENT to dist/flint-agent-aarch64 (or copy it to ~/.flintvm/assets/flint-agent)",
             )),
         }
     }
@@ -220,11 +220,11 @@ impl OciImageStore {
         match e {
             flint_image::Error::NotFound(_) => DaemonError::not_found(
                 format!("image {reference:?} is not pulled yet"),
-                format!("run `flint pull {reference}` first"),
+                format!("run `flintvm pull {reference}` first"),
             ),
             flint_image::Error::NoArm64(msg) => DaemonError::unavailable(
                 format!("no linux/arm64 image available: {msg}"),
-                "flint only runs arm64 images; pick a multi-arch or arm64 tag",
+                "flintvm only runs arm64 images; pick a multi-arch or arm64 tag",
             ),
             flint_image::Error::Reference { input, reason } => {
                 DaemonError::bad_request(format!("invalid image reference {input:?}: {reason}"))
@@ -283,7 +283,7 @@ impl OciImageStore {
         tracing::info!(
             image = reference,
             schema = meta.schema,
-            "image built by an older flint; rebuilding from cached layers"
+            "image built by an older flintvm; rebuilding from cached layers"
         );
         let agent = self.agent()?;
         let opts = flint_image::BuildOptions {
@@ -558,7 +558,7 @@ impl ImageStore for OciImageStore {
                 meta.size_bytes / (1024 * 1024),
                 min_bytes / (1024 * 1024)
             ))
-            .with_hint("build FROM an OCI image so flint can grow the sparse disk"));
+            .with_hint("build FROM an OCI image so flintvm can grow the sparse disk"));
         }
         let store = self.open()?;
         let meta = store
@@ -706,7 +706,7 @@ impl ImageStore for LocalImageStore {
         let info = self.info().ok_or_else(|| {
             DaemonError::unavailable(
                 "local dev image assets are missing",
-                "put a kernel at ~/.flint/assets/vmlinux and a rootfs at ~/.flint/assets/alpine.ext4, or use the OCI image store",
+                "put a kernel at ~/.flintvm/assets/vmlinux and a rootfs at ~/.flintvm/assets/alpine.ext4, or use the OCI image store",
             )
         })?;
         Ok(ResolvedImage {
@@ -744,7 +744,7 @@ impl ImageStore for LocalImageStore {
     ) -> Result<ImageInfo, DaemonError> {
         Err(DaemonError::unavailable(
             "the dev image store cannot import disks",
-            "use the OCI image store (do not set FLINT_FAKE_VMM) for imports",
+            "use the OCI image store (do not set FLINTVM_FAKE_VMM) for imports",
         ))
     }
 

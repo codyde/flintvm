@@ -1,6 +1,6 @@
-//! Shared types for the flint daemon API.
+//! Shared types for the flintvm daemon API.
 //!
-//! flintd speaks HTTP/1.1 + JSON over a unix socket. These types are the wire
+//! flintvmd speaks HTTP/1.1 + JSON over a unix socket. These types are the wire
 //! contract: the CLI, the Rust client and third-party drivers (e.g. hatchway)
 //! all use them.
 
@@ -20,26 +20,307 @@ pub const DEFAULT_MEM_MIB: u64 = 512;
 /// Default share of host RAM a user may hand to VMs.
 pub const DEFAULT_BUDGET_PERCENT: u64 = 60;
 
+/// Name of the per-user data directory under `$HOME` (`~/.flintvm`).
+pub const HOME_DIR_NAME: &str = ".flintvm";
+/// The pre-0.2 data directory name (`~/.flintvm`), read only by the migration.
+pub const LEGACY_HOME_DIR_NAME: &str = ".flint";
+/// Directory under `<prefix>/share` that holds release assets.
+pub const SHARE_DIR_NAME: &str = "flintvm";
+/// Daemon socket file name inside the data directory.
+pub const SOCKET_NAME: &str = "flintvmd.sock";
+
+/// `FLINTVM_*` environment variables, with the pre-0.2 `FLINT_*` names read
+/// as a fallback for one minor release.
+pub mod env {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    /// `FLINTVM_<suffix>`, else `FLINT_<suffix>` (with a one-time deprecation
+    /// note on stderr). Empty values count as set.
+    pub fn var_os(suffix: &str) -> Option<OsString> {
+        if let Some(v) = std::env::var_os(format!("FLINTVM_{suffix}")) {
+            return Some(v);
+        }
+        let legacy = format!("FLINT_{suffix}");
+        let v = std::env::var_os(&legacy)?;
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.insert(legacy.clone()) {
+            eprintln!("note: {legacy} is deprecated; set FLINTVM_{suffix} instead");
+        }
+        Some(v)
+    }
+
+    /// [`var_os`] as a UTF-8 string; `None` if unset or not valid UTF-8.
+    pub fn var(suffix: &str) -> Option<String> {
+        var_os(suffix).and_then(|v| v.into_string().ok())
+    }
+
+    /// [`var`], treating an empty value as unset.
+    pub fn non_empty(suffix: &str) -> Option<String> {
+        var(suffix).filter(|v| !v.is_empty())
+    }
+
+    /// True if either the new or the legacy name is set.
+    pub fn is_set(suffix: &str) -> bool {
+        std::env::var_os(format!("FLINTVM_{suffix}")).is_some()
+            || std::env::var_os(format!("FLINT_{suffix}")).is_some()
+    }
+}
+
+/// The pre-0.2 `~/.flint` store and its move to `~/.flintvm`. The move itself
+/// runs in `flintvmd migrate`; these are the shared paths, checks and report.
+pub mod legacy {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    /// Marker left in the old directory once its data has moved.
+    pub const MOVED_NOTE: &str = "MOVED_TO_FLINTVM";
+    pub const LOCK_FILE: &str = ".migrate.lock";
+    /// The 0.1 daemon socket and pid file.
+    pub const SOCKET: &str = "flintd.sock";
+    pub const PID_FILE: &str = "flintd.pid";
+    /// Label of the launchd job `flint daemon install` created before 0.2.
+    pub const LAUNCH_LABEL: &str = "com.flint.flintd";
+    /// Not moved: the old install prefix and runtime files.
+    pub const SKIP: &[&str] = &[
+        "bin",
+        "share",
+        SOCKET,
+        PID_FILE,
+        MOVED_NOTE,
+        LOCK_FILE,
+        ".DS_Store",
+    ];
+
+    /// The legacy and new data directories.
+    #[derive(Debug, Clone)]
+    pub struct Paths {
+        pub old: PathBuf,
+        pub new: PathBuf,
+    }
+
+    impl Paths {
+        /// `~/.flint` and `~/.flintvm` under `$HOME`.
+        pub fn default_for_user() -> Self {
+            Self::for_home(&super::home_dir())
+        }
+
+        pub fn for_home(home: &Path) -> Self {
+            Paths {
+                old: home.join(super::LEGACY_HOME_DIR_NAME),
+                new: home.join(super::HOME_DIR_NAME),
+            }
+        }
+
+        /// The old daemon's socket.
+        pub fn legacy_socket(&self) -> PathBuf {
+            self.old.join(SOCKET)
+        }
+    }
+
+    /// `~/Library/LaunchAgents/com.flint.flintd.plist`.
+    pub fn launch_agent_path() -> PathBuf {
+        super::home_dir().join(format!("Library/LaunchAgents/{LAUNCH_LABEL}.plist"))
+    }
+
+    /// Data entries of the old directory (everything but [`SKIP`]).
+    pub fn entries(old: &Path) -> std::io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(old)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !SKIP.contains(&name.as_str()) {
+                out.push(name);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// True if `paths.old` holds a store that has not moved yet and
+    /// `paths.new` has no state of its own.
+    pub fn pending(paths: &Paths) -> bool {
+        paths.old.is_dir()
+            && !paths.old.join(MOVED_NOTE).exists()
+            && !paths.new.join("state.db").exists()
+            && entries(&paths.old).is_ok_and(|e| !e.is_empty())
+    }
+
+    /// True once `paths.old` has been migrated (the note is there).
+    pub fn migrated(paths: &Paths) -> bool {
+        paths.old.join(MOVED_NOTE).exists()
+    }
+
+    /// `/Users/me/.flint` -> `~/.flint`.
+    pub fn tilde(path: &Path) -> String {
+        let home = super::home_dir();
+        match path.strip_prefix(&home) {
+            Ok(rest) if home != Path::new(".") => format!("~/{}", rest.display()),
+            _ => path.display().to_string(),
+        }
+    }
+
+    /// What a migration did.
+    #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+    pub struct Report {
+        /// Top-level entries moved (`state.db`, `vms`, ...).
+        pub moved: Vec<String>,
+        pub vms: usize,
+        pub snapshots: usize,
+        pub workspaces: usize,
+        pub images: usize,
+        /// Database values, metadata files and symlinks whose paths changed.
+        pub db_values: usize,
+        pub files: usize,
+        pub symlinks: usize,
+        /// The old daemon was running and has been stopped.
+        pub stopped_daemon: bool,
+        /// `~/.flint/bin` now points at the new binaries.
+        pub shimmed_bin: bool,
+    }
+
+    impl Report {
+        /// One line for the user.
+        pub fn summary(&self, paths: &Paths) -> String {
+            format!(
+                "moved {} to {} ({} VMs, {} snapshots, {} workspaces, {} images)",
+                tilde(&paths.old),
+                tilde(&paths.new),
+                self.vms,
+                self.snapshots,
+                self.workspaces,
+                self.images
+            )
+        }
+    }
+
+    /// Why a migration did not happen.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "error", rename_all = "snake_case")]
+    pub enum MigrateError {
+        /// The old daemon still has live VMs (names), or orphaned VMM processes.
+        VmsRunning { vms: Vec<String> },
+        Failed {
+            message: String,
+            hint: Option<String>,
+        },
+    }
+
+    impl MigrateError {
+        pub fn failed(message: impl Into<String>, hint: impl Into<String>) -> Self {
+            MigrateError::Failed {
+                message: message.into(),
+                hint: Some(hint.into()),
+            }
+        }
+
+        pub fn message(&self, paths: &Paths) -> String {
+            match self {
+                MigrateError::VmsRunning { vms } => format!(
+                    "flint is now flintvm, and {} can't move to {} while VMs are running ({})",
+                    tilde(&paths.old),
+                    tilde(&paths.new),
+                    vms.join(", ")
+                ),
+                MigrateError::Failed { message, .. } => message.clone(),
+            }
+        }
+
+        pub fn hint(&self) -> Option<String> {
+            match self {
+                MigrateError::VmsRunning { .. } => Some(
+                    "run `flint stop --all` first; your data moves on the next flintvm command"
+                        .to_string(),
+                ),
+                MigrateError::Failed { hint, .. } => hint.clone(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for MigrateError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                MigrateError::VmsRunning { vms } => {
+                    write!(f, "VMs are still running: {}", vms.join(", "))
+                }
+                MigrateError::Failed { message, .. } => f.write_str(message),
+            }
+        }
+    }
+
+    /// The JSON line `flintvmd migrate` prints.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum Outcome {
+        Nothing,
+        Migrated { report: Report },
+        Blocked { error: MigrateError },
+    }
+}
+
+/// `$HOME`, or `.` when unset.
+pub fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// The default data directory, `~/.flintvm`, ignoring overrides.
+pub fn default_data_dir() -> std::path::PathBuf {
+    home_dir().join(HOME_DIR_NAME)
+}
+
+/// The data directory: `$FLINTVM_DATA_DIR`, else `~/.flintvm`.
+pub fn data_dir() -> std::path::PathBuf {
+    env::non_empty("DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_data_dir)
+}
+
+/// Directories holding the running executable: as invoked and with symlinks
+/// resolved (so `~/.flintvm/bin/flintd -> ~/.flintvm/bin/flintvmd` still finds
+/// its siblings and `share/flintvm`).
+pub fn exe_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+        if let Ok(real) = std::fs::canonicalize(&exe)
+            && let Some(dir) = real.parent()
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// `<prefix>/share/flintvm` for each of [`exe_dirs`] (release tarball layout).
+pub fn share_dirs() -> Vec<std::path::PathBuf> {
+    exe_dirs()
+        .iter()
+        .filter_map(|bin| bin.parent())
+        .map(|prefix| prefix.join("share").join(SHARE_DIR_NAME))
+        .collect()
+}
+
 /// Where release/install assets live, in lookup order.
 ///
-/// `$FLINT_ASSETS`, then `<exe>/../share/flint` (release tarball layout), then
-/// `~/.flint/assets` (source/dev layout).
+/// `$FLINTVM_ASSETS`, then `<exe>/../share/flintvm` (release tarball layout),
+/// then `~/.flintvm/assets` (source/dev layout).
 pub fn asset_dirs() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("FLINT_ASSETS").filter(|d| !d.is_empty()) {
+    if let Some(dir) = env::non_empty("ASSETS") {
         dirs.push(PathBuf::from(dir));
     } else {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(bin) = exe.parent()
-            && let Some(prefix) = bin.parent()
-        {
-            dirs.push(prefix.join("share/flint"));
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        dirs.push(home.join(".flint/assets"));
+        dirs.extend(share_dirs());
+        dirs.push(default_data_dir().join("assets"));
     }
     dirs
 }
@@ -308,7 +589,7 @@ pub struct ServiceStatus {
 }
 
 impl ServiceStatus {
-    /// Compact status shown by `flint inspect` (`running`, `exited(1)`).
+    /// Compact status shown by `flintvm inspect` (`running`, `exited(1)`).
     pub fn status_text(&self) -> String {
         match self.state {
             ServiceState::Running => "running".to_string(),
@@ -394,7 +675,7 @@ pub struct VmInfo {
     pub kernel: String,
     pub rootfs: String,
     pub vm_dir: String,
-    /// Guest console (what `flint logs` shows).
+    /// Guest console (what `flintvm logs` shows).
     pub console_log: String,
     /// VMM diagnostics and machine-readable events.
     #[serde(default)]
@@ -406,7 +687,7 @@ pub struct VmInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// Per-VM idle auto-pause timeout in seconds. `None` uses the daemon
-    /// default (`FLINT_IDLE_PAUSE_SECS` / config `idle_pause_secs`); `Some(0)`
+    /// default (`FLINTVM_IDLE_PAUSE_SECS` / config `idle_pause_secs`); `Some(0)`
     /// disables auto-pause for this VM. Inherited by forks from snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
@@ -420,7 +701,7 @@ pub struct VmInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rng_reseed: Option<String>,
     /// Phase breakdown from the create call (not persisted; present on the
-    /// response to `POST /v1/vms` and `flint run --timings`).
+    /// response to `POST /v1/vms` and `flintvm run --timings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<VmTimings>,
 }
@@ -440,7 +721,7 @@ pub struct StartTimings {
     pub boot_ms: u64,
 }
 
-/// Breakdown for a cold `flint run` create.
+/// Breakdown for a cold `flintvm run` create.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmTimings {
     pub image_ms: u64,
@@ -767,7 +1048,7 @@ pub struct CreateVmRequest {
     /// Network mode ("user" is the default; "none" disables the NIC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
-    /// Attach to a named network (created with `flint network create`).
+    /// Attach to a named network (created with `flintvm network create`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
     /// Extra DNS aliases on that network.
@@ -1053,7 +1334,7 @@ pub struct PullImageResponse {
 }
 
 /// Image-level defaults (OCI config subset) carried by images created by
-/// `flint build` and imported disks. Additive: older clients omit it.
+/// `flintvm build` and imported disks. Additive: older clients omit it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageConfigInfo {
     #[serde(default)]
@@ -1079,7 +1360,7 @@ pub struct ImageConfigInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportImageRequest {
-    /// Name to register, usable as `flint run NAME`.
+    /// Name to register, usable as `flintvm run NAME`.
     pub name: String,
     /// Host path to a prebuilt arm64 ext4 disk.
     pub path: String,

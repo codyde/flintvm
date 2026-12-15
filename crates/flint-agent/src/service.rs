@@ -1,9 +1,9 @@
 //! The VM's supervised main service (the image's ENTRYPOINT + CMD for
-//! `flint run -d`).
+//! `flintvm run -d`).
 //!
 //! PID 1 starts it once on request and reaps it through the regular child
 //! registry (see [`crate::init::fork_registered_with_status`]). Its output goes
-//! to `/dev/console`, which is the guest serial console that `flint logs`
+//! to `/dev/console`, which is the guest serial console that `flintvm logs`
 //! reads. Supervision state lives in guest memory, so a snapshot/restore or
 //! fork resumes the service process and its supervisor thread unchanged.
 

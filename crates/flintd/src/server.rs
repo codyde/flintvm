@@ -72,7 +72,7 @@ pub async fn serve(cfg: Config) -> DResult<()> {
         match tokio::net::UnixStream::connect(&cfg.socket).await {
             Ok(_) => {
                 return Err(crate::error::DaemonError::conflict(format!(
-                    "flintd is already listening on {}",
+                    "flintvmd is already listening on {}",
                     cfg.socket.display()
                 )));
             }
@@ -90,13 +90,13 @@ pub async fn serve(cfg: Config) -> DResult<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600));
     }
-    let pid_file = cfg.data_dir.join("flintd.pid");
+    let pid_file = cfg.data_dir.join("flintvmd.pid");
     let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         backend = daemon.backend.name(),
         socket = %cfg.socket.display(),
-        "flintd listening"
+        "flintvmd listening"
     );
 
     let app = crate::api::router(Arc::clone(&daemon));

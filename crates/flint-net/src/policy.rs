@@ -142,36 +142,25 @@ fn valid_domain(d: &str) -> bool {
 
 // ---------------------------------------------------------------------- presets
 
-/// Preset table from disk: `$FLINT_NET_PRESETS`, `$FLINT_ASSETS/presets.json`,
-/// `<exe>/../share/flint/presets.json` (release layout), `~/.flint/assets/`.
+/// Preset table from disk: `$FLINTVM_NET_PRESETS`, `$FLINTVM_ASSETS/presets.json`,
+/// `<exe>/../share/flintvm/presets.json` (release layout), `~/.flintvm/assets/`.
 fn disk_presets() -> Option<Value> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("FLINT_NET_PRESETS") {
+    if let Some(p) = flint_api::env::var_os("NET_PRESETS") {
         candidates.push(std::path::PathBuf::from(p));
     }
-    if let Some(dir) = std::env::var_os("FLINT_ASSETS").filter(|d| !d.is_empty()) {
-        candidates.push(std::path::PathBuf::from(dir).join("presets.json"));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(bin) = exe.parent()
-        && let Some(prefix) = bin.parent()
-    {
-        candidates.push(prefix.join("share/flint/presets.json"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(
-            std::path::PathBuf::from(home)
-                .join(".flint/assets")
-                .join("presets.json"),
-        );
-    }
+    candidates.extend(
+        flint_api::asset_dirs()
+            .into_iter()
+            .map(|dir| dir.join("presets.json")),
+    );
     candidates
         .into_iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
 }
 
-/// The preset table: `$FLINT_NET_PRESETS`, the installed `presets.json`, or the
+/// The preset table: `$FLINTVM_NET_PRESETS`, the installed `presets.json`, or the
 /// compiled-in copy.
 pub fn preset_items(name: &str) -> Option<Vec<String>> {
     let value: Value = disk_presets()
@@ -435,7 +424,7 @@ impl Policy {
         self
     }
 
-    /// One-line description for banners and `flint ls`-style output.
+    /// One-line description for banners and `flintvm ls`-style output.
     pub fn summary(&self) -> String {
         match self.mode {
             Mode::Full => {

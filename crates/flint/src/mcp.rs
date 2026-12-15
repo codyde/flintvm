@@ -1,4 +1,4 @@
-//! `flint mcp`: a stdio Model Context Protocol server exposing workspace
+//! `flintvm mcp`: a stdio Model Context Protocol server exposing workspace
 //! tools so an agent running on the host can create and drive workspaces.
 //!
 //! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (the MCP stdio
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::error::CliError;
 
-const SERVER_NAME: &str = "flint";
+const SERVER_NAME: &str = "flintvm";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 fn tool_defs() -> Value {
@@ -37,7 +37,7 @@ fn tool_defs() -> Value {
                     "ports": {"type": "array", "items": {"type": "string"}, "description": "HOST:GUEST forwards tied to the workspace lifecycle"},
                     "net": {"type": "string", "description": "full, none, or allow:domain1,domain2"},
                     "env": {"type": "object", "additionalProperties": {"type": "string"}},
-                    "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret values (or @file / env:VAR); stored 0600 by flintd, never on disk"},
+                    "secrets": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret values (or @file / env:VAR); stored 0600 by flintvmd, never on disk"},
                     "host_repo": {"type": "string"},
                     "idle_secs": {"type": "integer"}
                 },

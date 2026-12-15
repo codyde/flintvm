@@ -2,10 +2,10 @@
 
 OCI images → bootable **arm64 ext4 root disks** for flint microVMs.
 
-`flint run ubuntu` / `flint pull python:3.12` need a root filesystem that the
+`flintvm run ubuntu` / `flintvm pull python:3.12` need a root filesystem that the
 guest kernel can mount, with the image's ownership and metadata intact, built
 without `sudo` on macOS. This crate does that and exposes it as a library for
-`flintd`, plus a small `flint-image` developer CLI.
+`flintvmd`, plus a small `flint-image` developer CLI.
 
 ```text
 reference ──▶ resolve linux/arm64/v8 manifest ──▶ layer blobs (sha256, resumable)
@@ -37,20 +37,20 @@ $ flint-image prune              # delete layer blobs no built image references
 $ flint-image resolve alpine --refresh   # bypass the 10-minute resolve cache
 $ flint-image resolve alpine              # cached: no registry request
 
-$ flint-image kernel fetch        # pinned guest kernel -> ~/.flint/kernels
+$ flint-image kernel fetch        # pinned guest kernel -> ~/.flintvm/kernels
 $ flint-image kernel ls
 $ flint-image kernel path
 $ flint-image kernel fetch --from images/kernel/out/flint-kernel-6.18.67-arm64
 ```
 
-The store defaults to `~/.flint/images` (override with `--store` or
-`$FLINT_IMAGE_STORE`). `pull` resolves, downloads, flattens, injects the agent
+The store defaults to `~/.flintvm/images` (override with `--store` or
+`$FLINTVM_IMAGE_STORE`). `pull` resolves, downloads, flattens, injects the agent
 and builds the ext4; with no reference it pulls `alpine`. `build` skips the
 registry if the layers are cached.
 
 Tag resolutions are cached for 10 minutes (`--manifest-ttl SECS`,
-`FLINT_MANIFEST_TTL_SECS`, or `BuildOptions::manifest_ttl_secs`; 0 disables the
-cache). A cached `resolve` makes the second `flint run alpine` instant, while
+`FLINTVM_MANIFEST_TTL_SECS`, or `BuildOptions::manifest_ttl_secs`; 0 disables the
+cache). A cached `resolve` makes the second `flintvm run alpine` instant, while
 `--refresh` forces a registry check. Digest references are immutable but use
 the same TTL policy.
 
@@ -115,9 +115,9 @@ disk.
 `uname` `6.18.67-flint`, 18,266,624 bytes, sha256
 `128a279a…`). `fetch_kernel` downloads the asset by URL, streams it to a
 `.part` file while hashing, verifies the sha256 and renames it into
-`~/.flint/kernels/` (override with `FLINT_KERNEL_DIR`). Existing correct files
+`~/.flintvm/kernels/` (override with `FLINTVM_KERNEL_DIR`). Existing correct files
 are skipped. The release URL is a placeholder for now; override it with
-`FLINT_KERNEL_URL` / `FLINT_KERNEL_SHA256` (or `--kernel-url` / `--kernel-sha256`)
+`FLINTVM_KERNEL_URL` / `FLINTVM_KERNEL_SHA256` (or `--kernel-url` / `--kernel-sha256`)
 and install a local build with `install_from_file` / `kernel fetch --from`.
 `ensure_default_kernel()` is the daemon's one-call first-run path.
 
@@ -211,7 +211,7 @@ Some images (the official `golang` image has both
 case-insensitive APFS. flint detects case-colliding paths and switches to a
 `debugfs` populator that creates the tree inside the ext4 image itself
 (`mkdir`, `write`, `symlink`, `ln`, `mknod`, then `sif`/`ea_set`), so names never
-touch the host filesystem. `FLINT_DEBUGFS_POPULATE=1` forces that path for
+touch the host filesystem. `FLINTVM_DEBUGFS_POPULATE=1` forces that path for
 testing; it is slower (tens of seconds; 47 s for the 33k-entry golang image under load) but exact.
 
 Other build choices: 4 KiB blocks, 256-byte inodes (`ea_set` needs the extra

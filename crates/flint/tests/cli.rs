@@ -1,4 +1,4 @@
-//! CLI tests: run the real `flint` binary against a real flintd on a temp socket,
+//! CLI tests: run the real `flint` binary against a real flintvmd on a temp socket,
 //! with the fake backend, and assert on stdout/stderr/exit codes.
 
 use std::os::unix::process::ExitStatusExt;
@@ -27,7 +27,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         write_assets(dir.path());
         let mut cfg = flintd::Config::resolve(true, Some(dir.path().to_path_buf()));
-        cfg.socket = dir.path().join("flintd.sock");
+        cfg.socket = dir.path().join("flintvmd.sock");
         cfg.fake_boot_ms = 4;
         cfg.boot_timeout = Duration::from_secs(5);
         let socket = cfg.socket.clone();
@@ -47,15 +47,15 @@ impl Fixture {
     }
 
     fn flint(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_flint"))
+        Command::new(env!("CARGO_BIN_EXE_flintvm"))
             .args(args)
-            .env("FLINT_DATA_DIR", self.dir.path())
-            .env("FLINT_SOCKET", &self.socket)
-            .env("FLINT_FAKE_VMM", "1")
+            .env("FLINTVM_DATA_DIR", self.dir.path())
+            .env("FLINTVM_SOCKET", &self.socket)
+            .env("FLINTVM_FAKE_VMM", "1")
             .env("NO_COLOR", "1")
-            .env_remove("FLINT_VMM")
-            .env_remove("FLINT_KERNEL")
-            .env_remove("FLINT_ROOTFS")
+            .env_remove("FLINTVM_VMM")
+            .env_remove("FLINTVM_KERNEL")
+            .env_remove("FLINTVM_ROOTFS")
             .output()
             .expect("run flint")
     }
@@ -197,11 +197,11 @@ fn mcp_stdio_server_exposes_workspace_tools() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let f = Fixture::new();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
         .arg("mcp")
-        .env("FLINT_DATA_DIR", f.dir.path())
-        .env("FLINT_SOCKET", &f.socket)
-        .env("FLINT_FAKE_VMM", "1")
+        .env("FLINTVM_DATA_DIR", f.dir.path())
+        .env("FLINTVM_SOCKET", &f.socket)
+        .env("FLINTVM_FAKE_VMM", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -229,7 +229,7 @@ fn mcp_stdio_server_exposes_workspace_tools() {
             "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
         }),
     );
-    assert_eq!(init["result"]["serverInfo"]["name"], "flint");
+    assert_eq!(init["result"]["serverInfo"]["name"], "flintvm");
     // Notifications get no reply; send one and then tools/list.
     writeln!(
         &mut stdin,
@@ -402,10 +402,10 @@ fn exec_streams_stdout_stderr_and_exit_code() {
     );
 
     // Piped stdin reaches the guest.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
         .args(["exec", "work", "--", "cat"])
-        .env("FLINT_DATA_DIR", f.dir.path())
-        .env("FLINT_SOCKET", &f.socket)
+        .env("FLINTVM_DATA_DIR", f.dir.path())
+        .env("FLINTVM_SOCKET", &f.socket)
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -492,7 +492,7 @@ fn errors_are_one_line_with_a_hint() {
     assert!(err.contains("error:"), "{err}");
     assert!(err.contains("no VM matching"), "{err}");
     assert!(err.contains("hint:"), "{err}");
-    assert!(err.contains("flint ls"), "{err}");
+    assert!(err.contains("flintvm ls"), "{err}");
     assert_eq!(
         err.lines().count(),
         2,
@@ -504,7 +504,7 @@ fn errors_are_one_line_with_a_hint() {
     let err = stderr(&out);
     assert!(err.contains("error:") && err.contains("hint:"), "{err}");
     assert!(
-        err.contains("local dev image") || err.contains("flint pull"),
+        err.contains("local dev image") || err.contains("flintvm pull"),
         "{err}"
     );
 }
@@ -586,7 +586,7 @@ fn doctor_json_and_completions() {
     assert!(
         checks
             .iter()
-            .any(|c| c["check"] == "flintd" && c["ok"] == true)
+            .any(|c| c["check"] == "flintvmd" && c["ok"] == true)
     );
 
     let zsh = f.flint(&["completions", "zsh"]);
@@ -601,7 +601,7 @@ fn help_subcommand_and_fork_count_validation() {
     let f = Fixture::new();
     let help = f.flint(&["help", "run"]);
     assert_eq!(code(&help), 0, "{}", stderr(&help));
-    assert!(stdout(&help).contains("flint run"), "{}", stdout(&help));
+    assert!(stdout(&help).contains("flintvm run"), "{}", stdout(&help));
 
     let bad = f.flint(&["fork", "base", "-n", "0"]);
     assert_eq!(code(&bad), 2, "{}", stderr(&bad));
@@ -623,10 +623,10 @@ fn run_auto_pulls_a_missing_image() {
 fn daemon_status_does_not_start_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("nothing.sock");
-    let out = Command::new(env!("CARGO_BIN_EXE_flint"))
+    let out = Command::new(env!("CARGO_BIN_EXE_flintvm"))
         .args(["daemon", "status"])
-        .env("FLINT_DATA_DIR", dir.path())
-        .env("FLINT_SOCKET", &socket)
+        .env("FLINTVM_DATA_DIR", dir.path())
+        .env("FLINTVM_SOCKET", &socket)
         .env("NO_COLOR", "1")
         .output()
         .unwrap();
@@ -659,11 +659,11 @@ fn exec_streams_stdin_and_returns_despite_open_stdin_and_background_stdio() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     // Streaming stdin: the first line must be echoed before stdin closes.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
         .args(["exec", "vm", "--", "cat"])
-        .env("FLINT_DATA_DIR", f.dir.path())
-        .env("FLINT_SOCKET", &f.socket)
-        .env("FLINT_FAKE_VMM", "1")
+        .env("FLINTVM_DATA_DIR", f.dir.path())
+        .env("FLINTVM_SOCKET", &f.socket)
+        .env("FLINTVM_FAKE_VMM", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -705,11 +705,11 @@ fn exec_streams_stdin_and_returns_despite_open_stdin_and_background_stdio() {
     assert_eq!(rest, b"beta\n");
 
     // A command that exits without draining an open stdin must still finish.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
         .args(["exec", "vm", "--", "flint-fake-stream"])
-        .env("FLINT_DATA_DIR", f.dir.path())
-        .env("FLINT_SOCKET", &f.socket)
-        .env("FLINT_FAKE_VMM", "1")
+        .env("FLINTVM_DATA_DIR", f.dir.path())
+        .env("FLINTVM_SOCKET", &f.socket)
+        .env("FLINTVM_FAKE_VMM", "1")
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -749,11 +749,11 @@ fn connect_sequential_and_concurrent_echo_is_byte_exact() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     let echo_once = |payload: Vec<u8>| -> Vec<u8> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
             .args(["connect", "vm", "7000"])
-            .env("FLINT_DATA_DIR", f.dir.path())
-            .env("FLINT_SOCKET", &f.socket)
-            .env("FLINT_FAKE_VMM", "1")
+            .env("FLINTVM_DATA_DIR", f.dir.path())
+            .env("FLINTVM_SOCKET", &f.socket)
+            .env("FLINTVM_FAKE_VMM", "1")
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -782,11 +782,11 @@ fn connect_sequential_and_concurrent_echo_is_byte_exact() {
         let data_dir = f.dir.path().to_path_buf();
         let socket = f.socket.clone();
         threads.push(std::thread::spawn(move || {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_flint"))
+            let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
                 .args(["connect", "vm", "7000"])
-                .env("FLINT_DATA_DIR", &data_dir)
-                .env("FLINT_SOCKET", &socket)
-                .env("FLINT_FAKE_VMM", "1")
+                .env("FLINTVM_DATA_DIR", &data_dir)
+                .env("FLINTVM_SOCKET", &socket)
+                .env("FLINTVM_FAKE_VMM", "1")
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -928,7 +928,7 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     let out = f.flint(&["port", "rm", "pvm", &p1.to_string()]);
     assert_ne!(code(&out), 0);
     assert!(
-        stderr(&out).contains("flint port ls pvm"),
+        stderr(&out).contains("flintvm port ls pvm"),
         "{}",
         stderr(&out)
     );
@@ -1011,7 +1011,7 @@ fn fork_publish_live_ports_lineage_and_rm_papercuts() {
     let out = f.flint(&["rm", "web-test"]);
     assert_ne!(code(&out), 0);
     assert!(
-        stderr(&out).contains("flint rm -f web-test"),
+        stderr(&out).contains("flintvm rm -f web-test"),
         "{}",
         stderr(&out)
     );

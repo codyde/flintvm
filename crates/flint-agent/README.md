@@ -1,7 +1,7 @@
 # flint-agent
 
 The flint guest agent: a static aarch64-musl binary that runs as PID 1
-(`init=/sbin/flint-agent`) in every flint microVM and serves the host on vsock
+(`init=/sbin/flint-agent`) in every flintvm microVM and serves the host on vsock
 port **5252**. Its contract is [docs/PROTOCOL.md](../../docs/PROTOCOL.md) §1;
 the wire types are shared with host tooling through
 [`crates/flint-proto`](../flint-proto).
@@ -67,7 +67,7 @@ defaults.
 closes. Retries five times with 100–800 ms backoff; never blocks init. The host
 listens on the VMM's `<vsock-uds>_5253` unix socket. `sync` remains the
 authoritative restore signal; the ready event is a push notification for
-`flintd`.
+`flintvmd`.
 
 Exec is implemented with `fork`/`execve` (no tokio, no shell wrapper). The
 child gets its argv/envp resolved before the fork, so nothing allocates between
@@ -112,15 +112,15 @@ Linux host, not on macOS. `flint-proto`, `flint-agent-client` and
 `crates/flint-agent-client` (main workspace) is a library plus
 `flint-agent-client` CLI that speaks the Firecracker hybrid-vsock UDS protocol:
 connect, `CONNECT 5252\n`, expect `OK <port>\n`, then frames. The library
-(`AgentClient`) is what the flint CLI should reuse for `flint exec`,
-`flint shell` and `flint cp`.
+(`AgentClient`) is what the flint CLI should reuse for `flintvm exec`,
+`flintvm shell` and `flintvm cp`.
 
 ```sh
 cargo build --release -p flint-agent-client
 CLI=target/release/flint-agent-client
 
 $CLI --uds /path/v.sock --timeout 10 ping
-$CLI --uds /path/v.sock forward --local 8080 --guest 80   # flint run -p 8080:80
+$CLI --uds /path/v.sock forward --local 8080 --guest 80   # flintvm run -p 8080:80
 $CLI --uds /path/v.sock ready-listen --expect 2           # readiness on <uds>_5253
 $CLI --uds /path/v.sock exec -- uname -a
 $CLI --uds /path/v.sock exec --tty --rows 30 --cols 100 -- sh
@@ -134,14 +134,14 @@ $CLI --uds /path/v.sock bench --runs 50 --cmd true
 `exec` streams the child's stdout/stderr to the local streams and exits with
 the child's code (128+signal for a signal death), so it composes with shell
 redirects. `forward` listens on 127.0.0.1 and opens a fresh vsock connection
-per accepted TCP connection, so `flint run -p 8080:80` works without guest
+per accepted TCP connection, so `flintvm run -p 8080:80` works without guest
 networking. The `AgentClient` library and `Forwarder`/`listen_ready` helpers are
-intended for `flintd`.
+intended for `flintvmd`.
 
 ## End-to-end test on Apple silicon
 
 `scripts/e2e.sh` builds the agent and the client, builds a 256 MiB Alpine rootfs
-with the agent at `/sbin/flint-agent`, boots it with `flint-vmm` and exercises
+with the agent at `/sbin/flint-agent`, boots it with `flintvm-vmm` and exercises
 every op, including a 5 MiB file round trip with a sha256 match and a 50-run
 exec latency bench.
 
@@ -150,8 +150,8 @@ tools/m1-sync agent
 tools/m1 'cd ~/flint/work/agent && crates/flint-agent/scripts/e2e.sh'
 ```
 
-Environment overrides: `FLINT_ASSETS` (default `~/flint/assets`),
-`FLINT_VMM` (default `~/flint/work/main/target/release/flint-vmm`; built and
+Environment overrides: `FLINTVM_ASSETS` (default `~/flint/assets`),
+`FLINTVM_VMM` (default `~/flint/work/main/target/release/flintvm-vmm`; built and
 signed from this worktree if missing), `WORK` (default
 `~/flint/work/agent-e2e`, kept outside the synced worktree because
 `tools/m1-sync` clears it), `E2E_STOP=sigterm` to stop the guest with
@@ -159,12 +159,12 @@ signed from this worktree if missing), `WORK` (default
 `E2E_TIMEOUT` (default 30) to bound each client operation.
 
 Until the vsock fixes in this branch (see the e2e output) are merged into the
-main VMM, point `FLINT_VMM` at this lane's build:
+main VMM, point `FLINTVM_VMM` at this lane's build:
 
 ```sh
 cargo build --release -p flint-vmm-bin
-codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm
-FLINT_VMM=$PWD/target/release/flint-vmm crates/flint-agent/scripts/e2e.sh
+codesign -s - -f --entitlements flint.entitlements target/release/flintvm-vmm
+FLINTVM_VMM=$PWD/target/release/flintvm-vmm crates/flint-agent/scripts/e2e.sh
 ```
 
 The script never needs root: VMM vsock UDS + HVF with the hypervisor

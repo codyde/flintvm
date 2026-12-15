@@ -8,7 +8,7 @@
 // reaches our 16550 on host stdout.
 //
 // MUST be codesigned with the hypervisor entitlement before running:
-//   cargo build -p flint-vmm --bin boot
+//   cargo build -p flint-vmm-bin --bin flintvm-vmm
 //   scripts/sign.sh target/debug/boot
 //   target/debug/boot <kernel-Image> [rootfs-disk]
 //
@@ -430,7 +430,7 @@ struct ControlCtx {
     net_policy: Option<flint_net::PolicyHandle>,
     /// Shared userspace-net counters for the additive `stats` op.
     net_stats: Option<Arc<flint_net::NetStats>>,
-    /// Named-network peer directory, updated live by flintd.
+    /// Named-network peer directory, updated live by flintvmd.
     net_directory: Option<flint_net::PeerDirectoryHandle>,
 }
 
@@ -1255,7 +1255,7 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
     }
 
     // virtio-gpu + virtio-input — only when a restore record exists (a snapshot
-    // taken by the legacy --gui harness). flint-vmm is headless: frames go to a
+    // taken by the legacy --gui harness). flintvm-vmm is headless: frames go to a
     // NoopSink, and the input devices are rebuilt inert so their MMIO windows and
     // saved state line up. A fresh boot never wires a GPU.
     let want_gpu = match &mode {
@@ -1387,7 +1387,7 @@ enum CmdlineMode {
     Replace,
 }
 
-/// `--config <file.json>` shape (PLAN.md "flint-vmm config"). Every field is
+/// `--config <file.json>` shape (PLAN.md "flintvm-vmm config"). Every field is
 /// optional so a file can be partial and CLI flags fill the rest; the CLI always
 /// wins over the file. Relative paths inside the file are resolved against the
 /// config file's directory.
@@ -1419,7 +1419,7 @@ struct FileConfig {
     net_policy: Option<String>,
     /// Allow the host LAN / link-local / metadata ranges in `full` mode.
     allow_lan: Option<bool>,
-    /// Named-network membership file written by flintd.
+    /// Named-network membership file written by flintvmd.
     net_config: Option<PathBuf>,
     store: Option<PathBuf>,
     /// Stable per-clone identity; sets a deterministic virtio-net MAC.
@@ -1564,7 +1564,7 @@ fn load_file_config(path: &Path) -> FileConfig {
     cfg
 }
 
-/// One machine-readable line on stderr (flintd parses these; diagnostics remain
+/// One machine-readable line on stderr (flintvmd parses these; diagnostics remain
 /// free-form). Used for "running" and "exit".
 fn emit_event(v: serde_json::Value) {
     eprintln!("{v}");
@@ -1629,7 +1629,7 @@ fn install_signal_watch(
 
 fn print_usage(bin: &str) {
     println!(
-        "flint-vmm {} (flint microVM monitor, HVF)",
+        "flintvm-vmm {} (flintvm microVM monitor, HVF)",
         env!("CARGO_PKG_VERSION")
     );
     println!(
@@ -1652,7 +1652,7 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
-        println!("flint-vmm {}", env!("CARGO_PKG_VERSION"));
+        println!("flintvm-vmm {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {

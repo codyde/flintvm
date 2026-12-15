@@ -53,7 +53,7 @@ pub const AGENT_FEATURES: &[&str] = &[
 
 /// Reserved guest vsock port for the VMM's raw post-restore entropy push
 /// (PROTOCOL.md §1). Newer agents listen on it with a best-effort raw frame;
-/// flintd's authoritative reseed still goes through `sync` on 5252.
+/// flintvmd's authoritative reseed still goes through `sync` on 5252.
 pub const RESEED_PORT: u32 = 9000;
 
 /// Largest allowed frame body, in bytes (1 MiB).
@@ -316,13 +316,13 @@ pub enum Request {
         /// the file) before the hook runs. `Some(empty)` clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<BTreeMap<String, String>>,
-        /// Per-clone index (0-based) exported to the hook as FLINT_FORK_INDEX.
+        /// Per-clone index (0-based) exported to the hook as FLINTVM_FORK_INDEX.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_index: Option<u32>,
-        /// Parent snapshot/VM label exported to the hook as FLINT_PARENT.
+        /// Parent snapshot/VM label exported to the hook as FLINTVM_PARENT.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
-        /// Clone name exported to the hook as FLINT_VM_NAME (falls back to
+        /// Clone name exported to the hook as FLINTVM_VM_NAME (falls back to
         /// `hostname`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_name: Option<String>,

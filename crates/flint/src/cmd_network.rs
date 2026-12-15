@@ -1,4 +1,4 @@
-//! Named userspace networks: `flint network create|ls|rm`.
+//! Named userspace networks: `flintvm network create|ls|rm`.
 
 use flint_api::format_age;
 
@@ -34,7 +34,7 @@ pub fn network(ctx: &Ctx, args: NetworkArgs) -> Result<i32, CliError> {
             if nets.is_empty() {
                 ctx.ui.say("no named networks yet");
                 ctx.ui
-                    .say(&ctx.ui.dim("create one: flint network create app"));
+                    .say(&ctx.ui.dim("create one: flintvm network create app"));
                 return Ok(0);
             }
             let now = flint_api::now_ms();

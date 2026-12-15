@@ -1,4 +1,4 @@
-//! `flint run`: create + boot, then the image command, a command you passed, or
+//! `flintvm run`: create + boot, then the image command, a command you passed, or
 //! a shell.
 
 use std::io::{IsTerminal, Read, Write};
@@ -40,7 +40,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         labels,
         cmd: args.cmd.clone(),
         entrypoint,
-        // Foreground `flint run` stays as today (it execs the command itself);
+        // Foreground `flintvm run` stays as today (it execs the command itself);
         // the supervised service is a detached `-d` feature unless disabled.
         no_cmd: args.no_cmd || !args.detach,
         restart: args.restart,
@@ -111,7 +111,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         vm.cmd.clone()
     };
     if argv.is_empty() && !image_mode {
-        argv = vec![std::env::var("FLINT_SHELL").unwrap_or_else(|_| "/bin/sh".into())];
+        argv = vec![flint_api::env::var("SHELL").unwrap_or_else(|| "/bin/sh".into())];
     }
     let tty = args.tty
         || (!explicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
@@ -135,7 +135,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
             // Return before cleanup: an infrastructure/agent error keeps the VM
             // so its console can be inspected.
             ctx.ui.warn(&format!(
-                "VM {} kept for inspection — `flint logs {}` · `flint rm {}`",
+                "VM {} kept for inspection — `flintvm logs {}` · `flintvm rm {}`",
                 vm.name, vm.name, vm.name
             ));
             return Err(e);
@@ -166,7 +166,7 @@ pub fn run(ctx: &Ctx, args: crate::RunArgs) -> Result<i32, CliError> {
         }
     } else if !ctx.quiet {
         ctx.ui.status(&ctx.ui.dim(&format!(
-            "{} kept · flint stop {} / flint rm {}",
+            "{} kept · flintvm stop {} / flintvm rm {}",
             vm.name, vm.name, vm.name
         )));
     }
@@ -310,7 +310,9 @@ fn exec_stream(
     let _ = out.flush();
     let _ = err.flush();
     if let Some(msg) = agent_error {
-        return Err(CliError::new(msg).hint(format!("`flint logs {}` shows the console", vm.name)));
+        return Err(
+            CliError::new(msg).hint(format!("`flintvm logs {}` shows the console", vm.name))
+        );
     }
     Ok(if broken_pipe { 0 } else { status.code() })
 }
@@ -343,7 +345,7 @@ fn short_image_ref(image: &str) -> String {
 
 fn no_agent(vm: &VmInfo) -> CliError {
     CliError::new(format!("VM {} has no reachable guest agent", vm.name)).hint(format!(
-        "the VM is running — `flint logs {}` shows the console; the image may need pulling again",
+        "the VM is running — `flintvm logs {}` shows the console; the image may need pulling again",
         vm.name
     ))
 }

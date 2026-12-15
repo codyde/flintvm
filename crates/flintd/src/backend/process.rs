@@ -1,4 +1,4 @@
-//! Real backend: one `flint-vmm` process per VM.
+//! Real backend: one `flintvm-vmm` process per VM.
 //!
 //! Spawn uses today's flags with **absolute** paths. Control requests follow
 //! PROTOCOL.md §3 (`info`, `pause`, `resume`, `snapshot`, `stop`). Readiness uses
@@ -44,8 +44,8 @@ impl ProcessBackend {
         match &self.bin {
             Some(p) => Ok(p),
             None => Err(DaemonError::unavailable(
-                "flint-vmm was not found",
-                "build it with `cargo build --release -p flint-vmm-bin`, sign it (`codesign -s - -f --entitlements flint.entitlements target/release/flint-vmm`), then put it on PATH or set FLINT_VMM",
+                "flintvm-vmm was not found",
+                "build it with `cargo build --release -p flint-vmm-bin`, sign it (`codesign -s - -f --entitlements flint.entitlements target/release/flintvm-vmm`), then put it on PATH or set FLINTVM_VMM",
             )),
         }
     }
@@ -59,21 +59,24 @@ impl ProcessBackend {
     }
 }
 
-/// `flint-vmm` next to the daemon binary, else on PATH.
+/// `flintvm-vmm` next to the daemon binary, else on PATH.
 fn default_vmm_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("flint-vmm");
+    for dir in flint_api::exe_dirs() {
+        let candidate = dir.join("flintvm-vmm");
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|d| d.join("flint-vmm"))
+            .map(|d| d.join("flintvm-vmm"))
             .find(|p| p.is_file())
     })
+}
+
+/// A `flintvm-vmm` command line, or a pre-0.2 `flint-vmm` one.
+pub(crate) fn is_vmm_command(command: &str) -> bool {
+    command.contains("flintvm-vmm") || command.contains("flint-vmm")
 }
 
 pub(crate) fn pid_alive(pid: u32) -> bool {
@@ -85,15 +88,15 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 }
 
 /// Guard against pid reuse when adopting: only treat it as ours if the process
-/// looks like flint-vmm.
+/// looks like flintvm-vmm.
 pub(crate) fn pid_is_flint_vmm(pid: u32) -> bool {
     if let Some(comm) = super::cmd_stdout("ps", &["-p", &pid.to_string(), "-o", "comm="]) {
-        return comm.contains("flint-vmm");
+        return is_vmm_command(&comm);
     }
     #[cfg(target_os = "linux")]
     {
         if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-            return String::from_utf8_lossy(&cmdline).contains("flint-vmm");
+            return is_vmm_command(&String::from_utf8_lossy(&cmdline));
         }
     }
     true
@@ -173,7 +176,7 @@ async fn probe_agent_features(uds: &Path) -> DResult<Vec<String>> {
     .map_err(|e| DaemonError::internal(format!("agent features task: {e}")))?;
     res.map_err(|e| {
         DaemonError::internal(format!("could not query guest agent capabilities: {e}"))
-            .with_hint("the guest agent may be too old or unresponsive; check `flint logs NAME`")
+            .with_hint("the guest agent may be too old or unresponsive; check `flintvm logs NAME`")
     })
 }
 
@@ -246,11 +249,14 @@ fn failure_hint(spec: &StartSpec, detail: &str) -> String {
     }
     if out.trim().is_empty() {
         out.push_str(&format!(
-            "run `flint logs {}` for the guest console and `flint logs {} --vmm` for VMM diagnostics",
+            "run `flintvm logs {}` for the guest console and `flintvm logs {} --vmm` for VMM diagnostics",
             spec.name, spec.name
         ));
     } else {
-        out.push_str(&format!("`flint logs {}` shows the full output", spec.name));
+        out.push_str(&format!(
+            "`flintvm logs {}` shows the full output",
+            spec.name
+        ));
     }
     out
 }
@@ -297,13 +303,10 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
                 )
                 .with_hint("use --net full (or none/dev/llm/allow:...) on a networked VM"));
             }
-            let Some(sock) = std::env::var("FLINT_NET_SOCKET")
-                .ok()
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(sock) = flint_api::env::var("NET_SOCKET").filter(|s| !s.is_empty()) else {
                 return Err(DaemonError::unavailable(
                     "socket_vmnet networking needs a daemon socket",
-                    "set FLINT_NET_SOCKET=/path/to/vmnet.sock (socket_vmnet must be running as root), or use --net user",
+                    "set FLINTVM_NET_SOCKET=/path/to/vmnet.sock (socket_vmnet must be running as root), or use --net user",
                 ));
             };
             Ok(vec!["--net-socket".into(), sock])
@@ -314,7 +317,7 @@ fn net_args(spec: &StartSpec) -> DResult<Vec<String>> {
     }
 }
 
-/// The complete `flint-vmm` argument list for a boot or restore. Kept separate
+/// The complete `flintvm-vmm` argument list for a boot or restore. Kept separate
 /// from `start` so tests can assert device wiring (notably `--net user`) without
 /// spawning a VM.
 fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
@@ -373,7 +376,7 @@ fn vmm_args(spec: &StartSpec) -> DResult<Vec<std::ffi::OsString>> {
 
 /// Gate restore/fork features. Hook/env features fail closed whenever the
 /// user requested them. The host-entropy reseed is fail-closed only in strict
-/// mode (`FLINT_STRICT_RESEED=1` / config `strict_reseed`); otherwise old
+/// mode (`FLINTVM_STRICT_RESEED=1` / config `strict_reseed`); otherwise old
 /// agents fall back to the kernel's VMGenID reseed and the clone is marked
 /// `rng_reseed: "vmgenid-only"`.
 fn check_restore_features(features: &[String], spec: &StartSpec) -> DResult<&'static str> {
@@ -395,7 +398,7 @@ fn check_restore_features(features: &[String], spec: &StartSpec) -> DResult<&'st
                 spec.image, what
             ),
             format!(
-                "image built by an older flint; rebuild it: `flint pull {} --refresh` (or re-import an updated disk)",
+                "image built by an older flintvm; rebuild it: `flintvm pull {} --refresh` (or re-import an updated disk)",
                 spec.image
             ),
         ));
@@ -430,7 +433,7 @@ impl VmmBackend for ProcessBackend {
         ] {
             if !p.is_absolute() {
                 return Err(DaemonError::internal(format!(
-                    "internal error: path {} is not absolute (flint-vmm needs absolute paths)",
+                    "internal error: path {} is not absolute (flintvm-vmm needs absolute paths)",
                     p.display()
                 )));
             }
@@ -473,8 +476,8 @@ impl VmmBackend for ProcessBackend {
         );
         let child = cmd.spawn().map_err(|e| {
             DaemonError::unavailable(
-                format!("could not start flint-vmm ({}): {e}", bin.display()),
-                "check that the binary is signed for Hypervisor.framework: `codesign -s - -f --entitlements flint.entitlements <flint-vmm>`",
+                format!("could not start flintvm-vmm ({}): {e}", bin.display()),
+                "check that the binary is signed for Hypervisor.framework: `codesign -s - -f --entitlements flint.entitlements <flintvm-vmm>`",
             )
         })?;
         let pid = child.id();
@@ -492,7 +495,7 @@ impl VmmBackend for ProcessBackend {
         let dead_error = |backend: &Self, detail: String| {
             let code = backend.note_exit(pid);
             DaemonError::internal(format!(
-                "flint-vmm exited before the guest was ready{}",
+                "flintvm-vmm exited before the guest was ready{}",
                 code.map(|c| format!(" (exit {c})")).unwrap_or_default()
             ))
             .with_hint(failure_hint(spec, &detail))
@@ -610,7 +613,7 @@ impl VmmBackend for ProcessBackend {
             joined.map_err(|e| {
                 DaemonError::internal(format!("agent sync failed after restore: {e}"))
                     .with_hint(format!(
-                        "inspect `flint logs {}`; if the image bakes an older flint-agent, rebuild it with `flint pull {} --refresh`",
+                        "inspect `flintvm logs {}`; if the image bakes an older flint-agent, rebuild it with `flintvm pull {} --refresh`",
                         spec.name, spec.image
                     ))
             })?;
@@ -624,7 +627,7 @@ impl VmmBackend for ProcessBackend {
                 tracing::warn!(
                     vm = %spec.name,
                     image = %spec.image,
-                    "clone RNG reseeded by kernel VMGenID only; rebuild the image (flint pull {} --refresh) for host-entropy reseed",
+                    "clone RNG reseeded by kernel VMGenID only; rebuild the image (flintvm pull {} --refresh) for host-entropy reseed",
                     spec.image
                 );
             }
@@ -839,7 +842,7 @@ impl VmmBackend for ProcessBackend {
         .await
         .map_err(|e| {
             DaemonError::internal(format!("snapshot request failed: {e}"))
-                .with_hint("the VM must be running; `flint logs` shows the console")
+                .with_hint("the VM must be running; `flintvm logs` shows the console")
         })?;
         if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(DaemonError::internal(format!(
@@ -1074,7 +1077,7 @@ mod tests {
                 .hint
                 .as_deref()
                 .unwrap_or("")
-                .contains("flint pull oldimg --refresh")
+                .contains("flintvm pull oldimg --refresh")
         );
         spec.strict_reseed = false;
 

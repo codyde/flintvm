@@ -46,7 +46,7 @@ impl CliError {
         }
         let hint = e.hint().map(str::to_string).or_else(|| {
             e.status()
-                .map(|_| "run `flint info` to check the daemon".to_string())
+                .map(|_| "run `flintvm info` to check the daemon".to_string())
         });
         let mut err = CliError::new(e.to_string());
         err.hint = hint;

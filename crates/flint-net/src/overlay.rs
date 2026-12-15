@@ -1,5 +1,5 @@
 //! Named-network overlay: per-network overlay IPs (10.89.N.x) and the peer
-//! directory shared between flintd and each VM's userspace stack.
+//! directory shared between flintvmd and each VM's userspace stack.
 //!
 //! Each VM keeps its private slirp-compatible guest address (10.0.2.15/24). Its
 //! membership in a named network is a gateway-side mapping: DNS answers for
@@ -62,8 +62,8 @@ impl NetMember {
     }
 }
 
-/// The JSON file flintd writes to `vm_dir/net.json` and passes to flint-vmm via
-/// `--net-config`. flintd later pushes directory updates over the control
+/// The JSON file flintvmd writes to `vm_dir/net.json` and passes to flintvm-vmm via
+/// `--net-config`. flintvmd later pushes directory updates over the control
 /// socket as peers start and stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetConfigFile {
@@ -86,7 +86,7 @@ fn default_prefix() -> u8 {
     OVERLAY_PREFIX
 }
 
-/// Peer lookup table, updated live from flintd control pushes.
+/// Peer lookup table, updated live from flintvmd control pushes.
 #[derive(Debug, Clone)]
 pub struct PeerDirectory {
     self_ip: Ipv4Addr,
