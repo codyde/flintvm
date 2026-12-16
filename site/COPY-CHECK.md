@@ -289,3 +289,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - v0.3.3 version labels.
 - v0.3.4 version labels.
 - v0.3.5 version labels.
+- v0.3.6 version labels.
