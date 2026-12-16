@@ -893,7 +893,18 @@ fn symlink_planted_in_staging_is_not_followed() {
     std::os::unix::fs::symlink(&victim, dir.join("hello-agent.partial")).unwrap();
     let m =
         flintvm_plugin::manifest::parse(env.read("hello-agent/plugin.toml").as_bytes()).unwrap();
-    let err = flintvm_plugin::stage::stage_one(&m.artifacts[0], &env.fetcher, &dir).unwrap_err();
+    let err =
+        flintvm_plugin::stage::stage_one(&m.artifacts[0], &env.fetcher, &dir, &Default::default())
+            .unwrap_err();
+    assert_eq!(err.code, "staging_failed");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+    // The download's own partial file in staging too.
+    let dir = env.tmp.path().join("race2");
+    std::fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join("hello-agent.download.partial")).unwrap();
+    let err =
+        flintvm_plugin::stage::stage_one(&m.artifacts[0], &env.fetcher, &dir, &Default::default())
+            .unwrap_err();
     assert_eq!(err.code, "staging_failed");
     assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
 }
@@ -1092,4 +1103,77 @@ fn vm_limits_follow_settings() {
     assert!(flintvm_plugin::plan::grants(&p).contains("up to 8192 MiB of VM memory"));
     let e = plan(&[("host_name", "studio"), ("max_mem", "65536")]).unwrap_err();
     assert_eq!(e.code, "setting_invalid", "{e}");
+}
+
+/// A compressed `kind = "file"` artifact used as `${artifact.ID}`: the plan
+/// pins both files and the mode, argv gets the installed path, the summary
+/// shows the download and installed totals, and `--plan` verifies it all
+/// (decompressing in its temporary directory). An older flintvm says it is
+/// too old instead of listing fields it doesn't know.
+#[test]
+fn compressed_file_artifacts_in_the_plan() {
+    let env = Env::new();
+    let tool: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let zst = zstd::encode_all(&tool[..], 3).unwrap();
+    let sha = flintvm_plugin::trust::sha256_hex;
+    env.world
+        .server
+        .put("/hello-agent/artifacts/tool.zst", zst.clone());
+    let text = env
+        .read("hello-agent/plugin.toml")
+        .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"")
+        .replace(
+            "[config.title]",
+            &format!(
+                "[[artifacts]]\nid = \"tool\"\nkind = \"file\"\ntarget = \"aarch64-unknown-linux-musl\"\n\
+                 url = \"https://hello.example/hello-agent/artifacts/tool.zst\"\ncompression = \"zstd\"\n\
+                 sha256 = \"{}\"\nsize = {}\ndownload_sha256 = \"{}\"\ndownload_size = {}\nmode = \"0555\"\n\n[config.title]",
+                sha(&tool),
+                tool.len(),
+                sha(&zst),
+                zst.len()
+            ),
+        )
+        .replace(
+            "args = [\"serve\", \"--config\", \"${config_dir}/hello.toml\"]",
+            "args = [\"serve\", \"--config\", \"${config_dir}/hello.toml\", \"--tool\", \"${artifact.tool}\"]",
+        );
+    env.publish("/hello-agent/plugin.toml", &text, "hello-publisher");
+    let key = env.public("hello-publisher");
+
+    let mut req = env.request(HELLO_URL, Some(&key), &[]);
+    let e = env.resolve(&req).unwrap_err();
+    assert_eq!(e.code, "flintvm_too_old", "{e}");
+
+    req.flintvm_version = "0.3.8";
+    let out = env.resolve(&req).unwrap();
+    let v = out.verified.iter().find(|v| v.id == "tool").unwrap();
+    assert_eq!(
+        (v.bytes, v.detected.as_str()),
+        (tool.len() as u64, "file, 200000 bytes")
+    );
+    let a = out.plan.artifacts.iter().find(|a| a.id == "tool").unwrap();
+    assert_eq!(
+        (a.compression, a.download_size, a.mode.as_str()),
+        (Some("zstd"), Some(zst.len() as u64), "0555")
+    );
+    let argv = &out.plan.agents[0].argv;
+    assert!(
+        argv.last()
+            .unwrap()
+            .ends_with("plugins/hello-agent/releases/3/tool"),
+        "{argv:?}"
+    );
+    let file = out.plan.files.iter().find(|f| f.kind == "file").unwrap();
+    assert_eq!(file.mode, "0555");
+    let style = flintvm_plugin::render::Style { home: None };
+    let summary = flintvm_plugin::render::summary(&out.plan, &style);
+    assert!(summary.contains("once installed"), "{summary}");
+    assert!(
+        summary.contains("tool: file, 200000 bytes, sha256 ")
+            && summary.contains("mode 0555 (executable on this Mac)")
+            && summary.contains("zstd"),
+        "{summary}"
+    );
+    env.assert_nothing_staged();
 }

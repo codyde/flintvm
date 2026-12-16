@@ -6,6 +6,35 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Added
+
+- **Compressed plugin artifacts.** An artifact may declare
+  `compression = "zstd"` with `download_sha256`/`download_size` (the file as
+  served) as well as `sha256`/`size` (the decompressed file). flintvm
+  verifies the download before decompressing anything, stops at the declared
+  size, and verifies the result. The plan shows both sizes.
+- **Downloads resume and are not repeated.** Install and upgrade download
+  through `~/.flintvm/plugins/.downloads/` (by SHA-256): an interrupted
+  download resumes where it stopped (HTTP range request) the next time. An
+  artifact identical to one in an installed release (an unchanged guest
+  image) is taken from there and re-verified instead of downloaded; before,
+  every upgrade downloaded every artifact again.
+- **Sparse images.** Guest images and files are written with holes for
+  blocks of zeros, so a mostly empty 5 GiB ext4 image takes only the space
+  its data needs.
+- **`kind = "file"` artifacts** (bytes checked by size and SHA-256 only,
+  installed read-only with a declared `mode`, never run by flintvm) and
+  **`${artifact.ID}`**, an artifact's installed path, in service args, env
+  and config files: for a Linux binary a service copies into guests, say.
+  The plan shows "file, N bytes, sha256 …, mode …".
+- These need `min_flintvm = "0.3.8"`; `plugin sign` and the manifest checks
+  refuse less, and every new field is validated. flintvm 0.3.7 and older
+  refuse such manifests while reading them, before downloading anything.
+  From 0.3.8, a manifest that needs a newer flintvm is refused with "needs
+  flintvm X or newer" before its fields are parsed.
+- `scripts/plugin-sign.sh hash` streams (large images) and prints all four
+  fields for a `.zst` file.
+
 ## [0.3.7] - 2026-12-16
 
 ### Fixed

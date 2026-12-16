@@ -30,6 +30,8 @@ sha2 = "0.10"
 tempfile = "3"
 toml = "1"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# Compressed artifacts (same version as flint-image).
+zstd = "0.13"
 
 # Signing (`flintvm plugin sign`, `index add`).
 minisign = "0.11"

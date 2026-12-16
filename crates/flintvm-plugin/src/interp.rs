@@ -9,6 +9,8 @@ pub enum Ref {
     ConfigDir,
     Config(String),
     Auth(String),
+    /// The installed path of an artifact.
+    Artifact(String),
 }
 
 impl std::fmt::Display for Ref {
@@ -19,6 +21,7 @@ impl std::fmt::Display for Ref {
             Ref::ConfigDir => f.write_str("${config_dir}"),
             Ref::Config(k) => write!(f, "${{config.{k}}}"),
             Ref::Auth(k) => write!(f, "${{auth.{k}}}"),
+            Ref::Artifact(k) => write!(f, "${{artifact.{k}}}"),
         }
     }
 }
@@ -48,13 +51,14 @@ fn parse_ref(inner: &str) -> Result<Ref, String> {
     match ns {
         "config" if crate::text::is_setting_key(key) => Ok(Ref::Config(key.into())),
         "auth" if crate::text::is_id(key) => Ok(Ref::Auth(key.into())),
+        "artifact" if crate::text::is_id(key) => Ok(Ref::Artifact(key.into())),
         _ => Err(unknown(inner)),
     }
 }
 
 fn unknown(inner: &str) -> String {
     format!(
-        "${{{}}} is not a known reference; use ${{run}}, ${{state}}, ${{config_dir}}, ${{config.KEY}} or ${{auth.OUTPUT}}",
+        "${{{}}} is not a known reference; use ${{run}}, ${{state}}, ${{config_dir}}, ${{config.KEY}}, ${{artifact.ID}} or ${{auth.OUTPUT}}",
         crate::text::escape(inner)
     )
 }

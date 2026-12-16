@@ -32,7 +32,7 @@ use crate::hooks::crash_at;
 use crate::keychain::{self, SecretStore};
 use crate::launchd::{self, JobState, Launchd};
 use crate::launcher;
-use crate::manifest::{self, ArtifactKind, Manifest};
+use crate::manifest::{self, Manifest};
 use crate::plan::{self, Plan};
 use crate::resolve::{self, Request, Resolved};
 use crate::state::{self, InstallState, Installed, Journal, Layout, Receipt, Step, Store};
@@ -231,26 +231,33 @@ fn stage_release(
     let staging = layout.staging(m.release);
     fsx::remove_tree(&staging)?;
     fsx::private_dir(&staging)?;
-    stage::stage_all(&m.artifacts, fetcher, &staging, &mut |p| match p {
-        stage::Progress::Downloading {
-            artifact,
-            index,
-            total,
-        } => ui.say(&format!("Downloading {} ({index}/{total})", artifact.id)),
-        stage::Progress::Verified(v) => ui.say(&format!(
-            "Verified {}: {} bytes, sha256 match, {}",
-            v.id, v.bytes, v.detected
-        )),
-    })?;
+    let cache = download_cache(layout);
+    let releases = layout.releases();
+    let sources = stage::Sources {
+        cache: Some(&cache),
+        releases: Some(&releases),
+    };
+    stage::stage_all(
+        &m.artifacts,
+        fetcher,
+        &staging,
+        &sources,
+        &mut |p| match p {
+            stage::Progress::Downloading {
+                artifact,
+                index,
+                total,
+            } => ui.say(&format!("Getting {} ({index}/{total})", artifact.id)),
+            stage::Progress::Verified(v) => ui.say(&verified_line(v)),
+        },
+    )?;
     use std::os::unix::fs::PermissionsExt;
     for a in &m.artifacts {
-        let mode = if a.kind == ArtifactKind::Executable {
-            0o500
-        } else {
-            0o400
-        };
-        std::fs::set_permissions(staging.join(&a.id), std::fs::Permissions::from_mode(mode))
-            .map_err(|e| Error::new(code::STAGING_FAILED, e.to_string()))?;
+        std::fs::set_permissions(
+            staging.join(&a.id),
+            std::fs::Permissions::from_mode(a.file_mode()),
+        )
+        .map_err(|e| Error::new(code::STAGING_FAILED, e.to_string()))?;
     }
     fsx::write_atomic(&staging.join("manifest.toml"), &r.bytes, 0o400)?;
     fsx::write_atomic(&staging.join("manifest.toml.minisig"), &r.signature, 0o400)?;
@@ -263,7 +270,35 @@ fn stage_release(
     if let Ok(d) = std::fs::File::open(layout.releases()) {
         let _ = d.sync_all();
     }
+    stage::forget_downloads(&cache, &m.artifacts);
     Ok(())
+}
+
+/// `~/.flintvm/plugins/.downloads`: verified and partial downloads, by
+/// sha256, shared by `install --plan` and installs (see `stage`).
+pub fn download_cache(layout: &Layout) -> PathBuf {
+    layout
+        .root
+        .parent()
+        .unwrap_or(&layout.root)
+        .join(".downloads")
+}
+
+/// `Verified hatchway-image: 5.0 GiB, sha256 match, ext4 disk image (download, 1.2 GiB)`.
+pub fn verified_line(v: &stage::Verified) -> String {
+    let from = match v.source.as_str() {
+        "download" | "resumed download" => {
+            format!("{}, {}", v.source, crate::render::size(v.downloaded))
+        }
+        "download cache" => "from the download cache, nothing downloaded".into(),
+        s => format!("from {s}, nothing downloaded"),
+    };
+    format!(
+        "Verified {}: {}, sha256 match, {} ({from})",
+        v.id,
+        crate::render::size(v.bytes),
+        v.detected
+    )
 }
 
 fn daemon(mc: &Machine) -> flint_client::Client {

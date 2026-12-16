@@ -18,6 +18,20 @@ pub trait Fetch {
     /// Returns the number of bytes written.
     fn fetch(&self, url: &HttpsUrl, max: u64, out: &mut dyn Write) -> Result<u64>;
 
+    /// Resume: stream the body of `url` from byte `from` on into `out` (at
+    /// most `max` bytes). `Ok(None)`, having written nothing, when the server
+    /// (or this fetcher) can't serve a range; the caller then fetches it all.
+    fn fetch_from(
+        &self,
+        url: &HttpsUrl,
+        from: u64,
+        max: u64,
+        out: &mut dyn Write,
+    ) -> Result<Option<u64>> {
+        let _ = (url, from, max, out);
+        Ok(None)
+    }
+
     /// Fetch a small body into memory.
     fn fetch_bytes(&self, url: &HttpsUrl, max: u64) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
@@ -193,15 +207,57 @@ impl HttpsFetcher {
 
 impl Fetch for HttpsFetcher {
     fn fetch(&self, url: &HttpsUrl, max: u64, out: &mut dyn Write) -> Result<u64> {
-        let failed = |why: String| {
-            Error::new(code::FETCH_FAILED, format!("cannot fetch {url}: {why}"))
-                .hint("check the URL and your network; nothing was installed")
-        };
         let resp = self
             .agent
             .get(url.as_str())
             .call()
-            .map_err(|e| failed(text::escape(&e.to_string())))?;
+            .map_err(|e| failed(url, text::escape(&e.to_string())))?;
+        stream(url, resp, 200, max, out)
+    }
+
+    fn fetch_from(
+        &self,
+        url: &HttpsUrl,
+        from: u64,
+        max: u64,
+        out: &mut dyn Write,
+    ) -> Result<Option<u64>> {
+        let resp = self
+            .agent
+            .get(url.as_str())
+            .header("range", format!("bytes={from}-"))
+            .call()
+            .map_err(|e| failed(url, text::escape(&e.to_string())))?;
+        // 206 for exactly the range asked; anything else (a 200 with the
+        // whole body, say): start over.
+        let resumes = resp.status().as_u16() == 206
+            && resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|r| r.starts_with(&format!("bytes {from}-")));
+        if !resumes {
+            return Ok(None);
+        }
+        stream(url, resp, 206, max, out).map(Some)
+    }
+}
+
+fn failed(url: &HttpsUrl, why: String) -> Error {
+    Error::new(code::FETCH_FAILED, format!("cannot fetch {url}: {why}"))
+        .hint("check the URL and your network; nothing was installed")
+}
+
+/// Check the response and stream its body (at most `max` bytes) into `out`.
+fn stream(
+    url: &HttpsUrl,
+    resp: ureq::http::Response<ureq::Body>,
+    want: u16,
+    max: u64,
+    out: &mut dyn Write,
+) -> Result<u64> {
+    let failed = |why: String| failed(url, why);
+    {
         let status = resp.status();
         if status.is_redirection() {
             let to = resp
@@ -215,7 +271,7 @@ impl Fetch for HttpsFetcher {
             )
             .hint("plugin manifests and artifacts must be served at their exact URL; ask the publisher to pin the final URL"));
         }
-        if status.as_u16() != 200 {
+        if status.as_u16() != want {
             return Err(failed(format!("HTTP {}", status.as_u16())));
         }
         if let Some(len) = resp

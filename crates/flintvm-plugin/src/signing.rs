@@ -737,6 +737,54 @@ mod tests {
         assert!(export_secret(&k, &out).is_err());
     }
 
+    /// `plugin sign` checks compressed artifacts like install will: a
+    /// manifest missing the compressed file's hash or size, or still at
+    /// min_flintvm 0.3.7, is not signed (and nothing is written).
+    #[test]
+    fn signing_validates_compressed_artifacts() {
+        let fixture = include_str!("../../../tests/fixtures/plugins/hatchway/plugin.toml");
+        let k = Key::from_secret(
+            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                .unwrap()
+                .sk,
+            Source::Env,
+            "example.hatchway",
+        )
+        .unwrap();
+        let h = "2".repeat(64);
+        let ok = fixture.replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"").replace(
+            "sha256 = \"9b9ab04cdbc7ff9ea6cb97c94aca6202c8dd4881513eb0a5b720cca900ad18ff\"\nsize = 2048",
+            &format!(
+                "sha256 = \"9b9ab04cdbc7ff9ea6cb97c94aca6202c8dd4881513eb0a5b720cca900ad18ff\"\nsize = 2048\ncompression = \"zstd\"\ndownload_sha256 = \"{h}\"\ndownload_size = 512"
+            ),
+        );
+        assert_ne!(ok, fixture, "the image block was edited");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        for (text, want) in [
+            (
+                ok.replace("download_size = 512", ""),
+                Some("needs download_sha256 and download_size"),
+            ),
+            (
+                ok.replace("min_flintvm = \"0.3.8\"", "min_flintvm = \"0.3.7\""),
+                Some("must be at least \"0.3.8\""),
+            ),
+            (ok.clone(), None),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let _ = std::fs::remove_file(sig_path(&path));
+            match (sign_manifest(&path, None, &k), want) {
+                (Err(e), Some(w)) => {
+                    assert!(e.message.contains(w), "{e}");
+                    assert!(!sig_path(&path).exists(), "nothing signed");
+                }
+                (Ok(_), None) => assert!(sig_path(&path).exists()),
+                (r, w) => panic!("{w:?}: {:?}", r.map(|s| s.manifest)),
+            }
+        }
+    }
+
     #[test]
     fn dates_render_as_rfc3339() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");

@@ -161,7 +161,32 @@ pub struct Publisher {
 pub enum ArtifactKind {
     Executable,
     GuestExt4,
+    /// Arbitrary bytes (e.g. a Linux binary a service copies into guests),
+    /// checked by sha256 and size only. Never executable on this Mac unless
+    /// its `mode` says so.
+    File,
 }
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArtifactKind::Executable => "executable",
+            ArtifactKind::GuestExt4 => "guest-ext4",
+            ArtifactKind::File => "file",
+        }
+    }
+}
+
+/// How an artifact is compressed for download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Compression {
+    Zstd,
+}
+
+/// The first flintvm that reads compressed and `file` artifacts and
+/// `${artifact.ID}`; manifests using them must say at least this.
+pub const ARTIFACT_FEATURES_SINCE: &str = "0.3.8";
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -170,9 +195,50 @@ pub struct Artifact {
     pub kind: ArtifactKind,
     pub target: String,
     pub url: String,
+    /// SHA-256 of the installed file (after decompression).
     pub sha256: String,
-    /// Exact size in bytes. Optional; when present, downloads stop at it.
+    /// Exact size in bytes of the installed file. Optional for uncompressed
+    /// artifacts (downloads stop at it when present); required when
+    /// compressed.
     pub size: Option<u64>,
+    /// `zstd`: the URL serves a zstd stream of the file. Then
+    /// `download_sha256` and `download_size` pin the compressed bytes.
+    #[serde(default)]
+    pub compression: Option<Compression>,
+    #[serde(default)]
+    pub download_sha256: Option<String>,
+    #[serde(default)]
+    pub download_size: Option<u64>,
+    /// `kind = "file"` only: the installed mode, read and execute bits only
+    /// (default `0400`).
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+impl Artifact {
+    /// What the URL serves: (sha256, exact size if pinned).
+    pub fn download(&self) -> (&str, Option<u64>) {
+        match self.compression {
+            Some(_) => (
+                self.download_sha256.as_deref().unwrap_or(""),
+                self.download_size,
+            ),
+            None => (&self.sha256, self.size),
+        }
+    }
+
+    /// The installed file's mode.
+    pub fn file_mode(&self) -> u32 {
+        match self.kind {
+            ArtifactKind::Executable => 0o500,
+            ArtifactKind::GuestExt4 => 0o400,
+            ArtifactKind::File => self
+                .mode
+                .as_deref()
+                .and_then(|m| u32::from_str_radix(m, 8).ok())
+                .unwrap_or(0o400),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -766,6 +832,18 @@ pub fn validate(m: &Manifest) -> Result<()> {
             ));
         }
     }
+    // Last, so a mistake in what needs it is reported first.
+    if let Some(why) = artifact_features(m) {
+        let since = semver::Version::parse(ARTIFACT_FEATURES_SINCE).expect("static");
+        if semver("min_flintvm", &m.min_flintvm)? < since {
+            return Err(Error::field(
+                "min_flintvm",
+                format!(
+                    "must be at least \"{ARTIFACT_FEATURES_SINCE}\": {why} needs flintvm {ARTIFACT_FEATURES_SINCE} (older flintvm refuses this manifest)"
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -803,22 +881,97 @@ fn validate_publisher(p: &Publisher) -> Result<()> {
     Ok(())
 }
 
+fn hex64(field: &str, v: &str) -> Result<()> {
+    if v.len() != 64
+        || !v
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(Error::field(field, "must be 64 lowercase hex characters"));
+    }
+    Ok(())
+}
+
 fn validate_artifact(f: &str, a: &Artifact) -> Result<()> {
     id(&format!("{f}.id"), &a.id)?;
     let want = match a.kind {
-        ArtifactKind::Executable => HOST_TARGET,
-        ArtifactKind::GuestExt4 => GUEST_TARGET,
+        ArtifactKind::Executable => Some(HOST_TARGET),
+        ArtifactKind::GuestExt4 => Some(GUEST_TARGET),
+        // A file is only bytes; its target is what it is built for.
+        ArtifactKind::File => None,
     };
-    if a.target != want {
+    if a.kind == ArtifactKind::File {
+        let ok = !a.target.is_empty()
+            && a.target.len() <= 64
+            && a.target.bytes().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.')
+            });
+        if !ok {
+            return Err(Error::field(
+                &format!("{f}.target"),
+                "must be 1-64 characters: a-z, 0-9, '-', '_' or '.' (e.g. aarch64-unknown-linux-musl, or any)",
+            ));
+        }
+    }
+    if let Some(m) = &a.mode {
+        if a.kind != ArtifactKind::File {
+            return Err(Error::field(
+                &format!("{f}.mode"),
+                "is only for kind = \"file\" (executables are 0500, guest images 0400)",
+            ));
+        }
+        let ok = m.len() == 4
+            && m.starts_with('0')
+            && u32::from_str_radix(m, 8).is_ok_and(|v| v & !0o555 == 0 && v & 0o400 != 0);
+        if !ok {
+            return Err(Error::field(
+                &format!("{f}.mode"),
+                format!(
+                    "{:?} must be octal like \"0444\" or \"0555\": read and execute bits only, readable by you",
+                    text::escape(m)
+                ),
+            ));
+        }
+    }
+    match (a.compression, &a.download_sha256, a.download_size) {
+        (Some(Compression::Zstd), Some(sha), Some(size)) => {
+            hex64(&format!("{f}.download_sha256"), sha)?;
+            if size == 0 {
+                return Err(Error::field(
+                    &format!("{f}.download_size"),
+                    "must be greater than 0",
+                ));
+            }
+            if a.size.is_none() {
+                return Err(Error::field(
+                    &format!("{f}.size"),
+                    "is required with compression: the exact size of the decompressed file",
+                ));
+            }
+        }
+        (Some(_), _, _) => {
+            return Err(Error::field(
+                &format!("{f}.compression"),
+                "needs download_sha256 and download_size (the compressed file) as well as sha256 and size (the decompressed one)",
+            ));
+        }
+        (None, None, None) => {}
+        (None, _, _) => {
+            return Err(Error::field(
+                &format!("{f}.download_sha256"),
+                "download_sha256 and download_size are only for compressed artifacts (compression = \"zstd\")",
+            ));
+        }
+    }
+    if let Some(want) = want
+        && a.target != want
+    {
         return Err(Error::new(
             code::PLATFORM_UNSUPPORTED,
             format!(
                 "{f}.target: {:?} is not supported for kind {}; flintvm v1 runs {want}",
                 text::escape(&a.target),
-                match a.kind {
-                    ArtifactKind::Executable => "executable",
-                    ArtifactKind::GuestExt4 => "guest-ext4",
-                }
+                a.kind.as_str()
             ),
         )
         .hint(
@@ -826,17 +979,7 @@ fn validate_artifact(f: &str, a: &Artifact) -> Result<()> {
         ));
     }
     HttpsUrl::field(&format!("{f}.url"), &a.url)?;
-    if a.sha256.len() != 64
-        || !a
-            .sha256
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
-        return Err(Error::field(
-            &format!("{f}.sha256"),
-            "must be 64 lowercase hex characters",
-        ));
-    }
+    hex64(&format!("{f}.sha256"), &a.sha256)?;
     if a.size == Some(0) {
         return Err(Error::field(&format!("{f}.size"), "must be greater than 0"));
     }
@@ -980,6 +1123,12 @@ fn template(m: &Manifest, field: &str, value: &str, usage: Use) -> Result<()> {
                     ),
                 ));
             }
+            Ref::Artifact(a) if m.artifact(a).is_none() => {
+                return Err(Error::field(
+                    field,
+                    format!("${{artifact.{a}}} names an artifact that is not declared"),
+                ));
+            }
             Ref::Auth(out) => {
                 if usage != Use::FileData {
                     return Err(Error::field(
@@ -1036,10 +1185,16 @@ fn validate_service(m: &Manifest, f: &str, s: &Service) -> Result<()> {
     id(&format!("{f}.id"), &s.id)?;
     match m.artifact(&s.artifact) {
         Some(a) if a.kind == ArtifactKind::Executable => {}
-        Some(_) => {
+        Some(a) => {
             return Err(Error::field(
                 &format!("{f}.artifact"),
-                format!("{:?} is a guest image, not a host executable", s.artifact),
+                match a.kind {
+                    ArtifactKind::File => format!(
+                        "{:?} is a file artifact, not a host executable (flintvm never runs files)",
+                        s.artifact
+                    ),
+                    _ => format!("{:?} is a guest image, not a host executable", s.artifact),
+                },
             ));
         }
         None => {
@@ -1478,6 +1633,71 @@ fn data(m: &Manifest, f: &str, v: &toml::Value, depth: usize) -> Result<()> {
 }
 
 /// Check that this flintvm can run the manifest at all.
+/// What in `m` needs flintvm 0.3.8, if anything.
+fn artifact_features(m: &Manifest) -> Option<&'static str> {
+    if m.artifacts.iter().any(|a| a.compression.is_some()) {
+        return Some("a compressed artifact");
+    }
+    if m.artifacts.iter().any(|a| a.kind == ArtifactKind::File) {
+        return Some("a kind = \"file\" artifact");
+    }
+    fn data_refs(v: &toml::Value) -> bool {
+        match v {
+            toml::Value::String(s) => {
+                interp::refs(s).is_ok_and(|r| r.iter().any(|r| matches!(r, Ref::Artifact(_))))
+            }
+            toml::Value::Array(a) => a.iter().any(data_refs),
+            toml::Value::Table(t) => t.values().any(data_refs),
+            _ => false,
+        }
+    }
+    let strings = m
+        .services
+        .iter()
+        .flat_map(|s| s.args.iter().chain(s.env.values()));
+    let in_strings = strings
+        .map(|s| toml::Value::String(s.clone()))
+        .any(|v| data_refs(&v));
+    if in_strings
+        || m.files
+            .iter()
+            .any(|f| data_refs(&toml::Value::Table(f.data.clone())))
+    {
+        return Some("${artifact.ID}");
+    }
+    None
+}
+
+/// Before parsing a manifest strictly: if it says it needs a newer flintvm,
+/// say so, instead of failing on fields this flintvm doesn't know yet.
+pub fn require_flintvm(bytes: &[u8], flintvm_version: &str) -> Result<()> {
+    let Some(table) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(s).ok())
+    else {
+        return Ok(());
+    };
+    let text = |k: &str| table.get(k).and_then(toml::Value::as_str).unwrap_or("");
+    let (Ok(need), Ok(have)) = (
+        semver::Version::parse(text("min_flintvm")),
+        semver::Version::parse(flintvm_version),
+    ) else {
+        return Ok(());
+    };
+    if semver::Version::new(have.major, have.minor, have.patch) < need {
+        return Err(Error::new(
+            code::FLINTVM_TOO_OLD,
+            format!(
+                "{} {} needs flintvm {need} or newer; this is flintvm {have}",
+                text::escape(text("name")),
+                text::escape(text("version"))
+            ),
+        )
+        .hint("upgrade flintvm: curl -fsSL https://flint.hatchway.run/install.sh | sh"));
+    }
+    Ok(())
+}
+
 pub fn check_compat(m: &Manifest, flintvm_version: &str) -> Result<()> {
     if m.plugin_api != PLUGIN_API {
         return Err(Error::new(
@@ -1537,6 +1757,146 @@ mod tests {
 
     fn err(text: &str) -> Error {
         check(text).expect_err("manifest should be rejected")
+    }
+
+    /// HATCHWAY at min_flintvm 0.3.8 with `block` added as an artifact.
+    fn with_artifact(block: &str) -> String {
+        HATCHWAY
+            .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"")
+            .replace(
+                "[config.host_name]",
+                &format!("[[artifacts]]\n{block}\n\n[config.host_name]"),
+            )
+    }
+
+    const H: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn compressed_artifacts_pin_both_files() {
+        let ok = format!(
+            "id = \"img2\"\nkind = \"guest-ext4\"\ntarget = \"aarch64-unknown-linux\"\nurl = \"https://h.example/i.zst\"\nsha256 = \"{H}\"\nsize = 5368709120\ncompression = \"zstd\"\ndownload_sha256 = \"{H}\"\ndownload_size = 1288490188"
+        );
+        let m = check(&with_artifact(&ok)).unwrap();
+        let a = m.artifact("img2").unwrap();
+        assert_eq!(a.download(), (H, Some(1_288_490_188)));
+        for (drop, want) in [
+            (
+                "download_sha256 = \"{H}\"\n",
+                "needs download_sha256 and download_size",
+            ),
+            (
+                "download_size = 1288490188",
+                "needs download_sha256 and download_size",
+            ),
+            ("size = 5368709120\n", "is required with compression"),
+        ] {
+            let e = err(&with_artifact(&ok.replace(&drop.replace("{H}", H), "")));
+            assert!(e.message.contains(want), "without {drop:?}: {e}");
+        }
+        let e = err(&with_artifact(&ok.replace("\"zstd\"", "\"gzip\"")));
+        assert!(e.message.contains("unknown variant"), "{e}");
+        let e = err(&with_artifact(&ok.replace("compression = \"zstd\"\n", "")));
+        assert!(e.message.contains("only for compressed artifacts"), "{e}");
+        let e = err(&with_artifact(&ok.replace(
+            &format!("download_sha256 = \"{H}\""),
+            "download_sha256 = \"ABC\"",
+        )));
+        assert!(
+            e.message
+                .contains("download_sha256: must be 64 lowercase hex"),
+            "{e}"
+        );
+        // Older floors are refused: flintvm 0.3.7 can't read this.
+        let e =
+            err(&with_artifact(&ok).replace("min_flintvm = \"0.3.8\"", "min_flintvm = \"0.3.7\""));
+        assert!(
+            e.message
+                .contains("must be at least \"0.3.8\": a compressed artifact"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn file_artifacts_and_artifact_references() {
+        let file = format!(
+            "id = \"guest-tool\"\nkind = \"file\"\ntarget = \"aarch64-unknown-linux-musl\"\nurl = \"https://h.example/t\"\nsha256 = \"{H}\"\nsize = 10\nmode = \"0444\""
+        );
+        let m = check(&with_artifact(&file)).unwrap();
+        assert_eq!(m.artifact("guest-tool").unwrap().file_mode(), 0o444);
+        let no_mode = check(&with_artifact(&file.replace("mode = \"0444\"", ""))).unwrap();
+        assert_eq!(no_mode.artifact("guest-tool").unwrap().file_mode(), 0o400);
+        for bad in ["0644", "4555", "0044", "444", "0x44"] {
+            let e = err(&with_artifact(&file.replace("0444", bad)));
+            assert!(
+                e.message.contains("read and execute bits only"),
+                "{bad}: {e}"
+            );
+        }
+        let e = err(&with_artifact(
+            &file.replace("aarch64-unknown-linux-musl", "Linux ARM"),
+        ));
+        assert!(e.message.contains("target"), "{e}");
+        // mode is only for files; a file is never a service program.
+        let e = err(&HATCHWAY.replace(
+            "kind = \"guest-ext4\"",
+            "kind = \"guest-ext4\"\nmode = \"0444\"",
+        ));
+        assert!(e.message.contains("only for kind = \"file\""), "{e}");
+        let file_service = with_artifact(&file).replace(
+            "args = [\"--plugin-api\"",
+            "artifact = \"guest-tool\"\nargs = [\"--plugin-api\"",
+        );
+        if let Err(e) = check(&file_service) {
+            assert!(
+                e.message.contains("file artifact, not a host executable")
+                    || e.message.contains("duplicate key"),
+                "{e}"
+            );
+        }
+        // ${artifact.ID} in args: the artifact must exist; needs 0.3.8.
+        let uses = |id: &str| {
+            HATCHWAY.replacen(
+                "env = { RUST_LOG = \"${config.log_level}\" }",
+                &format!(
+                    "env = {{ RUST_LOG = \"${{config.log_level}}\", TOOL = \"${{artifact.{id}}}\" }}"
+                ),
+                1,
+            )
+        };
+        let e = err(&uses("nope"));
+        assert!(
+            e.message
+                .contains("${artifact.nope} names an artifact that is not declared"),
+            "{e}"
+        );
+        let e = err(&uses("runner"));
+        assert!(
+            e.message
+                .contains("must be at least \"0.3.8\": ${artifact.ID}"),
+            "{e}"
+        );
+        check(&uses("runner").replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\""))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_manifest_for_a_newer_flintvm_says_so_before_strict_parsing() {
+        let future = HATCHWAY
+            .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.9.0\"")
+            .replace(
+                "kind = \"guest-ext4\"",
+                "kind = \"guest-ext4\"\nsome_future_field = 1",
+            );
+        assert!(parse(future.as_bytes()).is_err(), "strict parse fails");
+        let e = require_flintvm(future.as_bytes(), "0.3.8").unwrap_err();
+        assert_eq!(e.code, code::FLINTVM_TOO_OLD);
+        assert!(
+            e.message
+                .contains("needs flintvm 0.9.0 or newer; this is flintvm 0.3.8"),
+            "{e}"
+        );
+        require_flintvm(future.as_bytes(), "0.9.0").unwrap();
+        require_flintvm(HATCHWAY.as_bytes(), "0.3.8-dev").unwrap();
     }
 
     #[test]

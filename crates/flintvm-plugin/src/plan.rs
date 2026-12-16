@@ -235,8 +235,19 @@ pub struct PlanArtifact {
     pub kind: &'static str,
     pub target: String,
     pub url: String,
+    /// The installed file's sha256 and size.
     pub sha256: String,
     pub size: Option<u64>,
+    /// `zstd` when the URL serves it compressed; then the download's own
+    /// sha256 and size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_size: Option<u64>,
+    /// The installed mode (e.g. `0500` for executables).
+    pub mode: String,
 }
 
 /// Everything besides the manifest that shapes a plan.
@@ -396,6 +407,8 @@ struct Vars {
     config_dir: String,
     settings: BTreeMap<String, Value>,
     auth: BTreeMap<String, serde_json::Value>,
+    /// Artifact ID → installed path.
+    artifacts: BTreeMap<String, String>,
 }
 
 impl Vars {
@@ -405,6 +418,7 @@ impl Vars {
             Ref::State => Some(Value::Str(self.state.clone())),
             Ref::ConfigDir => Some(Value::Str(self.config_dir.clone())),
             Ref::Config(k) => self.settings.get(k).cloned(),
+            Ref::Artifact(id) => self.artifacts.get(id).cloned().map(Value::Str),
             Ref::Auth(_) => None,
         }
     }
@@ -621,6 +635,11 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect(),
         auth: inp.auth_outputs.clone(),
+        artifacts: m
+            .artifacts
+            .iter()
+            .map(|a| (a.id.clone(), path_str(&release_dir.join(&a.id))))
+            .collect(),
     };
     let exe = |artifact: &str| path_str(&release_dir.join(artifact));
 
@@ -643,6 +662,18 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
             path: exe(&a.id),
             kind: "executable",
             mode: "0500".into(),
+            artifact: Some(a.id.clone()),
+            sha256: Some(a.sha256.clone()),
+            format: None,
+            content: None,
+            pending: vec![],
+        });
+    }
+    for a in m.artifacts.iter().filter(|a| a.kind == ArtifactKind::File) {
+        files.push(PlanFile {
+            path: exe(&a.id),
+            kind: "file",
+            mode: format!("{:04o}", a.file_mode()),
             artifact: Some(a.id.clone()),
             sha256: Some(a.sha256.clone()),
             format: None,
@@ -1003,14 +1034,15 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
             .iter()
             .map(|a| PlanArtifact {
                 id: a.id.clone(),
-                kind: match a.kind {
-                    ArtifactKind::Executable => "executable",
-                    ArtifactKind::GuestExt4 => "guest-ext4",
-                },
+                kind: a.kind.as_str(),
                 target: a.target.clone(),
                 url: a.url.clone(),
                 sha256: a.sha256.clone(),
                 size: a.size,
+                compression: a.compression.map(|_| "zstd"),
+                download_sha256: a.download_sha256.clone(),
+                download_size: a.download_size,
+                mode: format!("{:04o}", a.file_mode()),
             })
             .collect(),
     })
@@ -1238,6 +1270,7 @@ mod tests {
                 Value::Str("a\"\n[evil]\nx = 1".into()),
             )]),
             auth: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
         };
         let mut pending = Vec::new();
         let data: toml::Value = toml::from_str::<toml::Table>(
@@ -1260,6 +1293,7 @@ mod tests {
             config_dir: "/c".into(),
             settings: BTreeMap::from([("n".to_string(), Value::Int(4))]),
             auth: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
         };
         let mut pending = Vec::new();
         let data: toml::Value = toml::from_str::<toml::Table>(
@@ -1283,6 +1317,7 @@ mod tests {
             config_dir: "/c".into(),
             settings: BTreeMap::new(),
             auth: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
         };
         let err = vars
             .string("services.a.args[1]", "${run}/c.sock", &mut Vec::new())
