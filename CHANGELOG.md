@@ -19,9 +19,9 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
   artifact identical to one in an installed release (an unchanged guest
   image) is taken from there and re-verified instead of downloaded; before,
   every upgrade downloaded every artifact again.
-- **Sparse images.** Guest images and files are written with holes for
-  blocks of zeros, so a mostly empty 5 GiB ext4 image takes only the space
-  its data needs.
+- **Sparse images.** Guest images and files are written with holes for runs
+  of zeros (on APFS, runs of about 16 MiB or more), so a mostly empty 5 GiB
+  ext4 image takes about the space its data needs.
 - **`kind = "file"` artifacts** (bytes checked by size and SHA-256 only,
   installed read-only with a declared `mode`, never run by flintvm) and
   **`${artifact.ID}`**, an artifact's installed path, in service args, env

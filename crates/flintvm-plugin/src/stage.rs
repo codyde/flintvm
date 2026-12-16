@@ -14,7 +14,10 @@
 //! * An artifact identical to one in an earlier release (same sha256) is
 //!   taken from there, not downloaded.
 //! * Guest images and other files are written sparse: runs of zeros become
-//!   holes, so a mostly empty 5 GiB ext4 image takes little disk.
+//!   holes, so a mostly empty 5 GiB ext4 image takes little disk. (APFS only
+//!   keeps holes of about 16 MiB or more, and only inside a file that already
+//!   has its final size: decompression sizes the file first. ext4's free
+//!   space comes in long runs, so images still shrink to about their data.)
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -493,7 +496,13 @@ fn decompress(a: &Artifact, download: &Path, out: &File, size: u64) -> Result<(u
             format!("artifact {}: cannot start decompressing: {e}", a.id),
         )
     })?;
-    let mut sink = Sink::new(out, size, a.kind != ArtifactKind::Executable);
+    let sparse = a.kind != ArtifactKind::Executable;
+    if sparse {
+        // The final size up front: APFS keeps holes only inside the file.
+        out.set_len(size)
+            .map_err(|e| staging_error("cannot size the decompressed file", e))?;
+    }
+    let mut sink = Sink::new(out, size, sparse);
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = match dec.read(&mut buf) {
@@ -730,9 +739,10 @@ mod tests {
         }
     }
 
-    /// A 4 MiB "ext4 image": the magic, some data, the rest zeros.
+    /// A 64 MiB "ext4 image": the magic, some data, the rest zeros (big
+    /// enough for APFS, which keeps only holes of ~16 MiB or more).
     fn image() -> Vec<u8> {
-        let mut img = vec![0u8; 4 << 20];
+        let mut img = vec![0u8; 64 << 20];
         img[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2].copy_from_slice(&0xef53u16.to_le_bytes());
         for (i, b) in img[1 << 20..(1 << 20) + 300_000].iter_mut().enumerate() {
             *b = (i as u32).wrapping_mul(2_654_435_761).to_be_bytes()[0] | 1;
@@ -772,8 +782,8 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let blocks = std::fs::metadata(&path).unwrap().blocks() * 512;
         assert!(
-            blocks < 1 << 20,
-            "{blocks} bytes allocated for a mostly empty 4 MiB image"
+            blocks < 8 << 20,
+            "{blocks} bytes allocated for a mostly empty 64 MiB image"
         );
         // Only the image is left: the download is gone.
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();

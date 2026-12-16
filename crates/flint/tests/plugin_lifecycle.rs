@@ -1915,11 +1915,12 @@ fn compressed_file_artifacts_resume_and_are_reused() {
     // SAFETY: the harness runs tests one at a time.
     unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_VERSION", "0.3.8") };
     let lab = Lab::new();
-    // ~1 MiB: incompressible bytes, then zeros (sparse once installed).
+    // 400 KB of incompressible bytes, then 40 MiB of zeros (sparse once
+    // installed; APFS keeps only holes of ~16 MiB or more).
     let mut tool: Vec<u8> = (0..400_000u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
-    tool.extend(std::iter::repeat_n(0u8, 640 * 1024));
+    tool.extend(std::iter::repeat_n(0u8, 40 << 20));
     let zst = zstd::encode_all(&tool[..], 3).unwrap();
     let sha = |b: &[u8]| flintvm_plugin::trust::sha256_hex(b);
     let rel = "hello-agent/artifacts/guest-tool.zst";
@@ -2012,7 +2013,7 @@ fn compressed_file_artifacts_resume_and_are_reused() {
     let meta = std::fs::metadata(&path).unwrap();
     assert_eq!(meta.len(), tool.len() as u64);
     assert!(
-        meta.blocks() * 512 < meta.len() - 512 * 1024,
+        meta.blocks() * 512 < 8 << 20,
         "zeros are holes: {} blocks for {} bytes",
         meta.blocks(),
         meta.len()

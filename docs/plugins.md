@@ -136,9 +136,10 @@ nothing is used before it is verified. The cache is emptied once the release
 is installed (and anything older than a week is dropped). An artifact whose
 SHA-256 matches one in an installed release (an unchanged guest image, say)
 is taken from there and re-verified, never downloaded again. Guest images and
-files are written sparse: blocks of zeros stay holes, so a mostly empty 5 GiB
-ext4 image takes only the space its data needs (flintvmd clones it, so VM
-disks share those blocks too).
+files are written sparse: runs of zeros stay holes (on APFS, runs of about
+16 MiB or more; ext4's free space comes in such runs), so a mostly empty
+5 GiB ext4 image takes about the space its data needs (flintvmd clones it,
+so VM disks share those blocks too).
 
 ### Install
 
