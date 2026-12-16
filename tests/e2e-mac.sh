@@ -58,6 +58,17 @@ cleanup() {
   for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
   sleep 0.3
   for pid in $pids; do kill -KILL "$pid" 2>/dev/null; done
+  # FLINTVM_E2E_KEEP=DIR: after a failed run, keep the daemon and VM logs.
+  if [ "${FAIL:-0}" -gt 0 ] && [ -n "${FLINTVM_E2E_KEEP:-}" ]; then
+    mkdir -p "$FLINTVM_E2E_KEEP"
+    cp -R "$TMP/data/logs" "$FLINTVM_E2E_KEEP/" 2>/dev/null
+    for d in "$TMP"/data/vms/*/; do
+      [ -d "$d" ] || continue
+      mkdir -p "$FLINTVM_E2E_KEEP/vms/$(basename "$d")"
+      cp "$d"/*.log "$d"/*.json "$FLINTVM_E2E_KEEP/vms/$(basename "$d")/" 2>/dev/null
+    done
+    echo "kept logs in $FLINTVM_E2E_KEEP"
+  fi
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -309,12 +320,16 @@ rootfs=$("$FLINT" images --json 2>/dev/null | python3 -c '
 import json,sys
 print(next(i["rootfs"] for i in json.load(sys.stdin) if i["reference"].endswith("alpine:latest")))
 ')
-if "$FLINT" images import e2e-bootable "$rootfs" >/dev/null 2>&1 &&
-   "$FLINT" run -d --name e2e-net e2e-bootable >/dev/null 2>&1 &&
-   "$FLINT" exec e2e-net -- sh -c 'wget -qO- -T 8 http://example.com' 2>/dev/null | grep -qi "Example Domain"; then
-  pass "imported disk boots and reaches example.com"
+# Each step says why it failed (later tests use e2e-net).
+if ! out=$("$FLINT" images import e2e-bootable "$rootfs" 2>&1); then
+  fail "imported disk + network" "import: $(echo "$out" | tail -2 | tr '\n' ' ')"
+elif ! out=$("$FLINT" run -d --name e2e-net e2e-bootable 2>&1); then
+  fail "imported disk + network" "run -d e2e-net: $(echo "$out" | tail -3 | tr '\n' ' ')"
+elif ! out=$("$FLINT" exec e2e-net -- sh -c 'wget -qO- -T 8 http://example.com' 2>&1) ||
+     ! echo "$out" | grep -qi "Example Domain"; then
+  fail "imported disk + network" "network: $(echo "$out" | tail -2 | tr '\n' ' ')"
 else
-  fail "imported disk + network"
+  pass "imported disk boots and reaches example.com"
 fi
 
 # 10c. disk persistence across stop + import --------------------------------
