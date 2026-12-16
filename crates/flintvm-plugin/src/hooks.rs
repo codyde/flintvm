@@ -47,7 +47,8 @@ pub fn crash_at(step: &str) {
 }
 
 /// `FLINTVM_PLUGIN_TEST_FAIL_AT=<step>` makes a step fail (an ordinary
-/// error, unlike a crash): `upgrade-configure`, `upgrade-images`.
+/// error, unlike a crash): `upgrade-configure`, `upgrade-images`,
+/// `set-apply`.
 #[inline]
 pub fn fail_at(step: &str) -> crate::error::Result<()> {
     #[cfg(feature = "test-hooks")]

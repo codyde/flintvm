@@ -6,16 +6,35 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Added
+
+- **`flintvm plugin set NAME KEY=VALUE...`** changes an installed plugin's
+  settings: checked against the publisher's bounds, grants they add need
+  consent (or `--accept-plan-digest` from `--plan`), only the services
+  affected restart, a failure restores the previous values. `plugin config
+  NAME` (and `status`) shows each value, whether it was set, and what it
+  accepts. `plugin upgrade NAME --set K=V` changes settings along with an
+  upgrade; `install --set` on an installed release points to `plugin set`
+  instead of silently ignoring it.
+- **Plugin VM limits from settings**: `max_cpus_per_vm`,
+  `max_total_mem_mib` and `max_disk_gib` may be `"${config.KEY}"`, like
+  `max_vms`, naming an integer setting whose bounds fit the limit.
+
 ### Fixed
 
-- **A plugin request running when its session expired was cut off with no
-  answer.** flintvmd closed a restricted connection the moment its session
-  expired, even mid-request, and logged nothing; launchers hand out
-  connections with as little as a minute left, so a slow request (creating
-  a VM) could fail with "closed before sending response headers". Now the
-  request in flight is answered (no new one is read on that connection;
-  capped at 5 minutes), revocation still closes at once, and both are
-  logged. Launchers renew sessions 5 minutes before they expire.
+- **Plugin requests failed under heavy load with "flintd closed before
+  sending response headers".** flintvmd closed a plugin's connection the
+  moment its session expired: mid-request, and also before the plugin had
+  sent the request it got the connection for. Launchers hand out
+  connections with as little as a minute left, and on a loaded Mac a
+  plugin can take longer than that to use one, so quick requests (listing
+  VMs, opening the event stream) failed in bursts, and nothing was logged.
+  Now a connection made while its session was valid finishes what it was
+  opened for (capped at 5 minutes), new handshakes need a live session,
+  revocation still closes at once, and flintvmd logs every connection it
+  closes without an answer and why (and any panic). Launchers renew
+  sessions 5 minutes before they expire; the handshake allows 30 s instead
+  of 5 s.
 - **Upgrades no longer leave plugin services on the previous flintvm.**
   - `flintvm daemon start`/`restart` restarts plugin services whose
     launcher doesn't match the flintvmd it brought up; `flintvm plugin

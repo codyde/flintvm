@@ -184,7 +184,9 @@ URL the bytes were served from are not part of it.
 | `flintvm plugin approve NAME [--signing]` | once, after upgrading from flintvm 0.3.4 or earlier: lets this flintvm read the plugin's Keychain items without ever asking again (and with `--signing`, your publisher and index signing keys). macOS asks at most once per item; choose Allow. Each item is then stored again as one this flintvm owns, and services that stopped with `needs-approval` start. See [Keychain dialogs](#keychain-dialogs) |
 | `flintvm plugin restart NAME [--service ID]` | starts the jobs again, in order, waiting until each is ready; clears a crash loop. `--stale` (no NAME): every plugin whose services still run a different flintvm than this one or flintvmd |
 | `flintvm plugin auth NAME [login\|status\|logout]` | `logout` stops the jobs, revokes the remote identity and deletes the Keychain items (files stay); `login` signs in again with the same installation and restarts |
-| `flintvm plugin upgrade NAME [--plan]` | installs the publisher's newer release from the pinned URL and key. No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If anything after the old release stops fails (config, image registration, a job that doesn't report ready), the previous release is restored by itself, without asking again, and `status` says what failed. Never installs an older release |
+| `flintvm plugin set NAME KEY=VALUE... [--plan]` | changes settings of the installed release (no network). Each value is checked against the setting's type and bounds; the plan is rendered again; grants the new values add (a higher `max_vms` through `${config.KEY}`, say) are listed and need consent or `--accept-plan-digest`, while lowering asks nothing. Then config files and jobs are rewritten, the services affected restart (all of them if a config file changed, flintvmd clients if VM limits changed, otherwise those whose job changed), and the receipt records the values; if that fails, the previous values are restored. `--plan` shows the changes, grants and restarts. `install --set` on an installed release refuses and points here |
+| `flintvm plugin config NAME` | each setting's current value, `set` or `default`, and what it accepts (`1-4`, `hello \| howdy`); `status` shows the same |
+| `flintvm plugin upgrade NAME [--set K=V] [--plan]` | installs the publisher's newer release from the pinned URL and key, keeping your settings (`--set` changes some in the same step; with no newer release it is `plugin set`). No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If anything after the old release stops fails (config, image registration, a job that doesn't report ready), the previous release is restored by itself, without asking again, and `status` says what failed. Never installs an older release |
 | `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs, config and registered guest images. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip). If the publisher's hub is unreachable, everything local is removed anyway and the revoke is kept pending (see below) |
 | `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone, and retries pending remote revokes. A small `org.flintvm.plugins.reconcile` agent runs it at login (and every 15 minutes while a revoke is pending) |
 
@@ -366,6 +368,7 @@ Failures print `error[CODE]: message` and a `hint:` and exit 1; with
 | `keychain_needs_approval` | an item stored by an older flintvm build (or the Keychain is locked): `flintvm plugin approve NAME` (`--signing` for signing keys) |
 | `launchd_failed`, `service_unready` | a job could not be loaded (log in to the desktop first), or didn't report ready in time; `plugin logs` shows why |
 | `upgrade_failed` | the new release failed and the previous one was restored |
+| `set_failed` | `plugin set` could not apply the new values; the previous ones were restored |
 | `artifact_changed` | an installed program or manifest no longer matches what was verified |
 
 ## For publishers
@@ -478,7 +481,7 @@ uses every table. The rules:
 | `[auth]` | `kind = "delegated-device-v1"`, `artifact`, `login_args`, `revoke_args`, `origin` (bare https origin, also listed in `host_outbound`), `scopes`, `timeout_seconds` (30-1800), `outputs` (`slug` or `sha256-list`) |
 | `[[credentials]]` | `id`, `writer` (`"auth"` or a service), `readers` (services; `[]` means stored only) |
 | `[permissions]` | `host_outbound` (`host:port`), `inbound` (`127.0.0.1:PORT` only), `reports`, `remote_config`, `reload` (services) |
-| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (integer or `"${config.KEY}"`), `max_cpus_per_vm`, `max_total_mem_mib`, optional `max_disk_gib` (1-4096: the largest disk a create may ask for), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
+| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (1-64), `max_cpus_per_vm` (1-16), `max_total_mem_mib` (128-1048576), optional `max_disk_gib` (1-4096: the largest disk a create may ask for), each an integer or `"${config.KEY}"` (see References), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
 | `[[files]]` | `path` under `config/` (no `..`, hidden or empty segments), `format` (`toml` or `json`), `mode` (`0600` default; no execute or group/other write), `data` (a table; flintvm serializes it) |
 | `[[services]]` | `id`, `artifact` (an executable), `after`, `args` (≤64), `env` (≤32 uppercase keys), `restart`, `throttle_seconds`, `health` |
 | `[upgrade]` | `strategy` (`drain-and-replace` or `stop-and-replace`), `drain_seconds`, `retain_previous` (0-3), `state_schema` |
@@ -494,7 +497,11 @@ flintvmd operations: `health`, `vm.list`, `vm.inspect`, `vm.create`,
 `${config_dir}` and `${config.KEY}`. `${auth.OUTPUT}` is allowed only in
 `[[files]]` data, never in argv, env, paths or grants. A value that is
 exactly one reference keeps its type (`max_vms = "${config.max_boxes}"` is an
-integer); embedded references are text. There is no shell, no `$HOME`, no
+integer); embedded references are text. `max_vms`, `max_cpus_per_vm`,
+`max_total_mem_mib` and `max_disk_gib` may each be `"${config.KEY}"` naming
+an integer setting whose `min` and `max` lie within what that limit allows
+(1-64, 1-16, 128-1048576 and 1-4096), so users can choose a limit with
+`--set` or `plugin set` and raising it is a new grant they consent to. There is no shell, no `$HOME`, no
 environment lookup and no nesting.
 
 **Never allowed:** unknown fields, IDs outside `[a-z][a-z0-9-]`, non-ASCII

@@ -1533,6 +1533,244 @@ fn launcher_waits_for_flintvmd_and_survives_restarts() {
     stop_daemon(&lab);
 }
 
+/// `plugin set` and `plugin upgrade --set`: values are checked against the
+/// manifest's bounds, added grants need consent (digest), affected services
+/// restart, the receipt records the values, failures restore the old ones,
+/// and upgrades keep them.
+fn settings_change_with_plugin_set() {
+    let mut lab = Lab::new();
+    start_daemon(&mut lab);
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[config.greeting]",
+            "[config.boxes]\ntype = \"integer\"\nmin = 1\nmax = 4\ndefault = 1\n\n[config.greeting]",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = \"${config.boxes}\"\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    let page = wait_page(&lab, "the page", |p| p["daemon"]["status"] == "200");
+    assert_eq!(page["greeting"], "hello");
+    let pid = page["pid"].clone();
+
+    let cfg: Value =
+        serde_json::from_str(&lab.ok(&["plugin", "config", "hello-agent", "--json"])).unwrap();
+    let greeting = cfg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "greeting")
+        .unwrap();
+    assert_eq!(greeting["value"], "hello", "{cfg}");
+    assert_eq!(greeting["source"], "default", "{cfg}");
+    assert_eq!(greeting["allowed"], "hello | howdy", "{cfg}");
+    let boxes = cfg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "boxes")
+        .unwrap();
+    assert_eq!(boxes["allowed"], "1-4", "{cfg}");
+    assert!(
+        lab.ok(&["plugin", "status", "hello-agent"])
+            .contains("allowed: 1-4")
+    );
+
+    // Out of bounds, unknown, malformed: refused, nothing changes.
+    lab.fails(
+        &["plugin", "set", "hello-agent", "greeting=hi"],
+        "setting_invalid",
+    );
+    lab.fails(
+        &["plugin", "set", "hello-agent", "boxes=9"],
+        "setting_invalid",
+    );
+    lab.fails(
+        &["plugin", "set", "hello-agent", "nope=1"],
+        "setting_invalid",
+    );
+    lab.fails(
+        &["plugin", "set", "hello-agent", "boxes"],
+        "setting_invalid",
+    );
+    assert_eq!(lab.page().unwrap()["pid"], pid, "nothing restarted");
+
+    // No new grants: applied without asking; the service restarts.
+    let out = lab.ok(&["plugin", "set", "hello-agent", "greeting=howdy"]);
+    assert!(
+        out.contains("restarted web") && out.contains("greeting hello → howdy"),
+        "{out}"
+    );
+    let page = wait_page(&lab, "the new greeting", |p| p["greeting"] == "howdy");
+    assert_ne!(page["pid"], pid);
+    let st = lab.status();
+    assert_eq!(
+        st["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["key"] == "greeting")
+            .unwrap()["source"],
+        "set",
+        "{st}"
+    );
+    let rc: Value = serde_json::from_str(
+        &std::fs::read_to_string(lab.data().join("plugins/hello-agent/receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rc["values"]["greeting"], "howdy", "{rc}");
+    assert!(
+        lab.ok(&["plugin", "set", "hello-agent", "greeting=howdy"])
+            .contains("already has")
+    );
+
+    // More VMs is a new grant: consent by digest.
+    let plan: Value = serde_json::from_str(&lab.ok(&[
+        "plugin",
+        "set",
+        "hello-agent",
+        "boxes=3",
+        "--plan",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(plan["outcome"], "planned");
+    assert_eq!(
+        plan["new_grants"],
+        serde_json::json!(["up to 3 VMs (was 1)"]),
+        "{plan}"
+    );
+    assert_eq!(plan["restart"], serde_json::json!(["web"]), "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    lab.fails(
+        &["plugin", "set", "hello-agent", "boxes=3"],
+        "consent_required",
+    );
+    lab.fails(
+        &[
+            "plugin",
+            "set",
+            "hello-agent",
+            "boxes=3",
+            "--accept-plan-digest",
+            "sha256:0",
+        ],
+        "digest_mismatch",
+    );
+    lab.ok(&[
+        "plugin",
+        "set",
+        "hello-agent",
+        "boxes=3",
+        "--accept-plan-digest",
+        &digest,
+    ]);
+    let st = lab.status();
+    assert!(
+        st["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "up to 3 VMs"),
+        "{st}"
+    );
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    // Fewer: no consent needed.
+    lab.ok(&["plugin", "set", "hello-agent", "boxes=2"]);
+
+    // A failure restores the previous values and the running service.
+    let o = lab
+        .cmd(&["plugin", "set", "hello-agent", "greeting=hello"])
+        .env("FLINTVM_PLUGIN_TEST_FAIL_AT", "set-apply")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("error[set_failed]"),
+        "{}",
+        text(&o.stderr)
+    );
+    wait_page(&lab, "the old greeting", |p| p["greeting"] == "howdy");
+    assert_eq!(lab.status()["state"], "active");
+
+    // install --set on the installed release points at `plugin set`.
+    let key = lab.key();
+    let err = lab.fails(
+        &[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--set",
+            "greeting=hello",
+        ],
+        "setting_invalid",
+    );
+    assert!(
+        err.contains("flintvm plugin set hello-agent greeting=hello"),
+        "{err}"
+    );
+
+    // upgrade --set with nothing newer applies to the installed release.
+    let out = lab.ok(&[
+        "plugin",
+        "upgrade",
+        "hello-agent",
+        "--set",
+        "greeting=hello",
+    ]);
+    assert!(out.contains("Upgraded"), "{out}");
+    wait_page(&lab, "greeting via upgrade --set", |p| {
+        p["greeting"] == "hello"
+    });
+
+    // A newer release keeps the values; --set changes them in the same step.
+    lab.publish(|t| {
+        t.replace("release = 3", "release = 4")
+            .replace(
+                "HELLO_LOG = \"info\"",
+                "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+            )
+            .replace(
+                "[config.greeting]",
+                "[config.boxes]\ntype = \"integer\"\nmin = 1\nmax = 4\ndefault = 1\n\n[config.greeting]",
+            )
+            .replace(
+                "[[files]]",
+                "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = \"${config.boxes}\"\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+            )
+    });
+    lab.ok(&[
+        "plugin",
+        "upgrade",
+        "hello-agent",
+        "--set",
+        "greeting=howdy",
+    ]);
+    wait_page(&lab, "release 4 with howdy", |p| p["greeting"] == "howdy");
+    let st = lab.status();
+    assert_eq!(st["release"], 4, "{st}");
+    assert!(
+        st["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "up to 2 VMs"),
+        "kept boxes=2: {st}"
+    );
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
 /// An upgrade replaces flintvm under a running launcher: it notices (new
 /// inode), stops its program and exits to be started again from the new
 /// binary. Status shows each launcher's version and whether a real request
@@ -2193,6 +2431,10 @@ fn main() {
         ),
         ("credentials_never_leak", credentials_never_leak),
         ("approval_after_an_upgrade", approval_after_an_upgrade),
+        (
+            "settings_change_with_plugin_set",
+            settings_change_with_plugin_set,
+        ),
         (
             "upgrades_restart_running_launchers",
             upgrades_restart_running_launchers,

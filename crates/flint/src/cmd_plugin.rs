@@ -58,6 +58,12 @@ pub enum PluginCmd {
     },
     /// Install the publisher's newer release; asks again only for new grants.
     Upgrade(UpgradeArgs),
+    /// Change a plugin's settings (e.g. `max_boxes=2`): checked against the
+    /// publisher's bounds, asks for any grants they add, then restarts the
+    /// services affected. No network.
+    Set(SetArgs),
+    /// Show a plugin's settings: current values and what each accepts.
+    Config { name: String },
     /// Stop and remove a plugin: jobs, programs, config, Keychain items.
     #[command(visible_alias = "remove")]
     Rm(RmArgs),
@@ -247,6 +253,24 @@ pub struct UpgradeArgs {
     /// Accept new grants without asking if the digest matches.
     #[arg(long, value_name = "DIGEST")]
     pub accept_plan_digest: Option<String>,
+    /// Change a setting too, KEY=VALUE (repeatable). With the release
+    /// already installed this is `flintvm plugin set`.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    pub sets: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SetArgs {
+    pub name: String,
+    /// The settings to change.
+    #[arg(value_name = "KEY=VALUE", required = true)]
+    pub settings: Vec<String>,
+    /// Show what changes (values, grants, services restarted); change nothing.
+    #[arg(long)]
+    pub plan: bool,
+    /// Accept added grants without asking if the digest matches.
+    #[arg(long, value_name = "DIGEST")]
+    pub accept_plan_digest: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -425,6 +449,8 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Logs(a) => logs(ctx, a),
         PluginCmd::Auth { name, action } => auth(ctx, &name, action),
         PluginCmd::Upgrade(a) => upgrade(ctx, a),
+        PluginCmd::Set(a) => set(ctx, a),
+        PluginCmd::Config { name } => config(ctx, &name),
         PluginCmd::Rm(a) => remove(ctx, a),
         PluginCmd::Reconcile => reconcile(ctx),
         PluginCmd::Sign(a) => sign(ctx, a),
@@ -1232,6 +1258,10 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
             println!("  flintvmd   {}", ctx.ui.yellow("not running"));
         }
     }
+    if !st.settings.is_empty() {
+        println!("settings");
+        print_settings(&st.settings, "  ");
+    }
     for c in &st.credentials {
         let readers = if c.readers.is_empty() {
             "nobody".to_string()
@@ -1450,9 +1480,11 @@ fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
     let mc = machine()?;
     let fetcher = fetcher(ctx)?;
     let mut ui = CliUi { ctx };
+    let sets = flintvm_plugin::plan::parse_sets(&a.sets).map_err(plugin_error)?;
     let s = lifecycle::upgrade(
         &mc,
         &a.name,
+        &sets,
         a.plan,
         a.accept_plan_digest.as_deref(),
         &fetcher,
@@ -1494,6 +1526,93 @@ fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
             escape(&s.from_version),
             escape(&s.to_version)
         ),
+    }
+    Ok(0)
+}
+
+fn set(ctx: &Ctx, a: SetArgs) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let mut ui = CliUi { ctx };
+    let sets = flintvm_plugin::plan::parse_sets(&a.settings).map_err(plugin_error)?;
+    let s = lifecycle::set(
+        &mc,
+        &a.name,
+        &sets,
+        a.plan,
+        a.accept_plan_digest.as_deref(),
+        &mut ui,
+    )
+    .map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    if s.outcome == "unchanged" {
+        println!("{} already has these settings", escape(&s.name));
+        return Ok(0);
+    }
+    if s.outcome == "applied" {
+        println!(
+            "{} Applied to {} · {}",
+            ctx.ui.green("✓"),
+            escape(&s.name),
+            if s.restart.is_empty() {
+                "nothing needed a restart".to_string()
+            } else {
+                format!("restarted {} · healthy", s.restart.join(", "))
+            }
+        );
+    }
+    for (k, (from, to)) in &s.changed {
+        println!("  {} {} → {}", escape(k), escape(from), escape(to));
+    }
+    if s.outcome == "planned" {
+        for g in &s.new_grants {
+            println!("  + {}", escape(g));
+        }
+        for g in &s.removed_grants {
+            println!("  - {}", escape(g));
+        }
+        if s.new_grants.is_empty() {
+            println!("  adds no grants; applying will not ask");
+        }
+        if !s.restart.is_empty() {
+            println!("  restarts {}", s.restart.join(", "));
+        }
+        println!("  digest {}", s.digest);
+    }
+    Ok(0)
+}
+
+fn print_settings(settings: &[lifecycle::SettingStatus], indent: &str) {
+    for x in settings {
+        let value = match &x.value {
+            serde_json::Value::String(v) => v.clone(),
+            v => v.to_string(),
+        };
+        println!(
+            "{indent}{:<14} {:<10} {} · allowed: {}",
+            escape(&x.key),
+            escape(&value),
+            x.source,
+            escape(&x.allowed)
+        );
+    }
+}
+
+fn config(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let st = lifecycle::status(&mc, name).map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&st.settings);
+    }
+    if st.settings.is_empty() {
+        println!("{} has no settings", escape(name));
+    } else {
+        print_settings(&st.settings, "");
+        println!(
+            "Change with: flintvm plugin set {} KEY=VALUE…",
+            escape(name)
+        );
     }
     Ok(0)
 }

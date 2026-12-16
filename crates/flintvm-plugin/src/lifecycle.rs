@@ -630,6 +630,27 @@ fn install_locked(
             .hint(format!("flintvm plugin upgrade {}", m.name)));
         }
         (Installed::SameRelease { .. }, Some(rc), _) if rc.state == InstallState::Active => {
+            // Repair keeps the settings; changing them is `plugin set`.
+            let differ: Vec<String> = req
+                .sets
+                .iter()
+                .filter(|(k, v)| rc.values.get(k) != Some(v))
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            if !differ.is_empty() {
+                return Err(Error::new(
+                    code::SETTING_INVALID,
+                    format!(
+                        "{} is installed; --set does not change its settings",
+                        m.name
+                    ),
+                )
+                .hint(format!(
+                    "flintvm plugin set {} {}",
+                    m.name,
+                    differ.join(" ")
+                )));
+            }
             if journal.is_some() {
                 store.clear_journal(&m.name)?;
             }
@@ -912,10 +933,33 @@ pub struct UpgradeSummary {
     pub plan: Option<Plan>,
 }
 
-/// Upgrade to the publisher's current release at the pinned URL and key.
+/// Stored values with `sets` applied on top (later wins), limited to the
+/// settings `m` declares, and the explicit ones (consented to) likewise.
+fn overlay(
+    m: &Manifest,
+    rc: &Receipt,
+    sets: &[(String, String)],
+) -> (Vec<(String, String)>, BTreeMap<String, String>) {
+    let mut values = rc.values.clone();
+    let mut explicit = rc.settings.clone();
+    for (k, v) in sets {
+        values.insert(k.clone(), v.clone());
+        explicit.insert(k.clone(), v.clone());
+    }
+    // Unknown --set keys stay in: the plan refuses them by name.
+    let declared = |k: &String| m.config.contains_key(k) || sets.iter().any(|(s, _)| s == k);
+    values.retain(|k, _| declared(k));
+    explicit.retain(|k, _| declared(k));
+    (settings_pairs(&values), explicit)
+}
+
+/// Upgrade to the publisher's current release at the pinned URL and key,
+/// with `sets` applied on top of the stored settings. When the release is
+/// already installed and `sets` change something, this is [`set`].
 pub fn upgrade(
     mc: &Machine,
     name: &str,
+    sets: &[(String, String)],
     plan_only: bool,
     accept_digest: Option<&str>,
     fetcher: &dyn Fetch,
@@ -963,10 +1007,25 @@ pub fn upgrade(
         ));
     }
     let installed = state::check_receipt(m, &r.key, &r.manifest_sha256, Some(&old_receipt))?;
-    let values: Vec<(String, String)> = settings_pairs(&old_receipt.values)
-        .into_iter()
-        .filter(|(k, _)| m.config.contains_key(k))
-        .collect();
+    if !sets.is_empty() && matches!(installed, Installed::SameRelease { .. }) {
+        let s = set_locked(mc, &old_receipt, old, sets, plan_only, accept_digest, ui)?;
+        return Ok(UpgradeSummary {
+            name: s.name,
+            from_version: s.version.clone(),
+            from_release: s.release,
+            to_version: s.version,
+            to_release: s.release,
+            new_grants: s.new_grants,
+            digest: s.digest,
+            outcome: match s.outcome {
+                "unchanged" => "up-to-date",
+                "applied" => "upgraded",
+                o => o,
+            },
+            plan: s.plan,
+        });
+    }
+    let (values, explicit) = overlay(m, &old_receipt, sets);
     let mut p = plan_for(
         mc,
         m,
@@ -974,7 +1033,7 @@ pub fn upgrade(
         r.source(),
         installed.clone(),
         &values,
-        &old_receipt.settings,
+        &explicit,
         &old_receipt.outputs,
     )?;
     let digest = p.consent.digest();
@@ -1056,7 +1115,7 @@ pub fn upgrade(
             r.source(),
             installed.clone(),
             &values,
-            &old_receipt.settings,
+            &explicit,
             &outputs,
         )?;
     }
@@ -1078,6 +1137,7 @@ pub fn upgrade(
         rc.manifest_sha256 = r.manifest_sha256.clone();
         rc.consent_digest = digest.clone();
         rc.values = values_of(&p);
+        rc.settings = explicit.clone();
         rc.outputs = outputs.clone();
         rc.state = InstallState::Starting;
         rc.previous_release = Some(old_receipt.release);
@@ -1147,6 +1207,244 @@ pub fn upgrade(
     prune_releases(&layout, m, rc.release, old_receipt.release)?;
     summary.outcome = "upgraded";
     Ok(summary)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SetSummary {
+    pub name: String,
+    pub version: String,
+    pub release: u64,
+    /// Settings whose value changes: key → (from, to).
+    pub changed: BTreeMap<String, (String, String)>,
+    /// Grants the new values add (consent needed) and remove.
+    pub new_grants: Vec<String>,
+    pub removed_grants: Vec<String>,
+    pub digest: String,
+    /// Services restarted (or, planned, that would be).
+    pub restart: Vec<String>,
+    /// `unchanged`, `planned`, `applied`.
+    pub outcome: &'static str,
+    #[serde(skip)]
+    pub plan: Option<Plan>,
+}
+
+/// Change settings of the installed release: validate `sets` against the
+/// manifest's bounds, re-render the plan, ask for any grants they add (or
+/// take `accept_digest`), then apply like an upgrade to the same release:
+/// rewrite config files and jobs, restart the services affected, record
+/// the values in the receipt. Any failure restores the previous settings.
+/// No network.
+pub fn set(
+    mc: &Machine,
+    name: &str,
+    sets: &[(String, String)],
+    plan_only: bool,
+    accept_digest: Option<&str>,
+    ui: &mut dyn Ui,
+) -> Result<SetSummary> {
+    if sets.is_empty() {
+        return Err(Error::new(code::SETTING_INVALID, "no settings given")
+            .hint(format!("flintvm plugin set {name} KEY=VALUE…")));
+    }
+    let store = mc.store();
+    let layout = store.layout(name);
+    let rc = require_receipt(&store, name)?;
+    let _lock = fsx::lock(&layout.lock_file(), name)?;
+    if let Some(j) = store.journal(name)? {
+        return Err(Error::new(
+            code::PLUGIN_BUSY,
+            format!("an interrupted {} of {name} is pending", j.op),
+        )
+        .hint(format!(
+            "flintvm plugin install {name} finishes or rolls it back"
+        )));
+    }
+    let old = load_installed(mc, &rc)?;
+    set_locked(mc, &rc, old, sets, plan_only, accept_digest, ui)
+}
+
+/// Services to restart for a settings change: all of them when a config
+/// file or the network policy changed (any service may read them), else
+/// those whose job changed, plus flintvmd clients when VM grants changed.
+fn affected(old: &Plan, new: &Plan) -> Vec<String> {
+    let files = |p: &Plan| {
+        p.files
+            .iter()
+            .map(|f| (f.path.clone(), f.content.clone()))
+            .collect::<Vec<_>>()
+    };
+    let everything = files(old) != files(new) || json_differs(&old.network, &new.network);
+    let vms = json_differs(&old.vms, &new.vms);
+    new.agents
+        .iter()
+        .filter(|a| {
+            everything
+                || (vms && a.flintvmd_client)
+                || old
+                    .agents
+                    .iter()
+                    .find(|o| o.label == a.label)
+                    .is_none_or(|o| json_differs(o, *a))
+        })
+        .map(|a| a.service.clone())
+        .collect()
+}
+
+fn set_locked(
+    mc: &Machine,
+    rc: &Receipt,
+    old: InstalledRelease,
+    sets: &[(String, String)],
+    plan_only: bool,
+    accept_digest: Option<&str>,
+    ui: &mut dyn Ui,
+) -> Result<SetSummary> {
+    let store = mc.store();
+    let name = rc.name.as_str();
+    let layout = store.layout(name);
+    let m = &old.manifest;
+    let (values, explicit) = overlay(m, rc, sets);
+    let p = plan_for(
+        mc,
+        m,
+        &old.key,
+        old.plan.source.clone(),
+        old.plan.installed.clone(),
+        &values,
+        &explicit,
+        &rc.outputs,
+    )?;
+    let new_values = values_of(&p);
+    let changed: BTreeMap<String, (String, String)> = new_values
+        .iter()
+        .filter_map(|(k, v)| {
+            let was = rc.values.get(k).cloned().unwrap_or_default();
+            (was != *v).then(|| (k.clone(), (was, v.clone())))
+        })
+        .collect();
+    let digest = p.consent.digest();
+    let new_grants = plan::new_grants(&old.plan, &p);
+    let (before, after) = (plan::grants(&old.plan), plan::grants(&p));
+    let removed_grants: Vec<String> = before.difference(&after).cloned().collect();
+    let restart = affected(&old.plan, &p);
+    let mut summary = SetSummary {
+        name: name.to_string(),
+        version: rc.version.clone(),
+        release: rc.release,
+        changed: changed.clone(),
+        new_grants: new_grants.clone(),
+        removed_grants,
+        digest: digest.clone(),
+        restart: restart.clone(),
+        outcome: "planned",
+        plan: Some(p.clone()),
+    };
+    if changed.is_empty() {
+        summary.outcome = "unchanged";
+        summary.restart.clear();
+        return Ok(summary);
+    }
+    if plan_only {
+        return Ok(summary);
+    }
+    if !new_grants.is_empty() {
+        match accept_digest {
+            Some(d) if d == digest => {}
+            Some(d) => {
+                return Err(Error::new(
+                    code::DIGEST_MISMATCH,
+                    format!(
+                        "--accept-plan-digest {} does not match {digest}",
+                        text::escape(d)
+                    ),
+                ));
+            }
+            None => {
+                if !ui.consent(&p, &digest, Some(&new_grants))? {
+                    return Err(Error::new(
+                        code::CONSENT_DECLINED,
+                        format!("kept {name}'s settings"),
+                    ));
+                }
+            }
+        }
+    }
+    let inst = rc.installation.clone();
+    let by_service = |p: &Plan| -> Vec<plan::PlanAgent> {
+        p.agents
+            .iter()
+            .filter(|a| restart.contains(&a.service))
+            .cloned()
+            .collect()
+    };
+    let apply = |from: &Plan, to: &Plan, receipt: &Receipt| -> Result<()> {
+        let (stop, start) = (by_service(from), by_service(to));
+        for a in stop.iter().rev() {
+            mc.launchd.bootout(&a.label)?;
+        }
+        if json_differs(&from.vms, &to.vms) {
+            revoke_daemon(mc, from, &inst);
+        }
+        configure(mc, &layout, to)?;
+        register_images(mc, &layout, to, &inst)?;
+        store.write_receipt(receipt)?;
+        for a in &start {
+            restart_job(mc, &layout, a)?;
+        }
+        Ok(())
+    };
+    let mut next = rc.clone();
+    next.values = new_values;
+    next.settings = explicit;
+    next.consent_digest = digest;
+    next.last_failure = None;
+    next.updated_at = fsx::now();
+    ui.say(&format!(
+        "Applying {} setting{} to {name}{}",
+        changed.len(),
+        if changed.len() == 1 { "" } else { "s" },
+        if restart.is_empty() {
+            String::new()
+        } else {
+            format!("; restarting {}", restart.join(", "))
+        }
+    ));
+    if let Err(e) = (|| {
+        crate::hooks::fail_at("set-apply")?;
+        apply(&old.plan, &p, &next)
+    })() {
+        ui.say(&format!(
+            "Applying failed ({}); restoring the previous settings",
+            e.message
+        ));
+        let restored = apply(&p, &old.plan, rc);
+        let mut back = rc.clone();
+        if restored.is_err() {
+            back.state = InstallState::Failed;
+        }
+        back.updated_at = fsx::now();
+        store.write_receipt(&back)?;
+        return Err(Error::new(
+            code::SET_FAILED,
+            format!(
+                "applying {name}'s settings failed ({}); {}",
+                e.message,
+                match restored {
+                    Ok(()) => "the previous settings are back".to_string(),
+                    Err(e2) => format!("and restoring them failed too: {}", e2.message),
+                }
+            ),
+        )
+        .hint(format!(
+            "flintvm plugin logs {name}; flintvm plugin status {name}"
+        )));
+    }
+    summary.outcome = "applied";
+    Ok(summary)
+}
+
+fn json_differs<T: Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_string(a).ok() != serde_json::to_string(b).ok()
 }
 
 /// Keep the active release and up to `retain_previous` older ones.
@@ -1570,6 +1868,8 @@ pub struct Status {
     pub credentials: Vec<CredentialStatus>,
     pub keychain: String,
     pub grants: Vec<String>,
+    /// Current settings with their bounds (`flintvm plugin set` changes them).
+    pub settings: Vec<SettingStatus>,
     pub retained: Vec<String>,
     pub interrupted: Option<String>,
     /// flintvmd as this plugin sees it (only for plugins with `[flintvmd]`).
@@ -1581,6 +1881,18 @@ pub struct Status {
     /// Everything that needs attention, most important first.
     pub problems: Vec<String>,
     pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingStatus {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub value: Value,
+    /// `set` (chosen with --set or `plugin set`) or `default`.
+    pub source: &'static str,
+    /// What `plugin set` accepts, e.g. `1-4` or `warn | info`.
+    pub allowed: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1732,6 +2044,22 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
         credentials,
         keychain: mc.keychain.describe().to_string(),
         grants: plan::grants(&inst.plan).into_iter().collect(),
+        settings: inst
+            .plan
+            .settings
+            .iter()
+            .map(|x| SettingStatus {
+                key: x.key.clone(),
+                kind: x.kind,
+                value: x.value.clone(),
+                source: if rc.settings.contains_key(&x.key) {
+                    "set"
+                } else {
+                    "default"
+                },
+                allowed: x.allowed.clone(),
+            })
+            .collect(),
         retained,
         interrupted: store
             .journal(name)?
@@ -1968,6 +2296,23 @@ fn diagnose(
     (problems.into_iter().map(|(p, _)| p).collect(), next)
 }
 
+/// A deliberate restart: clear the job's crash-loop history (it is not a
+/// crash), start it again and wait until it is ready.
+fn restart_job(mc: &Machine, layout: &Layout, a: &plan::PlanAgent) -> Result<()> {
+    if let Some(mut h) = launcher::read_health(layout, &a.service) {
+        h.starts.clear();
+        let _ = fsx::write_atomic(
+            &layout.health_file(&a.service),
+            &serde_json::to_vec_pretty(&h).unwrap_or_default(),
+            0o600,
+        );
+    }
+    mc.launchd.bootout(&a.label)?;
+    let since = launcher::now_ms();
+    mc.launchd.bootstrap(&a.label, Path::new(&a.plist_path))?;
+    wait_ready(layout, a, since)
+}
+
 /// `plugin restart NAME [--service S]`: clear the crash-loop history and
 /// start the jobs again, in order, waiting for each to be ready.
 pub fn restart(mc: &Machine, name: &str, service: Option<&str>) -> Result<Vec<String>> {
@@ -1997,18 +2342,7 @@ pub fn restart(mc: &Machine, name: &str, service: Option<&str>) -> Result<Vec<St
     }
     let mut out = Vec::new();
     for a in agents {
-        if let Some(mut h) = launcher::read_health(&layout, &a.service) {
-            h.starts.clear();
-            let _ = fsx::write_atomic(
-                &layout.health_file(&a.service),
-                &serde_json::to_vec_pretty(&h).unwrap_or_default(),
-                0o600,
-            );
-        }
-        mc.launchd.bootout(&a.label)?;
-        let since = launcher::now_ms();
-        mc.launchd.bootstrap(&a.label, Path::new(&a.plist_path))?;
-        wait_ready(&layout, a, since)?;
+        restart_job(mc, &layout, a)?;
         out.push(a.service.clone());
     }
     Ok(out)
