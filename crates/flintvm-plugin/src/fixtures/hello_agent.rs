@@ -35,8 +35,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 /// The plugin channel: the socket in `FLINTVM_PLUGIN_FD`, else (auth hook
 /// only) stdin/stdout.
 struct Channel {
-    r: Box<dyn Read>,
-    w: Box<dyn Write>,
+    r: Box<dyn Read + Send>,
+    w: Box<dyn Write + Send>,
     sock: Option<UnixStream>,
 }
 
@@ -172,6 +172,21 @@ fn serve(args: &[String]) -> Result<(), String> {
             .and_then(|n| n.parse::<usize>().ok())
         {
             hammer(&mut ch, count.min(256)).to_string()
+        } else if let Some(q) = request.strip_prefix("GET /churn?") {
+            let arg = |k: &str| {
+                q.split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('=')?.parse::<u64>().ok())
+            };
+            churn(
+                &mut ch,
+                Duration::from_secs(arg("secs").unwrap_or(10).min(3600)),
+                arg("threads").unwrap_or(4).clamp(1, 32) as usize,
+                Duration::from_millis(arg("pace_ms").unwrap_or(0).min(60_000)),
+            )
+            .to_string()
         } else if use_daemon {
             let mut p: Value = serde_json::from_str(&page).unwrap_or(Value::Null);
             p["daemon"] = daemon_probe(&mut ch);
@@ -200,13 +215,13 @@ fn serve(args: &[String]) -> Result<(), String> {
 
 /// List VMs through a fresh restricted-listener connection.
 /// One `GET /v1/vms` on a brokered connection: `ok`, or how it failed.
-fn list_on(mut conn: UnixStream) -> &'static str {
+fn list_on(mut conn: UnixStream) -> String {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(60)));
     if conn
         .write_all(b"GET /v1/vms HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .is_err()
     {
-        return "write_failed";
+        return "write_failed".into();
     }
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -220,18 +235,19 @@ fn list_on(mut conn: UnixStream) -> &'static str {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return "timeout";
+                return "timeout".into();
             }
-            Err(_) => return "read_error",
+            // Which error, and whether anything had arrived.
+            Err(e) => return format!("read_error({e}; {} bytes read)", out.len()),
         }
     }
     if !out.windows(4).any(|w| w == b"\r\n\r\n") {
-        return "closed_before_headers";
+        return "closed_before_headers".into();
     }
     if out.starts_with(b"HTTP/1.1 200") {
-        "ok"
+        "ok".into()
     } else {
-        "http_error"
+        "http_error".into()
     }
 }
 
@@ -254,20 +270,46 @@ fn hammer(ch: &mut Channel, n: usize) -> Value {
     {
         std::thread::sleep(Duration::from_millis(ms));
     }
-    let results: Vec<&'static str> = std::thread::scope(|s| {
+    let results: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = conns
             .into_iter()
             .map(|c| s.spawn(move || list_on(c)))
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or("panicked"))
+            .map(|h| h.join().unwrap_or_else(|_| "panicked".into()))
             .collect()
     });
     for r in results {
-        *counts.entry(r.into()).or_default() += 1;
+        *counts.entry(r).or_default() += 1;
     }
     json!(counts)
+}
+
+/// Like vmd-flint: `threads` workers share the channel (one at a time), and
+/// each takes a fresh brokered connection per request, sends `GET /v1/vms`
+/// (`Connection: close`), reads the answer and closes it, every `pace` (0:
+/// back to back), for `secs`. Counts each outcome.
+fn churn(ch: &mut Channel, secs: Duration, threads: usize, pace: Duration) -> Value {
+    let ch = std::sync::Mutex::new(ch);
+    let until = std::time::Instant::now() + secs;
+    let counts = std::sync::Mutex::new(std::collections::BTreeMap::<String, u64>::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while std::time::Instant::now() < until {
+                    let got = ch.lock().unwrap().daemon();
+                    let outcome = match got {
+                        Ok((_, c)) => list_on(c),
+                        Err(e) => format!("no_connection({e})"),
+                    };
+                    *counts.lock().unwrap().entry(outcome).or_default() += 1;
+                    std::thread::sleep(pace);
+                }
+            });
+        }
+    });
+    json!(counts.into_inner().unwrap())
 }
 
 fn daemon_probe(ch: &mut Channel) -> Value {

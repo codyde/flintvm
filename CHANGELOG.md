@@ -6,6 +6,24 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Plugin requests failed with "flintd closed before sending response
+  headers" (the real cause).** The launcher passes each flintvmd connection
+  to the plugin with `SCM_RIGHTS` and closed its own copy right after
+  sending it. On macOS, the kernel's in-flight descriptor garbage collector
+  (it runs whenever any Unix socket closes while descriptors are in flight)
+  could then take the connection for garbage while the plugin was receiving
+  it, and flush it: the plugin read EOF before any answer, and flintvmd's
+  answer failed with "error writing a body" / "connection closed before
+  message completed". It needs only concurrent requests, so a plugin making
+  several (hatchway's vmd-flint on a 15 s poll) hit it every few ticks; load
+  made it worse. The launcher now keeps its copy until the plugin's next
+  frame or 5 s. Through the real launcher on an M1: 4,515 of 104,158
+  requests failed before, 0 of 3.47 million in 10 minutes after.
+- The launcher logs every daemon connection it could not get or pass, with
+  the reason, in `logs/launcher.log`.
+
 ## [0.3.6] - 2026-12-16
 
 ### Added
