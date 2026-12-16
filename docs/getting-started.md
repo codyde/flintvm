@@ -48,7 +48,7 @@ curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --prefix /opt/homebr
 or pin a version:
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.3.5
+curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.3.6
 ```
 
 A Homebrew tap (`codyde/flint/flintvm`) is prepared in

@@ -6,6 +6,8 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-16
+
 ### Added
 
 - **`flintvm plugin set NAME KEY=VALUE...`** changes an installed plugin's
@@ -918,6 +920,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.3.6]: https://github.com/codyde/flint/releases/tag/v0.3.6
 [0.3.5]: https://github.com/codyde/flint/releases/tag/v0.3.5
 [0.3.4]: https://github.com/codyde/flint/releases/tag/v0.3.4
 [0.3.3]: https://github.com/codyde/flint/releases/tag/v0.3.3
