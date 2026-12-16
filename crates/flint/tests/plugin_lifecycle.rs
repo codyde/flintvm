@@ -93,6 +93,8 @@ impl Lab {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_flintvm"));
         c.args(args)
+            // Never the real login Keychain (or its owner's signing keys).
+            .env("FLINTVM_PLUGIN_TEST_NO_KEYCHAIN", "1")
             .env("FLINTVM_DATA_DIR", self.data())
             .env("FLINTVM_PLUGIN_CA_FILE", &self.world.tls.ca_file)
             .env("FLINTVM_PLUGIN_RESOLVE", self.world.resolve())
@@ -1666,22 +1668,22 @@ fn publishing_with_sign_and_index_add() {
         "sign_failed",
     );
 
-    // CI / Linux: no Keychain. Env key, key file, or a clear error.
+    // CI / Linux: no Keychain. Env key, key file, or a clear error. On a
+    // Mac FLINTVM_PLUGIN_TEST_NO_KEYCHAIN (kept from `lab.cmd`) stands in for
+    // "no Keychain", so this never reaches the real login Keychain.
     let no_keychain = |args: &[&str]| {
         let mut c = lab.cmd(args);
         c.env_remove("FLINTVM_PLUGIN_TEST_KEYCHAIN");
         c
     };
     let o = no_keychain(&["plugin", "sign", &m]).output().unwrap();
-    if !cfg!(target_os = "macos") {
-        assert!(!o.status.success());
-        let e = text(&o.stderr);
-        assert!(
-            e.contains("error[signing_key_unavailable]") && e.contains("FLINTVM_SIGNING_KEY"),
-            "{e}"
-        );
-        assert!(!dir.join("plugin.toml.key").exists());
-    }
+    assert!(!o.status.success());
+    let e = text(&o.stderr);
+    assert!(
+        e.contains("error[signing_key_unavailable]") && e.contains("FLINTVM_SIGNING_KEY"),
+        "{e}"
+    );
+    assert!(!dir.join("plugin.toml.key").exists());
     let ci = flintvm_plugin::fixtures::generate_keypair("ci").unwrap();
     let ci_line = ci.secret_file.lines().nth(1).unwrap().to_string();
     let o = no_keychain(&["plugin", "sign", &m])

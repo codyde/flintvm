@@ -76,8 +76,24 @@ pub async fn serve(cfg: Config) -> DResult<()> {
                     cfg.socket.display()
                 )));
             }
-            Err(_) => {
+            // Nobody listening on a socket file: a crash left it behind.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && std::fs::symlink_metadata(&cfg.socket).is_ok_and(|m| {
+                        use std::os::unix::fs::FileTypeExt as _;
+                        m.file_type().is_socket()
+                    }) =>
+            {
                 let _ = std::fs::remove_file(&cfg.socket);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Anything else (a timeout, a permission error) may be a live
+            // daemon: never take its socket.
+            Err(e) => {
+                return Err(crate::error::DaemonError::conflict(format!(
+                    "{} exists and may belong to a running flintvmd ({e}); not replacing it",
+                    cfg.socket.display()
+                )));
             }
         }
     }

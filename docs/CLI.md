@@ -6,6 +6,18 @@ Install: `curl -fsSL https://flint.hatchway.run/install.sh | sh` · Website: <ht
 auto-starts `flintvmd` on first use, so `flintvm run` works with no setup beyond a
 kernel and rootfs.
 
+It only starts (and only clears a stale socket for) the daemon of the store
+it owns: `<data dir>/flintvmd.sock`, where the data dir is `FLINTVM_DATA_DIR`
+or `~/.flintvm`. Pointed at any other socket (`--socket`, `FLINTVM_SOCKET`),
+for example another tool's flintvmd with its own data dir, it never starts a
+daemon, never removes the socket file and never signals that daemon's
+process by pid file. If nothing answers, it stops with
+`error[daemon_unavailable]: no flintvmd is answering at SOCKET`. A socket
+file is treated as stale only when connecting is refused (or it is
+missing); a timeout or any other error leaves it alone. A daemon that
+accepts connections but doesn't answer `/v1/info` within 10 s is reported
+as not answering instead of hanging the CLI.
+
 ## Quick start
 
 `flintvm` alone prints three starting commands. Use `flintvm --help` for the full

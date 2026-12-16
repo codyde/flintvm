@@ -17,7 +17,110 @@ pub fn data_dir() -> PathBuf {
 pub fn default_socket() -> PathBuf {
     flint_api::env::non_empty("SOCKET")
         .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir().join(flint_api::SOCKET_NAME))
+        .unwrap_or_else(owned_socket)
+}
+
+/// The socket of the store this CLI owns: `<data dir>/flintvmd.sock`, where
+/// the data dir is `FLINTVM_DATA_DIR` or `~/.flintvm`. The CLI starts (and
+/// clears stale sockets for) a daemon only here; any other socket belongs to
+/// a daemon someone else runs, with its own data dir.
+pub fn owned_socket() -> PathBuf {
+    data_dir().join(flint_api::SOCKET_NAME)
+}
+
+/// Is `socket` the owned socket (however it is spelled)?
+pub fn is_owned(socket: &Path) -> bool {
+    same_path(socket, &owned_socket())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    // The socket file may not exist: compare canonical parents and the name.
+    let norm = |p: &Path| -> PathBuf {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        };
+        match (abs.parent(), abs.file_name()) {
+            (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+                .unwrap_or_else(|_| dir.to_path_buf())
+                .join(name),
+            _ => abs,
+        }
+    };
+    norm(a) == norm(b)
+}
+
+/// Nothing answers at a socket: is it safe to treat as gone?
+#[derive(Debug, PartialEq, Eq)]
+pub enum Silent {
+    /// No socket file.
+    Absent,
+    /// A socket file nobody listens on (`ECONNREFUSED`): left by a crash.
+    Stale,
+}
+
+/// Classify a socket that did not answer with a fresh connection attempt.
+/// Only `ENOENT` and `ECONNREFUSED` mean no daemon; a connection that is
+/// accepted, a timeout or any other error means a daemon may be alive, and
+/// its socket must never be removed.
+pub fn silent(socket: &Path) -> Result<Silent, std::io::Error> {
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(_) => Err(std::io::Error::other(
+            "it accepts connections but did not answer",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Silent::Absent),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            use std::os::unix::fs::FileTypeExt as _;
+            // Linux refuses connections to a regular file too: only a socket
+            // file is ever "stale".
+            match std::fs::symlink_metadata(socket) {
+                Ok(m) if m.file_type().is_socket() => Ok(Silent::Stale),
+                _ => Err(std::io::Error::other("it is not a socket")),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `no flintvmd is answering at SOCKET`, for a socket this CLI doesn't own.
+pub fn not_answering(socket: &Path) -> CliError {
+    CliError::new(format!(
+        "no flintvmd is answering at {}",
+        socket.display()
+    ))
+    .code("daemon_unavailable")
+    .hint(format!(
+        "that socket belongs to another flintvmd (its own data dir and launchd job); start that daemon, \
+         or drop --socket/FLINTVM_SOCKET to use your store ({})",
+        owned_socket().display()
+    ))
+}
+
+/// A daemon that accepts connections (or fails oddly) but doesn't answer.
+fn unresponsive(socket: &Path, why: &std::io::Error) -> CliError {
+    CliError::new(format!(
+        "flintvmd at {} is not answering ({why})",
+        socket.display()
+    ))
+    .code("daemon_unavailable")
+    .hint("it may be busy or stuck; its socket was left alone. Try again, or check `flintvm daemon status`")
+}
+
+/// Before starting a daemon on the owned `socket`: refuse a foreign socket or
+/// a live one, and remove the file only if it is stale.
+pub fn prepare_spawn(socket: &Path) -> Result<(), CliError> {
+    if !is_owned(socket) {
+        return Err(not_answering(socket));
+    }
+    match silent(socket) {
+        Ok(Silent::Absent) => Ok(()),
+        Ok(Silent::Stale) => {
+            let _ = std::fs::remove_file(socket);
+            Ok(())
+        }
+        Err(e) => Err(unresponsive(socket, &e)),
+    }
 }
 
 /// Find the flintvmd binary: $FLINTVMD (or the legacy $FLINTD), next to this
@@ -55,8 +158,13 @@ pub fn log_path() -> PathBuf {
     data_dir().join("logs/flintvmd.log")
 }
 
-/// Spawn flintvmd detached (new session), logging to ~/.flintvm/logs/flintvmd.log.
+/// Spawn flintvmd detached (new session) for the owned store, logging to
+/// <data dir>/logs/flintvmd.log. It inherits this environment, and gets
+/// `--data-dir` too when `FLINTVM_DATA_DIR` names a non-default store.
 pub fn spawn_detached(socket: &Path) -> Result<u32, CliError> {
+    if !is_owned(socket) {
+        return Err(not_answering(socket));
+    }
     let bin = find_daemon()?;
     let log = log_path();
     if let Some(parent) = log.parent() {
@@ -71,10 +179,11 @@ pub fn spawn_detached(socket: &Path) -> Result<u32, CliError> {
         .try_clone()
         .map_err(|e| CliError::new(format!("cannot open log: {e}")))?;
     let mut cmd = Command::new(&bin);
-    cmd.arg("serve")
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
+    cmd.arg("serve").arg("--socket").arg(socket);
+    if flint_api::env::is_set("DATA_DIR") {
+        cmd.arg("--data-dir").arg(data_dir());
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
     // Detach from the terminal session so the daemon outlives the CLI.
@@ -93,19 +202,32 @@ pub fn spawn_detached(socket: &Path) -> Result<u32, CliError> {
     Ok(child.id())
 }
 
-/// A connected client, auto-starting flintvmd if the socket is not answering.
+/// How long a liveness probe waits for `/v1/info` before calling the daemon
+/// unresponsive (a stuck daemon used to hang the CLI forever).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A client for liveness probes: its reads time out after `PROBE_TIMEOUT`.
+fn probe(socket: &Path) -> Client {
+    let path = socket.to_path_buf();
+    Client::with_connector(std::sync::Arc::new(move || {
+        let s = std::os::unix::net::UnixStream::connect(&path)?;
+        s.set_read_timeout(Some(PROBE_TIMEOUT))?;
+        Ok(s)
+    }))
+}
+
+/// A connected client, auto-starting flintvmd if the owned socket is not
+/// answering.
 pub fn connect(socket: &Path, ui: &crate::ui::Ui) -> Result<Client, CliError> {
     let client = Client::new(socket);
-    match client.info() {
+    match probe(socket).info() {
         Ok(_) => return Ok(client),
         Err(ClientError::Io(_)) => {}
         Err(e) => return Err(CliError::from_client(e)),
     }
-    // Stale socket from a crashed daemon? Remove before binding.
-    if socket.exists() {
-        let _ = std::fs::remove_file(socket);
-    }
-    let _ = ui;
+    // Never start a daemon on another store's socket, or remove a socket
+    // anything may still be listening on.
+    prepare_spawn(socket)?;
     let spinner = crate::ui::Spinner::start("starting flintvmd", ui);
     let pid = spawn_detached(socket)?;
     match flint_client::wait_for_daemon(socket, Duration::from_secs(10)) {
@@ -139,14 +261,13 @@ pub fn connect(socket: &Path, ui: &crate::ui::Ui) -> Result<Client, CliError> {
 
 /// A client only if the daemon is already up.
 pub fn connect_if_running(socket: &Path) -> Option<Client> {
-    let c = Client::new(socket);
-    c.info().ok().map(|_| c)
+    probe(socket).info().ok().map(|_| Client::new(socket))
 }
 
 pub fn wait_down(socket: &Path, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
-        if flint_client::Client::new(socket).info().is_err() {
+        if probe(socket).info().is_err() {
             return true;
         }
         if start.elapsed() > timeout {
@@ -163,6 +284,16 @@ pub fn wait_down(socket: &Path, timeout: Duration) -> bool {
 pub fn launch_agent_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("Library/LaunchAgents/com.flintvm.flintvmd.plist")
+}
+
+/// Does our installed launchd agent serve `socket`?
+pub fn agent_serves(socket: &Path) -> bool {
+    std::fs::read_to_string(launch_agent_path()).is_ok_and(|plist| {
+        plist.contains(&format!(
+            "<string>{}</string>",
+            xml_escape(&socket.display().to_string())
+        ))
+    })
 }
 
 pub fn plist(bin: &Path, socket: &Path, log: &Path) -> String {
@@ -346,6 +477,37 @@ pub fn get_config() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_paths_compare_by_location_not_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("flintvmd.sock");
+        std::fs::create_dir(dir.path().join("x")).unwrap();
+        assert!(same_path(&sock, &dir.path().join("x/../flintvmd.sock")));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(same_path(&link.join("flintvmd.sock"), &sock));
+        assert!(!same_path(&dir.path().join("flintd.sock"), &sock));
+    }
+
+    #[test]
+    fn only_refused_or_missing_sockets_count_as_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        assert_eq!(silent(&sock).unwrap(), Silent::Absent);
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert_eq!(silent(&sock).unwrap(), Silent::Stale);
+        std::fs::remove_file(&sock).unwrap();
+        let _live = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(
+            silent(&sock).is_err(),
+            "a listener is alive, answering or not"
+        );
+        // Not a socket at all: an error, never "stale".
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(silent(&file).is_err());
+    }
 
     #[test]
     fn plist_mentions_binary_socket_and_label() {

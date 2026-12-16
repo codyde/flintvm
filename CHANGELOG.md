@@ -6,6 +6,35 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Fixed
+
+- **The CLI no longer takes over another store's daemon socket.** When
+  nothing answered at a `--socket`/`FLINTVM_SOCKET` path, `flintvm` deleted
+  the socket file and started a flintvmd there with the *default* data dir,
+  so a host's socket got a daemon without its VMs, two daemons shared
+  `~/.flintvm/state.db`, and the host's own launchd job then failed with
+  "already listening". Now the CLI starts a daemon (and clears a stale
+  socket) only for the store it owns (`<data dir>/flintvmd.sock`), passing
+  `--data-dir` when `FLINTVM_DATA_DIR` is set; any other socket fails with
+  `error[daemon_unavailable]: no flintvmd is answering at SOCKET`. A socket
+  file is removed only when connecting is refused, never on a timeout or
+  other error (flintvmd's own startup follows the same rule), and liveness
+  probes time out after 10 s instead of hanging on a stuck daemon.
+- **`flintvm daemon stop`/`restart` never signal another store's daemon.**
+  When a daemon did not exit within 5 s, the CLI SIGTERMed the pid in the
+  *default* store's `flintvmd.pid`, whatever socket it was stopping; that
+  file can name another daemon or a reused pid. It now signals only the pid
+  the daemon on that socket reported. `daemon start` only asks launchd to
+  (re)start `com.flintvm.flintvmd` when that agent serves the same socket,
+  and `daemon install` refuses a non-default store.
+- **Tests never reach the real login Keychain.** On a Mac, one plugin
+  signing test ran `flintvm plugin sign` against the login Keychain (where
+  a publisher's real signing keys live) and blocked on its dialog. Test
+  builds now honour `FLINTVM_PLUGIN_TEST_NO_KEYCHAIN=1`, which every plugin
+  test sets: without a test store they behave as if there were no Keychain.
+  `tests/plugin-sign-mac.sh`, which needs the real Keychain, only runs with
+  `FLINTVM_PLUGIN_TEST_REAL_KEYCHAIN=1`.
+
 ## [0.3.3] - 2026-12-15
 
 ### Added
