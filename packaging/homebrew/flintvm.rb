@@ -15,7 +15,7 @@ class Flintvm < Formula
   desc "Linux microVMs on Apple silicon, fast enough to feel local"
   homepage "https://flint.hatchway.run/"
   url "https://flint.hatchway.run/dist/v0.3.5/flintvm-0.3.5-darwin-arm64.tar.gz"
-  sha256 "4d3073dd1615c9f70e0f9fbae24d5239dff12dd94b240557dcd1a72cb7c71fe1"
+  sha256 "9108b7aac29685c935d548dee5a8186f590353367ee8c7ce1ef05ab51b8b0145"
   license "Apache-2.0"
 
   depends_on arch: :arm64
