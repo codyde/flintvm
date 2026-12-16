@@ -6,6 +6,51 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Added
+
+- **`flintvm plugin set NAME KEY=VALUE...`** changes an installed plugin's
+  settings: checked against the publisher's bounds, grants they add need
+  consent (or `--accept-plan-digest` from `--plan`), only the services
+  affected restart, a failure restores the previous values. `plugin config
+  NAME` (and `status`) shows each value, whether it was set, and what it
+  accepts. `plugin upgrade NAME --set K=V` changes settings along with an
+  upgrade; `install --set` on an installed release points to `plugin set`
+  instead of silently ignoring it.
+- **Plugin VM limits from settings**: `max_cpus_per_vm`,
+  `max_total_mem_mib` and `max_disk_gib` may be `"${config.KEY}"`, like
+  `max_vms`, naming an integer setting whose bounds fit the limit.
+
+### Fixed
+
+- **Plugin requests failed under heavy load with "flintd closed before
+  sending response headers".** flintvmd closed a plugin's connection the
+  moment its session expired: mid-request, and also before the plugin had
+  sent the request it got the connection for. Launchers hand out
+  connections with as little as a minute left, and on a loaded Mac a
+  plugin can take longer than that to use one, so quick requests (listing
+  VMs, opening the event stream) failed in bursts, and nothing was logged.
+  Now a connection made while its session was valid finishes what it was
+  opened for (capped at 5 minutes), new handshakes need a live session,
+  revocation still closes at once, and flintvmd logs every connection it
+  closes without an answer and why (and any panic). Launchers renew
+  sessions 5 minutes before they expire; the handshake allows 30 s instead
+  of 5 s.
+- **Upgrades no longer leave plugin services on the previous flintvm.**
+  - `flintvm daemon start`/`restart` restarts plugin services whose
+    launcher doesn't match the flintvmd it brought up; `flintvm plugin
+    restart --stale` does it on demand, and `install.sh` runs it (and says
+    when flintvmd itself is still the old version).
+  - A launcher notices its `flintvm` binary being replaced (an upgrade) and
+    exits with 75 so launchd starts the new one.
+  - A flintvmd client's launcher proves its daemon link every 30 s with a
+    real request; three failures in a row while flintvmd answers make it
+    exit non-zero so launchd restarts it.
+- **`plugin status` says whether flintvmd really works for a service**:
+  "works (a request answered 12s ago)" instead of "connected" when a
+  connection was merely handed out, `failing` with the error, each
+  service's launcher version and flintvmd's, and "launcher older than
+  flintvmd" with the fix.
+
 ## [0.3.5] - 2026-12-15
 
 ### Fixed

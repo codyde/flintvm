@@ -102,6 +102,7 @@ pub mod code {
     pub const LAUNCHD_FAILED: &str = "launchd_failed";
     pub const SERVICE_UNREADY: &str = "service_unready";
     pub const UPGRADE_FAILED: &str = "upgrade_failed";
+    pub const SET_FAILED: &str = "set_failed";
     pub const ARTIFACT_CHANGED: &str = "artifact_changed";
     pub const SERVICE_UNKNOWN: &str = "service_unknown";
 

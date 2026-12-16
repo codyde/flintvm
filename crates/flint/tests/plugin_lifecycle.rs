@@ -91,7 +91,12 @@ impl Lab {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_flintvm"));
+        // FLINTVM_PLUGIN_TEST_FLINTVM: another flintvm (an older release
+        // built with plugin-test-hooks) runs the commands, and so becomes the
+        // launcher of what it installs.
+        let bin = std::env::var("FLINTVM_PLUGIN_TEST_FLINTVM")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_flintvm").to_string());
+        let mut c = Command::new(bin);
         c.args(args)
             // Never the real login Keychain (or its owner's signing keys).
             .env("FLINTVM_PLUGIN_TEST_NO_KEYCHAIN", "1")
@@ -1528,6 +1533,583 @@ fn launcher_waits_for_flintvmd_and_survives_restarts() {
     stop_daemon(&lab);
 }
 
+/// `plugin set` and `plugin upgrade --set`: values are checked against the
+/// manifest's bounds, added grants need consent (digest), affected services
+/// restart, the receipt records the values, failures restore the old ones,
+/// and upgrades keep them.
+fn settings_change_with_plugin_set() {
+    let mut lab = Lab::new();
+    start_daemon(&mut lab);
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[config.greeting]",
+            "[config.boxes]\ntype = \"integer\"\nmin = 1\nmax = 4\ndefault = 1\n\n[config.greeting]",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = \"${config.boxes}\"\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    let page = wait_page(&lab, "the page", |p| p["daemon"]["status"] == "200");
+    assert_eq!(page["greeting"], "hello");
+    let pid = page["pid"].clone();
+
+    let cfg: Value =
+        serde_json::from_str(&lab.ok(&["plugin", "config", "hello-agent", "--json"])).unwrap();
+    let greeting = cfg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "greeting")
+        .unwrap();
+    assert_eq!(greeting["value"], "hello", "{cfg}");
+    assert_eq!(greeting["source"], "default", "{cfg}");
+    assert_eq!(greeting["allowed"], "hello | howdy", "{cfg}");
+    let boxes = cfg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "boxes")
+        .unwrap();
+    assert_eq!(boxes["allowed"], "1-4", "{cfg}");
+    assert!(
+        lab.ok(&["plugin", "status", "hello-agent"])
+            .contains("allowed: 1-4")
+    );
+
+    // Out of bounds, unknown, malformed: refused, nothing changes.
+    lab.fails(
+        &["plugin", "set", "hello-agent", "greeting=hi"],
+        "setting_invalid",
+    );
+    lab.fails(
+        &["plugin", "set", "hello-agent", "boxes=9"],
+        "setting_invalid",
+    );
+    lab.fails(
+        &["plugin", "set", "hello-agent", "nope=1"],
+        "setting_invalid",
+    );
+    lab.fails(
+        &["plugin", "set", "hello-agent", "boxes"],
+        "setting_invalid",
+    );
+    assert_eq!(lab.page().unwrap()["pid"], pid, "nothing restarted");
+
+    // No new grants: applied without asking; the service restarts.
+    let out = lab.ok(&["plugin", "set", "hello-agent", "greeting=howdy"]);
+    assert!(
+        out.contains("restarted web") && out.contains("greeting hello → howdy"),
+        "{out}"
+    );
+    let page = wait_page(&lab, "the new greeting", |p| p["greeting"] == "howdy");
+    assert_ne!(page["pid"], pid);
+    let st = lab.status();
+    assert_eq!(
+        st["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["key"] == "greeting")
+            .unwrap()["source"],
+        "set",
+        "{st}"
+    );
+    let rc: Value = serde_json::from_str(
+        &std::fs::read_to_string(lab.data().join("plugins/hello-agent/receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rc["values"]["greeting"], "howdy", "{rc}");
+    assert!(
+        lab.ok(&["plugin", "set", "hello-agent", "greeting=howdy"])
+            .contains("already has")
+    );
+
+    // More VMs is a new grant: consent by digest.
+    let plan: Value = serde_json::from_str(&lab.ok(&[
+        "plugin",
+        "set",
+        "hello-agent",
+        "boxes=3",
+        "--plan",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(plan["outcome"], "planned");
+    assert_eq!(
+        plan["new_grants"],
+        serde_json::json!(["up to 3 VMs (was 1)"]),
+        "{plan}"
+    );
+    assert_eq!(plan["restart"], serde_json::json!(["web"]), "{plan}");
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    lab.fails(
+        &["plugin", "set", "hello-agent", "boxes=3"],
+        "consent_required",
+    );
+    lab.fails(
+        &[
+            "plugin",
+            "set",
+            "hello-agent",
+            "boxes=3",
+            "--accept-plan-digest",
+            "sha256:0",
+        ],
+        "digest_mismatch",
+    );
+    lab.ok(&[
+        "plugin",
+        "set",
+        "hello-agent",
+        "boxes=3",
+        "--accept-plan-digest",
+        &digest,
+    ]);
+    let st = lab.status();
+    assert!(
+        st["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "up to 3 VMs"),
+        "{st}"
+    );
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    // Fewer: no consent needed.
+    lab.ok(&["plugin", "set", "hello-agent", "boxes=2"]);
+
+    // A failure restores the previous values and the running service.
+    let o = lab
+        .cmd(&["plugin", "set", "hello-agent", "greeting=hello"])
+        .env("FLINTVM_PLUGIN_TEST_FAIL_AT", "set-apply")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("error[set_failed]"),
+        "{}",
+        text(&o.stderr)
+    );
+    wait_page(&lab, "the old greeting", |p| p["greeting"] == "howdy");
+    assert_eq!(lab.status()["state"], "active");
+
+    // install --set on the installed release points at `plugin set`.
+    let key = lab.key();
+    let err = lab.fails(
+        &[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--set",
+            "greeting=hello",
+        ],
+        "setting_invalid",
+    );
+    assert!(
+        err.contains("flintvm plugin set hello-agent greeting=hello"),
+        "{err}"
+    );
+
+    // upgrade --set with nothing newer applies to the installed release.
+    let out = lab.ok(&[
+        "plugin",
+        "upgrade",
+        "hello-agent",
+        "--set",
+        "greeting=hello",
+    ]);
+    assert!(out.contains("Upgraded"), "{out}");
+    wait_page(&lab, "greeting via upgrade --set", |p| {
+        p["greeting"] == "hello"
+    });
+
+    // A newer release keeps the values; --set changes them in the same step.
+    lab.publish(|t| {
+        t.replace("release = 3", "release = 4")
+            .replace(
+                "HELLO_LOG = \"info\"",
+                "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+            )
+            .replace(
+                "[config.greeting]",
+                "[config.boxes]\ntype = \"integer\"\nmin = 1\nmax = 4\ndefault = 1\n\n[config.greeting]",
+            )
+            .replace(
+                "[[files]]",
+                "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = \"${config.boxes}\"\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+            )
+    });
+    lab.ok(&[
+        "plugin",
+        "upgrade",
+        "hello-agent",
+        "--set",
+        "greeting=howdy",
+    ]);
+    wait_page(&lab, "release 4 with howdy", |p| p["greeting"] == "howdy");
+    let st = lab.status();
+    assert_eq!(st["release"], 4, "{st}");
+    assert!(
+        st["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "up to 2 VMs"),
+        "kept boxes=2: {st}"
+    );
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
+/// An upgrade replaces flintvm under a running launcher: it notices (new
+/// inode), stops its program and exits to be started again from the new
+/// binary. Status shows each launcher's version and whether a real request
+/// through flintvmd worked, not just that a connection was handed out.
+fn upgrades_restart_running_launchers() {
+    let mut lab = Lab::new();
+    start_daemon(&mut lab);
+    // The launcher runs from a copy of flintvm we can replace.
+    let bin = lab.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let copy = bin.join("flintvm");
+    std::fs::copy(env!("CARGO_BIN_EXE_flintvm"), &copy).unwrap();
+    // SAFETY: the harness runs tests one at a time.
+    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_FLINTVM", &copy) };
+    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_WATCH_MS", "300") };
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    let ours = env!("CARGO_PKG_VERSION");
+    let until = Instant::now() + Duration::from_secs(10);
+    let st = loop {
+        let st = lab.status();
+        if st["services"][0]["health"]["daemon"]["verified_ms"].is_u64() {
+            break st;
+        }
+        assert!(Instant::now() < until, "never verified: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let h = &st["services"][0]["health"];
+    assert_eq!(h["launcher_version"], ours, "{st}");
+    assert_eq!(h["daemon"]["state"], "connected", "{st}");
+    assert_eq!(h["daemon"]["daemon_version"], ours, "{st}");
+    assert_eq!(st["daemon"]["version"], ours, "{st}");
+    assert!(st["problems"].as_array().unwrap().is_empty(), "{st}");
+    let human = lab.ok(&["plugin", "status", "hello-agent"]);
+    assert!(
+        human.contains("flintvmd works (a request answered")
+            && human.contains(&format!("launcher {ours}")),
+        "{human}"
+    );
+    assert!(
+        lab.ok(&["plugin", "restart", "--stale"])
+            .contains("up to date"),
+        "nothing is stale yet"
+    );
+
+    // The upgrade: a new file at the launcher's path.
+    let next = bin.join("flintvm.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_flintvm"), &next).unwrap();
+    std::fs::rename(&next, &copy).unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let st = loop {
+        let st = lab.status();
+        if st["services"][0]["health"]["state"] == "restarting" {
+            break st;
+        }
+        assert!(Instant::now() < until, "the launcher kept running: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        st["services"][0]["health"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("flintvm was upgraded"),
+        "{st}"
+    );
+    assert!(lab.page().is_none(), "the program stopped with it");
+    // launchd starts it again (KeepAlive, non-zero exit); the fake one
+    // doesn't, so kick it the way `launchctl kickstart` would.
+    lab.ok(&["plugin", "restart", "hello-agent"]);
+    wait_page(&lab, "the service on the new binary", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_WATCH_MS") };
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_FLINTVM") };
+    stop_daemon(&lab);
+}
+
+/// Opt-in (FLINTVM_PLUGIN_TEST_HAMMER="ROUNDS,N"): the fixture, like
+/// vmd-flint, takes N brokered connections one after another and sends N
+/// requests on them at once, ROUNDS times. FLINTVM_PLUGIN_TEST_HAMMER_CPU=K
+/// burns K threads during each round (brief, controlled load);
+/// FLINTVM_PLUGIN_TEST_HAMMER_DAEMON=flintvmd runs a real daemon (fake VMM)
+/// whose log is printed: every connection it closes without an answer says
+/// why. FLINTVM_PLUGIN_TEST_HAMMER_DELAY_MS with a short
+/// FLINTVM_PLUGIN_TEST_SESSION_TTL reproduces a starved plugin whose
+/// session expires between getting connections and using them.
+fn hammer_brokered_connections() {
+    let Some((rounds, n)) = std::env::var("FLINTVM_PLUGIN_TEST_HAMMER")
+        .ok()
+        .and_then(|v| {
+            let (r, n) = v.split_once(',')?;
+            Some((r.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+        })
+    else {
+        println!("  skipped (set FLINTVM_PLUGIN_TEST_HAMMER=ROUNDS,N)");
+        return;
+    };
+    let burn: usize = std::env::var("FLINTVM_PLUGIN_TEST_HAMMER_CPU")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut lab = Lab::new();
+    let ddir = lab.home.path().join("d");
+    let log_path = lab.home.path().join("flintvmd.log");
+    let mut external = None;
+    match std::env::var("FLINTVM_PLUGIN_TEST_HAMMER_DAEMON") {
+        Ok(bin) => {
+            std::fs::create_dir_all(&ddir).unwrap();
+            let socket = ddir.join("flintvmd.sock");
+            let log = std::fs::File::create(&log_path).unwrap();
+            external = Command::new(bin)
+                .args(["serve", "--socket"])
+                .arg(&socket)
+                .env("FLINTVM_DATA_DIR", &ddir)
+                .env("FLINTVM_FAKE_VMM", "1")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .ok();
+            flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("flintvmd");
+            lab.daemon = Some(socket);
+        }
+        Err(_) => {
+            start_daemon(&mut lab);
+        }
+    }
+    // FLINTVM_PLUGIN_TEST_HAMMER_DELAY_MS: the fixture holds its connections
+    // that long before using them (a plugin starved for CPU).
+    let delay = std::env::var("FLINTVM_PLUGIN_TEST_HAMMER_DELAY_MS").unwrap_or_default();
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            &format!(
+                "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\", HELLO_HAMMER_DELAY_MS = \"{delay}\""
+            ),
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    let mut totals: std::collections::BTreeMap<String, u64> = Default::default();
+    for round in 0..rounds {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let burners: Vec<_> = (0..burn)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    }
+                    x
+                })
+            })
+            .collect();
+        let t0 = Instant::now();
+        let mut s = TcpStream::connect(("127.0.0.1", lab.port)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
+        // One write: the fixture reads the request with a single read.
+        s.write_all(format!("GET /hammer?n={n} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for b in burners {
+            let _ = b.join();
+        }
+        let counts: Value = buf
+            .split_once("\r\n\r\n")
+            .and_then(|(_, b)| serde_json::from_str(b).ok())
+            .unwrap_or(Value::Null);
+        println!(
+            "  round {round}: {counts} in {} ms",
+            t0.elapsed().as_millis()
+        );
+        if let Some(m) = counts.as_object() {
+            for (k, v) in m {
+                *totals.entry(k.clone()).or_default() += v.as_u64().unwrap_or(0);
+            }
+        }
+    }
+    println!("  totals: {totals:?}");
+    if external.is_some() {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        for l in log
+            .lines()
+            .filter(|l| l.contains("restricted connection") || l.contains("panic"))
+        {
+            println!("  flintvmd: {l}");
+        }
+    }
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+    if let Some(mut c) = external {
+        let _ = c.wait();
+    }
+}
+
+/// Opt-in soak (FLINTVM_PLUGIN_TEST_SOAK_SECS): a launcher (this build, or
+/// FLINTVM_PLUGIN_TEST_FLINTVM's) across a flintvmd restart, then a brokered
+/// daemon request every 2 s for that long, across session renewals. Prints
+/// every failure with its time since the restart.
+///
+/// With FLINTVM_PLUGIN_TEST_SOAK_OLD_DAEMON (an older flintvmd) and
+/// FLINTVM_PLUGIN_TEST_SOAK_NEW_CLI (a newer flintvm, its flintvmd beside
+/// it) the daemons are real processes (fake VMM) and the restart is that
+/// CLI's `flintvm daemon restart`, as on an upgraded Mac.
+fn soak_launcher_across_a_daemon_restart() {
+    let Some(secs) = std::env::var("FLINTVM_PLUGIN_TEST_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        println!("  skipped (set FLINTVM_PLUGIN_TEST_SOAK_SECS)");
+        return;
+    };
+    let mut lab = Lab::new();
+    let external = std::env::var("FLINTVM_PLUGIN_TEST_SOAK_OLD_DAEMON")
+        .ok()
+        .zip(std::env::var("FLINTVM_PLUGIN_TEST_SOAK_NEW_CLI").ok());
+    let ddir = lab.home.path().join("d");
+    let socket = ddir.join("flintvmd.sock");
+    let mut old_daemon = None;
+    match &external {
+        Some((old, _)) => {
+            std::fs::create_dir_all(&ddir).unwrap();
+            let log = std::fs::File::create(lab.home.path().join("old-daemon.log")).unwrap();
+            old_daemon = Command::new(old)
+                .args(["serve", "--socket"])
+                .arg(&socket)
+                .env("FLINTVM_DATA_DIR", &ddir)
+                .env("FLINTVM_FAKE_VMM", "1")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .ok();
+            flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("old flintvmd");
+            lab.daemon = Some(socket.clone());
+        }
+        None => {
+            start_daemon(&mut lab);
+        }
+    }
+    lab.publish(|t| {
+        t.replace(
+            &format!("min_flintvm = \"{}\"", env!("CARGO_PKG_VERSION")),
+            "min_flintvm = \"0.3.0\"",
+        )
+        .replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    let launcher = lab.ok(&["--version"]);
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    match &external {
+        Some((_, cli)) => {
+            let before = flint_client::Client::new(&socket).info().unwrap().version;
+            let o = Command::new(cli)
+                .args(["daemon", "restart"])
+                .env("FLINTVM_DATA_DIR", &ddir)
+                .env("FLINTVM_SOCKET", &socket)
+                .env("FLINTVM_FAKE_VMM", "1")
+                .env(
+                    "FLINTVMD",
+                    std::path::Path::new(cli).with_file_name("flintvmd"),
+                )
+                .output()
+                .unwrap();
+            let after = flint_client::Client::new(&socket).info().map(|i| i.version);
+            // `daemon restart` stopped it: reap it.
+            if let Some(mut c) = old_daemon.take() {
+                let _ = c.wait();
+            }
+            println!(
+                "  daemon restart: {} -> {:?} ({} {})",
+                before,
+                after,
+                text(&o.stdout).trim(),
+                text(&o.stderr).trim()
+            );
+        }
+        None => {
+            stop_daemon(&lab);
+            start_daemon(&mut lab);
+        }
+    }
+    let t0 = Instant::now();
+    let (mut ok, mut failed) = (0u64, 0u64);
+    while t0.elapsed() < Duration::from_secs(secs) {
+        match lab.page() {
+            Some(p) if p["daemon"]["status"] == "200" => ok += 1,
+            other => {
+                failed += 1;
+                println!(
+                    "  t+{:>5}s failure: {}",
+                    t0.elapsed().as_secs(),
+                    other
+                        .map(|p| p["daemon"].to_string())
+                        .unwrap_or("no page".into())
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let st = lab.status();
+    println!(
+        "  launcher {}: {ok} ok, {failed} failed over {secs}s after a daemon restart; sessions {}",
+        launcher.trim(),
+        st["daemon"]["sessions"]
+    );
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
 #[path = "../../flintd/tests/support/v01.rs"]
 mod v01;
 
@@ -1849,6 +2431,19 @@ fn main() {
         ),
         ("credentials_never_leak", credentials_never_leak),
         ("approval_after_an_upgrade", approval_after_an_upgrade),
+        (
+            "settings_change_with_plugin_set",
+            settings_change_with_plugin_set,
+        ),
+        (
+            "upgrades_restart_running_launchers",
+            upgrades_restart_running_launchers,
+        ),
+        ("hammer_brokered_connections", hammer_brokered_connections),
+        (
+            "soak_launcher_across_a_daemon_restart",
+            soak_launcher_across_a_daemon_restart,
+        ),
         ("auth_logout_and_login", auth_logout_and_login),
         (
             "upgrade_rollback_and_new_grants",

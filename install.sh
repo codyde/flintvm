@@ -467,5 +467,23 @@ if [ "$NEED_PATH" = 1 ]; then
     NEXT="'$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")/flintvm' doctor"
   fi
 fi
+# --- running services ---------------------------------------------------
+
+# Processes started from the previous flintvm keep running it until they
+# restart. Plugin services (LaunchAgents) are restarted onto this one now;
+# flintvmd only when you say so (its VMs keep running across a restart).
+NEW_VERSION="$("$BIN_DIR/flintvm" --version 2>/dev/null | awk '{print $2}')"
+DATA_DIR="${FLINTVM_DATA_DIR:-$HOME/.flintvm}"
+if ls "$DATA_DIR"/plugins/*/receipt.json >/dev/null 2>&1; then
+  note "restarting plugin services that still run the previous flintvm"
+  "$BIN_DIR/flintvm" plugin restart --stale ||
+    warn "some plugin services did not restart; run: flintvm plugin restart --stale"
+fi
+RUNNING="$("$BIN_DIR/flintvm" --json daemon status 2>/dev/null | sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' | head -1)"
+if [ -n "$RUNNING" ] && [ -n "$NEW_VERSION" ] && [ "$RUNNING" != "$NEW_VERSION" ]; then
+  note "flintvmd $RUNNING is still running. Switch it to $NEW_VERSION (VMs keep running):"
+  printf '  flintvm daemon restart\n'
+fi
+
 printf '\nNext (in this terminal):\n  %s\n' "$NEXT"
 printf 'Docs: https://flint.hatchway.run/\n'

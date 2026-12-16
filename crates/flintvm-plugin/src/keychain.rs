@@ -43,6 +43,10 @@ pub fn is_value(v: &[u8]) -> bool {
 }
 
 /// `TOMBSTONE` itself can't be stored: it would read as missing.
+#[cfg_attr(
+    not(any(target_os = "macos", feature = "test-hooks")),
+    allow(dead_code)
+)]
 fn storable(value: &[u8]) -> Result<()> {
     if is_value(value) {
         Ok(())

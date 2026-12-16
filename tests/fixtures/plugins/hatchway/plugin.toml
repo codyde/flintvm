@@ -63,6 +63,12 @@ min = 1
 max = 4
 default = 4
 
+[config.max_mem]
+type = "integer"
+min = 1024
+max = 16384
+default = 4096
+
 [config.log_level]
 type = "enum"
 values = ["warn", "info"]
@@ -115,7 +121,7 @@ guest_tcp_ports = [22]
 forward = ["127.0.0.1:auto:22"]
 max_vms = "${config.max_boxes}"
 max_cpus_per_vm = 2
-max_total_mem_mib = 4096
+max_total_mem_mib = "${config.max_mem}"
 images = ["runner"]
 egress = ["dev", "none"]
 max_disk_gib = 32

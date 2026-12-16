@@ -58,6 +58,12 @@ pub enum PluginCmd {
     },
     /// Install the publisher's newer release; asks again only for new grants.
     Upgrade(UpgradeArgs),
+    /// Change a plugin's settings (e.g. `max_boxes=2`): checked against the
+    /// publisher's bounds, asks for any grants they add, then restarts the
+    /// services affected. No network.
+    Set(SetArgs),
+    /// Show a plugin's settings: current values and what each accepts.
+    Config { name: String },
     /// Stop and remove a plugin: jobs, programs, config, Keychain items.
     #[command(visible_alias = "remove")]
     Rm(RmArgs),
@@ -76,11 +82,17 @@ pub enum PluginCmd {
         signing: bool,
     },
     /// Start a plugin's jobs again (clears a crash loop), waiting until ready.
+    /// With --stale and no NAME: every plugin whose services still run a
+    /// different flintvm than this one or flintvmd (after an upgrade).
     Restart {
-        name: String,
+        #[arg(required_unless_present = "stale")]
+        name: Option<String>,
         /// Only this service.
         #[arg(long, value_name = "ID")]
         service: Option<String>,
+        /// Only plugins whose launchers are out of date.
+        #[arg(long)]
+        stale: bool,
     },
     /// Explicitly move existing VMs (and their snapshots) into a plugin's
     /// namespace, e.g. boxes of a host connected before the plugin existed.
@@ -239,6 +251,24 @@ pub struct UpgradeArgs {
     #[arg(long)]
     pub plan: bool,
     /// Accept new grants without asking if the digest matches.
+    #[arg(long, value_name = "DIGEST")]
+    pub accept_plan_digest: Option<String>,
+    /// Change a setting too, KEY=VALUE (repeatable). With the release
+    /// already installed this is `flintvm plugin set`.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    pub sets: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SetArgs {
+    pub name: String,
+    /// The settings to change.
+    #[arg(value_name = "KEY=VALUE", required = true)]
+    pub settings: Vec<String>,
+    /// Show what changes (values, grants, services restarted); change nothing.
+    #[arg(long)]
+    pub plan: bool,
+    /// Accept added grants without asking if the digest matches.
     #[arg(long, value_name = "DIGEST")]
     pub accept_plan_digest: Option<String>,
 }
@@ -419,13 +449,36 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Logs(a) => logs(ctx, a),
         PluginCmd::Auth { name, action } => auth(ctx, &name, action),
         PluginCmd::Upgrade(a) => upgrade(ctx, a),
+        PluginCmd::Set(a) => set(ctx, a),
+        PluginCmd::Config { name } => config(ctx, &name),
         PluginCmd::Rm(a) => remove(ctx, a),
         PluginCmd::Reconcile => reconcile(ctx),
         PluginCmd::Sign(a) => sign(ctx, a),
         PluginCmd::Index(c) => index(ctx, c),
         PluginCmd::Approve { name, signing } => approve(ctx, name.as_deref(), signing),
-        PluginCmd::Restart { name, service } => {
+        PluginCmd::Restart {
+            name: None, stale, ..
+        } => {
+            debug_assert!(stale);
+            restart_stale(ctx, true).map(|_| 0)
+        }
+        PluginCmd::Restart {
+            name: Some(name),
+            service,
+            stale,
+        } => {
             let mc = machine()?;
+            if stale
+                && !lifecycle::stale_plugins(&mc)
+                    .map_err(plugin_error)?
+                    .iter()
+                    .any(|(n, _)| *n == name)
+            {
+                if !ctx.quiet {
+                    println!("{} {} is up to date", ctx.ui.dim("·"), escape(&name));
+                }
+                return Ok(0);
+            }
             let started =
                 lifecycle::restart(&mc, &name, service.as_deref()).map_err(plugin_error)?;
             if ctx.json {
@@ -725,6 +778,53 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
             Ok(0)
         }
     }
+}
+
+/// Restart every plugin whose services still run a different flintvm than
+/// this one or flintvmd (an upgrade replaced the binary under them). After
+/// `daemon start`/`restart`, and `plugin restart --stale` (install.sh).
+/// Returns how many plugins were restarted.
+pub fn restart_stale(ctx: &Ctx, say_none: bool) -> Result<usize, CliError> {
+    let mc = machine()?;
+    let stale = lifecycle::stale_plugins(&mc).map_err(plugin_error)?;
+    if stale.is_empty() {
+        if say_none && !ctx.quiet && !ctx.json {
+            println!("{} plugin services are up to date", ctx.ui.dim("·"));
+        }
+        return Ok(0);
+    }
+    let mut n = 0;
+    for (name, why) in &stale {
+        if !ctx.quiet && !ctx.json {
+            eprintln!(
+                "{} restarting plugin {} ({})",
+                ctx.ui.dim("→"),
+                escape(name),
+                escape(&why.join("; "))
+            );
+        }
+        match lifecycle::restart(&mc, name, None) {
+            Ok(started) => {
+                n += 1;
+                if !ctx.quiet && !ctx.json {
+                    println!(
+                        "{} Restarted {} · {} ready",
+                        ctx.ui.green("✓"),
+                        escape(name),
+                        started.join(", ")
+                    );
+                }
+            }
+            Err(e) => eprintln!(
+                "{} plugin {} did not restart: {} (run `flintvm plugin status {}`)",
+                ctx.ui.yellow("warning:"),
+                escape(name),
+                escape(&e.message),
+                escape(name)
+            ),
+        }
+    }
+    Ok(n)
 }
 
 fn approve(ctx: &Ctx, name: Option<&str>, signing: bool) -> Result<i32, CliError> {
@@ -1106,13 +1206,22 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
         println!("  {:<10} {run} · {health}", escape(&s.service));
         if let Some(h) = &s.health {
             let mut extra = Vec::new();
+            extra.push(format!(
+                "launcher {}",
+                h.launcher_version.as_deref().unwrap_or("0.3.5 or older")
+            ));
             if let Some(c) = &h.channel {
                 extra.push(format!("channel {c}"));
             }
             if let Some(d) = &h.daemon {
                 extra.push(format!(
                     "flintvmd {}{} · {} connection{}{}",
-                    escape(&d.state),
+                    match (d.state.as_str(), d.verified_ms) {
+                        ("connected", Some(t)) => format!("works (a request answered {})", ago(t)),
+                        ("connected", None) => "connected (not verified by this launcher)".into(),
+                        ("failing", _) => ctx.ui.yellow("failing"),
+                        (s, _) => escape(s),
+                    },
                     d.detail
                         .as_deref()
                         .map(|x| format!(" ({})", escape(x)))
@@ -1136,7 +1245,11 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
         if d.running {
             let open: u64 = d.sessions.iter().map(|x| x.connections_open).sum();
             println!(
-                "  flintvmd   running · {} session{} · {open} open connection{}",
+                "  flintvmd   {}running · {} session{} · {open} open connection{}",
+                d.version
+                    .as_deref()
+                    .map(|v| format!("{v} "))
+                    .unwrap_or_default(),
                 d.sessions.len(),
                 if d.sessions.len() == 1 { "" } else { "s" },
                 if open == 1 { "" } else { "s" }
@@ -1144,6 +1257,10 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
         } else {
             println!("  flintvmd   {}", ctx.ui.yellow("not running"));
         }
+    }
+    if !st.settings.is_empty() {
+        println!("settings");
+        print_settings(&st.settings, "  ");
     }
     for c in &st.credentials {
         let readers = if c.readers.is_empty() {
@@ -1363,9 +1480,11 @@ fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
     let mc = machine()?;
     let fetcher = fetcher(ctx)?;
     let mut ui = CliUi { ctx };
+    let sets = flintvm_plugin::plan::parse_sets(&a.sets).map_err(plugin_error)?;
     let s = lifecycle::upgrade(
         &mc,
         &a.name,
+        &sets,
         a.plan,
         a.accept_plan_digest.as_deref(),
         &fetcher,
@@ -1407,6 +1526,93 @@ fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
             escape(&s.from_version),
             escape(&s.to_version)
         ),
+    }
+    Ok(0)
+}
+
+fn set(ctx: &Ctx, a: SetArgs) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let mut ui = CliUi { ctx };
+    let sets = flintvm_plugin::plan::parse_sets(&a.settings).map_err(plugin_error)?;
+    let s = lifecycle::set(
+        &mc,
+        &a.name,
+        &sets,
+        a.plan,
+        a.accept_plan_digest.as_deref(),
+        &mut ui,
+    )
+    .map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&s);
+    }
+    if s.outcome == "unchanged" {
+        println!("{} already has these settings", escape(&s.name));
+        return Ok(0);
+    }
+    if s.outcome == "applied" {
+        println!(
+            "{} Applied to {} · {}",
+            ctx.ui.green("✓"),
+            escape(&s.name),
+            if s.restart.is_empty() {
+                "nothing needed a restart".to_string()
+            } else {
+                format!("restarted {} · healthy", s.restart.join(", "))
+            }
+        );
+    }
+    for (k, (from, to)) in &s.changed {
+        println!("  {} {} → {}", escape(k), escape(from), escape(to));
+    }
+    if s.outcome == "planned" {
+        for g in &s.new_grants {
+            println!("  + {}", escape(g));
+        }
+        for g in &s.removed_grants {
+            println!("  - {}", escape(g));
+        }
+        if s.new_grants.is_empty() {
+            println!("  adds no grants; applying will not ask");
+        }
+        if !s.restart.is_empty() {
+            println!("  restarts {}", s.restart.join(", "));
+        }
+        println!("  digest {}", s.digest);
+    }
+    Ok(0)
+}
+
+fn print_settings(settings: &[lifecycle::SettingStatus], indent: &str) {
+    for x in settings {
+        let value = match &x.value {
+            serde_json::Value::String(v) => v.clone(),
+            v => v.to_string(),
+        };
+        println!(
+            "{indent}{:<14} {:<10} {} · allowed: {}",
+            escape(&x.key),
+            escape(&value),
+            x.source,
+            escape(&x.allowed)
+        );
+    }
+}
+
+fn config(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
+    let mc = machine()?;
+    let st = lifecycle::status(&mc, name).map_err(plugin_error)?;
+    if ctx.json {
+        return ctx.by_json(&st.settings);
+    }
+    if st.settings.is_empty() {
+        println!("{} has no settings", escape(name));
+    } else {
+        print_settings(&st.settings, "");
+        println!(
+            "Change with: flintvm plugin set {} KEY=VALUE…",
+            escape(name)
+        );
     }
     Ok(0)
 }

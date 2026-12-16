@@ -26,8 +26,10 @@ use serde_json::{Value, json};
 
 use crate::plan::PlanVms;
 
-/// Renew a cached session when less than this is left.
-const RENEW_BEFORE: Duration = Duration::from_secs(60);
+/// Renew a cached session when less than this is left, so a connection
+/// handed out always has minutes to run (flintvmd also finishes a request
+/// that is in flight when a session expires).
+const RENEW_BEFORE: Duration = Duration::from_secs(300);
 
 pub fn grants_from_plan(v: &PlanVms) -> PluginGrants {
     PluginGrants {
@@ -108,7 +110,8 @@ impl DaemonLink {
 
     fn handshake(s: &PluginSession) -> std::io::Result<UnixStream> {
         let mut c = UnixStream::connect(&s.socket)?;
-        c.set_read_timeout(Some(Duration::from_secs(10)))?;
+        // Generous: under heavy load flintvmd can be slow to answer.
+        c.set_read_timeout(Some(Duration::from_secs(30)))?;
         c.write_all(format!("FLINTVM-CAP {}\n", s.token).as_bytes())?;
         let mut line = Vec::new();
         let mut byte = [0u8; 1];

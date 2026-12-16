@@ -164,8 +164,15 @@ fn serve(args: &[String]) -> Result<(), String> {
         let Ok(mut c) = conn else { continue };
         let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 2048];
-        let _ = c.read(&mut buf);
-        let page = if use_daemon {
+        let n = c.read(&mut buf).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+        let page = if let Some(count) = request
+            .strip_prefix("GET /hammer?n=")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            hammer(&mut ch, count.min(256)).to_string()
+        } else if use_daemon {
             let mut p: Value = serde_json::from_str(&page).unwrap_or(Value::Null);
             p["daemon"] = daemon_probe(&mut ch);
             p.to_string()
@@ -192,6 +199,77 @@ fn serve(args: &[String]) -> Result<(), String> {
 }
 
 /// List VMs through a fresh restricted-listener connection.
+/// One `GET /v1/vms` on a brokered connection: `ok`, or how it failed.
+fn list_on(mut conn: UnixStream) -> &'static str {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(60)));
+    if conn
+        .write_all(b"GET /v1/vms HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return "write_failed";
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match conn.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return "timeout";
+            }
+            Err(_) => return "read_error",
+        }
+    }
+    if !out.windows(4).any(|w| w == b"\r\n\r\n") {
+        return "closed_before_headers";
+    }
+    if out.starts_with(b"HTTP/1.1 200") {
+        "ok"
+    } else {
+        "http_error"
+    }
+}
+
+/// Like vmd-flint: `n` connections from the launcher one after another,
+/// then `n` requests on them at once. Counts each outcome.
+fn hammer(ch: &mut Channel, n: usize) -> Value {
+    let mut conns = Vec::new();
+    let mut counts: std::collections::BTreeMap<String, u64> = Default::default();
+    for _ in 0..n {
+        match ch.daemon() {
+            Ok((_, c)) => conns.push(c),
+            Err(_) => *counts.entry("no_connection".into()).or_default() += 1,
+        }
+    }
+    // HELLO_HAMMER_DELAY_MS: hold the connections first, like a plugin
+    // starved for CPU between getting a connection and using it.
+    if let Some(ms) = std::env::var("HELLO_HAMMER_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    let results: Vec<&'static str> = std::thread::scope(|s| {
+        let handles: Vec<_> = conns
+            .into_iter()
+            .map(|c| s.spawn(move || list_on(c)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or("panicked"))
+            .collect()
+    });
+    for r in results {
+        *counts.entry(r.into()).or_default() += 1;
+    }
+    json!(counts)
+}
+
 fn daemon_probe(ch: &mut Channel) -> Value {
     let (ok, mut conn) = match ch.daemon() {
         Ok(x) => x,

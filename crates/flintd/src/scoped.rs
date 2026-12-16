@@ -7,8 +7,9 @@
 //!   presents the token in a one-line handshake (`FLINTVM-CAP <token>\n` →
 //!   `OK <secs>\n`) and hands the connected descriptor to the plugin with
 //!   `SCM_RIGHTS`. The plugin never sees a token. Each connection is bound to
-//!   its session: it is closed when the session expires or is revoked
-//!   (plugin removal, logout, upgrade, daemon restart), streams included.
+//!   its session: revocation (plugin removal, logout, upgrade, daemon
+//!   restart) closes it at once, streams included; at expiry streams end and
+//!   a connection finishes what it was opened for, then closes.
 //! * Every route is an explicit, typed handler for one manifest operation;
 //!   everything else is "no such endpoint". Keys resolve only among objects
 //!   the installation owns (the daemon-set `flint.owner` label), so foreign
@@ -46,7 +47,11 @@ use crate::store::VmRow;
 pub const DEFAULT_TTL_SECS: u64 = 600;
 pub const MAX_TTL_SECS: u64 = 3600;
 /// Handshake must arrive within this long after connecting.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The capability line must arrive this soon after accept (generous: under
+/// heavy load a launcher can be descheduled between connect and write).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection may still run after its session expired.
+const EXPIRY_GRACE: Duration = Duration::from_secs(300);
 
 /// Operations a session can be granted (the manifest's `[flintvmd].operations`).
 pub const OPERATIONS: &[&str] = &[
@@ -417,42 +422,132 @@ async fn read_line(stream: &mut tokio::net::UnixStream) -> std::io::Result<Strin
     ))
 }
 
+/// Every way flintvmd ends a restricted connection without an answer is
+/// logged with why: a plugin only sees the connection close.
 async fn connection(d: Arc<Daemon>, mut stream: tokio::net::UnixStream) {
+    let accepted = Instant::now();
     let line = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_line(&mut stream)).await {
         Ok(Ok(l)) => l,
-        _ => return,
+        Ok(Err(e)) => {
+            tracing::warn!("restricted connection closed: the capability handshake failed: {e}");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                "restricted connection closed: no capability line within {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            );
+            return;
+        }
     };
-    let session = line
-        .strip_prefix("FLINTVM-CAP ")
-        .and_then(|t| d.plugins.redeem(t.trim()));
-    let Some(session) = session else {
+    let Some(token) = line.strip_prefix("FLINTVM-CAP ") else {
+        tracing::warn!("restricted connection closed: not a capability handshake");
+        return;
+    };
+    let Some(session) = d.plugins.redeem(token.trim()) else {
+        tracing::info!("restricted connection refused: unknown, expired or revoked capability");
         let _ = stream.write_all(b"DENIED\n").await;
         return;
     };
+    let who = format!("{}/{}", session.plugin, session.service);
     let _open = Open::new(&session);
     let left = session.expires_at.saturating_duration_since(Instant::now());
-    if stream
+    if let Err(e) = stream
         .write_all(format!("OK {}\n", left.as_secs()).as_bytes())
         .await
-        .is_err()
     {
+        tracing::warn!(
+            plugin = %who,
+            "restricted connection closed: answering the handshake failed after {}ms: {e}",
+            accepted.elapsed().as_millis()
+        );
         return;
     }
     let scope = Scope {
         d: Arc::clone(&d),
         s: Arc::clone(&session),
     };
-    let app = router().with_state(scope);
+    // Whether a request has started on this connection (see expiry below).
+    let started = Arc::new(tokio::sync::Notify::new());
+    let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = router().with_state(scope).layer(axum::middleware::from_fn({
+        let (started, served) = (Arc::clone(&started), Arc::clone(&served));
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            served.store(true, std::sync::atomic::Ordering::SeqCst);
+            started.notify_one();
+            next.run(req)
+        }
+    }));
     let svc = hyper_util::service::TowerToHyperService::new(app);
     let conn = hyper::server::conn::http1::Builder::new()
         .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
         .with_upgrades();
+    tokio::pin!(conn);
     let mut cancel = session.cancelled();
     let mut shutdown = d.shutdown_rx();
     tokio::select! {
-        _ = conn => {}
-        _ = cancel.wait_for(|c| *c) => {}
+        r = conn.as_mut() => {
+            if let Err(e) = r {
+                tracing::warn!(
+                    plugin = %who,
+                    "restricted connection ended with an error after {}ms: {e}",
+                    accepted.elapsed().as_millis()
+                );
+            }
+            return;
+        }
+        // Revocation (removal, logout, upgrade) ends access at once.
+        _ = cancel.wait_for(|c| *c) => {
+            tracing::info!(plugin = %who, "closing a plugin connection: its session was revoked");
+            return;
+        }
+        _ = shutdown.wait_for(|s| *s) => return,
         _ = tokio::time::sleep_until(session.expires_at.into()) => {}
+    }
+    // Expired. This connection was authenticated while the session was
+    // valid, so what it was opened for is still answered: a request in
+    // flight (creating a VM takes a while), or its first request if that
+    // hasn't arrived yet (under heavy load a plugin can take a long time to
+    // send it). Then it closes: no further requests, and an idle keep-alive
+    // connection closes at once. New handshakes need a live session.
+    if !served.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::select! {
+            r = conn.as_mut() => {
+                if let Err(e) = r {
+                    tracing::warn!(plugin = %who, "restricted connection ended with an error: {e}");
+                }
+                return;
+            }
+            _ = started.notified() => {}
+            _ = cancel.wait_for(|c| *c) => {
+                tracing::info!(plugin = %who, "closing a plugin connection: its session was revoked");
+                return;
+            }
+            _ = shutdown.wait_for(|s| *s) => return,
+            _ = tokio::time::sleep(EXPIRY_GRACE) => {
+                tracing::warn!(
+                    plugin = %who,
+                    "closing a plugin connection: no request {}s after its session expired",
+                    EXPIRY_GRACE.as_secs()
+                );
+                return;
+            }
+        }
+    }
+    conn.as_mut().graceful_shutdown();
+    tokio::select! {
+        r = tokio::time::timeout(EXPIRY_GRACE, conn.as_mut()) => {
+            if r.is_err() {
+                tracing::warn!(
+                    plugin = %who,
+                    "closing a plugin connection still busy {}s after its session expired",
+                    EXPIRY_GRACE.as_secs()
+                );
+            }
+        }
+        _ = cancel.wait_for(|c| *c) => {
+            tracing::info!(plugin = %who, "closing a plugin connection: its session was revoked");
+        }
         _ = shutdown.wait_for(|s| *s) => {}
     }
 }
@@ -500,11 +595,14 @@ impl Scope {
     }
 
     fn require(&self, op: &str) -> DResult<()> {
-        if !self.s.alive() {
+        // Expiry is enforced at the handshake: a connection made while the
+        // session was valid finishes what it was opened for. Revocation
+        // (removal, logout, upgrade) ends access at once.
+        if *self.s.cancel.borrow() {
             return Err(DaemonError::new(
                 StatusCode::UNAUTHORIZED,
-                "capability expired",
-                "capability_expired",
+                "capability revoked",
+                "capability_revoked",
             )
             .with_hint("ask your launcher for a new daemon connection"));
         }
