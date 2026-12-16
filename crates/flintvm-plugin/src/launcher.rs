@@ -253,6 +253,25 @@ pub fn prove_daemon(
         .map(|i| i.version))
 }
 
+/// Test builds: FLINTVM_PLUGIN_TEST_CLOSE_PASSED=1 closes a passed
+/// connection right after sending it, as 0.3.6 and earlier did (to show the
+/// drops fdpass::Held prevents).
+fn close_passed_at_once() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("FLINTVM_PLUGIN_TEST_CLOSE_PASSED").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    false
+}
+
+/// One line in the launcher's log (launchd's StandardOutPath/ErrorPath).
+fn log(service: &str, msg: &str) {
+    eprintln!(
+        "{} flintvm plugin launch {service}: {msg}",
+        crate::signing::rfc3339(crate::fsx::now())
+    );
+}
+
 extern "C" fn on_signal(sig: i32) {
     STOP.store(sig, Ordering::SeqCst);
     let pid = CHILD.load(Ordering::SeqCst);
@@ -562,15 +581,22 @@ fn run(
     let secrets = broker.secrets.clone();
 
     let done = std::sync::atomic::AtomicBool::new(false);
+    let held = crate::fdpass::Held::default();
     std::thread::scope(|scope| -> Result<i32> {
         // The channel: broker requests answered in order; reports → health.
         let channel = {
             let shared = shared.clone();
             let mut reader = sock.try_clone().map_err(|e| fail("plugin channel", e))?;
             let mut writer = sock;
+            let held = &held;
+            let service = agent.service.as_str();
             scope.spawn(move || {
                 let mut daemon_written = 0u64;
+                let mut handed = 0u64;
                 while let Ok(v) = frame::read_frame(&mut reader) {
+                    // A new frame: the plugin has read every earlier answer,
+                    // and with it every connection passed so far.
+                    held.release_all();
                     if frame::op(&v) == "daemon" {
                         let result = link.map(|l| (l, l.connect()));
                         if let Some((l, r)) = &result {
@@ -596,17 +622,32 @@ fn run(
                                 write_health(layout, &h);
                             }
                         }
+                        handed += 1;
                         let sent = match result {
                             Some((l, Ok(conn))) => {
                                 use std::os::fd::AsRawFd;
-                                crate::fdpass::send_frame_with_fd(&writer, &l.ok_frame(), conn.as_raw_fd())
-                                    .is_ok()
+                                match crate::fdpass::send_frame_with_fd(&writer, &l.ok_frame(), conn.as_raw_fd()) {
+                                    // Not closed yet: see fdpass::Held.
+                                    Ok(()) => {
+                                        if !close_passed_at_once() {
+                                            held.keep(conn);
+                                        }
+                                        true
+                                    }
+                                    Err(e) => {
+                                        log(service, &format!("daemon connection {handed}: passing it to the program failed: {e}"));
+                                        false
+                                    }
+                                }
                             }
-                            Some((_, Err(e))) => frame::write_frame(
-                                &mut writer,
-                                &json!({"op": "error", "code": e.code, "message": e.message}),
-                            )
-                            .is_ok(),
+                            Some((_, Err(e))) => {
+                                log(service, &format!("daemon connection {handed} failed ({}): {}", e.code, e.message));
+                                frame::write_frame(
+                                    &mut writer,
+                                    &json!({"op": "error", "code": e.code, "message": e.message}),
+                                )
+                                .is_ok()
+                            }
                             None => frame::write_frame(
                                 &mut writer,
                                 &json!({"op": "error", "code": "denied", "message": "this service is not the plugin's flintvmd client"}),
@@ -691,13 +732,14 @@ fn run(
         // launchd starts it again, from the binary on disk now.
         let exe = started_as();
         let watchdog = {
-            let (shared, done) = (shared.clone(), &done);
+            let (shared, done, held) = (shared.clone(), &done, &held);
             scope.spawn(move || {
                 let mut failed = 0u32;
                 let every = watch_every();
                 let mut next = std::time::Instant::now() + every;
                 while !done.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(200));
+                    held.release_older_than(crate::fdpass::HOLD);
                     if std::time::Instant::now() < next {
                         continue;
                     }

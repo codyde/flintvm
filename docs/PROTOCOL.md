@@ -315,7 +315,12 @@ are refused, event streams and upgraded tunnels end, and a connection still
 finishes what it was opened for: the request in flight, or its first request
 if that hasn't arrived yet (under heavy load a plugin can be slow to send
 it), within 5 minutes; then it closes. flintvmd logs every connection it
-closes without an answer, with the reason. The launcher opens one connection
+closes without an answer, with the reason. The launcher keeps its own copy of
+each connection it passes until the plugin's next frame on the channel (or
+5 s): closing it right after `sendmsg` let macOS's in-flight descriptor GC
+flush the socket while the plugin was receiving it (the plugin read EOF at
+once). So flintvmd sees a plugin close a connection only once the launcher
+has let go of its copy too. The launcher opens one connection
 per `daemon` request (one HTTP request or one upgrade) and renews its session
 5 minutes before expiry.
 

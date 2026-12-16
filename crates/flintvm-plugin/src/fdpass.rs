@@ -6,6 +6,8 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -54,6 +56,47 @@ pub fn send_frame_with_fd(sock: &UnixStream, v: &Value, fd: RawFd) -> io::Result
         (&*sock).write_all(&buf[sent..])?;
     }
     Ok(())
+}
+
+/// Connections passed to a plugin, kept open by the sender until the plugin
+/// surely has them.
+///
+/// Closing the sender's copy right after `sendmsg` leaves the in-flight
+/// message as the socket's only reference. On macOS the in-flight-descriptor
+/// garbage collector (it runs whenever a Unix socket closes while
+/// descriptors are in flight anywhere) can then take the socket for garbage
+/// while the receiver is inside `recvmsg`, and flush it: the plugin gets a
+/// socket that reads EOF at once, and flintvmd's answer fails with EPIPE.
+/// So the sender keeps its copy until the plugin's next frame (a plugin
+/// reads each answer before sending again, so it has the descriptor by
+/// then) or `HOLD` has passed.
+#[derive(Default)]
+pub struct Held(Mutex<Vec<(Instant, UnixStream)>>);
+
+/// The longest a passed connection is held without a next frame.
+pub const HOLD: Duration = Duration::from_secs(5);
+
+impl Held {
+    pub fn keep(&self, conn: UnixStream) {
+        self.0.lock().unwrap().push((Instant::now(), conn));
+    }
+
+    /// The plugin sent another frame: it has received everything before.
+    pub fn release_all(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    pub fn release_older_than(&self, age: Duration) {
+        self.0.lock().unwrap().retain(|(at, _)| at.elapsed() < age);
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Receive one frame and the descriptor that came with it, if any. Reads
@@ -129,5 +172,33 @@ mod tests {
         assert_eq!(&buf, b"hi");
         let (v, fd) = recv_frame_with_fd(&b).unwrap();
         assert_eq!((v["op"].as_str(), fd.is_none()), (Some("next"), true));
+    }
+
+    /// The sender's copy stays open (the receiver's peer sees no EOF) until
+    /// released, by a next frame or by age.
+    #[test]
+    fn held_connections_stay_open_until_released() {
+        use std::io::Read;
+        let held = Held::default();
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let passed = ours.try_clone().unwrap();
+        held.keep(ours);
+        drop(passed); // the receiver closed its copy
+        peer.set_nonblocking(true).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(
+            peer.read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "still open: held"
+        );
+        held.release_older_than(Duration::from_secs(60));
+        assert_eq!(held.len(), 1, "not old enough");
+        held.release_older_than(Duration::ZERO);
+        assert!(held.is_empty());
+        assert_eq!(peer.read(&mut b).unwrap(), 0, "closed once released");
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        held.keep(ours);
+        held.release_all();
+        assert!(held.is_empty());
     }
 }

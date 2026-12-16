@@ -1861,6 +1861,123 @@ fn upgrades_restart_running_launchers() {
     stop_daemon(&lab);
 }
 
+/// The daemon for a stress test: FLINTVM_PLUGIN_TEST_HAMMER_DAEMON=flintvmd
+/// runs a real one (fake VMM) with a log file, whose lines about connections
+/// it closed without an answer are printed at the end; else the in-process
+/// one.
+fn stress_daemon(lab: &mut Lab) -> (Option<std::process::Child>, PathBuf) {
+    let ddir = lab.home.path().join("d");
+    let log_path = lab.home.path().join("flintvmd.log");
+    let Ok(bin) = std::env::var("FLINTVM_PLUGIN_TEST_HAMMER_DAEMON") else {
+        start_daemon(lab);
+        return (None, log_path);
+    };
+    std::fs::create_dir_all(&ddir).unwrap();
+    let socket = ddir.join("flintvmd.sock");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let child = Command::new(bin)
+        .args(["serve", "--socket"])
+        .arg(&socket)
+        .env("FLINTVM_DATA_DIR", &ddir)
+        .env("FLINTVM_FAKE_VMM", "1")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .ok();
+    flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("flintvmd");
+    lab.daemon = Some(socket);
+    (child, log_path)
+}
+
+/// After `stop_daemon`: wait for an external daemon and print its log lines
+/// about connections closed without an answer.
+fn end_stress_daemon(external: Option<std::process::Child>, log_path: &Path) {
+    let Some(mut c) = external else { return };
+    let _ = c.wait();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    for l in log.lines().filter(|l| {
+        l.contains("restricted connection")
+            || l.contains("plugin connection")
+            || l.contains("panic")
+    }) {
+        println!("  flintvmd: {l}");
+    }
+}
+
+/// Brokered connections used the way vmd-flint uses them: several threads
+/// share the plugin channel, each taking a fresh connection per request and
+/// closing it after the answer. On macOS, closing the launcher's copy right
+/// after passing it lost about a quarter of them to the kernel's in-flight
+/// descriptor GC (EOF before any answer); see fdpass::Held. 3 s by default;
+/// FLINTVM_PLUGIN_TEST_CHURN="SECS,THREADS[,PACE_MS]" for a long run, and
+/// FLINTVM_PLUGIN_TEST_CLOSE_PASSED=1 to see the old behavior.
+fn brokered_connections_survive_churn() {
+    let spec = std::env::var("FLINTVM_PLUGIN_TEST_CHURN").unwrap_or_else(|_| "3,4,0".into());
+    let mut it = spec
+        .split(',')
+        .map(|x| x.trim().parse::<u64>().unwrap_or(0));
+    let (secs, threads, pace) = (
+        it.next().unwrap_or(3).max(1),
+        it.next().unwrap_or(4).max(1),
+        it.next().unwrap_or(0),
+    );
+    let old = std::env::var("FLINTVM_PLUGIN_TEST_CLOSE_PASSED").is_ok_and(|v| v == "1");
+    let mut lab = Lab::new();
+    let (external, log_path) = stress_daemon(&mut lab);
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    let mut s = TcpStream::connect(("127.0.0.1", lab.port)).unwrap();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(secs + 120)));
+    s.write_all(
+        format!(
+            "GET /churn?secs={secs}&threads={threads}&pace_ms={pace} HTTP/1.1\r\nHost: x\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    let counts: Value = buf
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    let total: u64 = counts
+        .as_object()
+        .map(|m| m.values().filter_map(Value::as_u64).sum())
+        .unwrap_or(0);
+    println!(
+        "  {secs}s × {threads} threads{}: {total} requests, {counts}",
+        if old {
+            " (old: launcher closes at once)"
+        } else {
+            ""
+        }
+    );
+    assert!(total > 0, "no requests: {buf:?}");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+    end_stress_daemon(external, &log_path);
+    if !old {
+        assert_eq!(
+            counts["ok"].as_u64(),
+            Some(total),
+            "every request answered: {counts}"
+        );
+    }
+}
+
 /// Opt-in (FLINTVM_PLUGIN_TEST_HAMMER="ROUNDS,N"): the fixture, like
 /// vmd-flint, takes N brokered connections one after another and sends N
 /// requests on them at once, ROUNDS times. FLINTVM_PLUGIN_TEST_HAMMER_CPU=K
@@ -1886,30 +2003,7 @@ fn hammer_brokered_connections() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let mut lab = Lab::new();
-    let ddir = lab.home.path().join("d");
-    let log_path = lab.home.path().join("flintvmd.log");
-    let mut external = None;
-    match std::env::var("FLINTVM_PLUGIN_TEST_HAMMER_DAEMON") {
-        Ok(bin) => {
-            std::fs::create_dir_all(&ddir).unwrap();
-            let socket = ddir.join("flintvmd.sock");
-            let log = std::fs::File::create(&log_path).unwrap();
-            external = Command::new(bin)
-                .args(["serve", "--socket"])
-                .arg(&socket)
-                .env("FLINTVM_DATA_DIR", &ddir)
-                .env("FLINTVM_FAKE_VMM", "1")
-                .stdout(log.try_clone().unwrap())
-                .stderr(log)
-                .spawn()
-                .ok();
-            flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("flintvmd");
-            lab.daemon = Some(socket);
-        }
-        Err(_) => {
-            start_daemon(&mut lab);
-        }
-    }
+    let (external, log_path) = stress_daemon(&mut lab);
     // FLINTVM_PLUGIN_TEST_HAMMER_DELAY_MS: the fixture holds its connections
     // that long before using them (a plugin starved for CPU).
     let delay = std::env::var("FLINTVM_PLUGIN_TEST_HAMMER_DELAY_MS").unwrap_or_default();
@@ -1971,20 +2065,9 @@ fn hammer_brokered_connections() {
         }
     }
     println!("  totals: {totals:?}");
-    if external.is_some() {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        for l in log
-            .lines()
-            .filter(|l| l.contains("restricted connection") || l.contains("panic"))
-        {
-            println!("  flintvmd: {l}");
-        }
-    }
     lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
     stop_daemon(&lab);
-    if let Some(mut c) = external {
-        let _ = c.wait();
-    }
+    end_stress_daemon(external, &log_path);
 }
 
 /// Opt-in soak (FLINTVM_PLUGIN_TEST_SOAK_SECS): a launcher (this build, or
@@ -2438,6 +2521,10 @@ fn main() {
         (
             "upgrades_restart_running_launchers",
             upgrades_restart_running_launchers,
+        ),
+        (
+            "brokered_connections_survive_churn",
+            brokered_connections_survive_churn,
         ),
         ("hammer_brokered_connections", hammer_brokered_connections),
         (
