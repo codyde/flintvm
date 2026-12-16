@@ -865,6 +865,63 @@ mod tests {
         );
     }
 
+    /// Serves a file from disk (for the opt-in big-image test).
+    struct FromFile(PathBuf);
+
+    impl Fetch for FromFile {
+        fn fetch(&self, _: &HttpsUrl, _: u64, out: &mut dyn Write) -> Result<u64> {
+            let mut f = File::open(&self.0).unwrap();
+            std::io::copy(&mut f, out).map_err(|e| Error::new(code::STAGING_FAILED, e.to_string()))
+        }
+    }
+
+    /// Opt-in (FLINTVM_PLUGIN_TEST_BIG_ZST=image.ext4.zst): stage a real,
+    /// large compressed image and report time and disk use.
+    #[test]
+    #[ignore]
+    fn stage_a_big_compressed_image() {
+        let Ok(zst) = std::env::var("FLINTVM_PLUGIN_TEST_BIG_ZST") else {
+            return;
+        };
+        let zst = PathBuf::from(zst);
+        let t = std::time::Instant::now();
+        let dl_sha = crate::fsx::sha256_file(&zst).unwrap();
+        let dl_size = std::fs::metadata(&zst).unwrap().len();
+        let mut h = Sha256::new();
+        let size = std::io::copy(
+            &mut zstd::stream::read::Decoder::new(File::open(&zst).unwrap()).unwrap(),
+            &mut h,
+        )
+        .unwrap();
+        let sha = hex::encode(h.finalize());
+        println!("pinning took {:?}", t.elapsed());
+        let a = Artifact {
+            id: "img".into(),
+            kind: ArtifactKind::GuestExt4,
+            target: crate::manifest::GUEST_TARGET.into(),
+            url: "https://example.test/img.zst".into(),
+            sha256: sha,
+            size: Some(size),
+            compression: Some(Compression::Zstd),
+            download_sha256: Some(dl_sha),
+            download_size: Some(dl_size),
+            mode: None,
+        };
+        let dir = tempfile::tempdir_in(zst.parent().unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        let v = stage_one(&a, &FromFile(zst.clone()), dir.path(), &Sources::default()).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(dir.path().join("img")).unwrap();
+        println!(
+            "staged {} ({} bytes from {} compressed) in {:?}; {} bytes allocated on disk",
+            v.detected,
+            v.bytes,
+            dl_size,
+            t.elapsed(),
+            m.blocks() * 512
+        );
+    }
+
     #[test]
     fn files_are_only_bytes() {
         let dir = tempfile::tempdir().unwrap();
