@@ -6,6 +6,8 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-15
+
 ### Fixed
 
 - **No Keychain dialogs in normal use, and nothing waits on one.** After an
@@ -871,6 +873,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.3.5]: https://github.com/codyde/flint/releases/tag/v0.3.5
 [0.3.4]: https://github.com/codyde/flint/releases/tag/v0.3.4
 [0.3.3]: https://github.com/codyde/flint/releases/tag/v0.3.3
 [0.1.3]: https://github.com/codyde/flint/releases/tag/v0.1.3

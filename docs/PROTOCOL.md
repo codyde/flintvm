@@ -23,7 +23,7 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 
 | op | fields | agent replies |
 |---|---|---|
-| `ping` | – | `{"kind":"pong","version":"0.3.4","uptime_ms":N}` (or with additive `features: [str]`, and from `grow-root` agents `root_bytes: n` / `root_error: str`) |
+| `ping` | – | `{"kind":"pong","version":"0.3.5","uptime_ms":N}` (or with additive `features: [str]`, and from `grow-root` agents `root_bytes: n` / `root_error: str`) |
 | `exec` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `tty?: bool`, `rows?: n`, `cols?: n`, `user?: str` | `{"kind":"started","pid":N}`, then any number of `{"kind":"stdout","data":b64}` / `{"kind":"stderr","data":b64}` (no stderr when `tty`), then `{"kind":"exit","code":N}` or `{"kind":"exit","signal":N}` |
 | `read_file` | `path` | `{"kind":"file","mode":N,"size":N}`, then `{"kind":"chunk","data":b64}` frames, then `{"kind":"eof"}` |
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
@@ -72,7 +72,7 @@ is authoritative and feature-gated.
 **Errors:** any failure is `{"kind":"error","message":"...","code":"ENOENT"|"EACCES"|"EINVAL"|"EIO"|"UNSUPPORTED"}`
 and the agent closes the connection.
 
-**Readiness:** after init, the agent writes `FLINT_AGENT_READY v=0.3.4 uptime_ms=N`
+**Readiness:** after init, the agent writes `FLINT_AGENT_READY v=0.3.5 uptime_ms=N`
 to `/dev/console` (or `/dev/kmsg` if no console). The host should not rely on this
 line: the authoritative check is a successful `ping`.
 
@@ -85,7 +85,7 @@ zombies; on SIGTERM / `shutdown`, sync and power off.
 **Readiness events (guest → host, vsock port 5253).** After init (once the agent's
 listener is bound) and again after every successful `sync`, the agent connects to
 host CID 2, port **5253**, sends exactly one frame and closes:
-`{"kind":"ready","version":"0.3.4","uptime_ms":N,"boot_id":"<uuid>"}`.
+`{"kind":"ready","version":"0.3.5","uptime_ms":N,"boot_id":"<uuid>"}`.
 Best effort: up to 5 retries with 100–800 ms backoff; never blocks init. With
 `flintvm-vmm --vsock-uds V` the host listens on `V_5253`. `sync` stays the
 authoritative restore/fork signal and `ping` the liveness check. After a restore
