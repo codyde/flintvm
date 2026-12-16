@@ -334,15 +334,9 @@ pub(crate) fn machine() -> Result<Machine, CliError> {
     .map_err(plugin_error)
 }
 
-/// This flintvm's version, as plugin compatibility checks see it (test
-/// builds: FLINTVM_PLUGIN_TEST_VERSION, to exercise features of the release
-/// being prepared).
+/// This flintvm's version, as plugin compatibility checks see it.
 fn flintvm_version() -> &'static str {
-    #[cfg(feature = "plugin-test-hooks")]
-    if let Ok(v) = std::env::var("FLINTVM_PLUGIN_TEST_VERSION") {
-        return Box::leak(v.into_boxed_str());
-    }
-    env!("CARGO_PKG_VERSION")
+    flintvm_plugin::hooks::flintvm_version(env!("CARGO_PKG_VERSION"))
 }
 
 fn fetcher(ctx: &Ctx) -> Result<HttpsFetcher, CliError> {

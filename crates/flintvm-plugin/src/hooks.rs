@@ -93,3 +93,14 @@ pub fn native_executables() -> bool {
 pub fn native_executables() -> bool {
     false
 }
+
+/// The flintvm version plugin compatibility checks use: `ours`, or (test
+/// builds) FLINTVM_PLUGIN_TEST_VERSION, to exercise features of the release
+/// being prepared.
+pub fn flintvm_version(ours: &'static str) -> &'static str {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(v) = std::env::var("FLINTVM_PLUGIN_TEST_VERSION") {
+        return Box::leak(v.into_boxed_str());
+    }
+    ours
+}
