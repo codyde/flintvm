@@ -22,6 +22,7 @@ pub mod frame;
 pub mod fsx;
 pub mod hooks;
 pub mod index;
+pub mod index_key;
 pub mod interp;
 pub mod keychain;
 pub mod launchd;

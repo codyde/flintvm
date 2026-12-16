@@ -99,7 +99,13 @@ pub struct Tls {
 }
 
 /// Hostnames the fixture leaf certificate covers.
-pub const FIXTURE_HOSTS: &[&str] = &["hello.example", "hatchway.example", "index.example"];
+pub const FIXTURE_HOSTS: &[&str] = &[
+    "hello.example",
+    "hatchway.example",
+    "index.example",
+    // The built-in index's host, served by fixtures via FLINTVM_PLUGIN_RESOLVE.
+    "flint.hatchway.run",
+];
 
 /// A throwaway CA and a leaf certificate for `hosts`, as PEM:
 /// `(ca_cert, leaf_cert, leaf_key)`.

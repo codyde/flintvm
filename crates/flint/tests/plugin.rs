@@ -40,9 +40,14 @@ impl Env {
     }
 
     fn flintvm(&self, args: &[&str]) -> Output {
+        self.flintvm_env(args, &[])
+    }
+
+    /// Like `flintvm`, with extra environment (set after the defaults).
+    fn flintvm_env(&self, args: &[&str], envs: &[(&str, String)]) -> Output {
         let addr = self.world.server.addr();
-        Command::new(env!("CARGO_BIN_EXE_flintvm"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_flintvm"));
+        cmd.args(args)
             .env("FLINTVM_DATA_DIR", self.dir.path().join("data"))
             .env("TMPDIR", self.dir.path())
             .env("FLINTVM_PLUGIN_CA_FILE", &self.world.tls.ca_file)
@@ -65,9 +70,11 @@ impl Env {
             )
             .stdin(std::process::Stdio::null())
             .env_remove("FLINTVM_PLUGIN_INDEX")
-            .env_remove("FLINTVM_PLUGIN_INDEX_KEY")
-            .output()
-            .expect("run flintvm")
+            .env_remove("FLINTVM_PLUGIN_INDEX_KEY");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run flintvm")
     }
 }
 
@@ -237,9 +244,32 @@ fn tampered_manifest_fails_with_a_coded_error() {
 #[test]
 fn short_names_need_an_index() {
     let env = Env::new();
-    let out = env.flintvm(&["plugin", "install", "hatchway", "--plan"]);
+    // The built-in index, with its host pointed at a closed port so the test
+    // never leaves the machine.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = closed.local_addr().unwrap();
+    drop(closed);
+    let out = env.flintvm_env(
+        &["plugin", "install", "hatchway", "--plan"],
+        &[(
+            "FLINTVM_PLUGIN_RESOLVE",
+            format!("flint.hatchway.run:443={dead}"),
+        )],
+    );
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("error[index_unavailable]"));
+    let err = text(&out.stderr);
+    assert!(err.contains("error[index_unavailable]"), "{err}");
+    if flintvm_plugin::index_key::default_key().is_err() {
+        assert!(
+            err.contains("no default index key configured in this build"),
+            "{err}"
+        );
+    } else {
+        assert!(
+            err.contains("cannot reach the flintvm index (flint.hatchway.run)"),
+            "{err}"
+        );
+    }
 
     let addr = env.world.server.addr();
     let out = Command::new(env!("CARGO_BIN_EXE_flintvm"))
@@ -288,4 +318,101 @@ fn ls_is_empty_and_help_explains() {
     );
     let out = env.flintvm(&["plugin", "install", "--help"]);
     assert!(text(&out.stdout).contains("--publisher-key"));
+}
+
+/// `install NAME`, `search` and `index show` through the built-in index URL,
+/// served by the fixtures (FLINTVM_PLUGIN_RESOLVE) and verified with the
+/// fixture index key (FLINTVM_PLUGIN_INDEX_KEY replaces only the key).
+#[test]
+fn the_builtin_index_installs_by_name_and_lists_plugins() {
+    let env = Env::new();
+    let index = env.world.read("index.toml");
+    env.world
+        .server
+        .put("/plugins/index.toml", index.as_bytes().to_vec());
+    env.world.server.put(
+        "/plugins/index.toml.minisig",
+        env.world.sign("fixture-index", index.as_bytes()),
+    );
+    let addr = env.world.server.addr();
+    let envs = [
+        (
+            "FLINTVM_PLUGIN_RESOLVE",
+            format!("hatchway.example:443={addr},flint.hatchway.run:443={addr}"),
+        ),
+        ("FLINTVM_PLUGIN_INDEX_KEY", env.key("fixture-index")),
+    ];
+    let out = env.flintvm_env(
+        &[
+            "plugin",
+            "install",
+            "hatchway",
+            "--plan",
+            "--set",
+            "host_name=studio",
+        ],
+        &envs,
+    );
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(
+        stdout.contains("from the flintvm index (flint.hatchway.run) v4"),
+        "{stdout}"
+    );
+
+    let out = env.flintvm_env(&["plugin", "search"], &envs);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("hatchway") && stdout.contains("hello-agent"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("the flintvm index (flint.hatchway.run) · version 4"),
+        "{stderr}"
+    );
+    let out = env.flintvm_env(&["plugin", "search", "hatch"], &envs);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("hatchway") && !stdout.contains("hello-agent"),
+        "{stdout}"
+    );
+    let out = env.flintvm_env(&["plugin", "search", "nothing-like-it"], &envs);
+    assert!(
+        text(&out.stdout).contains("no plugins matching \"nothing-like-it\""),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = env.flintvm_env(&["--json", "plugin", "search"], &envs);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["version"], 4);
+    assert_eq!(v["plugins"].as_array().unwrap().len(), 2);
+
+    let out = env.flintvm_env(&["plugin", "index", "show"], &envs);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(
+        stdout.contains("the flintvm index (flint.hatchway.run) · version 4")
+            && stdout.contains(&format!(
+                "signature valid (index key {})",
+                env.key_id("fixture-index")
+            ))
+            && stdout.contains("https://hatchway.example/hatchway/plugin.toml"),
+        "{stdout}"
+    );
+
+    // An index signed by another key is refused, not listed.
+    let out = env.flintvm_env(
+        &["plugin", "search"],
+        &[
+            envs[0].clone(),
+            ("FLINTVM_PLUGIN_INDEX_KEY", env.key("hello-publisher")),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("error[signature_wrong_key]"),
+        "{}",
+        text(&out.stderr)
+    );
 }

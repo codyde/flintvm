@@ -118,6 +118,13 @@ fi
 BUILD_ARGS=(--release)
 [ -n "$JOBS" ] && BUILD_ARGS+=(-j "$JOBS")
 
+# The built-in plugin index key must be real (not the placeholder) in a
+# release; this test only runs in release builds.
+note "checking the built-in plugin index key"
+cargo test "${BUILD_ARGS[@]}" --locked -p flintvm-plugin --lib index_key -- --include-ignored >/dev/null 2>&1 ||
+  die "the built-in plugin index key is missing or invalid (crates/flintvm-plugin/src/index_key.rs DEFAULT_INDEX_PUBKEY)
+       hint: cargo test --release -p flintvm-plugin --lib index_key"
+
 note "building flintvm, flintvmd and flintvm-vmm ($VERSION)"
 cargo build "${BUILD_ARGS[@]}" -p flint -p flintd -p flint-vmm-bin
 
