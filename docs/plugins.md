@@ -6,7 +6,7 @@ plugins (even offline) as per-user LaunchAgents with Keychain-brokered
 credentials, gives a plugin's declared service its own namespace in
 flintvmd, keeps it running across logins and daemon restarts, and reports
 its health in `status` and `flintvm doctor`. Not yet: Developer ID and
-notarization checks and the public index (milestone 5).
+notarization checks (milestone 5).
 The design is in [design/plugins.md](design/plugins.md).
 
 A flintvm plugin is native software from a publisher you trust, such as a
@@ -17,7 +17,9 @@ and Keychain item. flintvm verifies it, compiles it into a plan you can
 read, and installs exactly that plan as per-user LaunchAgents. No `sudo`, no install scripts, no `curl | sh`.
 
 flintvm has no built-in knowledge of any plugin or publisher. A short name
-is only a lookup in a signed index.
+is only a lookup in a signed index: by default the flintvm index at
+`https://flint.hatchway.run/plugins/index.toml`, whose public key is built
+into flintvm.
 
 ## Trust model, in one paragraph
 
@@ -50,14 +52,33 @@ flintvm plugin install https://example.com/flintvm/plugin.toml \
 flintvm plugin install hatchway --plan
 ```
 
-Names resolve through a signed, expiring plugin index that maps a name to the
-publisher's manifest URL and key. **No public index ships yet**, so today
-names only work with a local or private index:
+Names resolve through **the flintvm index**: a signed, expiring list at
+`https://flint.hatchway.run/plugins/index.toml` that maps a name to the
+publisher's manifest URL and key. flintvm checks it against the index key
+built into this release, refuses an expired copy or one older than a copy
+this Mac has already seen, and the plan says where the name came from
+("from the flintvm index (flint.hatchway.run) v7 …"). No configuration is
+needed. To see what's listed:
+
+```sh
+flintvm plugin search            # everything in the index
+flintvm plugin search hatch      # names containing "hatch"
+flintvm plugin index show        # the same, with version, expiry and key
+```
+
+If the index can't be reached, has expired or was rolled back, `install`
+stops with `index_unavailable`, `index_expired` or `index_rollback`; you can
+always install by URL with the publisher's key instead.
+
+A private index (or a test one) replaces the built-in one:
 
 ```sh
 export FLINTVM_PLUGIN_INDEX=/path/to/index.toml     # or an https:// URL
 export FLINTVM_PLUGIN_INDEX_KEY=RW…                  # the index's minisign key
 ```
+
+`FLINTVM_PLUGIN_INDEX_KEY` alone keeps the built-in URL and replaces only its
+key.
 
 ### Reading the plan
 
@@ -448,7 +469,8 @@ Keychain the same way (account `index`; `flintvm plugin index key` prints it,
 `--export-secret-key` backs it up). A new entry is pinned to the manifest's
 own key (shown for review; `--publisher-key` to pin it explicitly); an
 existing entry refuses a different key. `flintvm plugin index show FILE`
-prints the entries and checks the signature.
+prints the entries and checks the signature; without `FILE` it shows the
+live flintvm index.
 
 Serve `plugin.toml` and `plugin.toml.minisig` side by side at a stable HTTPS
 URL, and every artifact at its exact `url`. **Redirects are refused** (for
@@ -489,9 +511,22 @@ scripts/plugin-serve.sh --timeout 300     # prints the exports; stops by itself
 ### 6. Short names
 
 To be installable as `flintvm plugin install NAME`, a plugin needs an entry
-in the flintvm plugin index: name, manifest URL, publisher key and a
-`min_release` the index operator raises when a release must not be replayed.
-The index is signed, versioned and expires; the project owner operates it.
+in the flintvm index (`https://flint.hatchway.run/plugins/index.toml`):
+name, manifest URL, publisher key and a `min_release` the index operator
+raises when a release must not be replayed. The index is signed, versioned
+and expires; the project owner operates it.
+
+**Getting listed.** Publish your signed manifest at its stable HTTPS URL
+first (steps 1-5) and check that `flintvm plugin install URL --publisher-key
+RW… --plan` works from a clean Mac. Then open an issue on
+[github.com/codyde/flint](https://github.com/codyde/flint) with the name
+you want, the manifest URL and your publisher key, and how to reach you.
+The owner reviews it and runs `flintvm plugin index add NAME URL`, which
+verifies your manifest and pins your key; names are first come, first
+served and must not imitate another publisher's. Later releases need no
+index change, unless one must not be replayed (ask for a new
+`min_release`). A new publisher key means a new entry, reviewed again.
+
 The format is in [tests/fixtures/plugins/index.toml](../tests/fixtures/plugins/index.toml).
 
 ### 7. Running under flintvm: the plugin channel
@@ -590,7 +625,7 @@ are the reference (`HATCHWAY_DIR`; see the script's header).
 
 ## What is not here yet
 
-Milestone 5 adds Developer ID/notarization checks, revocation feeds,
-publisher-side health probes and the public index.
+Milestone 5 adds Developer ID/notarization checks, revocation feeds and
+publisher-side health probes.
 Key rotation is not supported yet: a changed publisher key is refused
 (`key_changed`); remove and reinstall to trust a new key.

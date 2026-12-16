@@ -47,6 +47,9 @@ pub struct Entry {
 /// What a plan records about the index it resolved through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexInfo {
+    /// How the plan names a built-in index ("the flintvm index (…)").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub url: String,
     pub version: u64,
     pub expires: String,

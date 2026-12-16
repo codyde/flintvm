@@ -375,8 +375,13 @@ pub fn full(p: &Plan, digest: &str, style: &Style) -> String {
         Some(i) => cont(
             &mut out,
             &format!(
-                "via plugin index {} v{} (key ID {}, expires {}, minimum release {})",
-                escape(&i.url),
+                "{} {} v{} (key ID {}, expires {}, minimum release {})",
+                if i.label.is_some() {
+                    "from"
+                } else {
+                    "via plugin index"
+                },
+                escape(i.label.as_deref().unwrap_or(&i.url)),
                 i.version,
                 i.key_id,
                 i.expires,

@@ -4,6 +4,20 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Install plugins by name.** `flintvm plugin install NAME` looks the name
+  up in the flintvm index (`https://flint.hatchway.run/plugins/index.toml`),
+  verified with an index key compiled into flintvm, with the same signature,
+  expiry and rollback checks as before; the plan says "from the flintvm
+  index (flint.hatchway.run)". `flintvm plugin search [QUERY]` and `flintvm
+  plugin index show` (no file) list the live index. Unreachable, expired and
+  rolled-back indexes fail with clear errors. `FLINTVM_PLUGIN_INDEX` /
+  `FLINTVM_PLUGIN_INDEX_KEY` still override it (private and test indexes).
+  Release builds refuse to ship without the real index key.
+
 ## [0.3.2] - 2026-12-15
 
 ### Added

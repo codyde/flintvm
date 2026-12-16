@@ -18,6 +18,8 @@ use crate::error::CliError;
 
 #[derive(Args, Debug)]
 #[command(after_help = "Examples:\n  \
+    flintvm plugin search\n  \
+    flintvm plugin install hatchway --plan        # by name, from the flintvm index\n  \
     flintvm plugin install https://example.com/flintvm/plugin.toml --publisher-key RW… --plan\n  \
     flintvm plugin install https://example.com/flintvm/plugin.toml --publisher-key RW…\n  \
     flintvm plugin status hello-agent\n  \
@@ -41,6 +43,9 @@ pub enum PluginCmd {
     /// List installed plugins (no network).
     #[command(visible_alias = "list")]
     Ls,
+    /// List plugins in the flintvm index (fetched and verified), optionally
+    /// only names containing QUERY.
+    Search { query: Option<String> },
     /// Show a plugin's jobs, health, identity, credentials and next step.
     Status { name: String },
     /// Show a plugin's service logs (redacted).
@@ -154,10 +159,12 @@ pub enum IndexCmd {
         days: u64,
     },
     /// Show an index: version, expiry, entries, and whether its signature
-    /// checks out against the index key.
+    /// checks out against the index key. Without FILE: the flintvm index
+    /// that short names resolve through, fetched and verified.
     Show {
-        file: PathBuf,
-        /// The index public key (default: FLINTVM_PLUGIN_INDEX_KEY, else your Keychain's).
+        file: Option<PathBuf>,
+        /// The index public key (default: FLINTVM_PLUGIN_INDEX_KEY; for FILE,
+        /// else your Keychain's; without FILE, else the built-in key).
         #[arg(long, value_name = "KEY")]
         index_key: Option<String>,
     },
@@ -395,6 +402,7 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
     match args.cmd {
         PluginCmd::Install(a) => install(ctx, a),
         PluginCmd::Ls => ls(ctx),
+        PluginCmd::Search { query } => search(ctx, query.as_deref()),
         PluginCmd::Status { name } => status(ctx, &name),
         PluginCmd::Logs(a) => logs(ctx, a),
         PluginCmd::Auth { name, action } => auth(ctx, &name, action),
@@ -604,7 +612,33 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
             );
             Ok(0)
         }
-        IndexCmd::Show { file, index_key } => {
+        IndexCmd::Show {
+            file: None,
+            index_key,
+        } => {
+            let (src, idx, info) = live_index(ctx, index_key.as_deref())?;
+            if ctx.json {
+                return ctx.by_json(&serde_json::json!({
+                    "index": src.describe(), "url": info.url, "version": idx.version,
+                    "expires": info.expires, "expired": false,
+                    "signature": format!("valid (index key {})", info.key_id),
+                    "plugins": idx.plugins,
+                }));
+            }
+            println!(
+                "{} · version {} · expires {} · signature valid (index key {})",
+                escape(&src.describe()),
+                idx.version,
+                info.expires,
+                info.key_id
+            );
+            print!("{}", index_table(&idx.plugins));
+            Ok(0)
+        }
+        IndexCmd::Show {
+            file: Some(file),
+            index_key,
+        } => {
             let idx = signing::read_index(&file).map_err(plugin_error)?;
             let key = match index_key.or_else(|| std::env::var("FLINTVM_PLUGIN_INDEX_KEY").ok()) {
                 Some(k) => Some(flintvm_plugin::PublicKey::from_arg(&k).map_err(plugin_error)?),
@@ -640,18 +674,7 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
                 if expired { " (EXPIRED)" } else { "" },
                 signature
             );
-            let mut table = crate::ui::Table::new(&["NAME", "URL", "PUBLISHER KEY", "MIN RELEASE"]);
-            for e in &idx.plugins {
-                table.row(vec![
-                    escape(&e.name),
-                    escape(&e.url),
-                    flintvm_plugin::PublicKey::parse(&e.publisher_key)
-                        .map(|k| k.key_id())
-                        .unwrap_or_else(|_| "invalid".into()),
-                    e.min_release.to_string(),
-                ]);
-            }
-            print!("{}", table.render());
+            print!("{}", index_table(&idx.plugins));
             Ok(0)
         }
         IndexCmd::Key {
@@ -678,6 +701,97 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
             Ok(0)
         }
     }
+}
+
+fn index_table(entries: &[flintvm_plugin::index::Entry]) -> String {
+    let mut table = crate::ui::Table::new(&["NAME", "URL", "PUBLISHER KEY", "MIN RELEASE"]);
+    for e in entries {
+        table.row(vec![
+            escape(&e.name),
+            escape(&e.url),
+            flintvm_plugin::PublicKey::parse(&e.publisher_key)
+                .map(|k| k.key_id())
+                .unwrap_or_else(|_| "invalid".into()),
+            e.min_release.to_string(),
+        ]);
+    }
+    table.render()
+}
+
+/// The index short names resolve through (the flintvm index unless
+/// FLINTVM_PLUGIN_INDEX overrides it), fetched, verified and checked for
+/// expiry and rollback. `key` (`--index-key`) replaces its key.
+fn live_index(
+    ctx: &Ctx,
+    key: Option<&str>,
+) -> Result<
+    (
+        IndexSource,
+        flintvm_plugin::index::Index,
+        flintvm_plugin::index::IndexInfo,
+    ),
+    CliError,
+> {
+    let mut src = IndexSource::from_env()
+        .map_err(plugin_error)?
+        .unwrap_or_else(|| IndexSource::builtin(None));
+    if let Some(k) = key {
+        src.key = Some(flintvm_plugin::PublicKey::from_arg(k).map_err(plugin_error)?);
+    }
+    let fetcher = fetcher(ctx)?;
+    let (idx, info) = flintvm_plugin::resolve::fetch_index(
+        &src,
+        &fetcher,
+        &flint_api::data_dir(),
+        flintvm_plugin::index::now_unix(),
+    )
+    .map_err(plugin_error)?;
+    Ok((src, idx, info))
+}
+
+fn search(ctx: &Ctx, query: Option<&str>) -> Result<i32, CliError> {
+    let (src, idx, info) = live_index(ctx, None)?;
+    let q = query.map(str::to_ascii_lowercase);
+    let hits: Vec<_> = idx
+        .plugins
+        .iter()
+        .filter(|e| q.as_deref().is_none_or(|q| e.name.contains(q)))
+        .cloned()
+        .collect();
+    if ctx.json {
+        return ctx.by_json(&serde_json::json!({
+            "index": src.describe(), "url": info.url, "version": idx.version,
+            "expires": info.expires, "plugins": hits,
+        }));
+    }
+    eprintln!(
+        "{}",
+        ctx.ui.dim(&format!(
+            "{} · version {} · expires {} · signed by index key {}",
+            escape(&src.describe()),
+            idx.version,
+            info.expires,
+            info.key_id
+        ))
+    );
+    if hits.is_empty() {
+        println!(
+            "no plugins{} in {}",
+            q.map(|q| format!(" matching {:?}", escape(&q)))
+                .unwrap_or_default(),
+            escape(&src.describe())
+        );
+        return Ok(0);
+    }
+    print!("{}", index_table(&hits));
+    if !ctx.quiet {
+        eprintln!(
+            "{}",
+            ctx.ui
+                .dim("install one with: flintvm plugin install NAME --plan")
+        );
+    }
+    Ok(0)
 }
 
 fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {

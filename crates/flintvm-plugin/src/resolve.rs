@@ -17,7 +17,8 @@ use serde::Serialize;
 
 use crate::error::{Error, Result, code};
 use crate::fetch::Fetch;
-use crate::index::{self, IndexInfo};
+use crate::index::{self, Index, IndexInfo};
+use crate::index_key;
 use crate::manifest::{self, MAX_MANIFEST_BYTES};
 use crate::plan::{self, Plan, SourceInfo};
 use crate::stage::{self, Progress, Verified};
@@ -31,16 +32,40 @@ use crate::url::{self, HttpsUrl};
 #[derive(Debug, Clone)]
 pub struct IndexSource {
     pub location: String,
-    pub key: PublicKey,
+    /// `None`: the built-in index in a build without its key; looking a name
+    /// up fails with `index_key::default_key`'s error.
+    pub key: Option<PublicKey>,
+    /// Set for the built-in index (shown in plans and listings).
+    pub label: Option<String>,
 }
 
-/// Index trust roots that ship with flintvm. Empty until the project
-/// publishes the live index (milestone 5).
-pub const BUILTIN_INDEXES: &[(&str, &str)] = &[];
-
 impl IndexSource {
-    /// `FLINTVM_PLUGIN_INDEX` + `FLINTVM_PLUGIN_INDEX_KEY`, else the built-in
-    /// root, else none.
+    pub fn new(location: impl Into<String>, key: PublicKey) -> Self {
+        Self {
+            location: location.into(),
+            key: Some(key),
+            label: None,
+        }
+    }
+
+    /// The built-in index: `index_key::DEFAULT_INDEX_URL`, signed by
+    /// `key` or else the compiled-in key.
+    pub fn builtin(key: Option<PublicKey>) -> Self {
+        Self {
+            location: index_key::DEFAULT_INDEX_URL.into(),
+            key: key.or_else(|| index_key::default_key().ok()),
+            label: Some(index_key::DEFAULT_INDEX_LABEL.into()),
+        }
+    }
+
+    /// How to name this index in messages.
+    pub fn describe(&self) -> String {
+        self.label.clone().unwrap_or_else(|| self.location.clone())
+    }
+
+    /// `FLINTVM_PLUGIN_INDEX` + `FLINTVM_PLUGIN_INDEX_KEY` (a private index),
+    /// else the built-in index (`FLINTVM_PLUGIN_INDEX_KEY` alone replaces its
+    /// key, e.g. to try a new one).
     pub fn from_env() -> Result<Option<Self>> {
         let location = std::env::var("FLINTVM_PLUGIN_INDEX")
             .ok()
@@ -49,24 +74,80 @@ impl IndexSource {
             .ok()
             .filter(|s| !s.is_empty());
         match (location, key) {
-            (Some(location), Some(key)) => Ok(Some(Self {
-                location,
-                key: PublicKey::from_arg(&key)?,
-            })),
+            (Some(location), Some(key)) => {
+                Ok(Some(Self::new(location, PublicKey::from_arg(&key)?)))
+            }
             (Some(_), None) => Err(Error::new(
                 code::INDEX_UNAVAILABLE,
                 "FLINTVM_PLUGIN_INDEX is set but FLINTVM_PLUGIN_INDEX_KEY is not",
             )
             .hint("set FLINTVM_PLUGIN_INDEX_KEY to the index's minisign public key")),
-            (None, _) => match BUILTIN_INDEXES.first() {
-                Some((location, key)) => Ok(Some(Self {
-                    location: location.to_string(),
-                    key: PublicKey::parse(key)?,
-                })),
-                None => Ok(None),
-            },
+            (None, key) => Ok(Some(Self::builtin(
+                key.map(|k| PublicKey::from_arg(&k)).transpose()?,
+            ))),
         }
     }
+}
+
+/// A fetched, verified and checked index (expiry; rollback against the
+/// version this data dir has accepted), and what a plan records about it.
+pub fn fetch_index(
+    src: &IndexSource,
+    fetcher: &dyn Fetch,
+    data_dir: &Path,
+    now: i64,
+) -> Result<(Index, IndexInfo)> {
+    let key = match &src.key {
+        Some(k) => k.clone(),
+        None => index_key::default_key()?,
+    };
+    let unreachable = |e: Error| {
+        Error::new(
+            code::INDEX_UNAVAILABLE,
+            format!("cannot reach {}: {}", src.describe(), e.message),
+        )
+        .hint("check your connection and try again, or install by URL with --publisher-key")
+    };
+    let (bytes, sig, shown) = if looks_like_url(&src.location) {
+        let u = url::user_url(&src.location)?;
+        let bytes = fetcher
+            .fetch_bytes(&u, index::MAX_INDEX_BYTES)
+            .map_err(|e| match e.code {
+                code::FETCH_FAILED => unreachable(e),
+                _ => e,
+            })?;
+        let sig = fetcher
+            .fetch_bytes(&u.signature(), MAX_SIGNATURE_BYTES)
+            .map_err(|e| missing_sig(&u.signature().to_string(), &e))?;
+        (bytes, sig, u.to_string())
+    } else {
+        let p = PathBuf::from(&src.location);
+        let bytes = read_local(&p, index::MAX_INDEX_BYTES)?;
+        let sig_path = PathBuf::from(format!("{}.minisig", src.location));
+        let sig = read_local(&sig_path, MAX_SIGNATURE_BYTES)
+            .map_err(|e| missing_sig(&sig_path.display().to_string(), &e))?;
+        (bytes, sig, p.display().to_string())
+    };
+    key.verify(&bytes, &sig, "plugin index")?;
+    let seen = Store::new(data_dir).index_state()?.map(|s| s.version);
+    let idx = index::parse(&bytes, now, seen).map_err(|e| match e.code {
+        code::INDEX_EXPIRED | code::INDEX_ROLLBACK => {
+            let hint = e.hint.clone();
+            let mut e = Error::new(e.code, format!("{}: {}", src.describe(), e.message));
+            e.hint = hint;
+            e
+        }
+        _ => e,
+    })?;
+    let info = IndexInfo {
+        label: src.label.clone(),
+        url: shown,
+        version: idx.version,
+        expires: idx.expires.to_string(),
+        key_id: key.key_id(),
+        min_release: 0,
+    };
+    Ok((idx, info))
 }
 
 pub struct Request<'a> {
@@ -169,25 +250,8 @@ fn resolve_target(
         )
         .hint("install by URL: flintvm plugin install https://…/plugin.toml --publisher-key RW…"));
     };
-    say(&format!("Resolving {} in the plugin index", req.source));
-    let (bytes, sig, shown) = if looks_like_url(&src.location) {
-        let u = url::user_url(&src.location)?;
-        let bytes = fetcher.fetch_bytes(&u, index::MAX_INDEX_BYTES)?;
-        let sig = fetcher
-            .fetch_bytes(&u.signature(), MAX_SIGNATURE_BYTES)
-            .map_err(|e| missing_sig(&u.signature().to_string(), &e))?;
-        (bytes, sig, u.to_string())
-    } else {
-        let p = PathBuf::from(&src.location);
-        let bytes = read_local(&p, index::MAX_INDEX_BYTES)?;
-        let sig_path = PathBuf::from(format!("{}.minisig", src.location));
-        let sig = read_local(&sig_path, MAX_SIGNATURE_BYTES)
-            .map_err(|e| missing_sig(&sig_path.display().to_string(), &e))?;
-        (bytes, sig, p.display().to_string())
-    };
-    src.key.verify(&bytes, &sig, "plugin index")?;
-    let seen = Store::new(req.data_dir).index_state()?.map(|s| s.version);
-    let idx = index::parse(&bytes, req.now, seen)?;
+    say(&format!("Resolving {} in {}", req.source, src.describe()));
+    let (idx, mut info) = fetch_index(src, fetcher, req.data_dir, req.now)?;
     let entry = idx.lookup(req.source)?;
     let url = HttpsUrl::parse(&entry.url).map_err(|e| Error::new(code::INDEX_INVALID, e))?;
     let key = PublicKey::parse(&entry.publisher_key)?;
@@ -205,13 +269,7 @@ fn resolve_target(
         )
         .hint("drop --publisher-key to trust the index, or install by URL to trust your key"));
     }
-    let info = IndexInfo {
-        url: shown,
-        version: idx.version,
-        expires: idx.expires.to_string(),
-        key_id: src.key.key_id(),
-        min_release: entry.min_release,
-    };
+    info.min_release = entry.min_release;
     Ok(Target {
         url,
         key,

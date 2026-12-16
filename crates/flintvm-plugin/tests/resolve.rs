@@ -29,7 +29,7 @@ impl Env {
         let addr = world.server.addr();
         let opts = FetchOptions {
             ca_pem: Some(std::fs::read(&world.tls.ca_file).unwrap()),
-            resolve: ["hello.example", "hatchway.example", "index.example"]
+            resolve: fixtures::FIXTURE_HOSTS
                 .iter()
                 .map(|h| ResolveOverride {
                     host: h.to_string(),
@@ -296,10 +296,10 @@ fn hatchway_shaped_plugin_plans_by_url() {
 fn short_name_resolves_through_the_signed_index() {
     let env = Env::new();
     let mut req = env.request("hatchway", None, &[]);
-    req.index = Some(IndexSource {
-        location: env.world.path("index.toml").display().to_string(),
-        key: PublicKey::parse(&env.public("fixture-index")).unwrap(),
-    });
+    req.index = Some(IndexSource::new(
+        env.world.path("index.toml").display().to_string(),
+        PublicKey::parse(&env.public("fixture-index")).unwrap(),
+    ));
     let out = env.resolve(&req).unwrap();
     assert_eq!(out.plan.source.kind, "index");
     assert_eq!(out.plan.source.manifest_url, HATCHWAY_URL);
@@ -308,25 +308,25 @@ fn short_name_resolves_through_the_signed_index() {
     assert_eq!(idx.min_release, 12);
 
     // Same index over HTTPS.
-    req.index = Some(IndexSource {
-        location: "https://index.example/index.toml".into(),
-        key: PublicKey::parse(&env.public("fixture-index")).unwrap(),
-    });
+    req.index = Some(IndexSource::new(
+        "https://index.example/index.toml",
+        PublicKey::parse(&env.public("fixture-index")).unwrap(),
+    ));
     assert!(env.resolve(&req).is_ok());
 
     // An index signed by someone else is refused.
-    req.index = Some(IndexSource {
-        location: "https://index.example/index.toml".into(),
-        key: PublicKey::parse(&env.public("hello-publisher")).unwrap(),
-    });
+    req.index = Some(IndexSource::new(
+        "https://index.example/index.toml",
+        PublicKey::parse(&env.public("hello-publisher")).unwrap(),
+    ));
     fails(&env, env.resolve(&req), "signature_wrong_key");
 
     // Unknown names are a clear miss, with a suggestion.
     let mut req = env.request("hatch", None, &[]);
-    req.index = Some(IndexSource {
-        location: env.world.path("index.toml").display().to_string(),
-        key: PublicKey::parse(&env.public("fixture-index")).unwrap(),
-    });
+    req.index = Some(IndexSource::new(
+        env.world.path("index.toml").display().to_string(),
+        PublicKey::parse(&env.public("fixture-index")).unwrap(),
+    ));
     let err = fails(&env, env.resolve(&req), "plugin_not_found");
     assert!(err.hint.unwrap().contains("hatchway"));
 }
@@ -644,10 +644,10 @@ fn replay_below_the_index_minimum_is_refused() {
     )
     .unwrap();
     let mut req = env.request("hatchway", None, &[]);
-    req.index = Some(IndexSource {
-        location: path.display().to_string(),
-        key: PublicKey::parse(&env.public("fixture-index")).unwrap(),
-    });
+    req.index = Some(IndexSource::new(
+        path.display().to_string(),
+        PublicKey::parse(&env.public("fixture-index")).unwrap(),
+    ));
     let err = fails(&env, env.resolve(&req), "release_replayed");
     assert!(err.message.contains("minimum the signed index allows"));
     assert!(env.artifact_hits().is_empty());
@@ -669,10 +669,10 @@ fn stale_or_rolled_back_index_is_refused() {
     };
     let req = || {
         let mut r = env.request("hatchway", None, &[]);
-        r.index = Some(IndexSource {
-            location: path.display().to_string(),
-            key: PublicKey::parse(&env.public("fixture-index")).unwrap(),
-        });
+        r.index = Some(IndexSource::new(
+            path.display().to_string(),
+            PublicKey::parse(&env.public("fixture-index")).unwrap(),
+        ));
         r
     };
     write(
@@ -971,4 +971,101 @@ fn a_new_host_port_needs_consent_again() {
     );
     let fewer = plan(&text.replace("host_ports = [11435]\n", ""));
     assert!(flintvm_plugin::plan::new_grants(&old, &fewer).is_empty());
+}
+
+/// The built-in index, served by the fixture server at its real URL, with
+/// only its key overridden (what FLINTVM_PLUGIN_INDEX_KEY alone does).
+#[test]
+fn the_builtin_index_resolves_names_and_says_where_from() {
+    let env = Env::new();
+    let key = PublicKey::parse(&env.public("fixture-index")).unwrap();
+    let publish = |text: &str| {
+        env.world
+            .server
+            .put("/plugins/index.toml", text.as_bytes().to_vec());
+        env.world.server.put(
+            "/plugins/index.toml.minisig",
+            env.world.sign("fixture-index", text.as_bytes()),
+        );
+    };
+    let builtin = IndexSource::builtin(Some(key));
+    assert_eq!(
+        builtin.location,
+        "https://flint.hatchway.run/plugins/index.toml"
+    );
+    let sets = vec![("host_name".to_string(), "studio".to_string())];
+    let req = |src: &IndexSource| {
+        let mut r = env.request("hatchway", None, &sets);
+        r.index = Some(src.clone());
+        r
+    };
+
+    // Unreachable (the host maps to a closed port): a clear index_unavailable.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = closed.local_addr().unwrap();
+    drop(closed);
+    let offline = HttpsFetcher::new(&FetchOptions {
+        ca_pem: Some(std::fs::read(&env.world.tls.ca_file).unwrap()),
+        resolve: vec![ResolveOverride {
+            host: "flint.hatchway.run".into(),
+            port: 443,
+            addr: dead,
+        }],
+    })
+    .unwrap();
+    let err = flintvm_plugin::resolve(&req(&builtin), &offline, &mut |_| {}).unwrap_err();
+    assert_eq!(err.code, "index_unavailable", "{err}");
+    assert!(
+        err.message
+            .starts_with("cannot reach the flintvm index (flint.hatchway.run): "),
+        "{err}"
+    );
+
+    publish(&env.read("index.toml"));
+    let out = env.resolve(&req(&builtin)).unwrap();
+    let idx = out.plan.source.index.as_ref().unwrap();
+    assert_eq!(
+        idx.label.as_deref(),
+        Some("the flintvm index (flint.hatchway.run)")
+    );
+    let text = flintvm_plugin::render::full(
+        &out.plan,
+        &out.digest,
+        &flintvm_plugin::render::Style { home: None },
+    );
+    assert!(
+        text.contains("from the flintvm index (flint.hatchway.run) v4"),
+        "{text}"
+    );
+
+    // Expired and rolled back: named and refused.
+    publish(
+        &env.read("index.toml")
+            .replace("2099-12-31T00:00:00Z", "2020-01-01T00:00:00Z"),
+    );
+    let err = fails(&env, env.resolve(&req(&builtin)), "index_expired");
+    assert!(
+        err.message
+            .starts_with("the flintvm index (flint.hatchway.run): the plugin index expired"),
+        "{err}"
+    );
+    publish(&env.read("index.toml"));
+    std::fs::create_dir_all(env.data_dir().join("plugins")).unwrap();
+    std::fs::write(
+        env.data_dir().join("plugins/index-state.json"),
+        r#"{"version": 9}"#,
+    )
+    .unwrap();
+    let err = env.resolve(&req(&builtin)).unwrap_err();
+    assert_eq!(err.code, "index_rollback");
+    assert!(err.message.contains("older than version 9"), "{err}");
+
+    // A build without its index key fails clearly, and only for names.
+    if flintvm_plugin::index_key::default_key().is_err() {
+        let keyless = IndexSource::builtin(None);
+        assert!(keyless.key.is_none());
+        let err = env.resolve(&req(&keyless)).unwrap_err();
+        assert_eq!(err.code, "index_unavailable");
+        assert_eq!(err.message, "no default index key configured in this build");
+    }
 }
