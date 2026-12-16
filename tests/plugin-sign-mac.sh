@@ -6,8 +6,13 @@
 # throwaway publisher ID test.example and deletes only the Keychain items it
 # created. Never touches an existing index key.
 #
+# It needs the real login Keychain (service org.flintvm.plugin-signing, which
+# holds real publishing keys on a publisher's Mac) and can't be isolated from
+# it, so it only runs when asked for explicitly, never on a Mac that holds
+# real signing keys, and never from CI:
+#
 #   cargo build -p flint && cargo build -p flintvm-plugin --features fixtures --example serve
-#   tests/plugin-sign-mac.sh
+#   FLINTVM_PLUGIN_TEST_REAL_KEYCHAIN=1 tests/plugin-sign-mac.sh
 set -euo pipefail
 FLINT="${FLINT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 FV="${FLINTVM:-$FLINT/target/debug/flintvm}"
@@ -19,6 +24,10 @@ ok() { printf '   ok  %s\n' "$*"; }
 die() { printf '   FAIL %s\n' "$*" >&2; exit 1; }
 has() { security find-generic-password -s "$SVC" -a "$1" >/dev/null 2>&1; }
 [ "$(uname -s)" = Darwin ] || die "needs macOS (the login Keychain)"
+if [ "${FLINTVM_PLUGIN_TEST_REAL_KEYCHAIN:-}" != 1 ]; then
+  echo "skipped: uses the real login Keychain; set FLINTVM_PLUGIN_TEST_REAL_KEYCHAIN=1 on a Mac without real signing keys"
+  exit 0
+fi
 has "$PUB" && die "a signing key for $PUB already exists in this Keychain; not touching it"
 DO_INDEX=1
 if has index; then

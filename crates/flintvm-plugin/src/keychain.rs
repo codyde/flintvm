@@ -5,7 +5,10 @@
 //!
 //! With the `test-hooks` feature, `FLINTVM_PLUGIN_TEST_KEYCHAIN=<dir>`
 //! substitutes a directory-backed store so Linux CI can exercise the broker.
-//! That store writes values to disk and must never ship.
+//! That store writes values to disk and must never ship. Tests also set
+//! `FLINTVM_PLUGIN_TEST_NO_KEYCHAIN=1`, so nothing a test runs can reach the
+//! real login Keychain (and its owner's signing keys) on a Mac: without a
+//! test store it behaves as if there were no Keychain, as on Linux.
 
 use crate::error::{Error, Result, code};
 
@@ -27,11 +30,22 @@ pub fn account(plugin: &str, installation: &str, credential: &str) -> String {
     format!("{plugin}/{installation}/{credential}")
 }
 
+/// Tests forbid the real Keychain (`FLINTVM_PLUGIN_TEST_NO_KEYCHAIN=1`).
+fn real_keychain_forbidden() -> bool {
+    #[cfg(feature = "test-hooks")]
+    return std::env::var("FLINTVM_PLUGIN_TEST_NO_KEYCHAIN").is_ok_and(|v| v == "1");
+    #[cfg(not(feature = "test-hooks"))]
+    false
+}
+
 /// The store for this machine.
 pub fn default_store() -> Result<Box<dyn SecretStore>> {
     #[cfg(feature = "test-hooks")]
     if let Some(dir) = std::env::var_os("FLINTVM_PLUGIN_TEST_KEYCHAIN").filter(|d| !d.is_empty()) {
         return Ok(Box::new(test_store::DirStore(dir.into())));
+    }
+    if real_keychain_forbidden() {
+        return Ok(Box::new(Unavailable));
     }
     platform()
 }
@@ -43,6 +57,9 @@ pub fn signing_store() -> Option<Box<dyn SecretStore>> {
         return Some(Box::new(test_store::DirStore(
             std::path::PathBuf::from(dir).join("signing"),
         )));
+    }
+    if real_keychain_forbidden() {
+        return None;
     }
     #[cfg(target_os = "macos")]
     return Some(Box::new(macos::LoginKeychain(SIGNING_SERVICE)));
@@ -60,12 +77,15 @@ fn platform() -> Result<Box<dyn SecretStore>> {
     Ok(Box::new(Unavailable))
 }
 
-/// Non-macOS hosts have no broker; plugins that declare credentials fail
-/// clearly instead of falling back to plaintext.
-#[cfg(not(target_os = "macos"))]
+/// Non-macOS hosts (and tests that forbid the real Keychain) have no
+/// broker; plugins that declare credentials fail clearly instead of falling
+/// back to plaintext.
+#[cfg_attr(
+    all(target_os = "macos", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 struct Unavailable;
 
-#[cfg(not(target_os = "macos"))]
 impl SecretStore for Unavailable {
     fn put(&self, _: &str, _: &[u8]) -> Result<()> {
         Err(unavailable())
@@ -77,11 +97,10 @@ impl SecretStore for Unavailable {
         Ok(())
     }
     fn describe(&self) -> &'static str {
-        "unavailable (not macOS)"
+        "unavailable (no login Keychain)"
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 fn unavailable() -> Error {
     Error::new(
         code::KEYCHAIN_UNAVAILABLE,

@@ -580,8 +580,13 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
         }
         return Ok(0);
     }
-    // If a launchd agent is installed, let launchd own the process.
-    if daemon::launch_agent_path().exists() && try_launchd_start(socket) {
+    // Only the owned store's daemon is ours to start; another socket belongs
+    // to a daemon with its own data dir and launchd job.
+    if !daemon::is_owned(socket) {
+        return Err(daemon::not_answering(socket));
+    }
+    // If our launchd agent serves this socket, let launchd own the process.
+    if daemon::agent_serves(socket) && try_launchd_start(socket) {
         let info = flint_client::wait_for_daemon(socket, Duration::from_secs(10))
             .map_err(CliError::from_client)?;
         if !ctx.quiet {
@@ -594,10 +599,8 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
         }
         return Ok(0);
     }
-    if socket.exists() {
-        // A stale socket from a crashed daemon would block bind.
-        let _ = std::fs::remove_file(socket);
-    }
+    // A stale socket from a crashed daemon would block bind; a live one stays.
+    daemon::prepare_spawn(socket)?;
     let t0 = Instant::now();
     let pid = daemon::spawn_detached(socket)?;
     match flint_client::wait_for_daemon(socket, Duration::from_secs(10)) {
@@ -629,9 +632,10 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
     }
 }
 
+/// `kickstart -k` restarts our agent's daemon (SIGTERM first): callers check
+/// `daemon::agent_serves(socket)`, so it is never another store's.
 fn try_launchd_start(socket: &std::path::Path) -> bool {
     let uid = unsafe { libc::getuid() };
-    let _ = socket;
     let _ = std::process::Command::new("launchctl")
         .args([
             "kickstart",
@@ -664,22 +668,35 @@ fn stop_inner(socket: &std::path::Path) -> Result<bool, CliError> {
     let Some(client) = daemon::connect_if_running(socket) else {
         return Ok(false);
     };
+    // The pid of the daemon answering on *this* socket. Never a pid file: the
+    // default store's names another daemon (or a reused pid) when `socket`
+    // belongs to someone else.
+    let pid = client.info().ok().map(|i| i.pid);
     client.shutdown().map_err(CliError::from_client)?;
     let stopped = daemon::wait_down(socket, Duration::from_secs(5));
-    if !stopped {
-        // Fall back to the pid file.
-        if let Ok(text) = std::fs::read_to_string(daemon::data_dir().join("flintvmd.pid"))
-            && let Ok(pid) = text.trim().parse::<i32>()
-        {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+    if !stopped && let Some(pid) = pid.and_then(signalable) {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
         }
     }
     Ok(true)
 }
 
+/// A pid it is sane to signal: not 0 (our group), 1 or ourselves.
+fn signalable(pid: u32) -> Option<i32> {
+    let pid = i32::try_from(pid).ok()?;
+    (pid > 1 && pid as u32 != std::process::id()).then_some(pid)
+}
+
 fn install(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
+    // The one launchd agent (com.flintvm.flintvmd) runs the default store; it
+    // must not be pointed at another store's socket or data dir.
+    if !daemon::is_owned(socket) || flint_api::env::is_set("DATA_DIR") {
+        return Err(CliError::new(
+            "`flintvm daemon install` sets up launchd for your default store (~/.flintvm) only",
+        )
+        .hint("drop --socket, FLINTVM_SOCKET and FLINTVM_DATA_DIR; another store needs its own launchd job"));
+    }
     // Hand the running daemon over to launchd instead of leaving two processes
     // fighting over the socket.
     if daemon::connect_if_running(socket).is_some() {
@@ -749,5 +766,17 @@ fn config(ctx: &Ctx, args: crate::ConfigArgs) -> Result<i32, CliError> {
             }
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_real_other_pids_are_signalled() {
+        assert_eq!(super::signalable(0), None, "0 is our process group");
+        assert_eq!(super::signalable(1), None);
+        assert_eq!(super::signalable(std::process::id()), None);
+        assert_eq!(super::signalable(u32::MAX), None, "-1 is every process");
+        assert_eq!(super::signalable(4242), Some(4242));
     }
 }

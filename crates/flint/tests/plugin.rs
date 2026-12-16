@@ -48,6 +48,8 @@ impl Env {
         let addr = self.world.server.addr();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_flintvm"));
         cmd.args(args)
+            // Never the real login Keychain (or its owner's signing keys).
+            .env("FLINTVM_PLUGIN_TEST_NO_KEYCHAIN", "1")
             .env("FLINTVM_DATA_DIR", self.dir.path().join("data"))
             .env("TMPDIR", self.dir.path())
             .env("FLINTVM_PLUGIN_CA_FILE", &self.world.tls.ca_file)
@@ -273,6 +275,7 @@ fn short_names_need_an_index() {
 
     let addr = env.world.server.addr();
     let out = Command::new(env!("CARGO_BIN_EXE_flintvm"))
+        .env("FLINTVM_PLUGIN_TEST_NO_KEYCHAIN", "1")
         .args([
             "plugin",
             "install",
