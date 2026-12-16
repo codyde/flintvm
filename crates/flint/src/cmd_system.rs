@@ -641,9 +641,8 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
 /// plugin restart`. Best effort; problems are warnings.
 fn refresh_plugins(ctx: &Ctx) {
     // Plugins live in the default store only.
-    if flint_api::env::is_set("DATA_DIR")
-        && std::env::var_os("FLINTVM_PLUGIN_TEST_LAUNCHD").is_none()
-    {
+    // (Test builds keep plugins in their test data dir.)
+    if flint_api::env::is_set("DATA_DIR") && !cfg!(feature = "plugin-test-hooks") {
         return;
     }
     if let Err(e) = crate::cmd_plugin::restart_stale(ctx, false) {
