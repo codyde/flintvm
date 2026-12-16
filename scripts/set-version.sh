@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.3.2
-#   scripts/set-version.sh 0.3.2 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.3.3
+#   scripts/set-version.sh 0.3.3 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and
@@ -69,6 +69,13 @@ if os.path.exists("CHANGELOG.md"):
     if new in heads and old in heads and new != old and top != new:
         sys.exit(f"set-version: CHANGELOG already has a [{new}] heading (old is {old})")
 
+# Third-party packages that happen to share the old version number.
+same_version_deps = set()
+if os.path.exists("Cargo.lock"):
+    for name, v in re.findall(r'(?m)^name = "([^"]+)"\nversion = "([^"]+)"', open("Cargo.lock").read()):
+        if v == old and not name.startswith("flint"):
+            same_version_deps.add(name)
+
 changed = []
 def write(path, text):
     open(path, "w").write(text)
@@ -122,7 +129,12 @@ for path in tracked():
             write(path, new_text)
         continue
     # Whole version numbers only: `0.1.3` must not match inside `10.1.3.3`.
-    new_text = re.sub(r'(?<![\d.])' + re.escape(old) + r'(?![\d])', new, text)
+    # Lines naming a third-party crate at the same version (vm-fdt 0.3.3,
+    # minisign-verify 0.3.2) are that crate's version, not ours.
+    ver = re.compile(r'(?<![\d.])' + re.escape(old) + r'(?![\d])')
+    new_text = "".join(
+        line if any(n in line for n in same_version_deps) else ver.sub(new, line)
+        for line in text.splitlines(keepends=True))
     if path == "packaging/homebrew/flintvm.rb" and sha:
         new_text = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', new_text)
     if new_text != text:

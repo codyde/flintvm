@@ -14,10 +14,10 @@ pub const DEFAULT_INDEX_LABEL: &str = "the flintvm index (flint.hatchway.run)";
 /// The index owner's minisign Ed25519 public key: the base64 `RW…` line of
 /// the index's `.pub` file (`flintvm plugin index key` prints it).
 ///
-/// A placeholder until the owner's key exists: short-name resolution then
-/// fails with "no default index key configured in this build", and the
-/// release-build test below fails, so a release can't ship without it.
-pub const DEFAULT_INDEX_PUBKEY: &str = PLACEHOLDER;
+/// The key lives in the owner's Keychain on their Mac (`flintvm plugin
+/// index add` signs with it). A build with the placeholder instead fails
+/// short-name resolution clearly, and release builds refuse it (test below).
+pub const DEFAULT_INDEX_PUBKEY: &str = "RWRpIwIhpH0AHEgqC9x3AeuM5frvGk1JXJ0n9zTFlUzWxpy8l4Y/W0/T"; // key ID 1C007DA421022369
 
 const PLACEHOLDER: &str = "REPLACE-WITH-THE-FLINTVM-INDEX-PUBLIC-KEY";
 

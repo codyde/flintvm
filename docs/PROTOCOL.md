@@ -23,13 +23,13 @@ many bytes of UTF-8 JSON. Maximum frame size is 1 MiB. Binary data is base64 in 
 
 | op | fields | agent replies |
 |---|---|---|
-| `ping` | – | `{"kind":"pong","version":"0.3.2","uptime_ms":N}` (or with additive `features: [str]`, and from `grow-root` agents `root_bytes: n` / `root_error: str`) |
+| `ping` | – | `{"kind":"pong","version":"0.3.3","uptime_ms":N}` (or with additive `features: [str]`, and from `grow-root` agents `root_bytes: n` / `root_error: str`) |
 | `exec` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `tty?: bool`, `rows?: n`, `cols?: n`, `user?: str` | `{"kind":"started","pid":N}`, then any number of `{"kind":"stdout","data":b64}` / `{"kind":"stderr","data":b64}` (no stderr when `tty`), then `{"kind":"exit","code":N}` or `{"kind":"exit","signal":N}` |
 | `read_file` | `path` | `{"kind":"file","mode":N,"size":N}`, then `{"kind":"chunk","data":b64}` frames, then `{"kind":"eof"}` |
 | `write_file` | `path`, `mode?: n` (default 0644), `mkdirs?: bool` | `{"kind":"ready"}`; client then sends `{"op":"chunk","data":b64}` frames and `{"op":"eof"}`; agent replies `{"kind":"written","size":N}` |
 | `service_start` | `argv: [str]`, `env?: {k:v}`, `cwd?: str`, `user?: str`, `restart?: "no"\|"on-failure"\|"always"` (default `no`), `stop_signal?: str` | `{"kind":"service_started","pid":N}` (pid omitted if the initial start failed; `service_status` then reports `exited(127)` with `error`) |
 | `service_status` | – | `{"kind":"service_status","state":"none"\|"running"\|"exited","pid"?:N,"exit_code"?:N,"signal"?:N,"restarts":N,"error"?:str}` |
-| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str`, `secrets?: {NAME: value}`, `on_fork?: str`, `env?: {K: V}`, `fork_index?: n`, `parent?: str`, `fork_name?: str` | `{"kind":"synced"}` — sets the guest clock, adds entropy with `RNDADDENTROPY` and forces a CRNG reseed with `RNDRESEEDCRNG` (the reply is only sent after both succeed). `hostname`/`secrets` apply in the same op. Optional fork fields: `env` replaces `/run/flint/env`; `on_fork` runs `/bin/sh -c CMD` after reseed with `FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` (from `fork_name` or `hostname`) and `FLINTVM_PARENT` in its environment (also under the `FLINT_*` names until 0.3.2), plus image defaults, secrets and `/run/flint/env`; a non-zero exit is an error frame (fail-closed restore). Older agents ignore the extra fields — daemons gate on `features`. |
+| `sync` | `unix_time_ns: n`, `entropy: b64` (≥32 bytes), `hostname?: str`, `secrets?: {NAME: value}`, `on_fork?: str`, `env?: {K: V}`, `fork_index?: n`, `parent?: str`, `fork_name?: str` | `{"kind":"synced"}` — sets the guest clock, adds entropy with `RNDADDENTROPY` and forces a CRNG reseed with `RNDRESEEDCRNG` (the reply is only sent after both succeed). `hostname`/`secrets` apply in the same op. Optional fork fields: `env` replaces `/run/flint/env`; `on_fork` runs `/bin/sh -c CMD` after reseed with `FLINTVM_FORK_INDEX`, `FLINTVM_VM_NAME` (from `fork_name` or `hostname`) and `FLINTVM_PARENT` in its environment (also under the `FLINT_*` names until 0.3.3), plus image defaults, secrets and `/run/flint/env`; a non-zero exit is an error frame (fail-closed restore). Older agents ignore the extra fields — daemons gate on `features`. |
 | `configure` | `hostname?: str`, `net?: {ip, gateway, dns: [str]}` (CIDR `ip`) | `{"kind":"configured"}` |
 | `shutdown` | `reboot?: bool` | `{"kind":"ok"}` then powers off |
 | `spawn` | `argv: [str]`, `env?`, `cwd?`, `user?` | `{"kind":"spawned","pid":N}` — starts argv detached with `setsid`, stdin `/dev/null`, stdout/stderr to `/dev/console` (or `/dev/null` fallback) and closes; no output/exit stream follows. Feature `exec-detach`. |
@@ -72,7 +72,7 @@ is authoritative and feature-gated.
 **Errors:** any failure is `{"kind":"error","message":"...","code":"ENOENT"|"EACCES"|"EINVAL"|"EIO"|"UNSUPPORTED"}`
 and the agent closes the connection.
 
-**Readiness:** after init, the agent writes `FLINT_AGENT_READY v=0.3.2 uptime_ms=N`
+**Readiness:** after init, the agent writes `FLINT_AGENT_READY v=0.3.3 uptime_ms=N`
 to `/dev/console` (or `/dev/kmsg` if no console). The host should not rely on this
 line: the authoritative check is a successful `ping`.
 
@@ -85,7 +85,7 @@ zombies; on SIGTERM / `shutdown`, sync and power off.
 **Readiness events (guest → host, vsock port 5253).** After init (once the agent's
 listener is bound) and again after every successful `sync`, the agent connects to
 host CID 2, port **5253**, sends exactly one frame and closes:
-`{"kind":"ready","version":"0.3.2","uptime_ms":N,"boot_id":"<uuid>"}`.
+`{"kind":"ready","version":"0.3.3","uptime_ms":N,"boot_id":"<uuid>"}`.
 Best effort: up to 5 retries with 100–800 ms backoff; never blocks init. With
 `flintvm-vmm --vsock-uds V` the host listens on `V_5253`. `sync` stays the
 authoritative restore/fork signal and `ping` the liveness check. After a restore

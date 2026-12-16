@@ -1,6 +1,6 @@
 [package]
 name = "flint-proto"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "flint guest agent protocol: frames and serde message types"
