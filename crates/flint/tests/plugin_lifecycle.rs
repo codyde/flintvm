@@ -1185,6 +1185,103 @@ fn scoped_daemon_through_the_launcher() {
     let _ = main.shutdown();
 }
 
+/// After upgrading from a flintvm whose Keychain items this build may not
+/// read: status says so without reading a secret, a service fails at once
+/// (never a dialog nobody sees), and one `plugin approve` fixes it all.
+fn approval_after_an_upgrade() {
+    let lab = Lab::new();
+    lab.install();
+    let token = lab.token().expect("token in the store");
+    // The items now look like an older (ad-hoc signed) build stored them.
+    let legacy = lab.keychain().join("legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    for e in std::fs::read_dir(lab.keychain()).unwrap().flatten() {
+        if e.path().is_file() {
+            std::fs::rename(e.path(), legacy.join(e.file_name())).unwrap();
+        }
+    }
+    let st = lab.status();
+    assert_eq!(st["credentials"][0]["state"], "needs-approval", "{st}");
+    assert_eq!(st["next"], "flintvm plugin approve hello-agent", "{st}");
+    assert!(
+        st["problems"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("credential needs approval: hello-token"),
+        "{st}"
+    );
+    let human = lab.ok(&["plugin", "status", "hello-agent"]);
+    assert!(human.contains("needs approval"), "{human}");
+
+    // The service reading it refuses at once, with the fix in its log.
+    let o = lab.run(&["plugin", "restart", "hello-agent"]);
+    assert!(!o.status.success(), "{}", text_of(&o));
+    let st = lab.status();
+    let web = &st["services"][0]["health"];
+    assert_eq!(web["state"], "needs-approval", "{st}");
+    assert!(
+        web["detail"]
+            .as_str()
+            .unwrap()
+            .contains("run `flintvm plugin approve hello-agent`"),
+        "{web}"
+    );
+
+    // Declined in the dialog: a clear error, nothing changed.
+    let o = lab
+        .cmd(&["plugin", "approve", "hello-agent"])
+        .env("FLINTVM_PLUGIN_TEST_KEYCHAIN_DENY", "1")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(
+        text(&o.stderr).contains("error[keychain_needs_approval]"),
+        "{}",
+        text_of(&o)
+    );
+    assert_eq!(lab.status()["credentials"][0]["state"], "needs-approval");
+
+    // Approved: stored for this build, the waiting service starts again.
+    let out = lab.ok(&["plugin", "approve", "hello-agent"]);
+    assert!(out.contains("hello-token  approved"), "{out}");
+    assert!(out.contains("Restarted hello-agent · web ready"), "{out}");
+    assert_eq!(lab.token().as_deref(), Some(token.as_str()), "same secret");
+    let st = lab.status();
+    assert_eq!(st["credentials"][0]["state"], "stored", "{st}");
+    assert!(st["problems"].as_array().unwrap().is_empty(), "{st}");
+    assert!(lab.page().is_some(), "the service is back");
+    assert!(
+        lab.ok(&["plugin", "approve", "hello-agent"])
+            .contains("already readable"),
+        "idempotent"
+    );
+    assert!(
+        lab.ok(&["plugin", "approve", "--signing"])
+            .contains("no signing keys"),
+        "no signing keys made in this test"
+    );
+
+    // Logging out when another build created the item: macOS lets only the
+    // creating build delete it, so it is emptied. The secret is gone and an
+    // empty item reads as missing.
+    let o = lab
+        .cmd(&["plugin", "auth", "hello-agent", "logout"])
+        .env("FLINTVM_PLUGIN_TEST_KEYCHAIN_FOREIGN", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text_of(&o));
+    assert_eq!(lab.token(), None, "no secret left in the store");
+    assert!(
+        std::fs::read_dir(lab.keychain())
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().is_file()
+                && std::fs::read(e.path()).unwrap() == flintvm_plugin::keychain::TOMBSTONE),
+        "a tombstone (no secret) stays"
+    );
+    assert_eq!(lab.status()["credentials"][0]["state"], "missing");
+}
+
 fn keychain_items(lab: &Lab) -> usize {
     std::fs::read_dir(lab.keychain())
         .map(|rd| rd.count())
@@ -1751,6 +1848,7 @@ fn main() {
             failed_health_check_stops_jobs_and_resumes_without_relogin,
         ),
         ("credentials_never_leak", credentials_never_leak),
+        ("approval_after_an_upgrade", approval_after_an_upgrade),
         ("auth_logout_and_login", auth_logout_and_login),
         (
             "upgrade_rollback_and_new_grants",

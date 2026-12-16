@@ -64,6 +64,17 @@ pub enum PluginCmd {
     /// Make LaunchAgents match installed plugins and retry pending remote
     /// revokes (runs at login).
     Reconcile,
+    /// Let this flintvm read a plugin's Keychain items without prompts:
+    /// run once in Terminal after upgrading from flintvm 0.3.4 or earlier.
+    /// macOS asks at most once per item (choose Allow); each is then stored
+    /// again for this flintvm, and services waiting on it start.
+    Approve {
+        /// The plugin (default with --signing: none).
+        name: Option<String>,
+        /// Also your publisher and index signing keys (`plugin sign`).
+        #[arg(long)]
+        signing: bool,
+    },
     /// Start a plugin's jobs again (clears a crash loop), waiting until ready.
     Restart {
         name: String,
@@ -164,7 +175,8 @@ pub enum IndexCmd {
     Show {
         file: Option<PathBuf>,
         /// The index public key (default: FLINTVM_PLUGIN_INDEX_KEY; for FILE,
-        /// else your Keychain's; without FILE, else the built-in key).
+        /// else the built-in key if it verifies FILE, else your Keychain's;
+        /// without FILE, else the built-in key).
         #[arg(long, value_name = "KEY")]
         index_key: Option<String>,
     },
@@ -411,6 +423,7 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Reconcile => reconcile(ctx),
         PluginCmd::Sign(a) => sign(ctx, a),
         PluginCmd::Index(c) => index(ctx, c),
+        PluginCmd::Approve { name, signing } => approve(ctx, name.as_deref(), signing),
         PluginCmd::Restart { name, service } => {
             let mc = machine()?;
             let started =
@@ -640,14 +653,25 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
             index_key,
         } => {
             let idx = signing::read_index(&file).map_err(plugin_error)?;
-            let key = match index_key.or_else(|| std::env::var("FLINTVM_PLUGIN_INDEX_KEY").ok()) {
-                Some(k) => Some(flintvm_plugin::PublicKey::from_arg(&k).map_err(plugin_error)?),
-                None => signing::load(INDEX_ACCOUNT, None, false)
-                    .ok()
-                    .map(|k| k.public),
-            };
             let mut sig_path = file.as_os_str().to_owned();
             sig_path.push(".minisig");
+            let key = match index_key.or_else(|| std::env::var("FLINTVM_PLUGIN_INDEX_KEY").ok()) {
+                Some(k) => Some(flintvm_plugin::PublicKey::from_arg(&k).map_err(plugin_error)?),
+                None => {
+                    // The flintvm index's built-in key if it verifies, else
+                    // your own index key (read without any Keychain prompt).
+                    let bytes = std::fs::read(&file).unwrap_or_default();
+                    let sig = std::fs::read(&sig_path).unwrap_or_default();
+                    flintvm_plugin::index_key::default_key()
+                        .ok()
+                        .filter(|k| k.verify(&bytes, &sig, "index").is_ok())
+                        .or_else(|| {
+                            signing::load(INDEX_ACCOUNT, None, false)
+                                .ok()
+                                .map(|k| k.public)
+                        })
+                }
+            };
             let signature = match (&key, std::fs::read(&sig_path)) {
                 (_, Err(_)) => "unsigned (no .minisig beside it)".to_string(),
                 (None, Ok(_)) => "not checked (no index key: --index-key KEY)".to_string(),
@@ -701,6 +725,89 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
             Ok(0)
         }
     }
+}
+
+fn approve(ctx: &Ctx, name: Option<&str>, signing: bool) -> Result<i32, CliError> {
+    if name.is_none() && !signing {
+        return Err(CliError::new("approve what?")
+            .hint("flintvm plugin approve NAME (a plugin), and/or --signing (your signing keys)"));
+    }
+    if !ctx.quiet && !ctx.json {
+        eprintln!(
+            "{}",
+            ctx.ui.dim(
+                "macOS may ask once per Keychain item stored by an older flintvm; choose Allow. \
+                 After this, flintvm reads them without asking."
+            )
+        );
+    }
+    let mut out = serde_json::Map::new();
+    let say = |what: &str, result: &str, left: bool| {
+        if ctx.json || ctx.quiet {
+            return;
+        }
+        let (mark, text) = match result {
+            "approved" => (ctx.ui.green("✓"), "approved; stored for this flintvm"),
+            "already-readable" => (ctx.ui.green("✓"), "already readable"),
+            _ => (ctx.ui.dim("·"), "not stored"),
+        };
+        println!("{mark} {}  {text}", escape(what));
+        if left {
+            println!(
+                "  {}",
+                ctx.ui.dim("the older copy stays in the Keychain (unused); remove it in Keychain Access if you like")
+            );
+        }
+    };
+    if let Some(name) = name {
+        let mc = machine()?;
+        let (items, restarted) = lifecycle::approve(&mc, name).map_err(plugin_error)?;
+        for i in &items {
+            say(&i.id, i.result, i.legacy_left);
+        }
+        if !restarted.is_empty() && !ctx.json && !ctx.quiet {
+            println!(
+                "{} Restarted {} · {} ready",
+                ctx.ui.green("✓"),
+                escape(name),
+                restarted.join(", ")
+            );
+        }
+        out.insert(
+            "credentials".into(),
+            serde_json::to_value(&items).unwrap_or_default(),
+        );
+        out.insert("restarted".into(), restarted.into());
+    }
+    if signing {
+        let store = flintvm_plugin::keychain::signing_store()
+            .ok_or_else(|| CliError::new("there is no Keychain on this system"))?;
+        let mut keys = Vec::new();
+        for account in store.accounts().map_err(plugin_error)? {
+            let (result, left) = match store.approve(&account).map_err(plugin_error)? {
+                flintvm_plugin::keychain::Approved::Missing => ("missing", false),
+                flintvm_plugin::keychain::Approved::AlreadyReadable => ("already-readable", false),
+                flintvm_plugin::keychain::Approved::Migrated { legacy_left } => {
+                    ("approved", legacy_left)
+                }
+            };
+            if result == "missing" {
+                continue; // an emptied (deleted) key
+            }
+            say(&format!("signing key {account}"), result, left);
+            keys.push(
+                serde_json::json!({"account": account, "result": result, "legacy_left": left}),
+            );
+        }
+        if keys.is_empty() && !ctx.json && !ctx.quiet {
+            println!("{}", ctx.ui.dim("no signing keys in the Keychain"));
+        }
+        out.insert("signing_keys".into(), keys.into());
+    }
+    if ctx.json {
+        return ctx.by_json(&serde_json::Value::Object(out));
+    }
+    Ok(0)
 }
 
 fn index_table(entries: &[flintvm_plugin::index::Entry]) -> String {
@@ -1044,10 +1151,13 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
         } else {
             c.readers.join(", ")
         };
+        let state = match c.state {
+            "needs-approval" => ctx.ui.yellow("needs approval"),
+            s => s.to_string(),
+        };
         println!(
-            "  key {:<14} {} ({}), read by {readers}",
+            "  key {:<14} {state} ({}), read by {readers}",
             escape(&c.id),
-            if c.stored { "stored" } else { "missing" },
             st.keychain
         );
     }
@@ -1227,11 +1337,7 @@ fn auth(ctx: &Ctx, name: &str, action: AuthAction) -> Result<i32, CliError> {
                 None => println!("{} is not logged in ({})", escape(name), st.state.as_str()),
             }
             for c in &st.credentials {
-                println!(
-                    "  {} {}",
-                    escape(&c.id),
-                    if c.stored { "stored" } else { "missing" }
-                );
+                println!("  {} {}", escape(&c.id), c.state.replace('-', " "));
             }
         }
         AuthAction::Logout => {

@@ -29,6 +29,8 @@ KERNEL="${FLINTVM_KERNEL:-${FLINT_KERNEL:-}}"
 VERSION="${VERSION:-}"
 JOBS="${JOBS:-}"
 ALLOW_ANY_KERNEL=0
+SIGN_IDENTITY="${FLINTVM_SIGN_IDENTITY:-}"
+ADHOC=0
 
 usage() {
   sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
@@ -42,6 +44,14 @@ Options:
   --out DIR            output directory (default: dist)
   --jobs N             cargo build parallelism (default: cargo's choice)
   --allow-any-kernel   skip the arm64 Image magic check (not recommended)
+  --sign-identity NAME codesigning identity for every Mach-O in the tarball
+                       (default: $FLINTVM_SIGN_IDENTITY, else this Mac's only
+                       "Developer ID Application" identity). Signed with the
+                       hardened runtime, a secure timestamp and stable
+                       identifiers (org.flintvm.<name>), so Keychain items
+                       stay readable across releases without prompts.
+  --adhoc              ad-hoc signatures instead (local testing only: every
+                       build is a new app to Keychain access lists)
   -h, --help           this help
 EOF
 }
@@ -60,6 +70,9 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="${2:?--jobs needs a number}"; shift 2 ;;
     --jobs=*) JOBS="${1#*=}"; shift ;;
     --allow-any-kernel) ALLOW_ANY_KERNEL=1; shift ;;
+    --sign-identity) SIGN_IDENTITY="${2:?--sign-identity needs a name}"; shift 2 ;;
+    --sign-identity=*) SIGN_IDENTITY="${1#*=}"; shift ;;
+    --adhoc) ADHOC=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (try --help)" ;;
   esac
@@ -76,6 +89,26 @@ MACOS_MAJOR="${MACOS%%.*}"
 for tool in cargo codesign shasum tar install; do
   command -v "$tool" >/dev/null || die "$tool not found on PATH"
 done
+
+# --- signing identity ------------------------------------------------------
+
+if [ "$ADHOC" -eq 1 ]; then
+  [ -z "$SIGN_IDENTITY" ] || die "--adhoc and --sign-identity are mutually exclusive"
+  SIGN_IDENTITY="-"
+elif [ -z "$SIGN_IDENTITY" ]; then
+  IDS="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | sort -u)"
+  case "$(printf '%s\n' "$IDS" | grep -c .)" in
+    1) SIGN_IDENTITY="$IDS" ;;
+    0) die "no \"Developer ID Application\" signing identity in this Mac's keychain
+       hint: pass --sign-identity NAME, or --adhoc for a local test build (Keychain items then prompt after every upgrade)" ;;
+    *) die "several Developer ID identities; pick one with --sign-identity:
+$IDS" ;;
+  esac
+fi
+if [ "$SIGN_IDENTITY" != "-" ]; then
+  security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\"" \
+    || die "codesigning identity not found in this Mac's keychain: $SIGN_IDENTITY"
+fi
 
 # --- version ---------------------------------------------------------------
 
@@ -232,17 +265,49 @@ tar -tJf "$KERNEL_META" | grep -q "flint-kernel-$KERNEL_VERSION-source-metadata/
 
 # --- sign ------------------------------------------------------------------
 
-note "codesigning flintvm-vmm with flint.entitlements"
 [ -f flint.entitlements ] || die "flint.entitlements is missing"
-codesign -s - -f --entitlements flint.entitlements "$STAGE/bin/flintvm-vmm"
+# Every Mach-O we ship, helpers first. flintvm reads the Keychain (plugin
+# credentials) and Keychain access lists trust it by its designated
+# requirement: a stable identifier plus, for Developer ID, the team. Keep the
+# identifiers fixed across releases.
+sign() {
+  local file=$1 id=$2; shift 2
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    codesign --force --sign - --identifier "$id" "$@" "$file"
+  else
+    codesign --force --sign "$SIGN_IDENTITY" --identifier "$id" --options runtime --timestamp "$@" "$file"
+  fi || die "codesign failed on $file"
+}
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  note "codesigning ad hoc (--adhoc: not for release)"
+else
+  note "codesigning with $SIGN_IDENTITY (hardened runtime, secure timestamp)"
+fi
+for helper in mke2fs debugfs; do
+  sign "$STAGE/share/flintvm/$helper" "org.flintvm.$helper"
+done
+sign "$STAGE/bin/flintvm-vmm" org.flintvm.flintvm-vmm --entitlements flint.entitlements
+sign "$STAGE/bin/flintvmd" org.flintvm.flintvmd
+sign "$STAGE/bin/flintvm" org.flintvm.flintvm
 
-# Verify the signature and the entitlement, not just that codesign exited 0.
-codesign --verify --strict --verbose=2 "$STAGE/bin/flintvm-vmm"
+# Verify every signature (not just that codesign exited 0), the identity and
+# the hypervisor entitlement.
+TEAM=""
+[ "$SIGN_IDENTITY" = "-" ] || TEAM="$(printf '%s' "$SIGN_IDENTITY" | sed -n 's/.*(\([A-Z0-9]*\))$/\1/p')"
+for f in bin/flintvm bin/flintvmd bin/flintvm-vmm share/flintvm/mke2fs share/flintvm/debugfs; do
+  codesign --verify --strict --verbose=2 "$STAGE/$f" 2>/dev/null || die "$f: signature does not verify"
+  INFO="$(codesign -dv "$STAGE/$f" 2>&1)"
+  if [ -n "$TEAM" ]; then
+    printf '%s\n' "$INFO" | grep -qx "TeamIdentifier=$TEAM" || die "$f is not signed by team $TEAM"
+    printf '%s\n' "$INFO" | grep -q "flags=.*runtime" || die "$f lacks the hardened runtime"
+  fi
+done
 ENTITLEMENTS="$(codesign -d --entitlements - "$STAGE/bin/flintvm-vmm" 2>/dev/null || true)"
 case "$ENTITLEMENTS" in
   *com.apple.security.hypervisor*) ;;
   *) die "signed flintvm-vmm has no com.apple.security.hypervisor entitlement" ;;
 esac
+note "flintvm designated requirement: $(codesign -d -r- "$STAGE/bin/flintvm" 2>&1 | sed -n 's/^designated => //p')"
 ARCHS="$(lipo "$STAGE/bin/flintvm-vmm" -archs 2>/dev/null || true)"
 case "$ARCHS" in
   *arm64*) ;;

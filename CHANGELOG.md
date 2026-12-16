@@ -6,6 +6,39 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Fixed
+
+- **No Keychain dialogs in normal use, and nothing waits on one.** After an
+  upgrade, `flintvm plugin status` hung on a Keychain dialog (release
+  binaries were ad-hoc signed, so every build was a new app to Keychain
+  access lists), and a plugin service reading a credential could block
+  invisibly on one at login. Now:
+  - `plugin status` (and `doctor`, `rm`, the broker's delete) never show a
+    value and never prompt: they check items non-interactively;
+  - every Keychain read is non-interactive: an item flintvm may not read
+    fails at once with `keychain_needs_approval`; a service stops with
+    `needs-approval` and a logged fix, and `status` says `credential needs
+    approval`;
+  - new `flintvm plugin approve NAME [--signing]`: once, in Terminal, at
+    most one dialog per item; each is stored again as an item this flintvm
+    owns (service `org.flintvm.plugin.v2`, signing keys
+    `org.flintvm.plugin-signing.v2`; the 0.3.4 services are read as a
+    fallback), and services waiting on it restart; the older copy is
+    removed, or emptied;
+  - deleting an item a different release created (macOS lets only the
+    creating build delete it) overwrites its value instead: the secret is
+    gone, it reads as missing, and a later write reuses it.
+  - `plugin index show FILE` checks the built-in index key before your own.
+
+### Changed
+
+- **Releases are signed with a Developer ID** (hardened runtime, secure
+  timestamp, fixed identifiers `org.flintvm.<name>`): `scripts/release.sh`
+  signs `flintvm`, `flintvmd`, `flintvm-vmm` (with the hypervisor
+  entitlement), `mke2fs` and `debugfs` with this Mac's Developer ID
+  Application identity (`--sign-identity` to choose, `--adhoc` for local
+  test builds only). Keychain items stay readable across upgrades.
+
 ## [0.3.4] - 2026-12-15
 
 ### Fixed

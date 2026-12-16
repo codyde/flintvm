@@ -98,6 +98,7 @@ pub mod code {
     pub const NEEDS_AUTH: &str = "needs_auth";
     pub const KEYCHAIN_UNAVAILABLE: &str = "keychain_unavailable";
     pub const KEYCHAIN_FAILED: &str = "keychain_failed";
+    pub const KEYCHAIN_NEEDS_APPROVAL: &str = "keychain_needs_approval";
     pub const LAUNCHD_FAILED: &str = "launchd_failed";
     pub const SERVICE_UNREADY: &str = "service_unready";
     pub const UPGRADE_FAILED: &str = "upgrade_failed";

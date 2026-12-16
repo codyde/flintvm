@@ -54,7 +54,9 @@ pub struct Health {
     pub release: u64,
     /// `launching` (verifying), `starting` (program running), a reported
     /// state (`ready`, …), `heartbeat`, `error`,
-    /// `exited`, `stopped`, `needs-auth`, `crash-loop`, `refused`.
+    /// `exited`, `stopped`, `needs-auth`, `needs-approval` (a credential
+    /// stored by an older flintvm build: `flintvm plugin approve`),
+    /// `crash-loop`, `refused`.
     pub state: String,
     #[serde(default)]
     pub detail: Option<String>,
@@ -288,6 +290,16 @@ pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i
                     "needs-auth",
                     format!(
                         "credential {id} is not in the Keychain; run `flintvm plugin auth {plugin} login`"
+                    ),
+                );
+            }
+            // Never a dialog nobody sees: fail at once and say how to fix it.
+            Err(e) if e.code == crate::error::code::KEYCHAIN_NEEDS_APPROVAL => {
+                return refuse(
+                    &mut health,
+                    "needs-approval",
+                    format!(
+                        "credential {id} needs approval: run `flintvm plugin approve {plugin}` in Terminal once"
                     ),
                 );
             }

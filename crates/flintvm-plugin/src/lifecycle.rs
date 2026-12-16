@@ -394,7 +394,10 @@ fn wait_ready(layout: &Layout, a: &plan::PlanAgent, since_ms: u64) -> Result<()>
                 ("launching", _) => {}
                 (s, Some(e)) if s == e => return Ok(()),
                 ("starting", None) if h.pid.is_some() => return Ok(()),
-                ("refused" | "crash-loop" | "needs-auth" | "error" | "exited", _) => {
+                (
+                    "refused" | "crash-loop" | "needs-auth" | "needs-approval" | "error" | "exited",
+                    _,
+                ) => {
                     return Err(unready(a, &h.state, h.detail.as_deref()));
                 }
                 _ if !started => {
@@ -1324,7 +1327,11 @@ pub fn remove(mc: &Machine, name: &str, purge: bool, ui: &mut dyn Ui) -> Result<
     if let (Some(m), Some(inst)) = (&manifest, &installation) {
         for c in m.credentials.iter().filter(|c| !keep.contains(&c.id)) {
             let account = keychain::account(name, inst, &c.id);
-            if mc.keychain.get(&account).ok().flatten().is_some() {
+            if mc
+                .keychain
+                .presence(&account)
+                .is_ok_and(|p| p != keychain::Presence::Missing)
+            {
                 deleted += 1;
             }
             mc.keychain.delete(&account)?;
@@ -1542,6 +1549,9 @@ pub struct ServiceStatus {
 pub struct CredentialStatus {
     pub id: String,
     pub stored: bool,
+    /// `stored`, `missing` or `needs-approval` (stored by an older flintvm;
+    /// `flintvm plugin approve NAME`). Found without reading the secret.
+    pub state: &'static str,
     pub readers: Vec<String>,
 }
 
@@ -1579,6 +1589,56 @@ pub struct DaemonStatus {
     pub sessions: Vec<flint_api::PluginSessionInfo>,
 }
 
+/// One credential's outcome in `approve`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovedItem {
+    pub id: String,
+    /// `missing`, `already-readable` or `approved`.
+    pub result: &'static str,
+    /// An older build's copy that could not be removed (no longer used).
+    pub legacy_left: bool,
+}
+
+/// `flintvm plugin approve NAME`, run in the foreground: make every stored
+/// credential of `name` readable by this flintvm without prompts, at most
+/// one Keychain dialog per item (items stored by older builds are read once
+/// and stored again as items this build owns). Services that stopped with
+/// `needs-approval` are started again; their names are returned.
+pub fn approve(mc: &Machine, name: &str) -> Result<(Vec<ApprovedItem>, Vec<String>)> {
+    let store = mc.store();
+    let rc = require_receipt(&store, name)?;
+    let inst = load_installed(mc, &rc)?;
+    let mut items = Vec::new();
+    for c in &inst.manifest.credentials {
+        let account = keychain::account(name, &rc.installation, &c.id);
+        let (result, legacy_left) = match mc.keychain.approve(&account)? {
+            keychain::Approved::Missing => ("missing", false),
+            keychain::Approved::AlreadyReadable => ("already-readable", false),
+            keychain::Approved::Migrated { legacy_left } => ("approved", legacy_left),
+        };
+        items.push(ApprovedItem {
+            id: c.id.clone(),
+            result,
+            legacy_left,
+        });
+    }
+    let layout = store.layout(name);
+    let blocked: Vec<String> = inst
+        .plan
+        .agents
+        .iter()
+        .filter(|a| {
+            launcher::read_health(&layout, &a.service).is_some_and(|h| h.state == "needs-approval")
+        })
+        .map(|a| a.service.clone())
+        .collect();
+    let mut restarted = Vec::new();
+    for svc in &blocked {
+        restarted.extend(restart(mc, name, Some(svc))?);
+    }
+    Ok((items, restarted))
+}
+
 pub fn status(mc: &Machine, name: &str) -> Result<Status> {
     let store = mc.store();
     let layout = store.layout(name);
@@ -1603,17 +1663,25 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
         .manifest
         .credentials
         .iter()
-        .map(|c| CredentialStatus {
-            id: c.id.clone(),
-            stored: mc
+        .map(|c| {
+            // Attributes only: status never reads a secret, so it can never
+            // wait on a Keychain dialog.
+            let presence = mc
                 .keychain
-                .get(&keychain::account(name, &rc.installation, &c.id))
-                .ok()
-                .flatten()
-                .is_some(),
-            readers: c.readers.clone(),
+                .presence(&keychain::account(name, &rc.installation, &c.id))
+                .unwrap_or(keychain::Presence::Missing);
+            CredentialStatus {
+                id: c.id.clone(),
+                stored: presence != keychain::Presence::Missing,
+                state: match presence {
+                    keychain::Presence::Stored => "stored",
+                    keychain::Presence::Missing => "missing",
+                    keychain::Presence::NeedsApproval => "needs-approval",
+                },
+                readers: c.readers.clone(),
+            }
         })
-        .collect();
+        .collect::<Vec<_>>();
     let daemon =
         inst.plan.vms.as_ref().map(
             |_| match daemon(mc).plugin_sessions(Some(&rc.installation)) {
@@ -1631,7 +1699,14 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
         .into_iter()
         .filter(|p| p.name == name)
         .collect();
-    let (problems, next) = diagnose(name, &rc, &services, daemon.as_ref(), &pending_revokes);
+    let (problems, next) = diagnose(
+        name,
+        &rc,
+        &services,
+        &credentials,
+        daemon.as_ref(),
+        &pending_revokes,
+    );
     let retained = inst
         .manifest
         .uninstall
@@ -1669,6 +1744,7 @@ fn diagnose(
     name: &str,
     rc: &Receipt,
     services: &[ServiceStatus],
+    credentials: &[CredentialStatus],
     daemon: Option<&DaemonStatus>,
     pending: &[crate::pending::Pending],
 ) -> (Vec<String>, Option<String>) {
@@ -1687,6 +1763,20 @@ fn diagnose(
             ),
         ),
         InstallState::Active => {}
+    }
+    let waiting: Vec<&str> = credentials
+        .iter()
+        .filter(|c| c.state == "needs-approval")
+        .map(|c| c.id.as_str())
+        .collect();
+    if !waiting.is_empty() {
+        add(
+            format!(
+                "credential needs approval: {} (stored by an older flintvm build)",
+                waiting.join(", ")
+            ),
+            format!("flintvm plugin approve {name}"),
+        );
     }
     if rc.state == InstallState::Active {
         if daemon.is_some_and(|d| !d.running) {
@@ -1731,6 +1821,10 @@ fn diagnose(
                 "needs-auth" => add(
                     format!("{svc} needs its login credentials"),
                     format!("flintvm plugin auth {name} login"),
+                ),
+                "needs-approval" => add(
+                    format!("{svc}: credential needs approval"),
+                    format!("flintvm plugin approve {name}; then flintvm plugin restart {name}"),
                 ),
                 "waiting" => add(
                     format!("{svc} is waiting for flintvmd"),

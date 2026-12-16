@@ -676,6 +676,23 @@ mod tests {
                 self.0.lock().unwrap().remove(a);
                 Ok(())
             }
+            fn presence(&self, a: &str) -> Result<crate::keychain::Presence> {
+                Ok(if self.0.lock().unwrap().contains_key(a) {
+                    crate::keychain::Presence::Stored
+                } else {
+                    crate::keychain::Presence::Missing
+                })
+            }
+            fn approve(&self, a: &str) -> Result<crate::keychain::Approved> {
+                Ok(if self.0.lock().unwrap().contains_key(a) {
+                    crate::keychain::Approved::AlreadyReadable
+                } else {
+                    crate::keychain::Approved::Missing
+                })
+            }
+            fn accounts(&self) -> Result<Vec<String>> {
+                Ok(self.0.lock().unwrap().keys().cloned().collect())
+            }
             fn describe(&self) -> &'static str {
                 "memory"
             }
