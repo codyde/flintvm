@@ -84,7 +84,12 @@ impl<'a> Broker<'a> {
     }
 
     fn store_error(e: &crate::Error) -> Value {
-        if e.code == code::KEYCHAIN_UNAVAILABLE {
+        if e.code == code::KEYCHAIN_NEEDS_APPROVAL {
+            error(
+                "needs_approval",
+                "flintvm needs approval to read this credential (`flintvm plugin approve`)",
+            )
+        } else if e.code == code::KEYCHAIN_UNAVAILABLE {
             error(
                 "keychain_locked",
                 "the login Keychain is locked or access was denied",
@@ -139,7 +144,11 @@ impl<'a> Broker<'a> {
                 }
             }
             "delete" if writer => {
-                let existed = self.keychain.get(&account).ok().flatten().is_some();
+                // Attributes only: no secret read just to report it existed.
+                let existed = self
+                    .keychain
+                    .presence(&account)
+                    .is_ok_and(|p| p != crate::keychain::Presence::Missing);
                 match self.keychain.delete(&account) {
                     Ok(()) => json!({"op": "delete_ok", "credential": id, "existed": existed}),
                     Err(e) => Self::store_error(&e),
@@ -170,6 +179,23 @@ mod tests {
         fn delete(&self, a: &str) -> crate::Result<()> {
             self.0.lock().unwrap().remove(a);
             Ok(())
+        }
+        fn presence(&self, a: &str) -> crate::Result<crate::keychain::Presence> {
+            Ok(if self.0.lock().unwrap().contains_key(a) {
+                crate::keychain::Presence::Stored
+            } else {
+                crate::keychain::Presence::Missing
+            })
+        }
+        fn approve(&self, a: &str) -> crate::Result<crate::keychain::Approved> {
+            Ok(if self.0.lock().unwrap().contains_key(a) {
+                crate::keychain::Approved::AlreadyReadable
+            } else {
+                crate::keychain::Approved::Missing
+            })
+        }
+        fn accounts(&self) -> crate::Result<Vec<String>> {
+            Ok(self.0.lock().unwrap().keys().cloned().collect())
         }
         fn describe(&self) -> &'static str {
             "memory"

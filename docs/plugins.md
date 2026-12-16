@@ -178,14 +178,54 @@ URL the bytes were served from are not part of it.
 | Command | What it does |
 |---|---|
 | `flintvm plugin ls` | installed plugins: version, release, publisher, state, enrolled identity |
-| `flintvm plugin status NAME` | each job (loaded, pid, last report and its age), the program's channel, its flintvmd link and sessions, Keychain items (stored or missing, never values), the last failed upgrade, pending remote revokes, everything that needs attention and the one command to run next |
+| `flintvm plugin status NAME` | each job (loaded, pid, last report and its age), the program's channel, its flintvmd link and sessions, Keychain items (stored, missing or needs approval; never values, and checked non-interactively, so it never waits on a Keychain dialog), the last failed upgrade, pending remote revokes, everything that needs attention and the one command to run next |
 | `flintvm doctor` | also checks every installed plugin (services ready, flintvmd sessions, first problem and its fix), pending remote revokes, and that plugins are reconciled at login |
 | `flintvm plugin logs NAME [--service ID] [--tail N] [-f]` | service output, launcher and login logs; credential values are replaced by `[redacted]`. Each log rotates at 1 MiB and keeps 3 old files (`.log.1`–`.log.3`); lines over 16 KiB are cut |
+| `flintvm plugin approve NAME [--signing]` | once, after upgrading from flintvm 0.3.4 or earlier: lets this flintvm read the plugin's Keychain items without ever asking again (and with `--signing`, your publisher and index signing keys). macOS asks at most once per item; choose Allow. Each item is then stored again as one this flintvm owns, and services that stopped with `needs-approval` start. See [Keychain dialogs](#keychain-dialogs) |
 | `flintvm plugin restart NAME [--service ID]` | starts the jobs again, in order, waiting until each is ready; clears a crash loop |
 | `flintvm plugin auth NAME [login\|status\|logout]` | `logout` stops the jobs, revokes the remote identity and deletes the Keychain items (files stay); `login` signs in again with the same installation and restarts |
 | `flintvm plugin upgrade NAME [--plan]` | installs the publisher's newer release from the pinned URL and key. No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If anything after the old release stops fails (config, image registration, a job that doesn't report ready), the previous release is restored by itself, without asking again, and `status` says what failed. Never installs an older release |
 | `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs, config and registered guest images. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip). If the publisher's hub is unreachable, everything local is removed anyway and the revoke is kept pending (see below) |
 | `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone, and retries pending remote revokes. A small `org.flintvm.plugins.reconcile` agent runs it at login (and every 15 minutes while a revoke is pending) |
+
+### Keychain dialogs
+
+flintvm never shows a Keychain dialog in normal use, and nothing waits on
+one. Every Keychain access by `status`, `doctor`, the launcher and the
+credential broker is non-interactive: an item flintvm may not read fails at
+once instead of asking. (`status` shows no values; it reads one only to tell
+a stored item from a deleted one.)
+
+Plugin credentials live in your login Keychain (service
+`org.flintvm.plugin.v2`). macOS lets a program read an item without asking
+when the item's access list trusts it. Releases from 0.3.5 on are signed with
+the project's Developer ID and a fixed identifier, and an item flintvm
+stores trusts flintvm by that identity, so **upgrades keep access**: the next
+release reads the same items with no dialog, in Terminal or as a background
+service.
+
+Items stored by flintvm 0.3.4 and earlier (ad-hoc signed; service
+`org.flintvm.plugin`) trust only the exact build that wrote them. After
+upgrading, a service that reads one stops at once with `needs-approval`
+instead of waiting on a dialog nobody sees, and `status` says
+`credential needs approval`. Run once, in Terminal:
+
+```sh
+flintvm plugin approve NAME          # e.g. hatchway; add --signing for your signing keys
+```
+
+macOS asks once per item (choose Allow). flintvm then stores each as a new
+item it owns, so it never asks again, and restarts the services that were
+waiting. Builds you make yourself are ad-hoc signed and look like a new app
+to the Keychain each time; `approve` works for them too.
+
+**Deleting across releases.** macOS lets only the exact build that created
+an item delete it, whatever its access list says. When a later release
+removes a credential (`rm`, `auth logout`, or `approve` retiring an older
+copy) and the delete is refused, flintvm overwrites the value instead: the
+secret is gone, the item reads as missing, and a later login reuses it. The
+empty item's name stays in your Keychain; delete it in Keychain Access if
+you like.
 
 **Offline removal.** When `rm` can't reach the publisher's hub, it still
 removes the jobs, plists, programs, config and data, and keeps only what the
@@ -303,6 +343,7 @@ Failures print `error[CODE]: message` and a `hint:` and exit 1; with
 | `not_installed`, `data_dir_unsupported` | no such plugin; plugins live in `~/.flintvm` |
 | `auth_failed`, `auth_protocol`, `needs_auth` | the login program failed (its code is in brackets, e.g. `[grant_denied]`), broke the protocol, or the plugin needs `auth NAME login` |
 | `keychain_unavailable`, `keychain_failed` | the login Keychain is locked or refused; there is no plaintext fallback |
+| `keychain_needs_approval` | an item stored by an older flintvm build (or the Keychain is locked): `flintvm plugin approve NAME` (`--signing` for signing keys) |
 | `launchd_failed`, `service_unready` | a job could not be loaded (log in to the desktop first), or didn't report ready in time; `plugin logs` shows why |
 | `upgrade_failed` | the new release failed and the previous one was restored |
 | `artifact_changed` | an installed program or manifest no longer matches what was verified |
@@ -322,7 +363,7 @@ flintvm plugin index add acme-agent https://acme.example/flintvm/plugin.toml   #
 
 `flintvm plugin sign` makes your signing key the first time it signs for a
 publisher ID: an Ed25519 minisign key whose secret goes only into your login
-Keychain (service `org.flintvm.plugin-signing`, account = your publisher ID,
+Keychain (service `org.flintvm.plugin-signing.v2`, account = your publisher ID,
 usable by flintvm without asking; other apps must ask). It never touches
 disk. It prints one line, once:
 
