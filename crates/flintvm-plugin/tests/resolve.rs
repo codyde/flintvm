@@ -84,7 +84,7 @@ impl Env {
             data_dir: &self.data,
             launcher: Path::new("/usr/local/bin/flintvm"),
             local_hostname: Some("Ada's Studio.local".into()),
-            flintvm_version: "0.3.7",
+            flintvm_version: "0.3.8",
             launch_agents_dir: Path::new("/nonexistent/LaunchAgents"),
             index: None,
             now: flintvm_plugin::index::now_unix(),
@@ -782,7 +782,7 @@ fn compatibility_is_checked_before_staging() {
     let env = Env::new();
     for (from, to, code) in [
         (
-            "min_flintvm = \"0.3.7\"",
+            "min_flintvm = \"0.3.8\"",
             "min_flintvm = \"9.0.0\"",
             "flintvm_too_old",
         ),
@@ -1121,7 +1121,19 @@ fn compressed_file_artifacts_in_the_plan() {
         .put("/hello-agent/artifacts/tool.zst", zst.clone());
     let text = env
         .read("hello-agent/plugin.toml")
-        .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"")
+        .lines()
+        .map(|l| {
+            if l.starts_with("min_flintvm = ") {
+                format!(
+                    "min_flintvm = \"{}\"",
+                    flintvm_plugin::manifest::ARTIFACT_FEATURES_SINCE
+                )
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
         .replace(
             "[config.title]",
             &format!(
@@ -1142,10 +1154,12 @@ fn compressed_file_artifacts_in_the_plan() {
     let key = env.public("hello-publisher");
 
     let mut req = env.request(HELLO_URL, Some(&key), &[]);
+    let current = req.flintvm_version;
+    req.flintvm_version = "0.3.7"; // set-version: keep
     let e = env.resolve(&req).unwrap_err();
     assert_eq!(e.code, "flintvm_too_old", "{e}");
 
-    req.flintvm_version = "0.3.8";
+    req.flintvm_version = current;
     let out = env.resolve(&req).unwrap();
     let v = out.verified.iter().find(|v| v.id == "tool").unwrap();
     assert_eq!(

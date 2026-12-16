@@ -1911,9 +1911,15 @@ fn end_stress_daemon(external: Option<std::process::Child>, log_path: &Path) {
 /// whose release carries the same file takes it from the installed release
 /// instead of downloading it again.
 fn compressed_file_artifacts_resume_and_are_reused() {
-    // The manifest needs flintvm 0.3.8 (this tree may still say 0.3.7).
+    // The manifest needs flintvm 0.3.8 or newer (the floor, not this tree's // set-version: keep
+    // version, which a release in preparation may not have reached). // set-version: keep
     // SAFETY: the harness runs tests one at a time.
-    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_VERSION", "0.3.8") };
+    unsafe {
+        std::env::set_var(
+            "FLINTVM_PLUGIN_TEST_VERSION",
+            flintvm_plugin::manifest::ARTIFACT_FEATURES_SINCE,
+        )
+    };
     let lab = Lab::new();
     // 400 KB of incompressible bytes, then 40 MiB of zeros (sparse once
     // installed; APFS keeps only holes of ~16 MiB or more).
@@ -1938,7 +1944,19 @@ fn compressed_file_artifacts_resume_and_are_reused() {
         let block = block.clone();
         move |t: &str| {
             t.replace("release = 3", &format!("release = {release}"))
-                .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"")
+                .lines()
+                .map(|l| {
+                    if l.starts_with("min_flintvm = ") {
+                        format!(
+                            "min_flintvm = \"{}\"",
+                            flintvm_plugin::manifest::ARTIFACT_FEATURES_SINCE
+                        )
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
                 .replace("[config.title]", &block)
                 .replace(
                     "HELLO_LOG = \"info\"",

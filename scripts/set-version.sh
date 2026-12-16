@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.3.7
-#   scripts/set-version.sh 0.3.7 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.3.8
+#   scripts/set-version.sh 0.3.8 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and
@@ -10,7 +10,9 @@
 # AGENT_VERSION and test/e2e fixtures, the Homebrew formula URL/tarball name
 # (and sha256 when --sha256 is given), install.sh / release.sh examples,
 # README and docs (including docs/PROTOCOL.md examples), and the top release
-# section + link of CHANGELOG.md. Historical CHANGELOG sections are untouched.
+# section + link of CHANGELOG.md. Historical CHANGELOG sections are untouched,
+# and so is any line containing `set-version: keep` (a version that is a fact
+# about the past or a fixed floor, not "the current version").
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -133,7 +135,8 @@ for path in tracked():
     # minisign-verify 0.3.2) are that crate's version, not ours.
     ver = re.compile(r'(?<![\d.])' + re.escape(old) + r'(?![\d])')
     new_text = "".join(
-        line if any(n in line for n in same_version_deps) else ver.sub(new, line)
+        line if any(n in line for n in same_version_deps) or "set-version: keep" in line
+        else ver.sub(new, line)
         for line in text.splitlines(keepends=True))
     if path == "packaging/homebrew/flintvm.rb" and sha:
         new_text = re.sub(r'(?m)^(  sha256 ")[0-9a-f]*(")', r'\g<1>' + sha + r'\g<2>', new_text)

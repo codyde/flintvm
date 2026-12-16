@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "flint"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "clap",
  "clap_complete",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "flint-agent-client"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "flint-proto",
  "libc",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "flint-api"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "flint-client"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "flint-api",
  "serde",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "flint-image"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "flate2",
  "flint-api",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "flint-net"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "flint-api",
  "flint-devices",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "flint-proto"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "flint-vmm-bin"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "env_logger",
  "flint-arch",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "flintd"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "flintvm-plugin"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64 0.22.1",
  "flint-api",

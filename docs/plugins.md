@@ -477,7 +477,7 @@ plan will say so) and never run by flintvm; services find it through
 files and executables too.
 
 Manifests using any of these need `min_flintvm = "0.3.8"` (`plugin sign` and
-`check` refuse less). flintvm 0.3.7 and older refuse them while reading the
+`check` refuse less). flintvm 0.3.7 and older refuse them while reading the <!-- set-version: keep -->
 manifest, before downloading anything (`manifest_invalid` naming the
 unknown field); 0.3.8 and later check `min_flintvm` first, so later
 additions are refused with "needs flintvm X or newer".
@@ -492,7 +492,7 @@ schema = 1
 name = "acme-agent"                 # [a-z][a-z0-9-]{0,31}
 version = "1.0.0"                   # semver, shown to users
 release = 1                         # increase on EVERY published change
-min_flintvm = "0.3.7"
+min_flintvm = "0.3.8"
 plugin_api = 1
 description = "Keep this Mac in sync with Acme"   # display only, ≤280 chars
 

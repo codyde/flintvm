@@ -739,7 +739,7 @@ mod tests {
 
     /// `plugin sign` checks compressed artifacts like install will: a
     /// manifest missing the compressed file's hash or size, or still at
-    /// min_flintvm 0.3.7, is not signed (and nothing is written).
+    /// min_flintvm 0.3.7, is not signed (and nothing is written). // set-version: keep
     #[test]
     fn signing_validates_compressed_artifacts() {
         let fixture = include_str!("../../../tests/fixtures/plugins/hatchway/plugin.toml");
@@ -752,7 +752,20 @@ mod tests {
         )
         .unwrap();
         let h = "2".repeat(64);
-        let ok = fixture.replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"").replace(
+        const BELOW_FLOOR: &str = "min_flintvm = \"0.3.7\""; // set-version: keep
+        let floor = crate::manifest::ARTIFACT_FEATURES_SINCE;
+        let ok = fixture
+            .lines()
+            .map(|l| {
+                if l.starts_with("min_flintvm = ") {
+                    format!("min_flintvm = \"{floor}\"")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
             "sha256 = \"9b9ab04cdbc7ff9ea6cb97c94aca6202c8dd4881513eb0a5b720cca900ad18ff\"\nsize = 2048",
             &format!(
                 "sha256 = \"9b9ab04cdbc7ff9ea6cb97c94aca6202c8dd4881513eb0a5b720cca900ad18ff\"\nsize = 2048\ncompression = \"zstd\"\ndownload_sha256 = \"{h}\"\ndownload_size = 512"
@@ -767,8 +780,8 @@ mod tests {
                 Some("needs download_sha256 and download_size"),
             ),
             (
-                ok.replace("min_flintvm = \"0.3.8\"", "min_flintvm = \"0.3.7\""),
-                Some("must be at least \"0.3.8\""),
+                ok.replace(&format!("min_flintvm = \"{floor}\""), BELOW_FLOOR),
+                Some("must be at least \"0.3.8\""), // set-version: keep
             ),
             (ok.clone(), None),
         ] {

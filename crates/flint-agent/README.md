@@ -24,7 +24,7 @@ the wire types are shared with host tooling through
   their status through a pid-keyed channel so nothing is lost or double-reaped;
 - on SIGTERM/SIGINT or the `shutdown` op: `sync()` then
   `reboot(LINUX_REBOOT_CMD_POWER_OFF)` (or `..._RESTART` for `reboot: true`);
-- prints `FLINT_AGENT_READY v=0.3.7 uptime_ms=N` to `/dev/console` (falling
+- prints `FLINT_AGENT_READY v=0.3.8 uptime_ms=N` to `/dev/console` (falling
   back to `/dev/kmsg`) once the vsock listener is bound.
 
 **Protocol ops:** `ping`, `exec` (pipe and PTY modes; stdin/stdin_close/resize/
@@ -63,7 +63,7 @@ defaults.
 
 **Readiness events (new, additive):** on boot and after every successful
 `sync`, the agent dials the host on vsock port **5253** (CID 2) and sends one
-`{"kind":"ready","version":"0.3.7","uptime_ms":N,"boot_id":"..."}` frame, then
+`{"kind":"ready","version":"0.3.8","uptime_ms":N,"boot_id":"..."}` frame, then
 closes. Retries five times with 100–800 ms backoff; never blocks init. The host
 listens on the VMM's `<vsock-uds>_5253` unix socket. `sync` remains the
 authoritative restore signal; the ready event is a push notification for
@@ -93,7 +93,7 @@ aarch64-unknown-linux-musl`), remaps absolute build paths with
 and its `.sha256`, and accepts extra cargo args (`-j 4`). `.cargo/config.toml`
 pins `rust-lld` and `link-self-contained=yes`, same as the spike init.
 
-Inside a VM: `flint-agent --version` prints `flint-agent 0.3.7`.
+Inside a VM: `flint-agent --version` prints `flint-agent 0.3.8`.
 
 Tests (framing, request parsing, cmdline parsing, netlink layout, and loopback
 tests that run the real serve loop and host client over a socketpair, including

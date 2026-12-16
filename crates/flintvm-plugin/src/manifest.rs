@@ -186,7 +186,7 @@ pub enum Compression {
 
 /// The first flintvm that reads compressed and `file` artifacts and
 /// `${artifact.ID}`; manifests using them must say at least this.
-pub const ARTIFACT_FEATURES_SINCE: &str = "0.3.8";
+pub const ARTIFACT_FEATURES_SINCE: &str = "0.3.8"; // set-version: keep
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1633,7 +1633,7 @@ fn data(m: &Manifest, f: &str, v: &toml::Value, depth: usize) -> Result<()> {
 }
 
 /// Check that this flintvm can run the manifest at all.
-/// What in `m` needs flintvm 0.3.8, if anything.
+/// What in `m` needs flintvm 0.3.8, if anything. // set-version: keep
 fn artifact_features(m: &Manifest) -> Option<&'static str> {
     if m.artifacts.iter().any(|a| a.compression.is_some()) {
         return Some("a compressed artifact");
@@ -1716,7 +1716,7 @@ pub fn check_compat(m: &Manifest, flintvm_version: &str) -> Result<()> {
             format!("cannot parse this flintvm's version: {e}"),
         )
     })?;
-    // Compare release numbers only: a 0.3.7-dev build satisfies min 0.3.7.
+    // Compare release numbers only: a 0.3.8-dev build satisfies min 0.3.8.
     let have_release = semver::Version::new(have.major, have.minor, have.patch);
     if have_release < need {
         return Err(Error::new(
@@ -1759,14 +1759,27 @@ mod tests {
         check(text).expect_err("manifest should be rejected")
     }
 
-    /// HATCHWAY at min_flintvm 0.3.8 with `block` added as an artifact.
+    /// `text` with its min_flintvm line set to `v` (whatever it was).
+    fn with_min(text: &str, v: &str) -> String {
+        text.lines()
+            .map(|l| {
+                if l.starts_with("min_flintvm = ") {
+                    format!("min_flintvm = \"{v}\"")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    /// HATCHWAY at the artifact-features floor with `block` added.
     fn with_artifact(block: &str) -> String {
-        HATCHWAY
-            .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"")
-            .replace(
-                "[config.host_name]",
-                &format!("[[artifacts]]\n{block}\n\n[config.host_name]"),
-            )
+        with_min(HATCHWAY, ARTIFACT_FEATURES_SINCE).replace(
+            "[config.host_name]",
+            &format!("[[artifacts]]\n{block}\n\n[config.host_name]"),
+        )
     }
 
     const H: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -1806,12 +1819,11 @@ mod tests {
                 .contains("download_sha256: must be 64 lowercase hex"),
             "{e}"
         );
-        // Older floors are refused: flintvm 0.3.7 can't read this.
-        let e =
-            err(&with_artifact(&ok).replace("min_flintvm = \"0.3.8\"", "min_flintvm = \"0.3.7\""));
+        // Older floors are refused: flintvm 0.3.7 can't read this. // set-version: keep
+        let e = err(&with_min(&with_artifact(&ok), "0.3.7")); // set-version: keep
         assert!(
             e.message
-                .contains("must be at least \"0.3.8\": a compressed artifact"),
+                .contains("must be at least \"0.3.8\": a compressed artifact"), // set-version: keep
             "{e}"
         );
     }
@@ -1853,7 +1865,7 @@ mod tests {
                 "{e}"
             );
         }
-        // ${artifact.ID} in args: the artifact must exist; needs 0.3.8.
+        // ${artifact.ID} in args: the artifact must exist; needs 0.3.8. // set-version: keep
         let uses = |id: &str| {
             HATCHWAY.replacen(
                 "env = { RUST_LOG = \"${config.log_level}\" }",
@@ -1869,24 +1881,21 @@ mod tests {
                 .contains("${artifact.nope} names an artifact that is not declared"),
             "{e}"
         );
-        let e = err(&uses("runner"));
+        let e = err(&with_min(&uses("runner"), "0.3.7")); // set-version: keep
         assert!(
             e.message
-                .contains("must be at least \"0.3.8\": ${artifact.ID}"),
+                .contains("must be at least \"0.3.8\": ${artifact.ID}"), // set-version: keep
             "{e}"
         );
-        check(&uses("runner").replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\""))
-            .unwrap();
+        check(&with_min(&uses("runner"), ARTIFACT_FEATURES_SINCE)).unwrap();
     }
 
     #[test]
     fn a_manifest_for_a_newer_flintvm_says_so_before_strict_parsing() {
-        let future = HATCHWAY
-            .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.9.0\"")
-            .replace(
-                "kind = \"guest-ext4\"",
-                "kind = \"guest-ext4\"\nsome_future_field = 1",
-            );
+        let future = with_min(HATCHWAY, "0.9.0").replace(
+            "kind = \"guest-ext4\"",
+            "kind = \"guest-ext4\"\nsome_future_field = 1",
+        );
         assert!(parse(future.as_bytes()).is_err(), "strict parse fails");
         let e = require_flintvm(future.as_bytes(), "0.3.8").unwrap_err();
         assert_eq!(e.code, code::FLINTVM_TOO_OLD);
@@ -1905,8 +1914,8 @@ mod tests {
         let order: Vec<&str> = m.start_order().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(order, ["configd", "vmd-flint", "vmlink"]);
         check(&hello()).unwrap();
-        check_compat(&m, "0.3.7").unwrap();
-        check_compat(&m, "0.3.7-dev").unwrap();
+        check_compat(&m, "0.3.8").unwrap();
+        check_compat(&m, "0.3.8-dev").unwrap();
         assert_eq!(
             check_compat(&m, "0.1.9").unwrap_err().code,
             code::FLINTVM_TOO_OLD
