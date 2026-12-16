@@ -172,10 +172,55 @@ fn vm_summary(p: &Plan) -> Vec<String> {
 }
 
 /// The consent screen: what `flintvm plugin install NAME` shows before asking.
+fn setup(out: &mut String, p: &Plan) {
+    let Some(v) = &p.vms else { return };
+    if v.images.is_empty() {
+        return;
+    }
+    row(out, "Setup", "Download and verify selected artifacts");
+    if p.auth.is_some() {
+        cont(out, "Sign in if needed");
+    }
+    for i in &v.images {
+        let size = i.size.map(|n| format!(" ({n} bytes)")).unwrap_or_default();
+        cont(
+            out,
+            &format!("Register prebuilt guest image {}{size}", escape(&i.id)),
+        );
+        if !i.capabilities.is_empty() {
+            cont(
+                out,
+                &format!("Publisher declares: {}", list(&i.capabilities)),
+            );
+        }
+    }
+    if !p.agents.is_empty() {
+        cont(out, "Start services and check readiness");
+    }
+    if let Some(key) = &v.image_setting {
+        for i in &v.alternatives {
+            let caps = if i.capabilities.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", list(&i.capabilities))
+            };
+            cont(
+                out,
+                &format!(
+                    "Not selected: --set {}={}{caps}",
+                    escape(key),
+                    escape(&i.id)
+                ),
+            );
+        }
+    }
+}
+
 pub fn summary(p: &Plan, style: &Style) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{}", header(p));
     let _ = writeln!(out, "{TRUST_LINE}");
+    setup(&mut out, p);
     let programs = p.files.iter().filter(|f| f.kind == "executable").count();
     let configs = p.files.iter().filter(|f| f.kind == "config").count();
     row(
@@ -572,6 +617,7 @@ pub fn full(p: &Plan, digest: &str, style: &Style) -> String {
         }
     }
 
+    setup(&mut out, p);
     match &p.vms {
         Some(v) => {
             row(

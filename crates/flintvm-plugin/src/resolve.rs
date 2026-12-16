@@ -437,25 +437,31 @@ pub fn resolve(
                 format!("cannot create a staging directory: {e}"),
             )
         })?;
-        verified = stage::stage_all(&m.artifacts, fetcher, dir.path(), &mut |p| match p {
-            Progress::Downloading {
-                artifact,
-                index,
-                total,
-            } => {
-                say(&format!(
-                    "Downloading {} ({index}/{total}) from {}",
-                    artifact.id,
-                    text::escape(&artifact.url)
-                ));
-            }
-            Progress::Verified(v) => {
-                say(&format!(
-                    "Verified {}: {} bytes, sha256 match, {}",
-                    v.id, v.bytes, v.detected
-                ));
-            }
-        })?;
+        verified =
+            stage::stage_all(
+                &plan.selected_artifacts(m),
+                fetcher,
+                dir.path(),
+                &mut |p| match p {
+                    Progress::Downloading {
+                        artifact,
+                        index,
+                        total,
+                    } => {
+                        say(&format!(
+                            "Downloading {} ({index}/{total}) from {}",
+                            artifact.id,
+                            text::escape(&artifact.url)
+                        ));
+                    }
+                    Progress::Verified(v) => {
+                        say(&format!(
+                            "Verified {}: {} bytes, sha256 match, {}",
+                            v.id, v.bytes, v.detected
+                        ));
+                    }
+                },
+            )?;
         dir.close().map_err(|e| {
             Error::new(
                 code::STAGING_FAILED,

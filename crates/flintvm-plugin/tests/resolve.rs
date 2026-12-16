@@ -293,6 +293,79 @@ fn hatchway_shaped_plugin_plans_by_url() {
 }
 
 #[test]
+fn signed_profile_selects_one_download_and_grant() {
+    let env = Env::new();
+    let src = env.read("hatchway/plugin.toml");
+    let runner = src
+        .split_once("id = \"runner\"")
+        .unwrap()
+        .1
+        .split_once("[config.host_name]")
+        .unwrap()
+        .0;
+    let text = src
+        .replace(
+            "[config.host_name]",
+            &format!(
+                r#"
+[[artifacts]]
+id = "web"
+capabilities = ["browser"]
+{runner}
+[config.profile]
+type = "enum"
+values = ["runner", "web"]
+default = "runner"
+[config.host_name]"#
+            ),
+        )
+        .replace(
+            "images = [\"runner\"]",
+            "images = [\"runner\", \"web\"]\nimage_setting = \"profile\"",
+        )
+        .replace("image = \"runner\"", "");
+    let key = env.public("hatchway-publisher");
+    env.publish("/hatchway/plugin.toml", &text, "hatchway-publisher");
+    let base = env.url(HATCHWAY_URL, &key).unwrap();
+    let web = env
+        .resolve(&env.request(
+            HATCHWAY_URL,
+            Some(&key),
+            &[("profile".into(), "web".into())],
+        ))
+        .unwrap();
+    assert_ne!(base.digest, web.digest);
+    for (out, name) in [(&base, "runner"), (&web, "web")] {
+        let v = out.plan.vms.as_ref().unwrap();
+        assert_eq!(v.default_image.as_deref(), Some(name));
+        assert_eq!(v.images.len(), 1);
+        assert_eq!(v.images[0].id, name);
+        assert_eq!(
+            out.verified
+                .iter()
+                .filter(|a| a.id == "runner" || a.id == "web")
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            [name]
+        );
+    }
+    let style = flintvm_plugin::render::Style { home: None };
+    assert!(flintvm_plugin::render::summary(&base.plan, &style).contains("--set profile=web"));
+    assert!(
+        flintvm_plugin::render::summary(&web.plan, &style).contains("Publisher declares: browser")
+    );
+    env.publish(
+        "/hatchway/plugin.toml",
+        &text.replace(
+            "image_setting = \"profile\"",
+            "image_setting = \"host_name\"",
+        ),
+        "hatchway-publisher",
+    );
+    assert!(env.url(HATCHWAY_URL, &key).is_err());
+}
+
+#[test]
 fn short_name_resolves_through_the_signed_index() {
     let env = Env::new();
     let mut req = env.request("hatchway", None, &[]);

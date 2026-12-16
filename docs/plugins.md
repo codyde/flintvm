@@ -348,7 +348,29 @@ Failures print `error[CODE]: message` and a `hint:` and exit 1; with
 | `upgrade_failed` | the new release failed and the previous one was restored |
 | `artifact_changed` | an installed program or manifest no longer matches what was verified |
 
+### Guest image setup
+
+Before consent, Flint lists the prebuilt images it will register, their sizes when known, and publisher-declared capabilities. These claims are not runtime health checks. When offered a choice, select a profile by number or enter `q` to cancel. Review the resulting plan before confirming. For automation, pass the same `--set profile=web` (or the publisher's setting) to both `install --plan` and `install --accept-plan-digest …`. Repeat that setting if resuming before a receipt was written. Repair uses the installed profile, not a new selection.
+
 ## For publishers
+
+### Optional image profiles
+
+Bake and sign images at publish time. Flint never executes publisher-provided build commands on the user's Mac. Add `capabilities = ["terminal", "browser"]` to a `guest-ext4` artifact to describe its contents. To offer mutually exclusive profiles, declare one artifact per profile and add these fields to the corresponding tables:
+
+```toml
+[config.profile]
+type = "enum"
+values = ["base", "web"]
+default = "base"
+
+[flintvmd]
+# ... existing grants ...
+images = ["base", "web"]
+image_setting = "profile"
+```
+
+Omit `flintvmd.defaults.image`; the selected ID becomes the default. The enum must match the image IDs in order. Only the selected image from that list is downloaded, verified, registered and granted. Use `${config.profile}` in service arguments instead of hardcoding an image ID. Without `image_setting`, all listed images remain required. Older clients reject unknown fields, so publish these manifests only to compatible clients.
 
 Publishing is three commands once your artifacts are built and `plugin.toml`
 is written:

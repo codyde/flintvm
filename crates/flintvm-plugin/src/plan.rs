@@ -174,6 +174,10 @@ pub struct PlanVms {
     pub max_cpus_per_vm: u32,
     pub max_total_mem_mib: u32,
     pub images: Vec<PlanImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_setting: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<PlanImage>,
     pub egress: Vec<String>,
     pub default_image: Option<String>,
     pub default_egress: Option<String>,
@@ -195,6 +199,20 @@ pub struct PlanVms {
 pub struct PlanImage {
     pub id: String,
     pub sha256: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    pub size: Option<u64>,
+}
+
+impl Plan {
+    /// Use the exact same artifact selection for planning and installation.
+    pub fn selected_artifacts(&self, m: &Manifest) -> Vec<crate::manifest::Artifact> {
+        m.artifacts
+            .iter()
+            .filter(|a| self.artifacts.iter().any(|p| p.id == a.id))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -825,8 +843,38 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
         None => None,
     };
 
-    let mut downloads: Vec<String> = m
-        .artifacts
+    let mut alternatives = Vec::new();
+    let mut selected = None;
+    if let Some(d) = &m.flintvmd
+        && let Some(key) = &d.image_setting
+    {
+        let Some((Value::Str(choice), _)) = settings.get(key) else {
+            return Err(Error::field(
+                "flintvmd.image_setting",
+                "missing image choice",
+            ));
+        };
+        selected = Some(choice.clone());
+    }
+    let image = |a: &crate::manifest::Artifact| PlanImage {
+        id: a.id.clone(),
+        sha256: a.sha256.clone(),
+        capabilities: a.capabilities.clone(),
+        size: a.size,
+    };
+    let mut artifacts = Vec::new();
+    for a in &m.artifacts {
+        if selected.as_ref().is_some_and(|s| s != &a.id)
+            && m.flintvmd
+                .as_ref()
+                .is_some_and(|d| d.images.contains(&a.id))
+        {
+            alternatives.push(image(a));
+        } else {
+            artifacts.push(a);
+        }
+    }
+    let mut downloads: Vec<String> = artifacts
         .iter()
         .filter_map(|a| {
             crate::url::HttpsUrl::parse(&a.url)
@@ -873,13 +921,14 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
                     .images
                     .iter()
                     .filter_map(|id| m.artifact(id))
-                    .map(|a| PlanImage {
-                        id: a.id.clone(),
-                        sha256: a.sha256.clone(),
-                    })
+                    .filter(|a| selected.as_ref().is_none_or(|s| s == &a.id))
+                    .map(image)
                     .collect(),
+                image_setting: d.image_setting.clone(),
+                alternatives,
                 egress: d.egress.clone(),
-                default_image: d.defaults.as_ref().and_then(|x| x.image.clone()),
+                default_image: selected
+                    .or_else(|| d.defaults.as_ref().and_then(|x| x.image.clone())),
                 default_egress: d.defaults.as_ref().and_then(|x| x.egress.clone()),
                 default_env,
                 guest_vsock_ports: d.guest_vsock_ports.clone(),
@@ -984,9 +1033,8 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
                 .map(|u| u.retain.clone())
                 .unwrap_or_default(),
         },
-        artifacts: m
-            .artifacts
-            .iter()
+        artifacts: artifacts
+            .into_iter()
             .map(|a| PlanArtifact {
                 id: a.id.clone(),
                 kind: match a.kind {
@@ -1115,6 +1163,9 @@ pub fn grants(p: &Plan) -> std::collections::BTreeSet<String> {
         }
         for i in &v.images {
             g.insert(format!("guest image {}", i.id));
+            for c in &i.capabilities {
+                g.insert(format!("guest image {} capability {c}", i.id));
+            }
         }
         g.insert(format!("up to {} VMs", v.max_vms));
         g.insert(format!("up to {} CPUs per VM", v.max_cpus_per_vm));
