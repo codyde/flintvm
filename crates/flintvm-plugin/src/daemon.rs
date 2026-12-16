@@ -110,7 +110,8 @@ impl DaemonLink {
 
     fn handshake(s: &PluginSession) -> std::io::Result<UnixStream> {
         let mut c = UnixStream::connect(&s.socket)?;
-        c.set_read_timeout(Some(Duration::from_secs(10)))?;
+        // Generous: under heavy load flintvmd can be slow to answer.
+        c.set_read_timeout(Some(Duration::from_secs(30)))?;
         c.write_all(format!("FLINTVM-CAP {}\n", s.token).as_bytes())?;
         let mut line = Vec::new();
         let mut byte = [0u8; 1];

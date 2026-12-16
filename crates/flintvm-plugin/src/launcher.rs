@@ -169,6 +169,19 @@ static RESTART: AtomicI32 = AtomicI32::new(0);
 /// The exit code that makes launchd start the job again (KeepAlive with
 /// SuccessfulExit = false) and says why: EX_TEMPFAIL.
 pub const RESTART_EXIT: i32 = 75;
+/// The session length to ask for: flintvmd's default, or (test builds)
+/// FLINTVM_PLUGIN_TEST_SESSION_TTL seconds.
+fn session_ttl() -> Option<u64> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(s) = std::env::var("FLINTVM_PLUGIN_TEST_SESSION_TTL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Some(s);
+    }
+    None
+}
+
 /// How often the watchdog checks the binary and proves the daemon link.
 fn watch_every() -> Duration {
     #[cfg(feature = "test-hooks")]
@@ -426,7 +439,7 @@ pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i
                 release,
                 service: service.to_string(),
                 grants: crate::daemon::grants_from_plan(v),
-                ttl_secs: None,
+                ttl_secs: session_ttl(),
             },
         )),
         _ => None,

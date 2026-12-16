@@ -307,11 +307,17 @@ from a private copy until then. VMs before a failed one stay imported.
 ← DENIED\n                     unknown, expired or revoked token; the socket closes
 ```
 
-The line must arrive within 5 s. A connection is bound to its session: when
-the session expires or is revoked, the connection and anything upgraded or
-streamed on it close, and requests still in flight get 401
-`capability_expired`. The launcher opens one connection per `daemon` request
-(one HTTP request or one upgrade) and renews its session before expiry.
+The line must arrive within 30 s. A connection is bound to its session. When
+the session is **revoked** (removal, logout, upgrade, daemon restart), the
+connection and anything upgraded or streamed on it close at once, and
+requests get 401 `capability_revoked`. When it **expires**, new handshakes
+are refused, event streams and upgraded tunnels end, and a connection still
+finishes what it was opened for: the request in flight, or its first request
+if that hasn't arrived yet (under heavy load a plugin can be slow to send
+it), within 5 minutes; then it closes. flintvmd logs every connection it
+closes without an answer, with the reason. The launcher opens one connection
+per `daemon` request (one HTTP request or one upgrade) and renews its session
+5 minutes before expiry.
 
 ### Ownership
 

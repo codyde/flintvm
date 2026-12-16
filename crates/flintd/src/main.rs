@@ -74,6 +74,12 @@ fn main() {
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
+    // A panicking handler drops its connection: say so in the log.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default_hook(info);
+    }));
 
     let default_store = data_dir.is_none() && !flint_api::env::is_set("DATA_DIR");
     if default_store {

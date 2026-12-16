@@ -1315,3 +1315,23 @@ fn a_request_in_flight_when_the_session_expires_is_answered() {
     // New requests under the expired session are refused at the handshake.
     assert!(a.connect().is_err() || a.raw("GET", "/v1/vms", None).0 != 200);
 }
+
+/// Under heavy load a connection can sit for a while between the launcher's
+/// handshake and the plugin's request. If its session expires meanwhile the
+/// request is still answered (the connection was authenticated while the
+/// session was valid); only new handshakes need a live session.
+#[test]
+fn a_request_arriving_after_the_session_expired_is_answered() {
+    use std::io::{Read, Write};
+    let lab = Lab::start();
+    let sha = lab.register(A, 2);
+    let a = lab.plugin(A, grants(&sha), Some(2));
+    let mut c = a.connect().expect("handshake while the session is valid");
+    std::thread::sleep(Duration::from_millis(3000));
+    c.write_all(b"GET /v1/vms HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    let _ = c.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 200"), "answered: {out:?}");
+    assert!(a.connect().is_err(), "a new handshake needs a live session");
+}
