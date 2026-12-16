@@ -159,6 +159,26 @@ fn serve(args: &[String]) -> Result<(), String> {
         "pid": std::process::id(),
     })
     .to_string();
+    // HELLO_TOOL=${artifact.ID}: report the artifact file it names.
+    let page = match std::env::var("HELLO_TOOL") {
+        Ok(path) => {
+            let mut p: Value = serde_json::from_str(&page).unwrap_or(Value::Null);
+            use std::os::unix::fs::PermissionsExt;
+            p["tool"] = match std::fs::read(&path) {
+                Ok(b) => json!({
+                    "path": path,
+                    "sha256": crate::trust::sha256_hex(&b),
+                    "bytes": b.len(),
+                    "mode": std::fs::metadata(&path)
+                        .map(|m| format!("{:04o}", m.permissions().mode() & 0o777))
+                        .unwrap_or_default(),
+                }),
+                Err(e) => json!({ "path": path, "error": e.to_string() }),
+            };
+            p.to_string()
+        }
+        Err(_) => page,
+    };
     let visits = std::path::Path::new(&get("state_dir")).join("visits.log");
     for conn in listener.incoming() {
         let Ok(mut c) = conn else { continue };

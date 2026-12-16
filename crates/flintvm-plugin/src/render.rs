@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use crate::plan::{Plan, PlanAgent};
+use crate::plan::{Plan, PlanAgent, PlanArtifact};
 use crate::text::escape;
 
 const W: usize = 11;
@@ -74,6 +74,63 @@ fn short_fingerprint(h: &str) -> String {
     } else {
         h.to_string()
     }
+}
+
+/// `5.0 GiB`, `812 KiB`, `96 bytes`.
+pub fn size(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let f = n as f64;
+    if f >= K * K * K {
+        format!("{:.1} GiB", f / (K * K * K))
+    } else if f >= K * K {
+        format!("{:.1} MiB", f / (K * K))
+    } else if f >= K {
+        format!("{:.0} KiB", f / K)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+/// `sha256 20ac909d…4c75`.
+fn short_sha(h: &str) -> String {
+    if h.len() > 12 {
+        format!("sha256 {}…{}", &h[..8], &h[h.len() - 4..])
+    } else {
+        format!("sha256 {h}")
+    }
+}
+
+/// One artifact in a line: kind, installed size, and the download when it
+/// differs (`zstd, 1.2 GiB download`).
+fn artifact_line(a: &PlanArtifact, full: bool) -> String {
+    let sha = if full {
+        format!("sha256 {}", a.sha256)
+    } else {
+        short_sha(&a.sha256)
+    };
+    let mut s = format!(
+        "{}, {}, {sha}",
+        a.kind,
+        a.size
+            .map(|n| format!("{n} bytes"))
+            .unwrap_or_else(|| "size not pinned".into())
+    );
+    if a.kind == "file" {
+        s.push_str(&format!(", mode {}", a.mode));
+        if a.mode
+            .bytes()
+            .any(|c| matches!(c, b'1' | b'3' | b'5' | b'7'))
+        {
+            s.push_str(" (executable on this Mac)");
+        }
+    }
+    if let (Some(c), Some(n)) = (a.compression, a.download_size) {
+        s.push_str(&format!("; downloads {} {c}", size(n)));
+        if full && let Some(h) = &a.download_sha256 {
+            s.push_str(&format!(" ({n} bytes, sha256 {h})"));
+        }
+    }
+    s
 }
 
 const TRUST_LINE: &str =
@@ -209,6 +266,41 @@ pub fn summary(p: &Plan, style: &Style) -> String {
                 }
             ),
         );
+    }
+    if !p.artifacts.is_empty() {
+        let download: u64 = p
+            .artifacts
+            .iter()
+            .map(|a| a.download_size.or(a.size).unwrap_or(0))
+            .sum();
+        let installed: u64 = p.artifacts.iter().map(|a| a.size.unwrap_or(0)).sum();
+        let pinned = p.artifacts.iter().all(|a| a.size.is_some());
+        row(
+            &mut out,
+            "Downloads",
+            &if !pinned {
+                format!("{} artifacts (sizes not all pinned)", p.artifacts.len())
+            } else if download == installed {
+                format!("{} ({} artifacts)", size(download), p.artifacts.len())
+            } else {
+                format!(
+                    "{} ({} artifacts), {} once installed",
+                    size(download),
+                    p.artifacts.len(),
+                    size(installed)
+                )
+            },
+        );
+        for a in p
+            .artifacts
+            .iter()
+            .filter(|a| a.kind == "file" || a.compression.is_some())
+        {
+            cont(
+                &mut out,
+                &format!("{}: {}", escape(&a.id), artifact_line(a, false)),
+            );
+        }
     }
     row(&mut out, "Agents", &agent_summary(p));
     let remote = if p.network.host_outbound.is_empty() {
@@ -462,6 +554,18 @@ pub fn full(p: &Plan, digest: &str, style: &Style) -> String {
         }
     }
     let _ = writeln!(out);
+
+    if !p.artifacts.is_empty() {
+        let _ = writeln!(
+            out,
+            "Downloads (each verified against the signed manifest before it is used)"
+        );
+        for a in &p.artifacts {
+            let _ = writeln!(out, "  {:<20} {}", escape(&a.id), artifact_line(a, true));
+            let _ = writeln!(out, "  {:<20} from {}", "", escape(&a.url));
+        }
+        let _ = writeln!(out);
+    }
 
     if p.agents.is_empty() {
         let _ = writeln!(out, "Agents    none");

@@ -145,7 +145,8 @@ pub fn now() -> i64 {
 /// sha256 hex of a file's contents, streamed.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
-    let mut f = File::open(path)?;
+    // Large reads: guest images run to gigabytes.
+    let mut f = std::io::BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h)?;
     Ok(hex::encode(h.finalize()))

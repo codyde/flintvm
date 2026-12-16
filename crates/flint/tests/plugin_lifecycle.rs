@@ -1904,6 +1904,148 @@ fn end_stress_daemon(external: Option<std::process::Child>, log_path: &Path) {
     }
 }
 
+/// A zstd-compressed `kind = "file"` artifact (a Linux tool a service
+/// would copy into guests), used through `${artifact.ID}`: the plan shows
+/// both sizes; an interrupted download resumes where it stopped; the file is
+/// installed decompressed, verified and with its declared mode; an upgrade
+/// whose release carries the same file takes it from the installed release
+/// instead of downloading it again.
+fn compressed_file_artifacts_resume_and_are_reused() {
+    // The manifest needs flintvm 0.3.8 (this tree may still say 0.3.7).
+    // SAFETY: the harness runs tests one at a time.
+    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_VERSION", "0.3.8") };
+    let lab = Lab::new();
+    // 400 KB of incompressible bytes, then 40 MiB of zeros (sparse once
+    // installed; APFS keeps only holes of ~16 MiB or more).
+    let mut tool: Vec<u8> = (0..400_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    tool.extend(std::iter::repeat_n(0u8, 40 << 20));
+    let zst = zstd::encode_all(&tool[..], 3).unwrap();
+    let sha = |b: &[u8]| flintvm_plugin::trust::sha256_hex(b);
+    let rel = "hello-agent/artifacts/guest-tool.zst";
+    lab.world.replace_artifact(rel, &zst);
+    let block = format!(
+        "[[artifacts]]\nid = \"guest-tool\"\nkind = \"file\"\ntarget = \"aarch64-unknown-linux-musl\"\n\
+         url = \"https://hello.example/{rel}\"\ncompression = \"zstd\"\nsha256 = \"{}\"\nsize = {}\n\
+         download_sha256 = \"{}\"\ndownload_size = {}\nmode = \"0444\"\n\n[config.title]",
+        sha(&tool),
+        tool.len(),
+        sha(&zst),
+        zst.len()
+    );
+    let manifest = |release: u32| {
+        let block = block.clone();
+        move |t: &str| {
+            t.replace("release = 3", &format!("release = {release}"))
+                .replace("min_flintvm = \"0.3.7\"", "min_flintvm = \"0.3.8\"")
+                .replace("[config.title]", &block)
+                .replace(
+                    "HELLO_LOG = \"info\"",
+                    "HELLO_LOG = \"info\", HELLO_TOOL = \"${artifact.guest-tool}\"",
+                )
+        }
+    };
+    lab.publish(manifest(3));
+
+    // The plan: both sizes, the file's kind, size, hash and mode.
+    let key = lab.key();
+    let plan = lab.ok(&[
+        "plugin",
+        "install",
+        HELLO_URL,
+        "--publisher-key",
+        &key,
+        "--plan",
+    ]);
+    assert!(
+        plan.contains(&format!(
+            "guest-tool           file, {} bytes, sha256 {}, mode 0444; downloads",
+            tool.len(),
+            sha(&tool)
+        )) && plan.contains(&format!("zstd ({} bytes, sha256 {})", zst.len(), sha(&zst))),
+        "{plan}"
+    );
+    assert!(plan.contains("2 of 2 artifacts verified"), "{plan}");
+
+    // The first download is cut halfway; the retry resumes it.
+    let digest = lab.digest(&[]);
+    lab.world.server.reply(
+        &format!("/{rel}"),
+        flintvm_plugin::fixtures::Reply::Cut(zst.clone(), zst.len() / 2),
+    );
+    let install = |lab: &Lab| {
+        lab.run(&[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &key,
+            "--accept-plan-digest",
+            &digest,
+        ])
+    };
+    let o = install(&lab);
+    assert!(!o.status.success(), "the cut download fails the install");
+    lab.world.server.put(&format!("/{rel}"), zst.clone());
+    let o = install(&lab);
+    let out = format!("{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("resumed download"), "{out}");
+    let hits = lab.world.server.hits();
+    assert!(
+        hits.iter()
+            .any(|h| h.starts_with(&format!("/{rel} (from byte "))),
+        "a range request: {hits:?}"
+    );
+
+    // Installed decompressed, verified, read-only, sparse; the service got
+    // its path through ${artifact.guest-tool}.
+    let page = wait_page(&lab, "the tool", |p| p["tool"]["sha256"].is_string());
+    assert_eq!(page["tool"]["sha256"], sha(&tool), "{page}");
+    assert_eq!(page["tool"]["mode"], "0444", "{page}");
+    let path = PathBuf::from(page["tool"]["path"].as_str().unwrap());
+    assert!(
+        path.ends_with("hello-agent/releases/3/guest-tool"),
+        "{page}"
+    );
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(meta.len(), tool.len() as u64);
+    assert!(
+        meta.blocks() * 512 < 8 << 20,
+        "zeros are holes: {} blocks for {} bytes",
+        meta.blocks(),
+        meta.len()
+    );
+    assert!(
+        !lab.data().join("plugins/.downloads").exists(),
+        "the download cache is emptied (and removed) after the install"
+    );
+
+    // Release 4 carries the same file: taken from release 3.
+    let before = lab.world.server.hits().len();
+    lab.publish(manifest(4));
+    let o = lab.run(&["plugin", "upgrade", "hello-agent"]);
+    let up = format!("{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{up}");
+    assert!(up.contains("from release 3, nothing downloaded"), "{up}");
+    let fetched: Vec<String> = lab.world.server.hits()[before..]
+        .iter()
+        .filter(|h| h.contains("guest-tool"))
+        .cloned()
+        .collect();
+    assert!(fetched.is_empty(), "not downloaded again: {fetched:?}");
+    let page = wait_page(&lab, "release 4", |p| {
+        p["tool"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("releases/4/guest-tool"))
+    });
+    assert_eq!(page["tool"]["sha256"], sha(&tool));
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_VERSION") };
+}
+
 /// Brokered connections used the way vmd-flint uses them: several threads
 /// share the plugin channel, each taking a fresh connection per request and
 /// closing it after the answer. On macOS, closing the launcher's copy right
@@ -2521,6 +2663,10 @@ fn main() {
         (
             "upgrades_restart_running_launchers",
             upgrades_restart_running_launchers,
+        ),
+        (
+            "compressed_file_artifacts_resume_and_are_reused",
+            compressed_file_artifacts_resume_and_are_reused,
         ),
         (
             "brokered_connections_survive_churn",

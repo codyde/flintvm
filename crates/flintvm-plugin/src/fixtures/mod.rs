@@ -71,7 +71,11 @@ pub type Handler = Arc<dyn Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
 /// What the fixture server answers for one path.
 #[derive(Clone)]
 pub enum Reply {
+    /// The body (and byte ranges of it: `Range: bytes=N-` gets a 206).
     Body(Vec<u8>),
+    /// Announce the whole body but close after the first `.1` bytes: an
+    /// interrupted download.
+    Cut(Vec<u8>, usize),
     Redirect(String),
     Status(u16),
     Handler(Handler),
@@ -509,7 +513,20 @@ fn serve_one(
         }
         body.extend_from_slice(&buf[..n]);
     }
-    hits.lock().unwrap().push(path.clone());
+    let range_from = text.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("range").then(|| {
+            v.trim()
+                .strip_prefix("bytes=")?
+                .strip_suffix('-')?
+                .parse::<usize>()
+                .ok()
+        })?
+    });
+    hits.lock().unwrap().push(match range_from {
+        Some(n) => format!("{path} (from byte {n})"),
+        None => path.clone(),
+    });
     let reply = routes.lock().unwrap().get(&path).cloned().or_else(|| {
         let rel = Path::new(path.split('?').next()?.trim_start_matches('/'));
         let safe = rel
@@ -520,8 +537,20 @@ fn serve_one(
             .then(|| std::fs::read(file).ok().map(Reply::Body))
             .flatten()
     });
+    let mut cut = None;
     let (status, extra, body) = match reply {
-        Some(Reply::Body(b)) => ("200 OK".to_string(), String::new(), b),
+        Some(Reply::Body(b)) => match range_from {
+            Some(n) if n < b.len() => (
+                "206 Partial Content".to_string(),
+                format!("Content-Range: bytes {n}-{}/{}\r\n", b.len() - 1, b.len()),
+                b[n..].to_vec(),
+            ),
+            _ => ("200 OK".to_string(), String::new(), b),
+        },
+        Some(Reply::Cut(b, after)) => {
+            cut = Some(after);
+            ("200 OK".to_string(), String::new(), b)
+        }
         Some(Reply::Redirect(to)) => (
             "302 Found".to_string(),
             format!("Location: {to}\r\n"),
@@ -547,6 +576,12 @@ fn serve_one(
         body.len()
     );
     tls.write_all(header.as_bytes())?;
+    if let Some(after) = cut {
+        // Drop the connection mid-body, without a TLS close.
+        tls.write_all(&body[..after.min(body.len())])?;
+        tls.flush()?;
+        return Ok(());
+    }
     tls.write_all(&body)?;
     tls.flush()?;
     tls.conn.send_close_notify();

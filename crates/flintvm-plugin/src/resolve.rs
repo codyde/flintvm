@@ -362,6 +362,10 @@ pub fn verify_manifest(
     let sig = fetcher
         .fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES)
         .map_err(|e| missing_sig(sig_url.as_str(), &e))?;
+    // A signed manifest that needs a newer flintvm says so before the strict
+    // parse (which would only list fields this flintvm doesn't know).
+    target.key.verify(&bytes, &sig, "manifest")?;
+    manifest::require_flintvm(&bytes, req.flintvm_version)?;
     let m = verify_signed(&target.key, &bytes, &sig)?;
     let manifest_sha256 = trust::sha256_hex(&bytes);
     say(&format!(
@@ -437,25 +441,36 @@ pub fn resolve(
                 format!("cannot create a staging directory: {e}"),
             )
         })?;
-        verified = stage::stage_all(&m.artifacts, fetcher, dir.path(), &mut |p| match p {
-            Progress::Downloading {
-                artifact,
-                index,
-                total,
-            } => {
-                say(&format!(
-                    "Downloading {} ({index}/{total}) from {}",
-                    artifact.id,
-                    text::escape(&artifact.url)
-                ));
-            }
-            Progress::Verified(v) => {
-                say(&format!(
-                    "Verified {}: {} bytes, sha256 match, {}",
-                    v.id, v.bytes, v.detected
-                ));
-            }
-        })?;
+        // Nothing is written to the data dir (no download cache); the
+        // plugin's installed releases are only read (identical artifacts are
+        // taken from there instead of downloaded).
+        let releases = req.data_dir.join("plugins").join(&m.name).join("releases");
+        let sources = stage::Sources {
+            cache: None,
+            releases: Some(&releases),
+        };
+        verified = stage::stage_all(
+            &m.artifacts,
+            fetcher,
+            dir.path(),
+            &sources,
+            &mut |p| match p {
+                Progress::Downloading {
+                    artifact,
+                    index,
+                    total,
+                } => {
+                    say(&format!(
+                        "Downloading {} ({index}/{total}) from {}",
+                        artifact.id,
+                        text::escape(&artifact.url)
+                    ));
+                }
+                Progress::Verified(v) => {
+                    say(&crate::lifecycle::verified_line(v));
+                }
+            },
+        )?;
         dir.close().map_err(|e| {
             Error::new(
                 code::STAGING_FAILED,

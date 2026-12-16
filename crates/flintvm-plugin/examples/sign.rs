@@ -17,13 +17,14 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use flintvm_plugin::fixtures;
-use flintvm_plugin::{PublicKey, manifest, trust};
+use flintvm_plugin::{PublicKey, manifest};
 
 const USAGE: &str = "usage:
   sign keygen OUT            write OUT.pub and OUT.key (unencrypted Ed25519 minisign key)
   sign sign KEY FILE...      write FILE.minisig for each FILE
   sign verify PUB FILE...    check FILE.minisig against a public key (RW… or .pub file)
-  sign hash FILE...          print sha256 and size for [[artifacts]]
+  sign hash FILE...          print sha256 and size for [[artifacts]] (streamed; for
+                             FILE.zst also compression and download_sha256/_size)
   sign check MANIFEST...     parse and validate a manifest (schema 1) without signing
   sign tls DIR HOST...       write a throwaway test CA (DIR/ca.pem) and a leaf for HOSTs
                              (DIR/server.pem, DIR/server.key) for a local HTTPS server";
@@ -104,17 +105,30 @@ fn verify(public: &str, files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// sha256 and length of everything `r` yields, streamed.
+fn digest(mut r: impl Read) -> std::io::Result<(String, u64)> {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let n = std::io::copy(&mut r, &mut h)?;
+    Ok((hex::encode(h.finalize()), n))
+}
+
 fn hash(files: &[String]) -> Result<(), String> {
     for file in files {
-        let mut f = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
-        let mut data = Vec::new();
-        f.read_to_end(&mut data)
-            .map_err(|e| format!("{file}: {e}"))?;
-        println!(
-            "sha256 = \"{}\"\nsize = {}    # {file}",
-            trust::sha256_hex(&data),
-            data.len()
-        );
+        let open = || std::fs::File::open(file).map_err(|e| format!("{file}: {e}"));
+        let (sha, size) = digest(open()?).map_err(|e| format!("{file}: {e}"))?;
+        if file.ends_with(".zst") {
+            // What flintvm installs is the decompressed file.
+            let dec =
+                zstd::stream::read::Decoder::new(open()?).map_err(|e| format!("{file}: {e}"))?;
+            let (inner, inner_size) = digest(dec)
+                .map_err(|e| format!("{file}: not a zstd stream flintvm can read: {e}"))?;
+            println!(
+                "compression = \"zstd\"\nsha256 = \"{inner}\"\nsize = {inner_size}\ndownload_sha256 = \"{sha}\"\ndownload_size = {size}    # {file}"
+            );
+        } else {
+            println!("sha256 = \"{sha}\"\nsize = {size}    # {file}");
+        }
     }
     Ok(())
 }

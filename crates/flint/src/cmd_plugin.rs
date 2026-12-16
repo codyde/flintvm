@@ -329,9 +329,14 @@ pub(crate) fn machine() -> Result<Machine, CliError> {
         flint_api::data_dir(),
         launcher_path(),
         local_hostname(),
-        env!("CARGO_PKG_VERSION"),
+        flintvm_version(),
     )
     .map_err(plugin_error)
+}
+
+/// This flintvm's version, as plugin compatibility checks see it.
+fn flintvm_version() -> &'static str {
+    flintvm_plugin::hooks::flintvm_version(env!("CARGO_PKG_VERSION"))
 }
 
 fn fetcher(ctx: &Ctx) -> Result<HttpsFetcher, CliError> {
@@ -1014,7 +1019,7 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
         data_dir: &data_dir,
         launcher: &launcher,
         local_hostname: local_hostname(),
-        flintvm_version: env!("CARGO_PKG_VERSION"),
+        flintvm_version: flintvm_version(),
         launch_agents_dir: &agents,
         index: IndexSource::from_env().map_err(plugin_error)?,
         now: flintvm_plugin::index::now_unix(),
@@ -1045,7 +1050,7 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
                 render::full(&outcome.plan, &outcome.digest, &Style::from_env())
             );
             println!(
-                "{:<11}{} of {} artifacts downloaded to a private temporary directory, verified (size, sha256, type) and discarded",
+                "{:<11}{} of {} artifacts verified (size, sha256, type) in a private temporary directory and discarded",
                 "Verified",
                 outcome.verified.len(),
                 outcome.plan.artifacts.len()
