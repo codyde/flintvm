@@ -1,8 +1,8 @@
 #!/bin/bash
 # Stamp a release version everywhere it is reported.
 #
-#   scripts/set-version.sh 0.3.3
-#   scripts/set-version.sh 0.3.3 --sha256 <tarball-sha256>
+#   scripts/set-version.sh 0.3.4
+#   scripts/set-version.sh 0.3.4 --sha256 <tarball-sha256>
 #
 # The current version is read from [workspace.package] version in Cargo.toml.
 # The script rewrites every tracked text file that mentions it: workspace and
@@ -129,7 +129,7 @@ for path in tracked():
             write(path, new_text)
         continue
     # Whole version numbers only: `0.1.3` must not match inside `10.1.3.3`.
-    # Lines naming a third-party crate at the same version (vm-fdt 0.3.3,
+    # Lines naming a third-party crate at the same version (vm-fdt 0.3.0,
     # minisign-verify 0.3.2) are that crate's version, not ours.
     ver = re.compile(r'(?<![\d.])' + re.escape(old) + r'(?![\d])')
     new_text = "".join(

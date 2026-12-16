@@ -235,7 +235,7 @@ to them, and UDP to the host stays blocked. Your own VMs are unaffected. The
 plan says "boxes can reach host port 11435 on this Mac", and an upgrade that
 adds or changes a port asks again. If an upgrade drops a port, boxes and
 snapshots created with it are refused at start and fork until the plugin
-recreates them. Needs flintvm 0.3.3 or newer (`min_flintvm = "0.3.3"`).
+recreates them. Needs flintvm 0.3.2 or newer (`min_flintvm = "0.3.2"`).
 
 * `flintvm plugin rm NAME` ends the plugin's daemon access at once and lists
   the VMs it leaves behind; they stay until you remove them.
@@ -376,7 +376,7 @@ schema = 1
 name = "acme-agent"                 # [a-z][a-z0-9-]{0,31}
 version = "1.0.0"                   # semver, shown to users
 release = 1                         # increase on EVERY published change
-min_flintvm = "0.3.3"
+min_flintvm = "0.3.4"
 plugin_api = 1
 description = "Keep this Mac in sync with Acme"   # display only, ≤280 chars
 

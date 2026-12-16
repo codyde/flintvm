@@ -3,11 +3,11 @@
 # package manager.
 #
 #   curl -fsSL https://flint.hatchway.run/install.sh | sh
-#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.3.3
+#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.3.4
 #
 # Installer for a local tarball (used by the release test):
 #
-#   FLINTVM_INSTALL_FROM=./dist/flintvm-0.3.3-darwin-arm64.tar.gz sh install.sh
+#   FLINTVM_INSTALL_FROM=./dist/flintvm-0.3.4-darwin-arm64.tar.gz sh install.sh
 #
 # Environment (the FLINT_* names from flint 0.1 still work as a fallback):
 #   FLINTVM_VERSION        version to install (default: the latest release)
