@@ -839,14 +839,30 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
 
     let vms = match &m.flintvmd {
         Some(d) => {
-            let max_vms = match &d.max_vms {
-                toml::Value::Integer(n) => *n,
-                toml::Value::String(s) => match interp::whole_ref(s).and_then(|r| vars.get(&r)) {
-                    Some(Value::Int(n)) => n,
+            // Validated: an integer, or a ${config.KEY} integer in range.
+            let limit = |v: &toml::Value| -> i64 {
+                match v {
+                    toml::Value::Integer(n) => *n,
+                    toml::Value::String(s) => {
+                        match interp::whole_ref(s).and_then(|r| vars.get(&r)) {
+                            Some(Value::Int(n)) => n,
+                            _ => unreachable!("validated"),
+                        }
+                    }
                     _ => unreachable!("validated"),
-                },
-                _ => unreachable!("validated"),
+                }
             };
+            let max_vms = limit(&d.max_vms);
+            let default_disk_gib = d.defaults.as_ref().and_then(|x| x.disk_gib);
+            let max_disk_gib = d.max_disk_gib.as_ref().map(|v| limit(v) as u64);
+            if let (Some(def), Some(max)) = (default_disk_gib, max_disk_gib)
+                && def > max
+            {
+                return Err(Error::field(
+                    "flintvmd.defaults.disk_gib",
+                    format!("{def} GiB is more than flintvmd.max_disk_gib ({max} GiB)"),
+                ));
+            }
             let mut pending = Vec::new();
             let default_env = match &d.defaults {
                 Some(def) => def
@@ -867,8 +883,8 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
                 operations: d.operations.clone(),
                 events: d.events.clone(),
                 max_vms,
-                max_cpus_per_vm: d.max_cpus_per_vm,
-                max_total_mem_mib: d.max_total_mem_mib,
+                max_cpus_per_vm: limit(&d.max_cpus_per_vm) as u32,
+                max_total_mem_mib: limit(&d.max_total_mem_mib) as u32,
                 images: d
                     .images
                     .iter()
@@ -885,10 +901,8 @@ pub fn build(m: &Manifest, inp: Inputs<'_>) -> Result<Plan> {
                 guest_vsock_ports: d.guest_vsock_ports.clone(),
                 guest_tcp_ports: d.guest_tcp_ports.clone(),
                 forward: d.forward.clone(),
-                max_disk_gib: d
-                    .max_disk_gib
-                    .or(d.defaults.as_ref().and_then(|x| x.disk_gib)),
-                default_disk_gib: d.defaults.as_ref().and_then(|x| x.disk_gib),
+                max_disk_gib: max_disk_gib.or(default_disk_gib),
+                default_disk_gib,
                 host_ports: d.host_ports.clone(),
             })
         }

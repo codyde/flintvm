@@ -240,6 +240,7 @@ fn hatchway_shaped_plugin_plans_by_url() {
     );
     let vms = p.vms.as_ref().unwrap();
     assert_eq!(vms.max_vms, 2, "--set max_boxes flows into the VM limit");
+    assert_eq!(vms.max_total_mem_mib, 4096, "config.max_mem's default");
     assert_eq!(vms.max_cpus_per_vm, 2);
     assert_eq!(vms.max_total_mem_mib, 4096);
     assert_eq!(
@@ -1068,4 +1069,27 @@ fn the_builtin_index_resolves_names_and_says_where_from() {
         assert_eq!(err.code, "index_unavailable");
         assert_eq!(err.message, "no default index key configured in this build");
     }
+}
+
+/// `max_total_mem_mib = "${config.max_mem}"`: a --set value flows into the
+/// limit (and the grants), and values outside the setting's bounds are
+/// refused like any other setting.
+#[test]
+fn vm_limits_follow_settings() {
+    let env = Env::new();
+    let key = env.public("hatchway-publisher");
+    let plan = |sets: &[(&str, &str)]| {
+        let sets: Vec<(String, String)> = sets
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        env.resolve(&env.request(HATCHWAY_URL, Some(&key), &sets))
+    };
+    let p = plan(&[("host_name", "studio"), ("max_mem", "8192")])
+        .unwrap()
+        .plan;
+    assert_eq!(p.vms.as_ref().unwrap().max_total_mem_mib, 8192);
+    assert!(flintvm_plugin::plan::grants(&p).contains("up to 8192 MiB of VM memory"));
+    let e = plan(&[("host_name", "studio"), ("max_mem", "65536")]).unwrap_err();
+    assert_eq!(e.code, "setting_invalid", "{e}");
 }

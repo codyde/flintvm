@@ -18,6 +18,52 @@ pub const SCHEMA: i64 = 1;
 pub const PLUGIN_API: u32 = 1;
 /// Largest manifest accepted, before parsing.
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+/// A VM limit: an integer in `range`, or `"${config.KEY}"` naming an
+/// integer setting whose declared bounds lie within `range` (so whatever the
+/// user sets stays within what flintvmd accepts).
+fn check_limit(
+    m: &Manifest,
+    field: &str,
+    v: &toml::Value,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<()> {
+    let (lo, hi) = (*range.start(), *range.end());
+    match v {
+        toml::Value::Integer(n) if range.contains(n) => Ok(()),
+        toml::Value::Integer(_) => Err(Error::field(field, format!("must be {lo}-{hi}"))),
+        toml::Value::String(s) => {
+            let key = interp::whole_ref(s)
+                .and_then(|r| match r {
+                    Ref::Config(k) => Some(k),
+                    _ => None,
+                })
+                .ok_or_else(|| Error::field(field, "must be an integer or \"${config.KEY}\""))?;
+            let Some(setting) = m.config.get(&key) else {
+                return Err(Error::field(
+                    field,
+                    format!("${{config.{key}}} is not declared under [config]"),
+                ));
+            };
+            if setting.kind != SettingType::Integer
+                || !setting.min.is_some_and(|x| x >= lo)
+                || !setting.max.is_some_and(|x| x <= hi)
+            {
+                return Err(Error::field(
+                    field,
+                    format!(
+                        "config.{key} must be an integer setting with min and max within {lo}-{hi}"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(Error::field(
+            field,
+            "must be an integer or \"${config.KEY}\"",
+        )),
+    }
+}
+
 /// Largest VM disk a manifest may grant (as flintvmd allows).
 pub const MAX_DISK_GIB: u64 = 4096;
 
@@ -231,15 +277,18 @@ pub struct Flintvmd {
     pub forward: Vec<String>,
     /// An integer, or `"${config.KEY}"` naming an integer setting.
     pub max_vms: toml::Value,
-    pub max_cpus_per_vm: u32,
-    pub max_total_mem_mib: u32,
+    /// An integer, or `"${config.KEY}"` naming an integer setting.
+    pub max_cpus_per_vm: toml::Value,
+    /// An integer, or `"${config.KEY}"` naming an integer setting.
+    pub max_total_mem_mib: toml::Value,
     #[serde(default)]
     pub images: Vec<String>,
     #[serde(default)]
     pub egress: Vec<String>,
     /// Largest disk (GiB) a create may ask for; VM disks grow to it at boot.
+    /// An integer, or `"${config.KEY}"` naming an integer setting.
     #[serde(default)]
-    pub max_disk_gib: Option<u64>,
+    pub max_disk_gib: Option<toml::Value>,
     /// Host-loopback TCP ports the plugin's boxes may reach at `10.0.2.2`.
     #[serde(default)]
     pub host_ports: Vec<u16>,
@@ -1269,53 +1318,14 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
             ));
         }
     }
-    match &d.max_vms {
-        toml::Value::Integer(n) if (1..=64).contains(n) => {}
-        toml::Value::Integer(_) => return Err(Error::field("flintvmd.max_vms", "must be 1-64")),
-        toml::Value::String(s) => {
-            let key = interp::whole_ref(s)
-                .and_then(|r| match r {
-                    Ref::Config(k) => Some(k),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    Error::field(
-                        "flintvmd.max_vms",
-                        "must be an integer or \"${config.KEY}\"",
-                    )
-                })?;
-            let Some(setting) = m.config.get(&key) else {
-                return Err(Error::field(
-                    "flintvmd.max_vms",
-                    format!("${{config.{key}}} is not declared under [config]"),
-                ));
-            };
-            if setting.kind != SettingType::Integer
-                || setting.min.unwrap_or(0) < 1
-                || setting.max.unwrap_or(0) > 64
-            {
-                return Err(Error::field(
-                    "flintvmd.max_vms",
-                    format!("config.{key} must be an integer setting within 1-64"),
-                ));
-            }
-        }
-        _ => {
-            return Err(Error::field(
-                "flintvmd.max_vms",
-                "must be an integer or \"${config.KEY}\"",
-            ));
-        }
-    }
-    if !(1..=16).contains(&d.max_cpus_per_vm) {
-        return Err(Error::field("flintvmd.max_cpus_per_vm", "must be 1-16"));
-    }
-    if !(128..=1024 * 1024).contains(&d.max_total_mem_mib) {
-        return Err(Error::field(
-            "flintvmd.max_total_mem_mib",
-            "must be 128-1048576",
-        ));
-    }
+    check_limit(m, "flintvmd.max_vms", &d.max_vms, 1..=64)?;
+    check_limit(m, "flintvmd.max_cpus_per_vm", &d.max_cpus_per_vm, 1..=16)?;
+    check_limit(
+        m,
+        "flintvmd.max_total_mem_mib",
+        &d.max_total_mem_mib,
+        128..=1024 * 1024,
+    )?;
     if d.host_ports.len() > 16 {
         return Err(Error::field("flintvmd.host_ports", "at most 16 ports"));
     }
@@ -1333,13 +1343,8 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
             ));
         }
     }
-    if let Some(g) = d.max_disk_gib
-        && !(1..=MAX_DISK_GIB).contains(&g)
-    {
-        return Err(Error::field(
-            "flintvmd.max_disk_gib",
-            format!("must be 1-{MAX_DISK_GIB}"),
-        ));
+    if let Some(g) = &d.max_disk_gib {
+        check_limit(m, "flintvmd.max_disk_gib", g, 1..=MAX_DISK_GIB as i64)?;
     }
     if let Some(g) = d.defaults.as_ref().and_then(|x| x.disk_gib) {
         if !(1..=MAX_DISK_GIB).contains(&g) {
@@ -1348,7 +1353,13 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
                 format!("must be 1-{MAX_DISK_GIB}"),
             ));
         }
-        if d.max_disk_gib.is_some_and(|max| g > max) {
+        // (A ${config.KEY} maximum is checked against the default when the
+        // plan resolves it.)
+        if d.max_disk_gib
+            .as_ref()
+            .and_then(toml::Value::as_integer)
+            .is_some_and(|max| g as i64 > max)
+        {
             return Err(Error::field(
                 "flintvmd.defaults.disk_gib",
                 "must not exceed flintvmd.max_disk_gib",
@@ -1556,10 +1567,45 @@ mod tests {
     }
 
     #[test]
+    fn vm_limits_may_come_from_bounded_settings() {
+        // The fixture: max_vms and max_total_mem_mib are ${config.*}.
+        check(HATCHWAY).unwrap();
+        // Bounds outside what flintvmd accepts are refused at publish time.
+        let e = err(&HATCHWAY.replace("min = 1024\nmax = 16384", "min = 64\nmax = 16384"));
+        assert!(
+            e.message.contains(
+                "config.max_mem must be an integer setting with min and max within 128-1048576"
+            ),
+            "{e}"
+        );
+        let e = err(&HATCHWAY.replace(
+            "max_cpus_per_vm = 2",
+            "max_cpus_per_vm = \"${config.max_mem}\"",
+        ));
+        assert!(e.message.contains("within 1-16"), "{e}");
+        // Unbounded settings, unknown keys and other references are refused.
+        let e = err(&HATCHWAY.replace("min = 1024\nmax = 16384\n", ""));
+        assert!(e.message.contains("need `min` and `max`"), "{e}");
+        let e = err(&HATCHWAY.replace(
+            "max_total_mem_mib = \"${config.max_mem}\"",
+            "max_total_mem_mib = \"${config.nope}\"",
+        ));
+        assert!(e.message.contains("is not declared under [config]"), "{e}");
+        let e = err(&HATCHWAY.replace(
+            "max_total_mem_mib = \"${config.max_mem}\"",
+            "max_total_mem_mib = \"${run}\"",
+        ));
+        assert!(e.message.contains("must be an integer or"), "{e}");
+        // max_disk_gib too (1-4096).
+        let e = err(&HATCHWAY.replace("max_disk_gib = 32", "max_disk_gib = \"${config.max_mem}\""));
+        assert!(e.message.contains("within 1-4096"), "{e}");
+    }
+
+    #[test]
     fn disk_grants() {
         let m = check(HATCHWAY).unwrap();
         let d = m.flintvmd.as_ref().unwrap();
-        assert_eq!(d.max_disk_gib, Some(32));
+        assert_eq!(d.max_disk_gib, Some(toml::Value::Integer(32)));
         assert_eq!(d.defaults.as_ref().unwrap().disk_gib, Some(16));
         let e = err(&HATCHWAY.replace("disk_gib = 16", "disk_gib = 64"));
         assert!(
