@@ -77,12 +77,16 @@ pub struct Health {
     /// The flintvmd client's daemon link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<DaemonHealth>,
+    /// The flintvm release running this launcher (none: 0.3.5 or older).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct DaemonHealth {
     /// `connected`, `waiting` (flintvmd not answering), `unavailable` (a
-    /// request failed), `refused` (flintvmd refused the session).
+    /// request failed), `refused` (flintvmd refused the session), `failing`
+    /// (connections are handed out but a real request through one fails).
     pub state: String,
     #[serde(default)]
     pub detail: Option<String>,
@@ -93,6 +97,12 @@ pub struct DaemonHealth {
     /// When the cached session expires (it is renewed before then).
     #[serde(default)]
     pub session_expires_ms: Option<u64>,
+    /// When a real request through a fresh connection last succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_ms: Option<u64>,
+    /// flintvmd's version, as it answered that request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 pub fn now_ms() -> u64 {
@@ -152,6 +162,83 @@ pub fn redact(buf: &[u8], secrets: &[Vec<u8>]) -> Vec<u8> {
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static STOP: AtomicI32 = AtomicI32::new(0);
+/// Set when this launcher should end so launchd starts it again: its flintvm
+/// binary was replaced (an upgrade), or flintvmd stopped working for it.
+static RESTART: AtomicI32 = AtomicI32::new(0);
+
+/// The exit code that makes launchd start the job again (KeepAlive with
+/// SuccessfulExit = false) and says why: EX_TEMPFAIL.
+pub const RESTART_EXIT: i32 = 75;
+/// How often the watchdog checks the binary and proves the daemon link.
+fn watch_every() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("FLINTVM_PLUGIN_TEST_WATCH_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(30)
+}
+/// Consecutive failed daemon proofs (flintvmd itself answering) before the
+/// launcher gives up and is restarted.
+const FAILED_PROOFS: u32 = 3;
+
+/// The executable's path and identity when this launcher started.
+static STARTED_AS: std::sync::OnceLock<Option<(std::path::PathBuf, (u64, u64))>> =
+    std::sync::OnceLock::new();
+
+/// The file at `path` now (device, inode).
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+/// Our executable's path and identity, taken once at start. (The path is
+/// what gets replaced on an upgrade: on Linux `current_exe` would follow the
+/// running file afterwards.)
+fn started_as() -> Option<(std::path::PathBuf, (u64, u64))> {
+    STARTED_AS
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?;
+            let id = identity(&path)?;
+            Some((path, id))
+        })
+        .clone()
+}
+
+/// One real request through a fresh brokered connection: any HTTP answer
+/// proves the connection works. Returns flintvmd's version (asked on the
+/// main socket: the restricted listener doesn't say).
+pub fn prove_daemon(
+    link: &crate::daemon::DaemonLink,
+) -> std::result::Result<Option<String>, String> {
+    use std::io::{Read, Write};
+    let mut c = link.connect().map_err(|e| e.message)?;
+    let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = c.set_write_timeout(Some(Duration::from_secs(10)));
+    c.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("sending a request failed: {e}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 64 * 1024 {
+        match c.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(format!("no answer: {e}")),
+        }
+    }
+    let _ = c.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    if !text.starts_with("HTTP/1.1 ") {
+        return Err("flintvmd closed the connection without answering".into());
+    }
+    Ok(flint_client::Client::new(crate::daemon::main_socket())
+        .info()
+        .ok()
+        .map(|i| i.version))
+}
 
 extern "C" fn on_signal(sig: i32) {
     STOP.store(sig, Ordering::SeqCst);
@@ -159,6 +246,19 @@ extern "C" fn on_signal(sig: i32) {
     if pid > 0 {
         // SAFETY: kill is async-signal-safe.
         unsafe { libc::kill(pid, sig) };
+    }
+}
+
+static RESTART_WHY: Mutex<String> = Mutex::new(String::new());
+
+/// End the program (SIGTERM, like a stop) and exit with `RESTART_EXIT`.
+fn request_restart(why: &str) {
+    *RESTART_WHY.lock().unwrap() = why.to_string();
+    RESTART.store(1, Ordering::SeqCst);
+    let pid = CHILD.load(Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: plain kill of our own child.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
     }
 }
 
@@ -179,6 +279,8 @@ pub fn launch(machine: &Machine, plugin: &str, release: u64, service: &str) -> i
     let mut health = read_health(&layout, service).unwrap_or_default();
     health.service = service.to_string();
     health.release = release;
+    health.launcher_version = Some(env!("CARGO_PKG_VERSION").to_string());
+    let _ = started_as();
     // Say we're here before the (possibly slow) verification, so a waiting
     // installer can tell "verifying" from "never started".
     if layout.root.is_dir() {
@@ -375,6 +477,7 @@ fn wait_for_daemon(layout: &Layout, link: &crate::daemon::DaemonLink, health: &m
                     at_ms: now_ms(),
                     connections: 0,
                     session_expires_ms: link.session_expires_ms(),
+                    ..Default::default()
                 });
                 return Wait::Ready;
             }
@@ -445,6 +548,7 @@ fn run(
     let shared = Arc::new(Mutex::new(health.clone()));
     let secrets = broker.secrets.clone();
 
+    let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| -> Result<i32> {
         // The channel: broker requests answered in order; reports → health.
         let channel = {
@@ -569,13 +673,80 @@ fn run(
         })
         .collect();
 
+        // The watchdog: a replaced binary (an upgrade) or a daemon link that
+        // hands out connections nothing answers on ends this launcher, so
+        // launchd starts it again, from the binary on disk now.
+        let exe = started_as();
+        let watchdog = {
+            let (shared, done) = (shared.clone(), &done);
+            scope.spawn(move || {
+                let mut failed = 0u32;
+                let every = watch_every();
+                let mut next = std::time::Instant::now() + every;
+                while !done.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if std::time::Instant::now() < next {
+                        continue;
+                    }
+                    next = std::time::Instant::now() + every;
+                    if let Some((path, id)) = &exe
+                        && identity(path).is_some_and(|now| now != *id)
+                    {
+                        eprintln!(
+                            "flintvm plugin launch {}: flintvm was replaced on disk (an upgrade); restarting so the new version runs",
+                            agent.service
+                        );
+                        request_restart("flintvm was upgraded; restarting with the new version");
+                        return;
+                    }
+                    let Some(link) = link else { continue };
+                    let proof = prove_daemon(link);
+                    let mut h = shared.lock().unwrap();
+                    let d = h.daemon.get_or_insert_with(Default::default);
+                    d.at_ms = now_ms();
+                    d.session_expires_ms = link.session_expires_ms();
+                    match proof {
+                        Ok(version) => {
+                            failed = 0;
+                            d.state = "connected".into();
+                            d.detail = None;
+                            d.verified_ms = Some(d.at_ms);
+                            d.daemon_version = version;
+                        }
+                        Err(why) => {
+                            failed += 1;
+                            d.state = "failing".into();
+                            d.detail = Some(why.clone());
+                            // Only give up while flintvmd itself answers:
+                            // a stopped daemon is waited for, not fought.
+                            if failed >= FAILED_PROOFS
+                                && flint_client::Client::new(crate::daemon::main_socket())
+                                    .info()
+                                    .is_ok()
+                            {
+                                eprintln!(
+                                    "flintvm plugin launch {}: requests through flintvmd failed {failed} times in a row ({why}); restarting",
+                                    agent.service
+                                );
+                                write_health(layout, &h);
+                                drop(h);
+                                request_restart(&format!("flintvmd requests kept failing: {why}"));
+                                return;
+                            }
+                        }
+                    }
+                    write_health(layout, &h);
+                }
+            })
+        };
+
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {}
                 Err(e) => return Err(fail("wait", e)),
             }
-            if STOP.load(Ordering::SeqCst) != 0 {
+            if STOP.load(Ordering::SeqCst) != 0 || RESTART.load(Ordering::SeqCst) != 0 {
                 // Forwarded already; give it time, then insist.
                 for _ in 0..100 {
                     if let Ok(Some(_)) = child.try_wait() {
@@ -587,24 +758,36 @@ fn run(
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        done.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
         for p in pumps {
             let _ = p.join();
         }
         let _ = channel.join();
+        let restarting = RESTART.load(Ordering::SeqCst) != 0 && STOP.load(Ordering::SeqCst) == 0;
         let mut h = shared.lock().unwrap().clone();
-        h.state = if STOP.load(Ordering::SeqCst) != 0 {
+        h.state = if restarting {
+            "restarting"
+        } else if STOP.load(Ordering::SeqCst) != 0 {
             "stopped"
         } else {
             "exited"
         }
         .into();
-        h.detail = Some(format!("{status}"));
+        h.detail = Some(if restarting {
+            RESTART_WHY.lock().unwrap().clone()
+        } else {
+            format!("{status}")
+        });
         h.pid = None;
         h.channel = None;
         h.at_ms = now_ms();
         h.since_ms = h.at_ms;
         write_health(layout, &h);
         *health = h;
+        if restarting {
+            return Ok(RESTART_EXIT);
+        }
         use std::os::unix::process::ExitStatusExt;
         Ok(status
             .code()

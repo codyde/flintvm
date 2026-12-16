@@ -91,7 +91,12 @@ impl Lab {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_flintvm"));
+        // FLINTVM_PLUGIN_TEST_FLINTVM: another flintvm (an older release
+        // built with plugin-test-hooks) runs the commands, and so becomes the
+        // launcher of what it installs.
+        let bin = std::env::var("FLINTVM_PLUGIN_TEST_FLINTVM")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_flintvm").to_string());
+        let mut c = Command::new(bin);
         c.args(args)
             // Never the real login Keychain (or its owner's signing keys).
             .env("FLINTVM_PLUGIN_TEST_NO_KEYCHAIN", "1")
@@ -1528,6 +1533,219 @@ fn launcher_waits_for_flintvmd_and_survives_restarts() {
     stop_daemon(&lab);
 }
 
+/// An upgrade replaces flintvm under a running launcher: it notices (new
+/// inode), stops its program and exits to be started again from the new
+/// binary. Status shows each launcher's version and whether a real request
+/// through flintvmd worked, not just that a connection was handed out.
+fn upgrades_restart_running_launchers() {
+    let mut lab = Lab::new();
+    start_daemon(&mut lab);
+    // The launcher runs from a copy of flintvm we can replace.
+    let bin = lab.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let copy = bin.join("flintvm");
+    std::fs::copy(env!("CARGO_BIN_EXE_flintvm"), &copy).unwrap();
+    // SAFETY: the harness runs tests one at a time.
+    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_FLINTVM", &copy) };
+    unsafe { std::env::set_var("FLINTVM_PLUGIN_TEST_WATCH_MS", "300") };
+    lab.publish(|t| {
+        t.replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    let ours = env!("CARGO_PKG_VERSION");
+    let until = Instant::now() + Duration::from_secs(10);
+    let st = loop {
+        let st = lab.status();
+        if st["services"][0]["health"]["daemon"]["verified_ms"].is_u64() {
+            break st;
+        }
+        assert!(Instant::now() < until, "never verified: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let h = &st["services"][0]["health"];
+    assert_eq!(h["launcher_version"], ours, "{st}");
+    assert_eq!(h["daemon"]["state"], "connected", "{st}");
+    assert_eq!(h["daemon"]["daemon_version"], ours, "{st}");
+    assert_eq!(st["daemon"]["version"], ours, "{st}");
+    assert!(st["problems"].as_array().unwrap().is_empty(), "{st}");
+    let human = lab.ok(&["plugin", "status", "hello-agent"]);
+    assert!(
+        human.contains("flintvmd works (a request answered")
+            && human.contains(&format!("launcher {ours}")),
+        "{human}"
+    );
+    assert!(
+        lab.ok(&["plugin", "restart", "--stale"])
+            .contains("up to date"),
+        "nothing is stale yet"
+    );
+
+    // The upgrade: a new file at the launcher's path.
+    let next = bin.join("flintvm.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_flintvm"), &next).unwrap();
+    std::fs::rename(&next, &copy).unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let st = loop {
+        let st = lab.status();
+        if st["services"][0]["health"]["state"] == "restarting" {
+            break st;
+        }
+        assert!(Instant::now() < until, "the launcher kept running: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        st["services"][0]["health"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("flintvm was upgraded"),
+        "{st}"
+    );
+    assert!(lab.page().is_none(), "the program stopped with it");
+    // launchd starts it again (KeepAlive, non-zero exit); the fake one
+    // doesn't, so kick it the way `launchctl kickstart` would.
+    lab.ok(&["plugin", "restart", "hello-agent"]);
+    wait_page(&lab, "the service on the new binary", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_WATCH_MS") };
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_FLINTVM") };
+    stop_daemon(&lab);
+}
+
+/// Opt-in soak (FLINTVM_PLUGIN_TEST_SOAK_SECS): a launcher (this build, or
+/// FLINTVM_PLUGIN_TEST_FLINTVM's) across a flintvmd restart, then a brokered
+/// daemon request every 2 s for that long, across session renewals. Prints
+/// every failure with its time since the restart.
+///
+/// With FLINTVM_PLUGIN_TEST_SOAK_OLD_DAEMON (an older flintvmd) and
+/// FLINTVM_PLUGIN_TEST_SOAK_NEW_CLI (a newer flintvm, its flintvmd beside
+/// it) the daemons are real processes (fake VMM) and the restart is that
+/// CLI's `flintvm daemon restart`, as on an upgraded Mac.
+fn soak_launcher_across_a_daemon_restart() {
+    let Some(secs) = std::env::var("FLINTVM_PLUGIN_TEST_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        println!("  skipped (set FLINTVM_PLUGIN_TEST_SOAK_SECS)");
+        return;
+    };
+    let mut lab = Lab::new();
+    let external = std::env::var("FLINTVM_PLUGIN_TEST_SOAK_OLD_DAEMON")
+        .ok()
+        .zip(std::env::var("FLINTVM_PLUGIN_TEST_SOAK_NEW_CLI").ok());
+    let ddir = lab.home.path().join("d");
+    let socket = ddir.join("flintvmd.sock");
+    let mut old_daemon = None;
+    match &external {
+        Some((old, _)) => {
+            std::fs::create_dir_all(&ddir).unwrap();
+            let log = std::fs::File::create(lab.home.path().join("old-daemon.log")).unwrap();
+            old_daemon = Command::new(old)
+                .args(["serve", "--socket"])
+                .arg(&socket)
+                .env("FLINTVM_DATA_DIR", &ddir)
+                .env("FLINTVM_FAKE_VMM", "1")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .ok();
+            flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("old flintvmd");
+            lab.daemon = Some(socket.clone());
+        }
+        None => {
+            start_daemon(&mut lab);
+        }
+    }
+    lab.publish(|t| {
+        t.replace(
+            &format!("min_flintvm = \"{}\"", env!("CARGO_PKG_VERSION")),
+            "min_flintvm = \"0.3.0\"",
+        )
+        .replace(
+            "HELLO_LOG = \"info\"",
+            "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+        )
+        .replace(
+            "[[files]]",
+            "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+        )
+    });
+    lab.install();
+    let launcher = lab.ok(&["--version"]);
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    match &external {
+        Some((_, cli)) => {
+            let before = flint_client::Client::new(&socket).info().unwrap().version;
+            let o = Command::new(cli)
+                .args(["daemon", "restart"])
+                .env("FLINTVM_DATA_DIR", &ddir)
+                .env("FLINTVM_SOCKET", &socket)
+                .env("FLINTVM_FAKE_VMM", "1")
+                .env(
+                    "FLINTVMD",
+                    std::path::Path::new(cli).with_file_name("flintvmd"),
+                )
+                .output()
+                .unwrap();
+            let after = flint_client::Client::new(&socket).info().map(|i| i.version);
+            // `daemon restart` stopped it: reap it.
+            if let Some(mut c) = old_daemon.take() {
+                let _ = c.wait();
+            }
+            println!(
+                "  daemon restart: {} -> {:?} ({} {})",
+                before,
+                after,
+                text(&o.stdout).trim(),
+                text(&o.stderr).trim()
+            );
+        }
+        None => {
+            stop_daemon(&lab);
+            start_daemon(&mut lab);
+        }
+    }
+    let t0 = Instant::now();
+    let (mut ok, mut failed) = (0u64, 0u64);
+    while t0.elapsed() < Duration::from_secs(secs) {
+        match lab.page() {
+            Some(p) if p["daemon"]["status"] == "200" => ok += 1,
+            other => {
+                failed += 1;
+                println!(
+                    "  t+{:>5}s failure: {}",
+                    t0.elapsed().as_secs(),
+                    other
+                        .map(|p| p["daemon"].to_string())
+                        .unwrap_or("no page".into())
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let st = lab.status();
+    println!(
+        "  launcher {}: {ok} ok, {failed} failed over {secs}s after a daemon restart; sessions {}",
+        launcher.trim(),
+        st["daemon"]["sessions"]
+    );
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
 #[path = "../../flintd/tests/support/v01.rs"]
 mod v01;
 
@@ -1849,6 +2067,14 @@ fn main() {
         ),
         ("credentials_never_leak", credentials_never_leak),
         ("approval_after_an_upgrade", approval_after_an_upgrade),
+        (
+            "upgrades_restart_running_launchers",
+            upgrades_restart_running_launchers,
+        ),
+        (
+            "soak_launcher_across_a_daemon_restart",
+            soak_launcher_across_a_daemon_restart,
+        ),
         ("auth_logout_and_login", auth_logout_and_login),
         (
             "upgrade_rollback_and_new_grants",

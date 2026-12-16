@@ -597,6 +597,7 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                 crate::cmd_vm::shorten(&info.socket)
             ));
         }
+        refresh_plugins(ctx);
         return Ok(0);
     }
     // A stale socket from a crashed daemon would block bind; a live one stays.
@@ -620,6 +621,7 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
                     ))
                 ));
             }
+            refresh_plugins(ctx);
             Ok(0)
         }
         Err(e) => Err(
@@ -634,6 +636,25 @@ fn start(ctx: &Ctx, socket: &std::path::Path) -> Result<i32, CliError> {
 
 /// `kickstart -k` restarts our agent's daemon (SIGTERM first): callers check
 /// `daemon::agent_serves(socket)`, so it is never another store's.
+/// A (re)started flintvmd: plugin services still running an older launcher
+/// (an upgrade replaced flintvm under them) restart now, like `flintvm
+/// plugin restart`. Best effort; problems are warnings.
+fn refresh_plugins(ctx: &Ctx) {
+    // Plugins live in the default store only.
+    if flint_api::env::is_set("DATA_DIR")
+        && std::env::var_os("FLINTVM_PLUGIN_TEST_LAUNCHD").is_none()
+    {
+        return;
+    }
+    if let Err(e) = crate::cmd_plugin::restart_stale(ctx, false) {
+        eprintln!(
+            "{} checking plugin services failed: {} (run `flintvm plugin restart --stale`)",
+            ctx.ui.yellow("warning:"),
+            e.message
+        );
+    }
+}
+
 fn try_launchd_start(socket: &std::path::Path) -> bool {
     let uid = unsafe { libc::getuid() };
     let _ = std::process::Command::new("launchctl")

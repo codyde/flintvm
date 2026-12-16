@@ -26,8 +26,10 @@ use serde_json::{Value, json};
 
 use crate::plan::PlanVms;
 
-/// Renew a cached session when less than this is left.
-const RENEW_BEFORE: Duration = Duration::from_secs(60);
+/// Renew a cached session when less than this is left, so a connection
+/// handed out always has minutes to run (flintvmd also finishes a request
+/// that is in flight when a session expires).
+const RENEW_BEFORE: Duration = Duration::from_secs(300);
 
 pub fn grants_from_plan(v: &PlanVms) -> PluginGrants {
     PluginGrants {

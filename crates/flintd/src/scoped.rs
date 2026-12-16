@@ -47,6 +47,8 @@ pub const DEFAULT_TTL_SECS: u64 = 600;
 pub const MAX_TTL_SECS: u64 = 3600;
 /// Handshake must arrive within this long after connecting.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a request running when its session expires may still take.
+const EXPIRY_GRACE: Duration = Duration::from_secs(300);
 
 /// Operations a session can be granted (the manifest's `[flintvmd].operations`).
 pub const OPERATIONS: &[&str] = &[
@@ -447,12 +449,36 @@ async fn connection(d: Arc<Daemon>, mut stream: tokio::net::UnixStream) {
     let conn = hyper::server::conn::http1::Builder::new()
         .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
         .with_upgrades();
+    tokio::pin!(conn);
     let mut cancel = session.cancelled();
     let mut shutdown = d.shutdown_rx();
+    let who = format!("{}/{}", session.plugin, session.service);
     tokio::select! {
-        _ = conn => {}
-        _ = cancel.wait_for(|c| *c) => {}
+        _ = conn.as_mut() => return,
+        // Revocation (removal, logout, upgrade) ends access at once.
+        _ = cancel.wait_for(|c| *c) => {
+            tracing::info!(plugin = %who, "closing a plugin connection: its session was revoked");
+            return;
+        }
+        _ = shutdown.wait_for(|s| *s) => return,
         _ = tokio::time::sleep_until(session.expires_at.into()) => {}
+    }
+    // Expired: no new request on this connection, but the one in flight
+    // (creating a VM can take a while) is answered, never cut off silently.
+    conn.as_mut().graceful_shutdown();
+    tokio::select! {
+        r = tokio::time::timeout(EXPIRY_GRACE, conn.as_mut()) => {
+            if r.is_err() {
+                tracing::warn!(
+                    plugin = %who,
+                    "closing a plugin connection still busy {}s after its session expired",
+                    EXPIRY_GRACE.as_secs()
+                );
+            }
+        }
+        _ = cancel.wait_for(|c| *c) => {
+            tracing::info!(plugin = %who, "closing a plugin connection: its session was revoked");
+        }
         _ = shutdown.wait_for(|s| *s) => {}
     }
 }

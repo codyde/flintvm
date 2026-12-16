@@ -54,6 +54,11 @@ fn hex(b: &[u8]) -> String {
 
 impl Lab {
     fn start() -> Self {
+        Self::start_with(5)
+    }
+
+    /// A lab whose (fake) VMs take `boot_ms` to boot.
+    fn start_with(boot_ms: u64) -> Self {
         // The OCI image store (it can import) with the fake VMM; no network
         // is used because every image here is imported.
         unsafe { std::env::set_var("FLINTVM_DEV_IMAGES", "1") };
@@ -66,8 +71,8 @@ impl Lab {
         cfg.socket = dir.path().join("flintvmd.sock");
         cfg.kernel = Some(assets.join("vmlinux"));
         cfg.image_store = dir.path().join("images");
-        cfg.fake_boot_ms = 5;
-        cfg.boot_timeout = Duration::from_secs(5);
+        cfg.fake_boot_ms = boot_ms;
+        cfg.boot_timeout = Duration::from_secs(5 + boot_ms / 1000 * 2);
         cfg.net = "user".into();
         let socket = cfg.socket.clone();
         let handle = std::thread::spawn(move || {
@@ -1233,4 +1238,80 @@ fn declared_host_ports_ride_on_the_egress_policy() {
             })
             .is_err()
     );
+}
+
+/// The wire protocol every launcher since 0.3.2 speaks, byte for byte: mint
+/// a session with the grant fields they send, present the capability, ask.
+/// A newer flintvmd must keep answering it.
+#[test]
+fn an_older_launchers_session_and_handshake_still_work() {
+    use std::io::{Read, Write};
+    let lab = Lab::start();
+    let sha = lab.register(A, 2);
+    let body = json!({
+        "installation": A, "plugin": "hatchway", "release": 3, "service": "vmd-flint",
+        "grants": {
+            "operations": ["health", "vm.list", "vm.create"], "events": ["vm.ready"],
+            "guest_vsock_ports": [1024], "guest_tcp_ports": [22], "forward": [],
+            "max_vms": 2, "max_cpus_per_vm": 2, "max_total_mem_mib": 2048,
+            "max_disk_gib": 32, "default_disk_gib": 16, "host_ports": [11435],
+            "images": {"runner": sha}, "egress": ["dev"], "default_image": "runner",
+            "default_egress": "dev", "default_env": {"CI": "1"}
+        }
+    })
+    .to_string();
+    let mut main = std::os::unix::net::UnixStream::connect(&lab.socket).unwrap();
+    write!(
+        main,
+        "POST /v1/plugins/sessions HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    main.read_to_string(&mut out).unwrap();
+    let session: Value = serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let mut c =
+        std::os::unix::net::UnixStream::connect(session["socket"].as_str().unwrap()).unwrap();
+    writeln!(c, "FLINTVM-CAP {}", session["token"].as_str().unwrap()).unwrap();
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while c.read(&mut b).unwrap() == 1 && b[0] != b'\n' {
+        line.push(b[0]);
+    }
+    assert!(
+        line.starts_with(b"OK "),
+        "{}",
+        String::from_utf8_lossy(&line)
+    );
+    c.write_all(b"GET /v1/health HTTP/1.1\r\nHost: flintvmd\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let v: Value = serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+}
+
+/// A request that is running when its session expires is answered, not cut
+/// off: the connection closes after the response. (Launchers hand out
+/// connections with as little as a minute left, and creating a VM can take
+/// longer: vmd-flint saw "closed before sending response headers".)
+#[test]
+fn a_request_in_flight_when_the_session_expires_is_answered() {
+    let lab = Lab::start_with(3000);
+    let sha = lab.register(A, 2);
+    let a = lab.plugin(A, grants(&sha), Some(2));
+    let t0 = std::time::Instant::now();
+    let (st, v) = a.raw(
+        "POST",
+        "/v1/vms",
+        Some(&json!({"name": "slow", "mem_mib": 256})),
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_secs(2),
+        "the session expired during the request"
+    );
+    assert_eq!(st, 201, "answered after the session expired: {v}");
+    // New requests under the expired session are refused at the handshake.
+    assert!(a.connect().is_err() || a.raw("GET", "/v1/vms", None).0 != 200);
 }

@@ -76,11 +76,17 @@ pub enum PluginCmd {
         signing: bool,
     },
     /// Start a plugin's jobs again (clears a crash loop), waiting until ready.
+    /// With --stale and no NAME: every plugin whose services still run a
+    /// different flintvm than this one or flintvmd (after an upgrade).
     Restart {
-        name: String,
+        #[arg(required_unless_present = "stale")]
+        name: Option<String>,
         /// Only this service.
         #[arg(long, value_name = "ID")]
         service: Option<String>,
+        /// Only plugins whose launchers are out of date.
+        #[arg(long)]
+        stale: bool,
     },
     /// Explicitly move existing VMs (and their snapshots) into a plugin's
     /// namespace, e.g. boxes of a host connected before the plugin existed.
@@ -424,8 +430,29 @@ pub fn run(ctx: &Ctx, args: PluginArgs) -> Result<i32, CliError> {
         PluginCmd::Sign(a) => sign(ctx, a),
         PluginCmd::Index(c) => index(ctx, c),
         PluginCmd::Approve { name, signing } => approve(ctx, name.as_deref(), signing),
-        PluginCmd::Restart { name, service } => {
+        PluginCmd::Restart {
+            name: None, stale, ..
+        } => {
+            debug_assert!(stale);
+            restart_stale(ctx, true).map(|_| 0)
+        }
+        PluginCmd::Restart {
+            name: Some(name),
+            service,
+            stale,
+        } => {
             let mc = machine()?;
+            if stale
+                && !lifecycle::stale_plugins(&mc)
+                    .map_err(plugin_error)?
+                    .iter()
+                    .any(|(n, _)| *n == name)
+            {
+                if !ctx.quiet {
+                    println!("{} {} is up to date", ctx.ui.dim("·"), escape(&name));
+                }
+                return Ok(0);
+            }
             let started =
                 lifecycle::restart(&mc, &name, service.as_deref()).map_err(plugin_error)?;
             if ctx.json {
@@ -725,6 +752,53 @@ fn index(ctx: &Ctx, c: IndexCmd) -> Result<i32, CliError> {
             Ok(0)
         }
     }
+}
+
+/// Restart every plugin whose services still run a different flintvm than
+/// this one or flintvmd (an upgrade replaced the binary under them). After
+/// `daemon start`/`restart`, and `plugin restart --stale` (install.sh).
+/// Returns how many plugins were restarted.
+pub fn restart_stale(ctx: &Ctx, say_none: bool) -> Result<usize, CliError> {
+    let mc = machine()?;
+    let stale = lifecycle::stale_plugins(&mc).map_err(plugin_error)?;
+    if stale.is_empty() {
+        if say_none && !ctx.quiet && !ctx.json {
+            println!("{} plugin services are up to date", ctx.ui.dim("·"));
+        }
+        return Ok(0);
+    }
+    let mut n = 0;
+    for (name, why) in &stale {
+        if !ctx.quiet && !ctx.json {
+            eprintln!(
+                "{} restarting plugin {} ({})",
+                ctx.ui.dim("→"),
+                escape(name),
+                escape(&why.join("; "))
+            );
+        }
+        match lifecycle::restart(&mc, name, None) {
+            Ok(started) => {
+                n += 1;
+                if !ctx.quiet && !ctx.json {
+                    println!(
+                        "{} Restarted {} · {} ready",
+                        ctx.ui.green("✓"),
+                        escape(name),
+                        started.join(", ")
+                    );
+                }
+            }
+            Err(e) => eprintln!(
+                "{} plugin {} did not restart: {} (run `flintvm plugin status {}`)",
+                ctx.ui.yellow("warning:"),
+                escape(name),
+                escape(&e.message),
+                escape(name)
+            ),
+        }
+    }
+    Ok(n)
 }
 
 fn approve(ctx: &Ctx, name: Option<&str>, signing: bool) -> Result<i32, CliError> {
@@ -1106,13 +1180,22 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
         println!("  {:<10} {run} · {health}", escape(&s.service));
         if let Some(h) = &s.health {
             let mut extra = Vec::new();
+            extra.push(format!(
+                "launcher {}",
+                h.launcher_version.as_deref().unwrap_or("0.3.5 or older")
+            ));
             if let Some(c) = &h.channel {
                 extra.push(format!("channel {c}"));
             }
             if let Some(d) = &h.daemon {
                 extra.push(format!(
                     "flintvmd {}{} · {} connection{}{}",
-                    escape(&d.state),
+                    match (d.state.as_str(), d.verified_ms) {
+                        ("connected", Some(t)) => format!("works (a request answered {})", ago(t)),
+                        ("connected", None) => "connected (not verified by this launcher)".into(),
+                        ("failing", _) => ctx.ui.yellow("failing"),
+                        (s, _) => escape(s),
+                    },
                     d.detail
                         .as_deref()
                         .map(|x| format!(" ({})", escape(x)))
@@ -1136,7 +1219,11 @@ fn status(ctx: &Ctx, name: &str) -> Result<i32, CliError> {
         if d.running {
             let open: u64 = d.sessions.iter().map(|x| x.connections_open).sum();
             println!(
-                "  flintvmd   running · {} session{} · {open} open connection{}",
+                "  flintvmd   {}running · {} session{} · {open} open connection{}",
+                d.version
+                    .as_deref()
+                    .map(|v| format!("{v} "))
+                    .unwrap_or_default(),
                 d.sessions.len(),
                 if d.sessions.len() == 1 { "" } else { "s" },
                 if open == 1 { "" } else { "s" }

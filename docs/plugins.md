@@ -182,11 +182,31 @@ URL the bytes were served from are not part of it.
 | `flintvm doctor` | also checks every installed plugin (services ready, flintvmd sessions, first problem and its fix), pending remote revokes, and that plugins are reconciled at login |
 | `flintvm plugin logs NAME [--service ID] [--tail N] [-f]` | service output, launcher and login logs; credential values are replaced by `[redacted]`. Each log rotates at 1 MiB and keeps 3 old files (`.log.1`–`.log.3`); lines over 16 KiB are cut |
 | `flintvm plugin approve NAME [--signing]` | once, after upgrading from flintvm 0.3.4 or earlier: lets this flintvm read the plugin's Keychain items without ever asking again (and with `--signing`, your publisher and index signing keys). macOS asks at most once per item; choose Allow. Each item is then stored again as one this flintvm owns, and services that stopped with `needs-approval` start. See [Keychain dialogs](#keychain-dialogs) |
-| `flintvm plugin restart NAME [--service ID]` | starts the jobs again, in order, waiting until each is ready; clears a crash loop |
+| `flintvm plugin restart NAME [--service ID]` | starts the jobs again, in order, waiting until each is ready; clears a crash loop. `--stale` (no NAME): every plugin whose services still run a different flintvm than this one or flintvmd |
 | `flintvm plugin auth NAME [login\|status\|logout]` | `logout` stops the jobs, revokes the remote identity and deletes the Keychain items (files stay); `login` signs in again with the same installation and restarts |
 | `flintvm plugin upgrade NAME [--plan]` | installs the publisher's newer release from the pinned URL and key. No prompt if it asks for nothing new; new grants (destinations, credentials, operations, higher limits, new jobs) are listed and need consent or `--accept-plan-digest`. If anything after the old release stops fails (config, image registration, a job that doesn't report ready), the previous release is restored by itself, without asking again, and `status` says what failed. Never installs an older release |
 | `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs, config and registered guest images. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip). If the publisher's hub is unreachable, everything local is removed anyway and the revoke is kept pending (see below) |
 | `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone, and retries pending remote revokes. A small `org.flintvm.plugins.reconcile` agent runs it at login (and every 15 minutes while a revoke is pending) |
+
+### Upgrades and running services
+
+A plugin's services keep running the flintvm they started with until they
+restart. Upgrades take care of that:
+
+* `install.sh` restarts plugin services onto the new flintvm (`flintvm
+  plugin restart --stale`) and tells you if flintvmd is still the old one;
+* `flintvm daemon start` and `daemon restart` restart plugin services whose
+  launcher doesn't match the flintvmd that just started;
+* from 0.3.6 a launcher also notices its `flintvm` being replaced on disk
+  and exits so launchd starts the new one, and it proves its flintvmd link
+  every 30 s with a real request: if requests keep failing while flintvmd
+  answers, it exits and is restarted instead of handing out connections
+  that don't work.
+
+`flintvm plugin status` shows each service's launcher version and whether a
+real request through flintvmd worked (`flintvmd works (a request answered
+12s ago)`), and flags `launcher older than flintvmd` with the command that
+fixes it.
 
 ### Keychain dialogs
 

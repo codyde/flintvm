@@ -1587,6 +1587,9 @@ pub struct Status {
 pub struct DaemonStatus {
     pub running: bool,
     pub sessions: Vec<flint_api::PluginSessionInfo>,
+    /// flintvmd's version, when it is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// One credential's outcome in `approve`.
@@ -1688,10 +1691,12 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
                 Ok(sessions) => DaemonStatus {
                     running: true,
                     sessions,
+                    version: daemon(mc).info().ok().map(|i| i.version),
                 },
                 Err(_) => DaemonStatus {
                     running: false,
                     sessions: Vec::new(),
+                    version: None,
                 },
             },
         );
@@ -1740,6 +1745,79 @@ pub fn status(mc: &Machine, name: &str) -> Result<Status> {
 }
 
 /// What needs attention and the one command to run next.
+/// Installed, active plugins with a running launcher that doesn't match this
+/// flintvm or flintvmd, and why (an upgrade left it on the previous build).
+pub fn stale_plugins(mc: &Machine) -> Result<Vec<(String, Vec<String>)>> {
+    let mut out = Vec::new();
+    for name in mc.store().names()? {
+        let Ok(st) = status(mc, &name) else { continue };
+        if st.state != InstallState::Active {
+            continue;
+        }
+        let why: Vec<String> = st
+            .services
+            .iter()
+            .filter_map(|s| {
+                stale_launcher(&name, s, st.daemon.as_ref())
+                    .filter(|(_, fix)| fix.starts_with("flintvm plugin restart"))
+                    .map(|(w, _)| format!("{}: {w}", s.service))
+            })
+            .collect();
+        if !why.is_empty() {
+            out.push((name, why));
+        }
+    }
+    Ok(out)
+}
+
+/// `0.3.10` > `0.3.9`; a pre-release (`0.3.6-dev`) sorts with its release.
+fn version_key(v: &str) -> Vec<u64> {
+    v.split(['-', '+'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Why a running service's launcher doesn't match, and the fix: it runs a
+/// different flintvm than flintvmd (an upgrade left one of them running the
+/// previous build) or than this flintvm.
+pub fn stale_launcher(
+    name: &str,
+    s: &ServiceStatus,
+    daemon: Option<&DaemonStatus>,
+) -> Option<(String, String)> {
+    let h = s.health.as_ref()?;
+    // Only a launcher that is running now.
+    if s.pid.is_none() || h.pid.is_none() {
+        return None;
+    }
+    let ours = env!("CARGO_PKG_VERSION");
+    let lv = h.launcher_version.as_deref();
+    // Launchers before 0.3.6 don't say; they are older than any that do.
+    let lkey = lv.map(version_key).unwrap_or_default();
+    let launcher = lv.unwrap_or("0.3.5 or older");
+    let restart = format!("flintvm plugin restart {name}");
+    match daemon.and_then(|d| d.version.as_deref()) {
+        Some(dv) if lv != Some(dv) && lkey < version_key(dv) => Some((
+            format!(
+                "launcher older than flintvmd (the launcher runs flintvm {launcher}, flintvmd is {dv})"
+            ),
+            restart,
+        )),
+        Some(dv) if lv != Some(dv) => Some((
+            format!("flintvmd {dv} is older than its launcher (flintvm {launcher})"),
+            "flintvm daemon restart".into(),
+        )),
+        _ if lv != Some(ours) => Some((
+            format!("its launcher runs flintvm {launcher}, not this flintvm {ours}"),
+            restart,
+        )),
+        _ => None,
+    }
+}
+
 fn diagnose(
     name: &str,
     rc: &Receipt,
@@ -1796,6 +1874,9 @@ fn diagnose(
                 );
                 continue;
             }
+            if let Some((why, fix)) = stale_launcher(name, s, daemon) {
+                add(format!("{svc}: {why}"), fix);
+            }
             match state {
                 "crash-loop" | "exited" | "error" | "stopped" => add(
                     format!(
@@ -1831,7 +1912,22 @@ fn diagnose(
                     "flintvm daemon start".into(),
                 ),
                 _ => {
-                    if h.and_then(|h| h.daemon.as_ref())
+                    if let Some(d) = h
+                        .and_then(|h| h.daemon.as_ref())
+                        .filter(|d| d.state == "failing")
+                    {
+                        add(
+                            format!(
+                                "{svc}'s requests to flintvmd fail{}",
+                                d.detail
+                                    .as_deref()
+                                    .map(|x| format!(": {x}"))
+                                    .unwrap_or_default()
+                            ),
+                            format!("flintvm plugin restart {name}"),
+                        );
+                    } else if h
+                        .and_then(|h| h.daemon.as_ref())
                         .is_some_and(|d| d.state == "unavailable" || d.state == "refused")
                     {
                         add(
@@ -2043,4 +2139,57 @@ pub fn reconcile(mc: &Machine) -> Result<ReconcileSummary> {
     }
     sync_reconcile_agent(mc, false)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchers_that_dont_match_flintvmd_are_stale() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let svc = |lv: Option<&str>| ServiceStatus {
+            service: "web".into(),
+            label: "l".into(),
+            loaded: true,
+            pid: Some(42),
+            health: Some(crate::launcher::Health {
+                pid: Some(42),
+                launcher_version: lv.map(str::to_string),
+                ..Default::default()
+            }),
+            expect: None,
+        };
+        let daemon = |v: &str| DaemonStatus {
+            running: true,
+            sessions: Vec::new(),
+            version: Some(v.into()),
+        };
+        // Matching: nothing to do.
+        assert!(stale_launcher("p", &svc(Some(ours)), Some(&daemon(ours))).is_none());
+        // A launcher from before version reporting, flintvmd upgraded.
+        let (why, fix) = stale_launcher("p", &svc(None), Some(&daemon(ours))).unwrap();
+        assert!(
+            why.starts_with(
+                "launcher older than flintvmd (the launcher runs flintvm 0.3.5 or older"
+            ),
+            "{why}"
+        );
+        assert_eq!(fix, "flintvm plugin restart p");
+        let (why, _) = stale_launcher("p", &svc(Some("0.3.9")), Some(&daemon("0.3.10"))).unwrap();
+        assert!(
+            why.starts_with("launcher older than flintvmd"),
+            "0.3.10 > 0.3.9: {why}"
+        );
+        // flintvmd is the old one: restart it instead.
+        let (why, fix) = stale_launcher("p", &svc(Some("0.3.10")), Some(&daemon("0.3.9"))).unwrap();
+        assert!(why.contains("flintvmd 0.3.9 is older"), "{why}");
+        assert_eq!(fix, "flintvm daemon restart");
+        // No daemon (or a stopped service): judged against this flintvm only.
+        assert!(stale_launcher("p", &svc(Some("0.0.1")), None).is_some());
+        let mut stopped = svc(Some("0.0.1"));
+        stopped.pid = None;
+        assert!(stale_launcher("p", &stopped, Some(&daemon(ours))).is_none());
+        assert_eq!(version_key("0.3.6-dev"), vec![0, 3, 6]);
+    }
 }
