@@ -84,7 +84,7 @@ impl Env {
             data_dir: &self.data,
             launcher: Path::new("/usr/local/bin/flintvm"),
             local_hostname: Some("Ada's Studio.local".into()),
-            flintvm_version: "0.3.6",
+            flintvm_version: "0.3.7",
             launch_agents_dir: Path::new("/nonexistent/LaunchAgents"),
             index: None,
             now: flintvm_plugin::index::now_unix(),
@@ -782,7 +782,7 @@ fn compatibility_is_checked_before_staging() {
     let env = Env::new();
     for (from, to, code) in [
         (
-            "min_flintvm = \"0.3.6\"",
+            "min_flintvm = \"0.3.7\"",
             "min_flintvm = \"9.0.0\"",
             "flintvm_too_old",
         ),

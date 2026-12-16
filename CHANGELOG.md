@@ -6,6 +6,8 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-16
+
 ### Fixed
 
 - **Plugin requests failed with "flintd closed before sending response
@@ -23,6 +25,15 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
   requests failed before, 0 of 3.47 million in 10 minutes after.
 - The launcher logs every daemon connection it could not get or pass, with
   the reason, in `logs/launcher.log`.
+
+### Known issues
+
+- In flintvm's own stress test (`brokered_connections_survive_churn`, 10
+  minutes against an in-process flintvmd), about one request in 3.5 million
+  failed with EBADF on the plugin's read (twice in two runs; none against a
+  real flintvmd process, none in production logs, none in a standalone
+  kernel test of 23 million passes). It is not the GC flush (that reads
+  EOF); the cause is not known yet and is being tracked.
 
 ## [0.3.6] - 2026-12-16
 
@@ -938,6 +949,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.3.7]: https://github.com/codyde/flint/releases/tag/v0.3.7
 [0.3.6]: https://github.com/codyde/flint/releases/tag/v0.3.6
 [0.3.5]: https://github.com/codyde/flint/releases/tag/v0.3.5
 [0.3.4]: https://github.com/codyde/flint/releases/tag/v0.3.4
