@@ -569,18 +569,11 @@
         font-style: normal;
         font-weight: 600;
       }
-      .op-run,
-      .op-create {
+      .op-run {
         color: #ffe3b3;
-      }
-      .op-snapshot {
-        color: #fff;
       }
       .op-fork {
         color: #ff8a4c;
-      }
-      .op-idle {
-        color: #d09468;
       }
       .op-rm {
         color: #b9b2a7;
@@ -592,33 +585,11 @@
         outline: none;
       }
       .cell.boot,
-      .cell.fork,
-      .cell.snap {
-        fill: #ff641f;
-        stroke: #ffad78;
+      .cell.fork {
+        fill: var(--pool);
+        stroke: color-mix(in srgb, var(--pool), white 45%);
         color: #fff9d8;
         cursor: help;
-      }
-      .cell.paused {
-        fill: #3b2a20;
-        stroke: #ff8a4c;
-        color: #5b4234;
-        cursor: help;
-      }
-      .links line {
-        stroke: #fff2d4;
-        stroke-width: 1.3;
-        stroke-linecap: round;
-        stroke-dasharray: 1;
-        opacity: 0;
-      }
-      .snapframe,
-      .snapdot {
-        opacity: 0;
-      }
-      .snapmark.on .snapframe,
-      .snapmark.src .snapdot {
-        opacity: 1;
       }
       .flags g {
         opacity: 0;
@@ -629,10 +600,7 @@
       }
       .flags text {
         fill: currentColor;
-        font: 600 13px Menlo, Consolas, "Liberation Mono", monospace;
-      }
-      .reduce .flags {
-        display: none;
+        font: 600 22px Menlo, Consolas, "Liberation Mono", monospace;
       }
       .ring {
         opacity: 0;
@@ -650,24 +618,8 @@
         .cell.fork {
           animation: fork 0.6s ease-out;
         }
-        .cell.snap {
-          animation: snap 0.9s ease-out;
-        }
-        .cell.paused {
-          animation: nap 1.1s ease-in-out;
-        }
         .cell.gone {
           animation: gone 0.45s ease-in;
-        }
-        .links line.go {
-          animation: link 1s ease-out both;
-        }
-        .snapmark.on .snapring {
-          animation: flash 0.9s ease-out both;
-        }
-        .snapframe,
-        .snapdot {
-          transition: opacity 0.3s;
         }
         .held *,
         .held .cell {
@@ -712,28 +664,10 @@
           color: #fff;
         }
       }
-      @keyframes snap {
-        0%,
-        18% {
-          fill: #fff;
-          stroke: #fff;
-          color: #ff641f;
-        }
-      }
-      @keyframes nap {
-        0% {
-          fill: #ff641f;
-          stroke: #ffad78;
-          color: #fff9d8;
-        }
-        60% {
-          fill: #ff8a4c;
-        }
-      }
       @keyframes gone {
         0% {
-          fill: #ff641f;
-          stroke: #ffad78;
+          fill: var(--pool);
+          stroke: var(--pool);
           color: #fff9d8;
         }
         30% {
@@ -746,35 +680,6 @@
           stroke: #77736c;
           color: #181714;
         }
-      }
-      @keyframes link {
-        0% {
-          opacity: 0.95;
-          stroke-dashoffset: 1;
-        }
-        32% {
-          opacity: 0.9;
-          stroke-dashoffset: 0;
-        }
-        100% {
-          opacity: 0;
-          stroke-dashoffset: 0;
-        }
-      }
-      @keyframes flash {
-        0% {
-          opacity: 1;
-          transform: scale(0.6);
-        }
-        100% {
-          opacity: 0;
-          transform: scale(2.2);
-        }
-      }
-      .snapring {
-        opacity: 0;
-        transform-box: fill-box;
-        transform-origin: center;
       }
       #vmcard {
         position: absolute;
@@ -1438,20 +1343,13 @@
           <use href="#tile" class="cell" x="394.5" y="284.25" data-rank="127" />
         </g>
         <g class="links" fill="none" aria-hidden="true" pointer-events="none"></g>
-        <g class="snapmark" transform="translate(348.5 169.25)" aria-hidden="true" pointer-events="none">
-          <g class="snapframe">
-            <path class="snapring" d="M-21 0 0-10.5 21 0 0 10.5Z" fill="none" stroke="#fff" stroke-width="2" />
-            <path d="M-29 0 0-14.5 29 0 0 14.5Z" fill="none" stroke="#fff2d4" stroke-width="1.6" stroke-dasharray="4 3" />
-          </g>
-          <circle class="snapdot" r="3.6" fill="#fff2d4" stroke="#171612" stroke-width="1.2" />
-        </g>
         <g class="flags" aria-hidden="true" pointer-events="none"></g>
         <path class="ring" d="M-24 0 0-12 24 0 0 12Z" fill="none" stroke="#fffbf1" stroke-width="2.4" aria-hidden="true" pointer-events="none" />
       </svg>
-            <p id="fleet-desc" class="sr">Illustrative animation of a VM fleet, not a measurement: one VM boots, is snapshotted as store and forked; more VMs are created; forks fan out to 128 tiles; idle workspaces pause; then everything is removed. Lit tiles can be focused, and arrow keys move between them, to show a sample status card.</p>
+            <p id="fleet-desc" class="sr">Illustrative animation of a VM fleet, not a measurement: Web and API workspaces fork workers. Test and build join them. All four grow to 32 VMs each. Tests and builds finish while web and API keep serving, then the fleet shuts down. Lit tiles can be focused, and arrow keys move between them, to show a sample status card.</p>
             <div class="fleet-term" aria-hidden="true"
-              ><div><span>$</span> <span id="fleet-cmd" style="color: inherit">flintvm run -d --name app --net llm agent</span></div
-              ><div class="meta">vm_count: <b id="count">1</b> op: <i id="fleet-op" class="op-run">run</i></div></div
+              ><div><span>$</span> <span id="fleet-cmd" style="color: inherit">flintvm workspace create web</span></div
+              ><div class="meta">vm_count: <b id="count">1</b> op: <i id="fleet-op" class="op-run">start web</i></div></div
             ><div id="vmcard" role="tooltip" hidden></div>
           </div>
         </div>
@@ -1806,7 +1704,6 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
       const machine = document.querySelector(".machine");
       const fleet = document.querySelector(".fleet");
       const links = machine.querySelector(".links");
-      const mark = machine.querySelector(".snapmark");
       const ring = machine.querySelector(".ring");
       const card = document.querySelector("#vmcard");
       const countEl = document.querySelector("#count");
@@ -1815,311 +1712,120 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
       const reduced = matchMedia("(prefers-reduced-motion: reduce)");
       const tiles = [...machine.querySelectorAll(".cell")].sort((a, b) => a.dataset.rank - b.dataset.rank);
       const pos = tiles.map((tile) => ({ x: +tile.getAttribute("x"), y: +tile.getAttribute("y") }));
-      const origin = pos[0];
-      // Distance from the snapshot tile, in tiles.
-      const dist = pos.map(({ x, y }) => Math.hypot((x - origin.x) / 23, (y - origin.y) / 11.5) / Math.SQRT2);
-
-      const LOOP = 20400;
-      const STILL = 11000;
-      // [start, primitive, op label, command]
-      const phases = [
-        [0, "run", "run", "flintvm run -d --name app --net llm agent"],
-        [1700, "snapshot", "snapshot store", "flintvm snapshot app --name store"],
-        [3300, "fork", "fork -n 7", "flintvm fork store -n 7"],
-        [5400, "create", "create ×8", "flintvm workspace create blog --idle 1800 ×8"],
-        [7700, "fork", "fork -n 16", "flintvm fork store -n 16"],
-        [9500, "fork", "fork -n 32", "flintvm fork store -n 32"],
-        [11100, "fork", "fork -n 64", "flintvm fork store -n 64"],
-        [13300, "idle", "idle-pause", "flintvm ls --filter paused"],
-        [15500, "rm", "rm -f ×119", "flintvm rm -f quiet-gecko brave-ibex …"],
-        [17500, "rm", "workspace rm", "flintvm workspace rm blog ×8"],
-        [19100, "rm", "rm app", "flintvm rm -f app"],
+      // Split the isometric grid along its two diagonals, then fill each
+      // quarter outwards from its own workspace. Tile ranks stay stable for focus.
+      const LOOP = 21200;
+      const STILL = 13000;
+      const FLIGHT = 680;
+      const pools = [
+        { name: "web", color: "#ff681f", start: 0, label: [128, 91], job: "serving the web preview" },
+        { name: "api", color: "#28bca1", start: 1100, label: [360, 29], job: "handling API requests" },
+        { name: "build", color: "#9986ff", start: 5400, label: [360, 329], job: "compiling packages" },
+        { name: "test", color: "#efad39", start: 4300, label: [592, 91], job: "running the test suite" },
       ];
-      // One glyph per primitive, shared by the op label and the tile flags.
-      const glyph = { run: "◆", snapshot: "◇", fork: "⑂", create: "+", idle: "‖", rm: "✕" };
-      const stepEnd = (time) => (phases.find(([start]) => start > time) || [LOOP])[0];
-      // [tile, from, to, primitive, label]: flags mark the tiles the current step touches.
-      const flags = [];
-      const flag = (i, from, to, primitive, label) => flags.push([i, from, to, primitive, `${glyph[primitive]} ${label}`]);
-      // Up to n tiles from a group, spread around the snapshot tile.
-      function spread(group, n) {
-        const around = [...group].sort(
-          (a, b) =>
-            Math.atan2((pos[a].y - origin.y) * 2, pos[a].x - origin.x) -
-            Math.atan2((pos[b].y - origin.y) * 2, pos[b].x - origin.x),
-        );
-        return around.length <= n ? around : [...Array(n)].map((_, k) => around[Math.floor(((k + 0.5) * around.length) / n)]);
-      }
-      const SNAP = 1800;
-      const END = 19200;
-
-      // Each tile gets a short list of [time, class] changes per loop.
-      const events = tiles.map(() => []);
-      const kind = tiles.map(() => "fork");
-      const linkAt = [];
-      kind[0] = "app";
-      events[0].push([150, "boot"], [SNAP, "snap"], [END, "gone"]);
-      flag(0, 150, 1650, "run", "run");
-      flag(0, SNAP, 3250, "snapshot", "snapshot store");
-      flag(0, END - 150, END + 700, "rm", "rm");
-
-      const free = [...tiles.keys()].filter((i) => i > 7);
-      const spaces = [
-        ["blog", "ubuntu:24.04", "2 vCPU · 1 GiB", "dev", "2h 14m", 'localhost:3000 → "Grandma’s sourdough blog"'],
-        ["guestbook", "alpine", "1 vCPU · 512 MiB", "full", "3d 1h", 'localhost:8080 → "a guestbook from 1999"'],
-        ["todo", "node:22-alpine", "2 vCPU · 1 GiB", "dev", "41m", 'localhost:5173 → "yet another todo app"'],
-        ["folio", "node:22-alpine", "2 vCPU · 1 GiB", "allow:github.com", "6h 2m", 'localhost:4321 → "a portfolio with 14 parallax layers"'],
-        ["hello", "docker:27-dind", "2 vCPU · 1 GiB", "full", "19m", "docker run hello-world"],
-        ["deps", "node:22-alpine", "2 vCPU · 1 GiB", "dev", "1d 4h", "compiling node_modules, still"],
-        ["ferns", "python:3.12-slim", "1 vCPU · 512 MiB", "allow:pypi.org", "5h 30m", 'localhost:8888 → "notes on houseplants, mostly ferns"'],
-        ["haiku", "python:3.12-slim", "1 vCPU · 512 MiB", "none", "12m", 'python -m http.server → "a haiku a day"'],
-      ];
-      const space = {};
-      // Independent workspaces land around the lid, away from the fork ripple.
-      spaces.forEach((data, k) => {
-        const want = (k * Math.PI) / 4 + 0.4;
-        let best = 0;
-        let score = Infinity;
-        free.forEach((i) => {
-          const a = Math.atan2((pos[i].y - origin.y) * 2, pos[i].x - origin.x);
-          const s = Math.abs(Math.atan2(Math.sin(a - want), Math.cos(a - want))) * 3 + Math.abs(dist[i] - 3.6);
-          if (s < score) [score, best] = [s, i];
-        });
-        free.splice(free.indexOf(best), 1);
-        kind[best] = "ws";
-        space[best] = data;
-        const turn = [0, 4, 2, 6, 1, 5, 3, 7].indexOf(k);
-        events[best].push([5500 + turn * 135, "boot"], [13500 + turn * 190, "paused"], [17600 + turn * 120, "gone"]);
-      });
-
-      const forks = [...tiles.keys()].filter((i) => kind[i] === "fork");
-      // [start, count, ripple]: each wave is faster per tile than the last.
-      [
-        [3400, 7, 420],
-        [7800, 16, 650],
-        [9600, 32, 550],
-        [11200, 64, 500],
-      ].reduce((from, [start, count, span]) => {
-        const wave = forks.slice(from, from + count);
-        const near = Math.min(...wave.map((i) => dist[i]));
-        const far = Math.max(...wave.map((i) => dist[i]));
-        wave.forEach((i) => {
-          linkAt[i] = start + (far > near ? (span * (dist[i] - near)) / (far - near) : 0);
-          events[i].push([linkAt[i], "fork"]);
-        });
-        return from + count;
-      }, 0);
-      const outer = Math.max(...forks.map((i) => dist[i]));
-      const goneAt = (i) => 15600 + (1100 * (outer - dist[i])) / (outer - 1);
-      forks.forEach((i) => events[i].push([goneAt(i), "gone"]));
-
-      const at = (i, name) => events[i].find(([, state]) => state === name)[0];
-      const workspaces = Object.keys(space).map(Number);
-      spread(workspaces, 5).forEach((i) => flag(i, at(i, "boot"), 7650, "create", "create"));
-      spread(workspaces, 5).forEach((i) => flag(i, at(i, "paused"), 15450, "idle", "paused"));
-      workspaces.forEach((i) => flag(i, at(i, "gone") - 250, at(i, "gone") + 350, "rm", "rm"));
-      // Fork flags sit on the leading edge of each wave until the next step.
-      [7, 16, 32, 64].reduce((from, count) => {
-        const wave = forks.slice(from, from + count);
-        const far = Math.max(...wave.map((i) => dist[i]));
-        const edge = count > 7 ? wave.filter((i) => dist[i] >= far - 1) : wave;
-        spread(edge, count > 16 ? 5 : 4).forEach((i) => flag(i, linkAt[i], stepEnd(linkAt[i]) - 50, "fork", "fork"));
-        return from + count;
-      }, 0);
-      // Removal flags ride the reverse ripple inward.
-      [0.4, 1.6, 2.8, 4].forEach((depth, k) => {
-        const band = forks.filter((i) => Math.abs(dist[i] - (outer - depth)) < 0.5);
-        spread(band, 4).forEach((i, j) => {
-          if ((j + k) % 2 === 0) flag(i, goneAt(i) - 260, goneAt(i) + 320, "rm", "rm");
-        });
-      });
-
-      const flagLayer = machine.querySelector(".flags");
-      // Labels open up-right, up-left, down-right or down-left, whichever first fits
-      // inside the lid's inner outline.
-      const onLid = (x, y) => Math.abs(x - 360) / 288 + Math.abs(y - 187.8) / 153.6 <= 1;
-      const corners = (i, [right, up], width) => {
-        const x0 = right ? pos[i].x - 4 : pos[i].x - width;
-        const y0 = up ? pos[i].y - 50 : pos[i].y + 26;
-        return [x0, y0, x0 + width + 4, y0 + 24];
-      };
-      const ways = [
-        [true, true],
-        [false, true],
-        [true, false],
-        [false, false],
-      ];
-      flags.forEach((entry) => {
-        const width = entry[4].length * 8 + 14;
-        const way =
-          ways.find((w) => {
-            const [x0, y0, x1, y1] = corners(entry[0], w, width);
-            return onLid(x0, y0) && onLid(x1, y0) && onLid(x0, y1) && onLid(x1, y1);
-          }) || ways[0];
-        entry.push(way, corners(entry[0], way, width));
-      });
-      const slots = [...Array(6)].map(() => {
-        const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
-        g.innerHTML =
-          '<path stroke-width="1.6"/><circle cy="-2" r="2.4" fill="currentColor"/>' +
-          '<rect height="20" rx="2" fill="#171612" stroke-width="1.2"/><text></text>';
-        flagLayer.append(g);
-        const [pole, , rect, text] = g.children;
-        return { g, pole, rect, text, owner: -1 };
-      });
-      function drawFlags() {
-        const live = new Set();
-        flags.forEach(([, from, to], n) => t >= from && t < to && live.add(n));
-        slots.forEach((slot) => {
-          if (slot.owner >= 0 && !live.has(slot.owner)) slot.owner = -1;
-          live.delete(slot.owner);
-        });
-        // A flag waits while its label would overlap one already showing.
-        const box = (n) => flags[n][6];
-        const clash = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
-        const taken = slots.filter((slot) => slot.owner >= 0).map((slot) => box(slot.owner));
-        slots.forEach((slot) => {
-          if (slot.owner < 0)
-            for (const n of live) {
-              if (taken.some((other) => clash(other, box(n)))) continue;
-              slot.owner = n;
-              live.delete(n);
-              taken.push(box(n));
-              break;
+      const diagonal = (sign) => (i) => pos[i].x + sign * 2 * pos[i].y;
+      const by = (score) => (a, b) => score(a) - score(b);
+      const order = [...tiles.keys()].sort(by(diagonal(1)));
+      const half = order.length / 2;
+      const size = half / 2;
+      const quarters = [order.slice(0, half), order.slice(half)].flatMap((side) => side.sort(by(diagonal(-1))));
+      const members = [];
+      const flags = machine.querySelector(".flags");
+      pools.forEach((pool, index) => {
+        const group = quarters.slice(index * size, (index + 1) * size);
+        const center = (axis) => group.reduce((sum, i) => sum + pos[i][axis], 0) / size;
+        const distance = (x, y) => (i) => Math.hypot(pos[i].x - x, 2 * (pos[i].y - y));
+        const root = group.sort(by(distance(center("x"), center("y"))))[0];
+        const { x, y } = pos[root];
+        const [lx, ly] = pool.label;
+        const flag = document.createElementNS(machine.namespaceURI, "g");
+        flag.style.color = pool.color;
+        flag.innerHTML = `
+          <path d="M${x} ${y} L${lx} ${ly}" stroke-width="2"/>
+          <circle cx="${x}" cy="${y}" r="5" fill="#fff" stroke="#211c18" stroke-width="2"/>
+          <rect x="${lx - 68}" y="${ly - 19}" width="136" height="38" rx="7" fill="#171612" stroke-width="2.5"/>
+          <text x="${lx}" y="${ly + 7}" text-anchor="middle"></text>`;
+        flags.append(flag);
+        pool.flag = flag;
+        group.sort(by(distance(x, y))).forEach((i, n) => {
+          // Each pool grows from one workspace to 4, then 12, then 32 VMs.
+          const launch = n <= 3 ? (pool.start < 4000 ? 2300 : 6500) + (n - 1) * 320
+            : n <= 11 ? 8100 + (n - 4) * 140 : 10200 + (n - 12) * 76;
+          const start = n ? launch + index * 80 + FLIGHT : pool.start;
+          const end = pool.name === "test" ? 15500 : pool.name === "build" ? 16200 : 19700;
+          const stop = end + (size - n) * 29;
+          tiles[i].style.setProperty("--pool", pool.color);
+          const name = n ? `${pool.name}-${n}` : pool.name;
+          tiles[i].setAttribute("role", "img");
+          tiles[i].setAttribute("aria-label", `VM ${name}`);
+          tiles[i].setAttribute("aria-describedby", "vmcard");
+          const member = { pool, name, start, stop, worker: n > 0 };
+          members[i] = member;
+          if (!n) return;
+          const arc = document.createElementNS(machine.namespaceURI, "g");
+          const target = pos[i];
+          const peak = Math.min(y, target.y) - 76;
+          arc.innerHTML = `
+            <path d="M${x} ${y} Q${(x + target.x) / 2} ${peak} ${target.x} ${target.y}"
+              pathLength="1" stroke-dasharray="1" stroke="${pool.color}" stroke-width="3"/>
+            <use href="#tile" fill="${pool.color}" stroke="#fff" color="#fff"/>`;
+          // Only mount the travelling copy while it is in flight. The real
+          // tile becomes focusable and enters the counter when it lands.
+          member.fly = (progress) => {
+            if (progress <= 0 || progress >= 1) {
+              if (arc.parentNode) arc.remove();
+              return;
             }
-          if (slot.owner < 0) {
-            if (slot.shown) slot.g.style.opacity = slot.shown = 0;
-            return;
-          }
-          const [i, from, to, primitive, label, [right, up]] = flags[slot.owner];
-          if (slot.drawn !== slot.owner) {
-            slot.drawn = slot.owner;
-            slot.text.textContent = label;
-            const width = Math.ceil(slot.text.getComputedTextLength()) + 14;
-            const x = right ? 0 : -width;
-            slot.pole.setAttribute("d", up ? "M0-4V-30" : "M0 4V30");
-            slot.rect.setAttribute("x", x);
-            slot.rect.setAttribute("y", up ? -48 : 28);
-            slot.rect.setAttribute("width", width);
-            slot.text.setAttribute("x", x + 7);
-            slot.text.setAttribute("y", up ? -33.5 : 42.5);
-          }
-          const fade = Math.min(1, (t - from) / 180, (to - t) / 240);
-          slot.g.setAttribute("class", `op-${primitive}`);
-          slot.g.setAttribute("transform", `translate(${pos[i].x} ${pos[i].y + (up ? -4 : 4) * (1 - fade)})`);
-          slot.g.style.opacity = slot.shown = fade;
+            if (!arc.parentNode) links.append(arc);
+            const rest = 1 - progress;
+            const px = rest * x + progress * target.x;
+            const py = rest * rest * y + 2 * rest * progress * peak + progress * progress * target.y;
+            arc.firstElementChild.style.strokeDashoffset = rest;
+            arc.lastElementChild.setAttribute("transform", `translate(${px} ${py}) scale(${0.45 + progress * 0.55})`);
+          };
         });
-      }
-
-      const lines = forks.map((i) => {
-        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-        line.setAttribute("x1", origin.x);
-        line.setAttribute("y1", origin.y);
-        line.setAttribute("x2", pos[i].x);
-        line.setAttribute("y2", pos[i].y);
-        line.setAttribute("pathLength", 1);
-        links.append(line);
-        return { line, at: linkAt[i], on: false };
       });
 
-      // Friendly names, chosen per tile so a tile always shows the same card.
-      const adjectives =
-        "brave quiet spry witty fancy hidden wild silent sunny plucky gentle nimble merry cosy bold calm eager jolly keen lucky mellow noble proud snug tidy zesty breezy chirpy dapper frisky".split(" ");
-      const animals =
-        "ibex gecko tapir falcon orca finch wren lynx otter heron lemur marmot puffin newt yak quokka badger bison ferret koala llama narwhal panda robin stoat walrus wombat crane dingo egret".split(" ");
-      const chores = [
-        "agent: fixing the flaky test (attempt 3 of 4)",
-        "agent: renaming variables to be more cheerful",
-        "agent: writing a test for the test",
-        "agent: reading the README, all of it",
-        "agent: trying plan B while plan A rests",
-        "agent: adding a comment that explains why",
-        "agent: bisecting a bug that began on a Tuesday",
-        "agent: untangling one regex, gently",
-        "agent: splitting a 400-line function into friends",
-        "agent: politely disagreeing with the linter",
-        "agent: making an error message less dramatic",
-        "agent: upgrading one dependency, carefully",
-        "agent: teaching the CSV parser about quotes",
-        "agent: writing release notes with feeling",
-        "agent: adding dark mode to the settings page",
-        "agent: chasing an off-by-one, getting warmer",
-        "agent: alphabetising the imports, lovingly",
-        "agent: replacing sleep(5) with a real wait",
-        "agent: running the suite once more, for luck",
-        "agent: drafting a migration and its undo",
-        "agent: centring a div, with confidence",
-        "agent: adding alt text to every image",
-        "agent: giving magic numbers proper names",
-        "agent: renaming utils.js to something kinder",
-        "agent: writing docs nobody asked for, beautifully",
-        "agent: deleting a TODO older than the repo’s cat",
-        'localhost:3000 → "a todo app with one todo: ship"',
-        'localhost:5173 → "a button, finally centred"',
-        'localhost:4000 → "a recipe site, no life story"',
-        'localhost:8080 → "a weather widget: probably fine"',
-        'localhost:3000 → "a landing page for a cat café"',
-        'localhost:8000 → "a museum of favourite fonts"',
-        'localhost:5000 → "a countdown to the weekend"',
-        "pytest -x, test 212 of 380",
-        "cargo build, crate 214 of 389",
-        "npm install, contemplating the tree",
-        "make test, cheering quietly",
-        "git bisect, step 4 of 7",
-        "tail -f build.log, hopefully",
-        "formatting 312 files, no feelings hurt",
-        "generating a favicon in 11 sizes",
+      // The terminal follows one representative command during parallel work.
+      const phases = [
+        [0, "run", "start web", "workspace create web"],
+        [1100, "run", "start API", "workspace create api"],
+        [2300, "fork", "web + API workers", "workspace fork web -n 3"],
+        [4300, "run", "start tests", "workspace create test"],
+        [5400, "run", "start builds", "workspace create build"],
+        [6500, "fork", "test + build workers", "workspace fork test -n 3"],
+        [8100, "fork", "grow all four pools", "workspace fork api -n 8"],
+        [10200, "fork", "scale to 128", "workspace fork build -n 20"],
+        [12700, "run", "four pools running", "ls"],
+        [15500, "rm", "tests complete", "rm -f test-31"],
+        [16200, "rm", "builds complete", "rm -f build-31"],
+        [17200, "run", "web + API serving", "ls"],
+        [19700, "rm", "shut down", "rm -f web-31"],
       ];
-
-      function seeded(i) {
-        let a = (i + 1) * 2654435761;
-        return () => {
-          a = (a + 0x6d2b79f5) | 0;
-          let r = Math.imul(a ^ (a >>> 15), 1 | a);
-          r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
-          return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
-        };
-      }
-      const names = tiles.map((_, i) => {
-        if (kind[i] === "app") return "app";
-        if (kind[i] === "ws") return space[i][0];
-        const p = (i * 397 + 11) % 900;
-        return `${adjectives[p % 30]}-${animals[Math.floor(p / 30)]}`;
-      });
-      tiles.forEach((tile, i) => {
-        tile.setAttribute("role", "img");
-        tile.setAttribute("aria-label", `VM ${names[i]}`);
-        tile.setAttribute("aria-describedby", "vmcard");
-      });
-
       let t = 0;
-      let shown = tiles.map(() => null);
+      const shown = tiles.map(() => null);
       let roving = 0;
       let phase = -1;
       let count = -1;
-      const lit = (i) => !!shown[i] && shown[i] !== "gone";
-
-      function stateAt(i) {
-        let state = "";
-        let since = 0;
-        for (const [time, name] of events[i]) if (time <= t) [state, since] = [name, time];
-        return [state, since];
-      }
+      const lit = (i) => shown[i] === "boot" || shown[i] === "fork";
 
       function render() {
         let lights = 0;
-        tiles.forEach((tile, i) => {
-          const [state] = stateAt(i);
+        pools.forEach((pool) => (pool.count = 0));
+        members.forEach(({ pool, start, stop, worker, fly }, i) => {
+          const tile = tiles[i];
+          if (fly) fly(1 + (t - start) / FLIGHT);
+          const state = t < start ? "" : t >= stop ? "gone" : worker ? "fork" : "boot";
           if (state !== shown[i]) {
-            const was = lit(i);
             shown[i] = state;
             tile.setAttribute("class", state ? `cell ${state}` : "cell");
-            if (lit(i) !== was) {
-              if (was) tile.removeAttribute("tabindex");
-              else tile.setAttribute("tabindex", i === roving ? 0 : -1);
-            }
+            if (lit(i)) tile.setAttribute("tabindex", i === roving ? 0 : -1);
+            else tile.removeAttribute("tabindex");
           }
-          if (lit(i)) lights++;
+          if (lit(i)) {
+            pool.count++;
+            lights++;
+          }
         });
         if (!lit(roving)) {
           const next = shown.findIndex((_, i) => lit(i));
@@ -2128,21 +1834,21 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             tiles[next].setAttribute("tabindex", 0);
           }
         }
-        lines.forEach((link) => {
-          const on = t >= link.at && t < link.at + 1000;
-          if (on !== link.on) link.line.classList.toggle("go", (link.on = on));
-        });
-        mark.classList.toggle("on", t >= SNAP && t < 3300);
-        mark.classList.toggle("src", t >= 3300 && t < 13300);
-        drawFlags();
         if (lights !== count) countEl.textContent = count = lights;
+        pools.forEach(({ flag, name, count }) => {
+          const label = count ? `${name} ${count}` : "";
+          if (flag.lastElementChild.textContent !== label) {
+            flag.lastElementChild.textContent = label;
+            flag.style.opacity = count ? 1 : 0;
+          }
+        });
         let now = 0;
         while (now + 1 < phases.length && phases[now + 1][0] <= t) now++;
         if (now !== phase) {
           phase = now;
           const [, primitive, op, command] = phases[now];
-          cmdEl.textContent = command;
-          opEl.textContent = `${glyph[primitive]} ${op}`;
+          cmdEl.textContent = `flintvm ${command}`;
+          opEl.textContent = op;
           opEl.className = `op-${primitive}`;
         }
       }
@@ -2166,29 +1872,17 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
       }
 
       function fill(i) {
-        const random = seeded(i);
-        const [state, since] = stateAt(i);
-        const name = names[i];
-        let status = "running";
-        if (state === "boot" && t - since < 800) status = "booting";
-        if (state === "paused") status = "paused · idle, wakes on next request";
-        if (kind[i] === "fork") status = "running · fork";
-        if (kind[i] === "app" && t >= SNAP) status = "running · snapshot store";
-        const ws = space[i];
-        bar.textContent = ws ? `$ flintvm workspace inspect ${name}` : `$ flintvm inspect ${name}`;
+        const { name, pool, worker, start } = members[i];
+        const status = worker ? "running · fork" : t - start < 800 ? "booting" : "running";
+        bar.textContent = `$ flintvm ${worker ? "" : "workspace "}inspect ${name}`;
         row("state", status, `st st-${status.split(" ")[0]}`);
-        row("image", ws ? ws[1] : "agent");
-        row("vm", ws ? ws[2] : "2 vCPU · 512 MiB");
-        const secs = Math.floor(random() * 540) + 4;
-        row("up", ws ? ws[4] : kind[i] === "app" ? "48m" : secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`);
+        row("image", "agent");
+        row("vm", "2 vCPU · 512 MiB");
+        row("up", `${Math.floor((t - start) / 1000)}s`);
         row("ip", "10.0.2.15");
-        row("parent", kind[i] === "fork" && "snapshot store ← app");
-        row("net", ws ? ws[3] : "llm");
-        row(
-          "doing",
-          ws ? ws[5] : kind[i] === "app" ? "agent: waiting politely for a prompt" : chores[Math.floor(random() * chores.length)],
-          "doing",
-        );
+        row("parent", worker && `workspace ${pool.name}`);
+        row("net", "dev");
+        row("doing", status === "booting" ? "starting workspace" : pool.job, "doing");
       }
 
       let open = null;
