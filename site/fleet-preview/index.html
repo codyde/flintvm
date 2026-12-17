@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Fork studies · flintvm</title>
+<link rel="icon" href="/favicon.svg">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#ff5c23;color:#191814;font:16px/1.45 Arial,sans-serif}
+main{max-width:1320px;width:92%;margin:auto}
+header,nav,.controls,.readout{display:flex;align-items:center;gap:16px}
+header{padding:20px 0;border-bottom:1px solid #19181450;justify-content:space-between}
+header a{font:bold 27px Arial;letter-spacing:-1.5px;display:flex;align-items:center;gap:8px}
+a{color:inherit;text-decoration:none}
+header span,.eyebrow,.readout,.controls{font:13px/1.5 Menlo,Consolas,monospace}
+.stage{display:grid;grid-template-columns:40% 60%;align-items:center;min-height:76vh}
+section{padding:30px 0}
+h1{font:normal clamp(48px,5.8vw,84px)/1 Georgia,serif;letter-spacing:-.06em;margin:18px 0}
+p{font-size:19px;max-width:36ch;min-height:4.5em;margin:0 0 34px}
+nav{align-items:stretch;flex-direction:column;gap:0;max-width:370px}
+nav a{padding:14px 12px;display:flex;align-items:center;gap:18px;border-top:1px solid #19181460;font-weight:bold}
+nav a:last-child{border-bottom:1px solid #19181460}
+nav a:before{content:attr(data-key);font:14px monospace}
+nav a:hover{background:#ffffff24}
+nav a[aria-current]{background:#191814;color:#fff9ea;border-radius:4px}
+nav a[aria-current]:after{content:"→";margin-left:auto}
+figure{margin:0;min-width:0;padding:12px 0}
+svg.machine{width:100%;display:block;max-height:70vh}
+.cell{fill:url(#face);stroke:#77736c;color:#181714}
+.cell.on{fill:var(--tone);stroke:#fff6; color:#fff9d8}
+.cell.hot{fill:#fff5cd;stroke:white;color:var(--tone)}
+.flags text{font:bold 21px monospace;fill:currentColor;text-anchor:middle}
+.readout,.controls{margin:auto;width:min(94%,495px)}
+.readout{background:#191814;border-radius:5px;color:#fffbef;padding:12px 16px;justify-content:space-between}
+output{color:#ff955e;white-space:nowrap}
+.controls{padding:14px 0;gap:12px}
+input{min-width:0;flex:1;accent-color:#191814;cursor:pointer}
+button{background:none;border:none;cursor:pointer;font:inherit;color:inherit;padding:4px}
+button:hover{text-decoration:underline}
+#play{width:6ch}
+@media(max-width:800px){
+  .stage{display:flex;flex-direction:column;align-items:stretch}
+  section{padding:18px 0 0}h1{font-size:42px;margin:6px 0 12px}
+  p{font-size:16px;max-width:none;min-height:3em;margin-bottom:16px}
+  nav{flex-direction:row;max-width:none}nav a{flex:1;padding:10px 4px;font-size:14px;justify-content:center;border-bottom:1px solid #19181460}
+  nav a:before,nav a[aria-current]:after{display:none}
+  header{padding:12px 0}.readout{font-size:12px;gap:6px;padding:10px;width:100%}
+  .controls{width:100%}
+}
+</style>
+</head>
+<body>
+<main>
+  <header><a href="/"><img src="/favicon.svg" width="30" alt="">flintvm</a><span>FLEET / MOTION STUDIES</span></header>
+  <div class="stage">
+    <section>
+      <div class="eyebrow">04 TIERS &nbsp; / &nbsp; 128 VMs</div>
+      <h1></h1><p></p>
+      <nav aria-label="Choose a fork animation">
+        <a href="#burst" data-key="01">Big bang</a>
+        <a href="#sweep" data-key="02">Tier sweep</a>
+        <a href="#tree" data-key="03">Chain reaction</a>
+      </nav>
+    </section>
+    <figure>
+      <div id="art"></div>
+      <div class="readout"><span id="action"></span><output></output></div>
+      <div class="controls">
+        <button id="play">Pause</button>
+        <input type="range" min="0" max="14000" step="10" value="0" aria-label="Animation time">
+        <button id="slow" aria-pressed="false">1×</button>
+        <button id="reset">↺ Replay</button>
+      </div>
+    </figure>
+  </div>
+</main>
+<script type="module">
+const $ = s => document.querySelector(s)
+const studies = {
+  burst: ['Big bang.', 'One warm VM seeds four tiers. Watch the same snapshot fan out across the entire machine in three expanding waves.'],
+  sweep: ['Tier sweep.', 'Each workspace takes a turn. Follow 31 copies from a single parent before the next tier starts its own fork.'],
+  tree: ['Chain reaction.', 'Each new VM becomes a parent. Four independent trees double in size with every generation until all 128 slots are full.'],
+}
+// Reuse the real homepage illustration without executing the homepage scripts.
+const html = await (await fetch('../')).text()
+const machine = new DOMParser().parseFromString(html,'text/html').querySelector('.machine')
+machine.removeAttribute('aria-labelledby')
+machine.querySelector('.ring').remove()
+machine.setAttribute('aria-label','Illustration of virtual machines forking into four tiers')
+$('#art').append(machine)
+const tiles = [...machine.querySelectorAll('.cell')].map(el => ({
+  el, x:+el.getAttribute('x'), y:+el.getAttribute('y')
+}))
+const by = f => (a,b) => f(a)-f(b)
+const dist = a => b => Math.hypot(a.x-b.x,2*(a.y-b.y))
+const center = {x:360,y:175}
+const seed = [...tiles].sort(by(dist(center)))[0]
+const beacon = group('.flags',`<g transform="translate(${seed.x} ${seed.y})">
+  <ellipse rx="21" ry="11" fill="#181713" stroke="#fff9d8" stroke-width="2"/>
+  <circle r="6" fill="#ff762e" stroke="#fff9d8" stroke-width="2"/>
+</g>`)
+const ordered = [...tiles].sort(by(p=>p.x+2*p.y))
+const quarters = [ordered.slice(0,64),ordered.slice(64)].flatMap(side=>{
+  side.sort(by(p=>p.x-2*p.y))
+  return [side.slice(0,32),side.slice(32)]
+})
+function group(layer, markup) {
+  const el = document.createElementNS(machine.namespaceURI,'g')
+  el.innerHTML = markup
+  $(layer).append(el)
+  return el
+}
+const pools = [
+  ['web','#ff762e',115,91,0], ['api','#31d8b9',360,26,1],
+  ['build','#ac97ff',360,329,3], ['test','#ffc54c',605,91,2]
+].map(([name,color,x,y,order],i)=>{
+  const nodes = quarters[i]
+  const avg = key => nodes.reduce((s,p)=>s+p[key],0)/nodes.length
+  const root = nodes.includes(seed) ? seed : nodes.sort(by(dist({x:avg('x'),y:avg('y')})))[0]
+  nodes.sort(by(dist(root)))
+  const flag = group('.flags',`<path d="M${root.x} ${root.y}L${x} ${y}" stroke="${color}" stroke-width="1.8"/>
+    <circle cx="${root.x}" cy="${root.y}" r="5" fill="#fff" stroke="#171612" stroke-width="2"/>
+    <rect x="${x-67}" y="${y-18}" width="134" height="36" rx="6" fill="#171612" stroke="${color}" stroke-width="2"/>
+    <text x="${x}" y="${y+7}"></text>`)
+  flag.style.color=color
+  nodes.forEach(p=>p.el.style.setProperty('--tone',color))
+  return {name,color,order,root,nodes,flag}
+}).sort(by(p=>p.order))
+const clamp = x => Math.max(0,Math.min(x,1))
+let mode, time, last, cues
+let running = !matchMedia('(prefers-reduced-motion: reduce)').matches
+let speed = 1
+function fork(p,from,at,duration,color,height) {
+  p.start = at+duration
+  const mx = (from.x+p.x)/2, my = height ? Math.min(from.y,p.y)-height : (from.y+p.y)/2
+  const arc = group('.links',`<path d="M${from.x} ${from.y}Q${mx} ${my} ${p.x} ${p.y}" pathLength="1"
+    stroke="${height?color:'#fff8dc'}" stroke-width="${height?2.7:2}" stroke-linecap="round" stroke-dasharray="1 1"/>
+    <circle r="5" fill="#fffbe0" stroke="${color}" stroke-width="2.5"/>`)
+  arc.style.display='none'
+  p.fly = t=>{
+    const u = (t-at)/duration
+    if(u<0 || t>p.start+470){
+      if(arc.style.display!=='none') arc.style.display='none'
+      return
+    }
+    arc.style.display=''
+    const v=clamp(u), r=1-v
+    arc.firstElementChild.style.strokeDashoffset=r
+    arc.style.opacity=1-clamp((t-p.start)/470)
+    arc.lastElementChild.setAttribute('cx',from.x*r+p.x*v)
+    arc.lastElementChild.setAttribute('cy',from.y*r*r+2*r*v*my+p.y*v*v)
+  }
+}
+function setup(){
+  mode = Object.hasOwn(studies,location.hash.slice(1)) ? location.hash.slice(1) : 'burst'
+  ;[$('h1').textContent,$('p').textContent]=studies[mode]
+  document.querySelectorAll('nav a').forEach(el=>{
+    if(el.hash==='#'+mode) el.setAttribute('aria-current','page')
+    else el.removeAttribute('aria-current')
+  })
+  $('.links').replaceChildren()
+  cues = [[0,mode==='burst'?'Boot one VM':'Start four workspaces'],[9360,'Four tiers running'],[11100,'Tests and builds finish'],[12800,'Drain web + API']]
+  tiles.forEach(p=>{ p.fly=null })
+  for(const {root,nodes,color,order,name} of pools){
+    root.start = mode==='burst' ? 0 : order*240
+    const workers = nodes.slice(1)
+    if(mode==='burst'){
+      if(root!==seed) fork(root,seed,1050,870,color,95)
+      workers.sort(by(dist(seed))).forEach((p,i)=>{
+        const wave = i<3 ? 0 : i<11 ? 1 : 2
+        const offset = i-[0,3,11][wave]
+        fork(p,seed,[2560,4540,6650][wave]+offset*[160,100,75][wave]+order*40,950,color,0)
+      })
+    }else if(mode==='sweep'){
+      const at=1300+order*1920
+      cues.push([at,`$ flintvm workspace fork ${name} -n 31`])
+      workers.sort(by(p=>Math.atan2((p.y-root.y)*2,p.x-root.x))).forEach((p,i)=>{
+        fork(p,root,at+i*40,740,color,55+dist(root)(p)*.55)
+      })
+    }else{
+      // Pair each existing node with a nearby unused slot in the next generation.
+      const parents=[root]
+      for(let gen=0;gen<5;gen++){
+        const children=workers.splice(0,parents.length)
+        for(const parent of [...parents]){
+          const child=children.sort(by(dist(parent))).shift()
+          fork(child,parent,1500+gen*1500+order*95,910,color,42)
+          parents.push(child)
+        }
+      }
+    }
+    nodes.forEach((p,i)=>p.stop=(order>=2?11100:12800)+(31-i)*29)
+  }
+  if(mode==='burst') cues.push([1050,'Fork into four tiers'],[2560,'4 → 16 VMs'],[4540,'16 → 48 VMs'],[6650,'48 → 128 VMs'])
+  if(mode==='tree') for(let i=0;i<5;i++) cues.push([1500+i*1500,`Generation ${i+1} · ${4<<i} → ${8<<i} VMs`])
+  cues.sort(by(c=>c[0]))
+  time=running?0:(time??9900)
+  draw()
+}
+function draw(){
+  beacon.style.display=mode==='burst' && time<9200?'':'none'
+  let total=0
+  for(const {nodes,flag,name} of pools){
+    let count=0
+    for(const p of nodes){
+      p.fly?.(time)
+      const live=time>=p.start && time<p.stop
+      const state=live ? (time-p.start<210?'cell hot':'cell on') : 'cell'
+      if(p.state!==state){p.el.setAttribute('class',state);p.state=state}
+      if(live) count++
+    }
+    total+=count
+    if(flag.count!==count){
+      flag.count=count
+      flag.style.opacity=count?1:0
+      flag.lastElementChild.textContent=`${name} ${count}`
+    }
+  }
+  const action=cues.findLast(([at])=>time>=at)[1]
+  if($('#action').textContent!==action) $('#action').textContent=action
+  const label=`${total} VM${total===1?'':'s'}`
+  if($('output').value!==label) $('output').value=label
+  $('input').value=time
+  $('#play').textContent=running?'Pause':'Play'
+}
+function frame(now){
+  if(running){
+    time=(time+Math.min(now-(last??now),80)*speed)%14000
+    draw()
+  }
+  last=now
+  requestAnimationFrame(frame)
+}
+$('#play').onclick=()=>{running=!running;draw()}
+$('#reset').onclick=()=>{running=true;time=0;draw()}
+$('input').oninput=e=>{running=false;time=+e.target.value;draw()}
+$('#slow').onclick=e=>{
+  speed=speed===1 ? .5 : 1
+  e.target.textContent=`${speed}×`
+  e.target.setAttribute('aria-pressed',speed!==1)
+}
+window.addEventListener('hashchange',setup)
+setup()
+requestAnimationFrame(frame)
+</script>
+</body>
+</html>
