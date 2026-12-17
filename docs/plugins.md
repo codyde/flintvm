@@ -331,8 +331,8 @@ reachable only on the plugin's declared `host_ports` (flintvmd gives these
 boxes the policy `full,host:none`; your own VMs' `full` is unchanged). If an
 upgrade drops the grant, boxes and snapshots the plugin made with it are
 refused at start and fork; boxes you adopted into the plugin are not
-affected. Needs flintvm and flintvmd 0.3.9 or newer (`min_flintvm =
-"0.3.9"`); restart flintvmd after upgrading (`flintvm daemon restart`), or an
+affected. Needs flintvm and flintvmd 0.3.9 or newer (`min_flintvm = <!-- set-version: keep -->
+"0.3.9"`); restart flintvmd after upgrading (`flintvm daemon restart`), or an <!-- set-version: keep -->
 older one refuses the plugin's session. <!-- set-version: keep -->
 
 * `flintvm plugin rm NAME` ends the plugin's daemon access at once and lists
@@ -466,7 +466,7 @@ plan for them now.
 scripts/plugin-sign.sh hash dist/acme-agent    # prints sha256 = "…" and size = …
 ```
 
-**Compressed artifacts** (flintvm 0.3.8+). Large guest images download much
+**Compressed artifacts** (flintvm 0.3.8+). Large guest images download much <!-- set-version: keep -->
 faster compressed. Compress with zstd, keeping the window at the default
 128 MiB or below (`--long` up to 27; flintvm refuses frames that need more
 memory), and declare both files:
@@ -486,7 +486,7 @@ decompressing anything, stops decompressing at `size`, and installs only a
 result matching `sha256`. Ship an image you didn't change under the same
 `sha256` and users who have the previous release don't download it again.
 
-**Files** (flintvm 0.3.8+). `kind = "file"` ships bytes flintvm only checks
+**Files** (flintvm 0.3.8+). `kind = "file"` ships bytes flintvm only checks <!-- set-version: keep -->
 by size and SHA-256 (no Mach-O or ext4 check): a Linux binary your service
 copies into guests, a data bundle. It is installed read-only (`mode`, default
 `0400`; set an execute bit only if something on this Mac runs it, and the
@@ -494,10 +494,10 @@ plan will say so) and never run by flintvm; services find it through
 `${artifact.ID}` in their args, env or config files. Compression works for
 files and executables too.
 
-Manifests using any of these need `min_flintvm = "0.3.8"` (`plugin sign` and
+Manifests using any of these need `min_flintvm = "0.3.8"` (`plugin sign` and <!-- set-version: keep -->
 `check` refuse less). flintvm 0.3.7 and older refuse them while reading the <!-- set-version: keep -->
 manifest, before downloading anything (`manifest_invalid` naming the
-unknown field); 0.3.8 and later check `min_flintvm` first, so later
+unknown field); 0.3.8 and later check `min_flintvm` first, so later <!-- set-version: keep -->
 additions are refused with "needs flintvm X or newer".
 
 ### 3. Write `plugin.toml`
@@ -510,7 +510,7 @@ schema = 1
 name = "acme-agent"                 # [a-z][a-z0-9-]{0,31}
 version = "1.0.0"                   # semver, shown to users
 release = 1                         # increase on EVERY published change
-min_flintvm = "0.3.8"
+min_flintvm = "0.3.9"
 plugin_api = 1
 description = "Keep this Mac in sync with Acme"   # display only, ≤280 chars
 
@@ -528,7 +528,7 @@ url = "https://acme.example/flintvm/1.0.0/acme-agent"
 sha256 = "…"
 size = 1234567                      # optional; enforced when present
 
-[[artifacts]]                       # flintvm 0.3.8+: min_flintvm = "0.3.8"
+[[artifacts]]                       # compressed: see "Compressed artifacts"
 id = "image"
 kind = "guest-ext4"
 target = "aarch64-unknown-linux"
@@ -539,7 +539,7 @@ size = 5368709120                   #   (required with compression)
 download_sha256 = "…"               # the .zst file as served
 download_size = 1288490188
 
-[[artifacts]]                       # flintvm 0.3.8+
+[[artifacts]]                       # bytes only: see "Files"
 id = "guest-helper"
 kind = "file"                       # bytes only: no type check, never run here
 target = "aarch64-unknown-linux-musl"
@@ -566,12 +566,12 @@ uses every table. The rules:
 |---|---|
 | top level | `schema = 1`, `name`, `version`, `release` (≥1), `min_flintvm`, `plugin_api = 1`, `description` |
 | `[publisher]` | `id`, `website` (https), `minisign_key`, `team_id` |
-| `[[artifacts]]` | `id`, `kind` (`executable`, `guest-ext4`, `file`), `target`, `url` (https, no userinfo/fragment/`..`), `sha256` (64 lowercase hex) and optional `size` of the installed file. Optional `compression = "zstd"` with `download_sha256` and `download_size` (the compressed file as served; `size` is then required). `kind = "file"`: any `target` (`[a-z0-9._-]`, e.g. `aarch64-unknown-linux-musl`), optional `mode` (`0400` default; read and execute bits only: an executable bit makes it runnable on this Mac and the plan says so); a file is never a service or login program. Compression, `file` and `${artifact.ID}` need `min_flintvm = "0.3.8"`. At most 16 |
+| `[[artifacts]]` | `id`, `kind` (`executable`, `guest-ext4`, `file`), `target`, `url` (https, no userinfo/fragment/`..`), `sha256` (64 lowercase hex) and optional `size` of the installed file. Optional `compression = "zstd"` with `download_sha256` and `download_size` (the compressed file as served; `size` is then required). `kind = "file"`: any `target` (`[a-z0-9._-]`, e.g. `aarch64-unknown-linux-musl`), optional `mode` (`0400` default; read and execute bits only: an executable bit makes it runnable on this Mac and the plan says so); a file is never a service or login program. Compression, `file` and `${artifact.ID}` need `min_flintvm = "0.3.8"`. At most 16 | <!-- set-version: keep -->
 | `[config.KEY]` | KEY is `[a-z][a-z0-9_]{0,31}`. `type = "slug"` (`default` or `default_from = "local-hostname"`, `max_length` ≤63), `"integer"` (`min`, `max`, `default`) or `"enum"` (`values`, `default`). Users change them with `--set` |
 | `[auth]` | `kind = "delegated-device-v1"`, `artifact`, `login_args`, `revoke_args`, `origin` (bare https origin, also listed in `host_outbound`), `scopes`, `timeout_seconds` (30-1800), `outputs` (`slug` or `sha256-list`) |
 | `[[credentials]]` | `id`, `writer` (`"auth"` or a service), `readers` (services; `[]` means stored only) |
 | `[permissions]` | `host_outbound` (`host:port`), `inbound` (`127.0.0.1:PORT` only), `reports`, `remote_config`, `reload` (services) |
-| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (1-64), `max_cpus_per_vm` (1-16), `max_total_mem_mib` (128-1048576), optional `max_disk_gib` (1-4096: the largest disk a create may ask for), each an integer or `"${config.KEY}"` (see References), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`, and from 0.3.9 `full`: the whole internet, not the LAN or this Mac, a consented grant that covers the others; see "VMs a plugin manages"), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
+| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (1-64), `max_cpus_per_vm` (1-16), `max_total_mem_mib` (128-1048576), optional `max_disk_gib` (1-4096: the largest disk a create may ask for), each an integer or `"${config.KEY}"` (see References), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`, and from 0.3.9 `full`: the whole internet, not the LAN or this Mac, a consented grant that covers the others; see "VMs a plugin manages"), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) | <!-- set-version: keep -->
 | `[[files]]` | `path` under `config/` (no `..`, hidden or empty segments), `format` (`toml` or `json`), `mode` (`0600` default; no execute or group/other write), `data` (a table; flintvm serializes it) |
 | `[[services]]` | `id`, `artifact` (an executable), `after`, `args` (≤64), `env` (≤32 uppercase keys), `restart`, `throttle_seconds`, `health` |
 | `[upgrade]` | `strategy` (`drain-and-replace` or `stop-and-replace`), `drain_seconds`, `retain_previous` (0-3), `state_schema` |
@@ -586,7 +586,7 @@ flintvmd operations: `health`, `vm.list`, `vm.inspect`, `vm.create`,
 **References.** Strings may use `${run}` (socket directory), `${state}`,
 `${config_dir}`, `${config.KEY}` and `${artifact.ID}` (the installed path of
 an artifact, e.g. a Linux binary your service copies into guests; flintvm
-0.3.8+). `${auth.OUTPUT}` is allowed only in
+0.3.8+). `${auth.OUTPUT}` is allowed only in <!-- set-version: keep -->
 `[[files]]` data, never in argv, env, paths or grants. A value that is
 exactly one reference keeps its type (`max_vms = "${config.max_boxes}"` is an
 integer); embedded references are text. `max_vms`, `max_cpus_per_vm`,
