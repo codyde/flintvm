@@ -258,10 +258,13 @@ pub fn prove_daemon(
 /// drops fdpass::Held prevents).
 fn close_passed_at_once() -> bool {
     #[cfg(feature = "test-hooks")]
-    if std::env::var("FLINTVM_PLUGIN_TEST_CLOSE_PASSED").is_ok_and(|v| v == "1") {
-        return true;
+    {
+        std::env::var("FLINTVM_PLUGIN_TEST_CLOSE_PASSED").is_ok_and(|v| v == "1")
     }
-    false
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        false
+    }
 }
 
 /// One line in the launcher's log (launchd's StandardOutPath/ErrorPath).
