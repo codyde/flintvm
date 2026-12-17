@@ -702,7 +702,7 @@ and expires; the project owner operates it.
 **Getting listed.** Publish your signed manifest at its stable HTTPS URL
 first (steps 1-5) and check that `flintvm plugin install URL --publisher-key
 RW… --plan` works from a clean Mac. Then open an issue on
-[github.com/codyde/flint](https://github.com/codyde/flint) with the name
+[github.com/codyde/flintvm](https://github.com/codyde/flintvm) with the name
 you want, the manifest URL and your publisher key, and how to reach you.
 The owner reviews it and runs `flintvm plugin index add NAME URL`, which
 verifies your manifest and pins your key; names are first come, first

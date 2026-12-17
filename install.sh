@@ -13,11 +13,10 @@
 #   FLINTVM_VERSION        version to install (default: the latest release)
 #   FLINTVM_PREFIX         install prefix (default: ~/.flintvm; bin/ and share/flintvm/)
 #   FLINTVM_INSTALL_FROM   local tarball path or URL instead of a release
-#   FLINTVM_REPO           GitHub repository (default: codyde/flint)
+#   FLINTVM_REPO           GitHub repository (default: codyde/flintvm)
 #   FLINTVM_RELEASE_BASE   full release download base URL (overrides FLINTVM_REPO)
 #   FLINTVM_DIST_URL       self-hosted distribution root serving `latest` and
-#                          `v<version>/<tarball>[.sha256]` (default below); set it
-#                          to `github` to use GitHub releases of FLINTVM_REPO instead
+#                          `v<version>/<tarball>[.sha256]` (default: github)
 #   FLINTVM_ALLOW_UNVERIFIED=1  accept a tarball with no .sha256 (not recommended)
 #   FLINTVM_NO_MODIFY_PATH=1   skip shell setup (automatic for ~/.flintvm only)
 #
@@ -36,14 +35,14 @@ for _v in VERSION PREFIX INSTALL_FROM REPO RELEASE_BASE DIST_URL ALLOW_UNVERIFIE
   fi
 done
 
-REPO="${FLINTVM_REPO:-codyde/flint}"
+REPO="${FLINTVM_REPO:-codyde/flintvm}"
 VERSION="${FLINTVM_VERSION:-}"
 PREFIX="${FLINTVM_PREFIX:-$HOME/.flintvm}"
 FROM="${FLINTVM_INSTALL_FROM:-}"
 ALLOW_UNVERIFIED="${FLINTVM_ALLOW_UNVERIFIED:-0}"
 NO_PATH="${FLINTVM_NO_MODIFY_PATH:-0}"
 RELEASE_BASE="${FLINTVM_RELEASE_BASE:-}"
-DIST_URL="${FLINTVM_DIST_URL-https://flint.hatchway.run/dist}"
+DIST_URL="${FLINTVM_DIST_URL-github}"
 [ "$DIST_URL" = "github" ] && DIST_URL=""
 
 usage() {

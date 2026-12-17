@@ -102,7 +102,7 @@ for path in tracked():
             nxt = re.search(r"^## \[", text[m.end():], re.M)
             end = m.end() + nxt.start() if nxt else len(text)
             top = text[m.start():end].replace(old, new)
-            link_new = f"[{new}]: https://github.com/codyde/flint/releases/tag/v{new}"
+            link_new = f"[{new}]: https://github.com/codyde/flintvm/releases/tag/v{new}"
             rest = text[end:]
             old_link = re.compile(r"(?m)^\[" + re.escape(old) + r"\]: .*$")
             if re.search(r"(?m)^\[" + re.escape(new) + r"\]:", rest):

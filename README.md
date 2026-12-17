@@ -110,7 +110,7 @@ no sudo and no Homebrew required:
 curl -fsSL https://flint.hatchway.run/install.sh | sh
 ```
 
-It checks your Mac, downloads the latest release tarball, verifies its sha256,
+It checks your Mac, downloads the [latest GitHub release](https://github.com/codyde/flintvm/releases/latest), verifies its SHA-256,
 installs into `~/.flintvm` (binaries in `~/.flintvm/bin`, guest assets in
 `~/.flintvm/share/flintvm`), and includes the ext4 tools. For zsh, bash or fish it
 announces and adds a PATH entry for new terminals. Paste its final line to
@@ -136,8 +136,8 @@ For direct Cargo builds, install e2fsprogs or run
 `bash scripts/build-e2fsprogs.sh target/share/flintvm` on the Mac.
 
 ```sh
-git clone https://github.com/codyde/flint
-cd flint
+git clone https://github.com/codyde/flintvm
+cd flintvm
 
 # guest agent (static aarch64-musl, reproducible)
 crates/flint-agent/scripts/build-agent.sh

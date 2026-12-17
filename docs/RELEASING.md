@@ -23,7 +23,7 @@ complete set:
 | `e2fsprogs-<version>.tar.xz` + `.sha256` | e2fsprogs GPL-2.0 corresponding source (also inside the tarball at `share/flintvm/`) |
 | `e2fsprogs-NOTICE` | Upstream e2fsprogs NOTICE (also inside the tarball) |
 | `RELEASE_NOTES.md` | User-facing notes; **must link** every corresponding-source file above |
-| `install.sh` (self-hosted directory) | Installer matching the release (default `FLINTVM_DIST_URL=https://flint.hatchway.run/dist`) |
+| `install.sh` (self-hosted directory) | Installer matching the release (GitHub by default; `FLINTVM_DIST_URL=https://flint.hatchway.run/dist` selects the mirror) |
 
 ## Build
 
