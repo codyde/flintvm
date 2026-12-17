@@ -2550,11 +2550,11 @@ mod tests {
         let (why, _) = stale_launcher("p", &svc(Some(older)), Some(&daemon(newer))).unwrap();
         assert!(
             why.starts_with("launcher older than flintvmd"),
-            "0.3.10 > 0.3.9: {why}"
+            "{newer} > {older}: {why}"
         );
         // flintvmd is the old one: restart it instead.
-        let (why, fix) = stale_launcher("p", &svc(Some("0.3.10")), Some(&daemon("0.3.9"))).unwrap();
-        assert!(why.contains("flintvmd 0.3.9 is older"), "{why}");
+        let (why, fix) = stale_launcher("p", &svc(Some(newer)), Some(&daemon(older))).unwrap();
+        assert!(why.contains(&format!("flintvmd {older} is older")), "{why}");
         assert_eq!(fix, "flintvm daemon restart");
         // No daemon (or a stopped service): judged against this flintvm only.
         assert!(stale_launcher("p", &svc(Some("0.0.1")), None).is_some());
