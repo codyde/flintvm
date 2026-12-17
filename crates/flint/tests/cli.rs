@@ -48,8 +48,11 @@ impl Fixture {
         }
     }
 
+    /// Every CLI call has a deadline: a hung `flintvm` fails its test
+    /// instead of stalling the suite.
     fn flintvm(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_flintvm"))
+        use std::process::Stdio;
+        let child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
             .args(args)
             .env("FLINTVM_DATA_DIR", self.dir.path())
             .env("FLINTVM_SOCKET", &self.socket)
@@ -58,8 +61,12 @@ impl Fixture {
             .env_remove("FLINTVM_VMM")
             .env_remove("FLINTVM_KERNEL")
             .env_remove("FLINTVM_ROOTFS")
-            .output()
-            .expect("run flintvm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run flintvm");
+        output_within(child, CLI_DEADLINE, &format!("flintvm {}", args.join(" ")))
     }
 
     fn client(&self) -> Client {
@@ -70,8 +77,53 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.client().shutdown();
+        // Never wait forever for the daemon to wind down: a stuck shutdown
+        // is reported and left behind, not a hung test process.
         if let Some(h) = self.daemon.take() {
-            let _ = h.join();
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            while !h.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                eprintln!("warning: the test daemon did not stop within 15 s; leaving it");
+            }
+        }
+    }
+}
+
+/// A whole-test deadline: if the test is still running after `limit`, kill
+/// every child process of this test binary and exit, so a hang can never
+/// stall CI (the per-call deadlines cover the usual cases; this covers the
+/// rest: fixture setup, joins, teardown).
+struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
+
+impl Watchdog {
+    fn arm(what: &'static str, limit: Duration) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+                // Not eprintln!: libtest captures that, and exiting loses it.
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{what} did not finish within {limit:?}: killing its processes and exiting"
+                );
+                let me = std::process::id().to_string();
+                let _ = Command::new("pkill").args(["-9", "-P", &me]).status();
+                std::process::exit(124);
+            }
+        });
+        Self(Some(tx))
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        // Disarm (also when the test panicked: the failure is reported).
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
         }
     }
 }
@@ -87,6 +139,10 @@ fn stderr(o: &Output) -> String {
 /// Hard per-child deadline: a hung `flintvm connect` fails the test with a
 /// clear message instead of stalling CI until the job timeout.
 const CHILD_DEADLINE: Duration = Duration::from_secs(10);
+/// Any other `flintvm` call (run, exec, fork, …).
+const CLI_DEADLINE: Duration = Duration::from_secs(60);
+/// A whole connect test.
+const TEST_DEADLINE: Duration = Duration::from_secs(120);
 
 /// `wait_with_output`, but SIGKILL the child and panic after `limit`.
 fn output_within(child: std::process::Child, limit: Duration, what: &str) -> Output {
@@ -125,6 +181,33 @@ fn connect_echo(f: &Fixture, payload: &[u8], what: &str) -> Output {
     stdin.write_all(payload).unwrap();
     drop(stdin);
     output_within(child, CHILD_DEADLINE, what)
+}
+
+/// Like `connect_echo`, but stdin is written from another thread while the
+/// echo is read (a payload bigger than the pipes would otherwise deadlock
+/// the harness itself).
+fn connect_echo_streamed(f: &Fixture, payload: &[u8], what: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flintvm"))
+        .args(["connect", "vm", "7000"])
+        .env("FLINTVM_DATA_DIR", f.dir.path())
+        .env("FLINTVM_SOCKET", &f.socket)
+        .env("FLINTVM_FAKE_VMM", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let data = payload.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+    });
+    let out = output_within(child, CHILD_DEADLINE, what);
+    let _ = writer.join();
+    out
 }
 
 fn code(o: &Output) -> i32 {
@@ -877,6 +960,10 @@ fn exec_detach_prints_pid() {
 
 #[test]
 fn connect_sequential_and_concurrent_echo_is_byte_exact() {
+    let _deadline = Watchdog::arm(
+        "connect_sequential_and_concurrent_echo_is_byte_exact",
+        TEST_DEADLINE,
+    );
     let f = std::sync::Arc::new(Fixture::new());
     let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -902,10 +989,44 @@ fn connect_sequential_and_concurrent_echo_is_byte_exact() {
     }
 }
 
+/// Many connects at once, each larger than every pipe and socket buffer on
+/// the way (stdin pipe, CLI → daemon socket, tunnel, fake guest, back), so
+/// each direction must keep flowing while the other is full: a half-close or
+/// wake-up lost anywhere shows up as a hang (caught by the deadlines).
+#[test]
+fn connect_concurrent_large_echo_is_byte_exact() {
+    let _deadline = Watchdog::arm("connect_concurrent_large_echo_is_byte_exact", TEST_DEADLINE);
+    let f = std::sync::Arc::new(Fixture::new());
+    let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let threads: Vec<_> = (0..16u32)
+        .map(|i| {
+            let f = std::sync::Arc::clone(&f);
+            std::thread::spawn(move || {
+                let payload: Vec<u8> = (0..512 * 1024u32)
+                    .map(|j| (j.wrapping_mul(31).wrapping_add(i * 7) % 251) as u8)
+                    .collect();
+                let out = connect_echo_streamed(&f, &payload, &format!("large connect {i}"));
+                assert!(out.status.success(), "stderr: {}", stderr(&out));
+                assert!(
+                    out.stdout == payload,
+                    "large {i}: {} of {} bytes back",
+                    out.stdout.len(),
+                    payload.len()
+                );
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
+
 /// Guard against per-process slowness on the connect path (a `flintvm
 /// connect` round trip against the fake VM takes a few ms).
 #[test]
 fn connect_round_trip_is_fast() {
+    let _deadline = Watchdog::arm("connect_round_trip_is_fast", TEST_DEADLINE);
     let f = Fixture::new();
     let out = f.flintvm(&["run", "-d", "--name", "vm", "alpine"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
