@@ -30,7 +30,7 @@ class Flintvm < Formula
     bin.install_symlink "flintvm-vmm" => "flint-vmm"
     # The binaries find these at <prefix>/share/flintvm.
     (share/"flintvm").install Dir["share/flintvm/*"]
-    doc.install "LICENSE", "NOTICE", "README.md"
+    doc.install "LICENSE", "NOTICE", "README.md", "THIRD_PARTY.md", "third_party"
     (prefix/"flint.entitlements").write <<~XML
       <?xml version="1.0" encoding="UTF-8"?>
       <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -124,9 +124,11 @@ checks the notices and file headers.
   upstream releases from crates.io (or git pins in `Cargo.lock`).
 - The dev-only dependency graph includes test-only crates (for example `fdt`);
   they are not shipped in the release binaries.
-- Transitive copyright notices inside crates.io sources are preserved inside
-  the crates themselves; binary distributions rely on the license texts and
-  this manifest. A full `cargo-about` HTML attribution bundle (license texts
-  for every crate) can be generated from `about.toml` for a release if desired.
+- `python3 scripts/rust-notices.py` collects top-level license and notice
+  files from both locked dependency graphs into the release's
+  `third_party/licenses/rust-dependencies.txt`. For packages missing these
+  files it uses the Apache-2.0 option where available or the pinned MIT
+  license copies described in THIRD_PARTY.md. This does not inspect every
+  source file for additional notices.
 - OCI guest images and the built-in `agent` image's Ubuntu packages are
   third-party works fetched at runtime, not redistributed by flintvm.

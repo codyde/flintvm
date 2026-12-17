@@ -16,6 +16,11 @@ missing() { echo "attribution-check: $*" >&2; fail=1; }
 [ -f third_party/licenses/ignition-NOTICE.txt ] || missing "upstream ignition NOTICE is missing"
 [ -f third_party/licenses/firecracker-NOTICE.txt ] || missing "upstream Firecracker NOTICE is missing"
 [ -f third_party/dependency-licenses.tsv ] || missing "dependency license list is missing"
+[ -s third_party/licenses/rust-dependencies.txt ] || missing "run python3 scripts/rust-notices.py"
+awk -F '\t' 'NR == FNR { seen[$0]=1; next }
+    FNR > 1 && !(($1 " " $2) in seen) { print "Missing crate notice: " $1, $2; bad=1 }
+    END { exit bad }' third_party/licenses/rust-dependencies.txt third_party/dependency-licenses.tsv \
+  || missing "regenerate Rust notices"
 [ -f docs/license-audit.md ] || missing "docs/license-audit.md is missing"
 [ -f about.toml ] || missing "about.toml (cargo-about config) is missing"
 

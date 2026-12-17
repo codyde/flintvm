@@ -16,6 +16,11 @@ restores, and copy-on-write forks. `flintvm run alpine` should feel like
 > `~/.flint` over automatically, and the old names keep working until 0.4.0. See
 > [Migrating from 0.1](CHANGELOG.md#migrating-from-01).
 
+The VMM builds directly on [ignition](https://github.com/vadika/ignition) by
+Vadim Likholetov and [libkrun](https://github.com/containers/libkrun).
+See [Acknowledgements](#acknowledgements) for the code lineage and [third-party
+notices](THIRD_PARTY.md) for license and source details.
+
 ## Why
 
 Containers are great until you need a kernel of your own, a different init, a

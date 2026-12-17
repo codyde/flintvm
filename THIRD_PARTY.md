@@ -34,7 +34,7 @@ attached separately) and as standalone assets next to the binary tarball
 ## Rust dependencies (linked into the binaries)
 
 The Rust dependency graphs of the main workspace and the guest-agent workspace
-contain 266 third-party crates. Every license expression is composed of
+contain 267 third-party crates. Every license expression is composed of
 permissive or notice-preserving licenses; there is no GPL/AGPL dependency in the
 shipped Rust binaries. The complete list (crate, version, license expression,
 repository) is in [third_party/dependency-licenses.tsv](third_party/dependency-licenses.tsv);
@@ -68,7 +68,14 @@ licenses and are not redistributed with flintvm. The built-in `agent` image is
 built from Ubuntu 24.04 and upstream packages at first use; its components keep
 their own licenses.
 
-## Files in this directory
+## Files under `third_party/`
+
+- `licenses/rust-dependencies.txt` — deduplicated crate notices. Regenerate with
+  `python3 scripts/rust-notices.py` after changing either Cargo lockfile.
+- `licenses/valuable-LICENSE.txt` and `licenses/rsqlite-vfs-LICENSE.txt` — MIT texts
+  omitted from the published crates, from the corresponding repository revisions
+  [valuable](https://github.com/tokio-rs/valuable/blob/9efc29b6e58cef28f6566a47aa7e142a55fead77/LICENSE)
+  and [sqlite-wasm-rs](https://github.com/Spxg/sqlite-wasm-rs/blob/3d8318430bacd7d6a1aafdf5b5e54fb0fee8d451/LICENSE).
 
 - `licenses/crosvm-LICENSE.txt` — BSD-3-Clause license for crosvm-derived
   virtio-fs code.
