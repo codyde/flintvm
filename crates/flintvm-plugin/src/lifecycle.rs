@@ -2545,7 +2545,9 @@ mod tests {
             "{why}"
         );
         assert_eq!(fix, "flintvm plugin restart p");
-        let (why, _) = stale_launcher("p", &svc(Some("0.3.9")), Some(&daemon("0.3.10"))).unwrap();
+        // Fixed versions (set-version must not touch them):
+        let (older, newer) = ("0.3.9", "0.3.10"); // set-version: keep
+        let (why, _) = stale_launcher("p", &svc(Some(older)), Some(&daemon(newer))).unwrap();
         assert!(
             why.starts_with("launcher older than flintvmd"),
             "0.3.10 > 0.3.9: {why}"

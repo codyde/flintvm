@@ -2042,9 +2042,11 @@ mod tests {
         );
         let e = err(&with_min(&full, "0.3.8")); // set-version: keep
         assert!(
-            e.message.contains("\"full\" egress needs flintvm 0.3.9"),
+            e.message.contains(&format!(
+                "\"full\" egress needs flintvm {FULL_EGRESS_SINCE}"
+            )),
             "{e}"
-        ); // set-version: keep
+        );
         check(&with_min(&full, FULL_EGRESS_SINCE)).unwrap();
         // full covers the lesser presets: a default of "llm" is fine.
         check(&with_min(
