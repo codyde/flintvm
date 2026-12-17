@@ -372,6 +372,54 @@ impl CliUi<'_> {
 }
 
 impl Ui for CliUi<'_> {
+    fn choose_image(
+        &mut self,
+        v: &flintvm_plugin::plan::PlanVms,
+    ) -> flintvm_plugin::Result<Option<String>> {
+        if !self.interactive() {
+            return Ok(None);
+        }
+        eprintln!("Guest images (publisher-declared capabilities):");
+        let choices = v.images.iter().chain(&v.alternatives).collect::<Vec<_>>();
+        for (n, image) in choices.iter().enumerate() {
+            let size = image
+                .size
+                .map(|n| format!(" · {n} bytes"))
+                .unwrap_or_default();
+            eprintln!(
+                "  {}. {}{}  {}",
+                n + 1,
+                escape(&image.id),
+                size,
+                escape(&image.capabilities.join(", "))
+            );
+        }
+        loop {
+            eprint!("Choose image [1], or q to cancel: ");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            if std::io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 || line.trim() == "q"
+            {
+                return Err(flintvm_plugin::Error::new(
+                    flintvm_plugin::error::code::CONSENT_DECLINED,
+                    "nothing was installed",
+                ));
+            }
+            if line.trim().is_empty() {
+                return Ok(None);
+            }
+            if let Some(i) = line
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| choices.get(n))
+            {
+                return Ok(Some(i.id.clone()));
+            }
+        }
+    }
+
     fn say(&mut self, msg: &str) {
         if !self.ctx.json && !self.ctx.quiet {
             eprintln!("{}", self.ctx.ui.dim(&escape(msg)));
@@ -401,7 +449,13 @@ impl Ui for CliUi<'_> {
             None => {
                 eprint!("{}", render::summary(plan, &style));
                 eprintln!("Plan digest {digest} (details: --plan)");
-                Ok(self.ask("Install and enable at login?"))
+                Ok(
+                    self.ask(if plan.vms.as_ref().is_some_and(|v| !v.images.is_empty()) {
+                        "Prepare images, install and enable at login?"
+                    } else {
+                        "Install and enable at login?"
+                    }),
+                )
             }
             Some(grants) => {
                 eprintln!(
@@ -409,6 +463,9 @@ impl Ui for CliUi<'_> {
                     escape(&plan.plugin.name),
                     escape(&plan.plugin.version)
                 );
+                if plan.vms.as_ref().is_some_and(|v| !v.images.is_empty()) {
+                    eprint!("{}", render::summary(plan, &style));
+                }
                 for g in grants {
                     eprintln!("  + {}", escape(g));
                 }

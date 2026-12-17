@@ -450,7 +450,7 @@ pub fn resolve(
             releases: Some(&releases),
         };
         verified = stage::stage_all(
-            &m.artifacts,
+            &plan.selected_artifacts(m),
             fetcher,
             dir.path(),
             &sources,

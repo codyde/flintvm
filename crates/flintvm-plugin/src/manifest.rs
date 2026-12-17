@@ -206,6 +206,9 @@ pub struct Artifact {
     /// artifacts (downloads stop at it when present); required when
     /// compressed.
     pub size: Option<u64>,
+    /// Publisher claims, not runtime attestations. Guest images only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     /// `zstd`: the URL serves a zstd stream of the file. Then
     /// `download_sha256` and `download_size` pin the compressed bytes.
     #[serde(default)]
@@ -354,6 +357,9 @@ pub struct Flintvmd {
     pub max_total_mem_mib: toml::Value,
     #[serde(default)]
     pub images: Vec<String>,
+    /// Select exactly one image through a signed enum setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_setting: Option<String>,
     #[serde(default)]
     pub egress: Vec<String>,
     /// Largest disk (GiB) a create may ask for; VM disks grow to it at boot.
@@ -907,6 +913,20 @@ fn hex64(field: &str, v: &str) -> Result<()> {
 
 fn validate_artifact(f: &str, a: &Artifact) -> Result<()> {
     id(&format!("{f}.id"), &a.id)?;
+    if !a.capabilities.is_empty() {
+        let field = format!("{f}.capabilities");
+        if a.kind != ArtifactKind::GuestExt4 {
+            return Err(Error::field(
+                &field,
+                "only guest images declare capabilities",
+            ));
+        }
+        bounded(&field, &a.capabilities, MAX_LIST)?;
+        unique(&field, a.capabilities.iter().map(String::as_str))?;
+        for capability in &a.capabilities {
+            id(&field, capability)?;
+        }
+    }
     let want = match a.kind {
         ArtifactKind::Executable => Some(HOST_TARGET),
         ArtifactKind::GuestExt4 => Some(GUEST_TARGET),
@@ -1531,6 +1551,20 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
             return Err(Error::field(
                 "flintvmd.defaults.disk_gib",
                 "must not exceed flintvmd.max_disk_gib",
+            ));
+        }
+    }
+    if let Some(key) = &d.image_setting {
+        let field = "flintvmd.image_setting";
+        unique("flintvmd.images", d.images.iter().map(String::as_str))?;
+        let valid = m
+            .config
+            .get(key)
+            .is_some_and(|s| s.kind == SettingType::Enum && s.values.as_ref() == Some(&d.images));
+        if !valid || d.defaults.as_ref().is_some_and(|d| d.image.is_some()) {
+            return Err(Error::field(
+                field,
+                "use an enum matching images in order, without defaults.image",
             ));
         }
     }

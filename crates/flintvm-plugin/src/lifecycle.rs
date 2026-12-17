@@ -80,6 +80,10 @@ impl Machine {
 
 /// How the lifecycle talks to the person running it.
 pub trait Ui {
+    /// A profile choice is not consent. Rebuild the complete plan before asking.
+    fn choose_image(&mut self, _vms: &plan::PlanVms) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn say(&mut self, msg: &str);
     /// Show the plan (and, for upgrades, what is new) and ask. Return
     /// `Err(consent_required)` when nobody can be asked.
@@ -206,16 +210,18 @@ fn values_of(p: &Plan) -> BTreeMap<String, String> {
 fn stage_release(
     layout: &Layout,
     r: &Resolved,
+    plan: &Plan,
     fetcher: &dyn Fetch,
     ui: &mut dyn Ui,
 ) -> Result<()> {
     let m = &r.manifest;
+    let artifacts = plan.selected_artifacts(m);
     let dir = layout.release(m.release);
     if dir.is_dir() {
         let ok = std::fs::read(dir.join("manifest.toml"))
             .map(|b| crate::trust::sha256_hex(&b) == r.manifest_sha256)
             .unwrap_or(false)
-            && m.artifacts
+            && artifacts
                 .iter()
                 .all(|a| fsx::sha256_file(&dir.join(&a.id)).is_ok_and(|h| h == a.sha256));
         if ok {
@@ -238,7 +244,7 @@ fn stage_release(
         releases: Some(&releases),
     };
     stage::stage_all(
-        &m.artifacts,
+        &artifacts,
         fetcher,
         &staging,
         &sources,
@@ -252,7 +258,7 @@ fn stage_release(
         },
     )?;
     use std::os::unix::fs::PermissionsExt;
-    for a in &m.artifacts {
+    for a in &artifacts {
         std::fs::set_permissions(
             staging.join(&a.id),
             std::fs::Permissions::from_mode(a.file_mode()),
@@ -270,7 +276,7 @@ fn stage_release(
     if let Ok(d) = std::fs::File::open(layout.releases()) {
         let _ = d.sync_all();
     }
-    stage::forget_downloads(&cache, &m.artifacts);
+    stage::forget_downloads(&cache, &artifacts);
     Ok(())
 }
 
@@ -307,9 +313,16 @@ fn daemon(mc: &Machine) -> flint_client::Client {
 
 /// Register the plan's guest images with flintvmd by digest, for this
 /// installation. Only the manager does this; plugins can't import images.
-fn register_images(mc: &Machine, layout: &Layout, p: &Plan, installation: &str) -> Result<()> {
+fn register_images(
+    mc: &Machine,
+    layout: &Layout,
+    p: &Plan,
+    installation: &str,
+    ui: &mut dyn Ui,
+) -> Result<()> {
     let Some(v) = &p.vms else { return Ok(()) };
     for img in &v.images {
+        ui.say(&format!("Registering verified guest image {}", img.id));
         let path = layout.release(p.plugin.release).join(&img.id);
         daemon(mc)
             .plugin_image(&flint_api::PluginImageRequest {
@@ -650,8 +663,20 @@ fn install_locked(
     let receipt = store.receipt(&m.name)?;
     let journal = store.journal(&m.name)?;
     let installed = state::check_receipt(m, &r.key, &r.manifest_sha256, receipt.as_ref())?;
-    let explicit: BTreeMap<String, String> = req.sets.iter().cloned().collect();
+    let mut explicit: BTreeMap<String, String> = req.sets.iter().cloned().collect();
 
+    if let Some(rc) = &receipt
+        && let Some(key) = m.flintvmd.as_ref().and_then(|d| d.image_setting.as_ref())
+        && explicit
+            .get(key)
+            .is_some_and(|v| rc.values.get(key) != Some(v))
+        && matches!(installed, Installed::SameRelease { .. })
+    {
+        return Err(Error::field(
+            "flintvmd.image_setting",
+            "cannot switch the guest image during repair; uninstall before choosing a different profile",
+        ));
+    }
     // Where to start, and with which identity.
     let (installation, mut outputs, mut step, outcome) = match (&installed, &receipt, &journal) {
         (Installed::Upgrade { from_version, .. }, Some(_), _) => {
@@ -729,7 +754,7 @@ fn install_locked(
         ),
     };
 
-    let values: Vec<(String, String)> = match &receipt {
+    let mut values: Vec<(String, String)> = match &receipt {
         Some(rc) => settings_pairs(&rc.values)
             .into_iter()
             .filter(|(k, _)| !explicit.contains_key(k))
@@ -747,6 +772,28 @@ fn install_locked(
         &explicit,
         &outputs,
     )?;
+    if accept_digest.is_none()
+        && receipt.is_none()
+        && journal.is_none()
+        && let Some(vms) = &p.vms
+        && let Some(key) = &vms.image_setting
+        && !explicit.contains_key(key)
+        && !vms.alternatives.is_empty()
+        && let Some(choice) = ui.choose_image(vms)?
+    {
+        explicit.insert(key.clone(), choice.clone());
+        values.push((key.clone(), choice));
+        p = plan_for(
+            mc,
+            m,
+            &r.key,
+            r.source(),
+            installed.clone(),
+            &values,
+            &explicit,
+            &outputs,
+        )?;
+    }
     let digest = p.consent.digest();
 
     // Consent, unless this resume already has it for exactly this digest.
@@ -805,7 +852,7 @@ fn install_locked(
     advance(&mut j, Step::Consented)?;
     crash_at("consented");
 
-    stage_release(layout, r, fetcher, ui)?;
+    stage_release(layout, r, &p, fetcher, ui)?;
     advance(&mut j, Step::Staged)?;
     crash_at("staged");
 
@@ -833,7 +880,7 @@ fn install_locked(
     crash_at("enrolled");
 
     configure(mc, layout, &p)?;
-    register_images(mc, layout, &p, &installation)?;
+    register_images(mc, layout, &p, &installation, ui)?;
     advance(&mut j, Step::Configured)?;
     crash_at("configured");
 
@@ -904,6 +951,7 @@ fn install_locked(
 fn repair(mc: &Machine, rc: &Receipt, ui: &mut dyn Ui) -> Result<InstallSummary> {
     let inst = load_installed(mc, rc)?;
     let layout = mc.store().layout(&rc.name);
+    register_images(mc, &layout, &inst.plan, &rc.installation, ui)?;
     configure(mc, &layout, &inst.plan)?;
     let mut started = Vec::new();
     for a in &inst.plan.agents {
@@ -1134,7 +1182,7 @@ pub fn upgrade(
         updated_at: now,
     };
     store.write_journal(&j)?;
-    stage_release(&layout, &r, fetcher, ui)?;
+    stage_release(&layout, &r, &p, fetcher, ui)?;
     j.step = Step::Staged;
     store.write_journal(&j)?;
 
@@ -1165,7 +1213,7 @@ pub fn upgrade(
         crate::hooks::fail_at("upgrade-configure")?;
         configure(mc, &layout, &p)?;
         crate::hooks::fail_at("upgrade-images")?;
-        register_images(mc, &layout, &p, &inst)?;
+        register_images(mc, &layout, &p, &inst, ui)?;
         let mut rc = old_receipt.clone();
         rc.version = m.version.clone();
         rc.release = m.release;
@@ -1195,7 +1243,7 @@ pub fn upgrade(
             let mut back = old_receipt.clone();
             let restored = (|| -> Result<()> {
                 configure(mc, &layout, &old.plan)?;
-                register_images(mc, &layout, &old.plan, &inst)?;
+                register_images(mc, &layout, &old.plan, &inst, ui)?;
                 store.write_receipt(&back)?;
                 activate(mc, &layout, &old.plan)
             })();
@@ -1350,6 +1398,16 @@ fn set_locked(
         &rc.outputs,
     )?;
     let new_values = values_of(&p);
+    // Only the installed profile was staged. Reject a change before revoking
+    // grants or stopping services, rather than trying to use a missing disk.
+    if let Some(key) = m.flintvmd.as_ref().and_then(|d| d.image_setting.as_ref())
+        && values_of(&old.plan).get(key) != new_values.get(key)
+    {
+        return Err(Error::field(
+            "flintvmd.image_setting",
+            "uninstall and reinstall to select another guest image profile",
+        ));
+    }
     let changed: BTreeMap<String, (String, String)> = new_values
         .iter()
         .filter_map(|(k, v)| {
@@ -1412,7 +1470,7 @@ fn set_locked(
             .cloned()
             .collect()
     };
-    let apply = |from: &Plan, to: &Plan, receipt: &Receipt| -> Result<()> {
+    let apply = |from: &Plan, to: &Plan, receipt: &Receipt, ui: &mut dyn Ui| -> Result<()> {
         let (stop, start) = (by_service(from), by_service(to));
         for a in stop.iter().rev() {
             mc.launchd.bootout(&a.label)?;
@@ -1421,7 +1479,7 @@ fn set_locked(
             revoke_daemon(mc, from, &inst);
         }
         configure(mc, &layout, to)?;
-        register_images(mc, &layout, to, &inst)?;
+        register_images(mc, &layout, to, &inst, ui)?;
         store.write_receipt(receipt)?;
         for a in &start {
             restart_job(mc, &layout, a)?;
@@ -1446,13 +1504,13 @@ fn set_locked(
     ));
     if let Err(e) = (|| {
         crate::hooks::fail_at("set-apply")?;
-        apply(&old.plan, &p, &next)
+        apply(&old.plan, &p, &next, ui)
     })() {
         ui.say(&format!(
             "Applying failed ({}); restoring the previous settings",
             e.message
         ));
-        let restored = apply(&p, &old.plan, rc);
+        let restored = apply(&p, &old.plan, rc, ui);
         let mut back = rc.clone();
         if restored.is_err() {
             back.state = InstallState::Failed;
