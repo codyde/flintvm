@@ -22,6 +22,19 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 - **Network policy `host:none`** closes the gateway (the host's loopback) in
   `full` mode except for `host:PORT` items.
 
+### Changed
+
+- **SHA-256 uses the ARMv8 instructions on Apple silicon** (`sha2`'s `asm`
+  feature, runtime-detected; adds `sha2-asm`, MIT). Staging a 5 GiB plugin
+  image (1 GiB of data, 98 MiB zstd) on an M1: 18 s → 5.5 s; flintvmd's
+  image registration and every other hash speed up the same way.
+
+### Fixed
+
+- Connecting to a guest port where nothing listens could fail as
+  `NotConnected` (macOS) or `BrokenPipe` (Linux) instead of "is the guest
+  agent listening?", when the VMM's close beat the handshake write.
+
 ## [0.3.8] - 2026-12-16
 
 ### Added
