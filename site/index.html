@@ -427,6 +427,9 @@
           display: none;
         }
       }
+      @media (max-width: 460px) {
+        header nav .repo { display: none; }
+      }
       @media (max-width: 360px) {
         nav {
           gap: 8px;
@@ -1024,6 +1027,7 @@
         ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.3.9</small></a
       ><nav
         ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
+        ><a class="repo" href="https://github.com/codyde/flintvm" target="_blank" rel="noopener">GitHub ↗</a
         ><a class="gh" href="#install">Install</a></nav
       ></header
     ><main
@@ -1674,6 +1678,7 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
         ><a href="#top" class="logo"
           ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm</a
         ><span class="credits">flintvm extends Vadim Likholetov’s <a href="https://github.com/vadika/ignition">ignition</a> VMM. Its HVF and virtio-fs code builds on <a href="https://github.com/containers/libkrun">libkrun</a> and <a href="https://github.com/google/crosvm">crosvm</a>.<br />Firecracker kernel configuration · rust-vmm · smoltcp · Linux and e2fsprogs tools (GPL-2.0)</span
+        ><a href="https://github.com/codyde/flintvm" target="_blank" rel="noopener">GitHub ↗</a
         ><a href="#top">Back to top ↑</a><span class="license">Apache-2.0</span></footer
       ></div
     ><div id="status" role="status"></div
