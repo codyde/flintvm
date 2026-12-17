@@ -176,9 +176,23 @@ impl AgentClient {
             wr.set_read_timeout(Some(t))?;
             wr.set_write_timeout(Some(t))?;
         }
-        writeln!(wr, "CONNECT {port}")
-            .map_err(|e| io::Error::new(e.kind(), format!("handshake write: {e}")))?;
-        wr.flush()?;
+        // The VMM drops the connection when nothing listens on the guest
+        // port; if that happens before this write, it fails (EPIPE on Linux,
+        // ENOTCONN on macOS once the peer is gone) instead of the read below
+        // seeing EOF. Same meaning, same error.
+        let aborted = |e: io::Error| match e.kind() {
+            io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected => io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!(
+                    "vsock UDS closed during CONNECT {port}: {e} (is the guest agent listening?)"
+                ),
+            ),
+            k => io::Error::new(k, format!("handshake write: {e}")),
+        };
+        writeln!(wr, "CONNECT {port}").map_err(aborted)?;
+        wr.flush().map_err(aborted)?;
         let mut rd = BufReader::new(wr.try_clone()?);
         let mut line = String::new();
         let n = match rd.read_line(&mut line) {
@@ -716,6 +730,8 @@ mod tests {
             let (s, _) = listener.accept().unwrap();
             drop(s); // VMM behaviour when no guest listener exists
         });
+        // The close may land before or after the handshake write; both are
+        // reported the same way (this flaked as NotConnected on macOS).
         let err = match AgentClient::connect(&path) {
             Ok(_) => panic!("expected the handshake to fail"),
             Err(e) => e,
