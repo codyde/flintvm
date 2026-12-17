@@ -4,92 +4,50 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Fork studies · flintvm</title>
+<title>flintvm · Animation preview</title>
 <link rel="icon" href="/favicon.svg">
 <style>
-*{box-sizing:border-box}
-body{margin:0;background:#ff5c23;color:#191814;font:16px/1.45 Arial,sans-serif}
-main{max-width:1320px;width:92%;margin:auto}
-header,nav,.controls,.readout{display:flex;align-items:center;gap:16px}
-header{padding:20px 0;border-bottom:1px solid #19181450;justify-content:space-between}
-header a{font:bold 27px Arial;letter-spacing:-1.5px;display:flex;align-items:center;gap:8px}
-a{color:inherit;text-decoration:none}
-header span,.eyebrow,.readout,.controls{font:13px/1.5 Menlo,Consolas,monospace}
-.stage{display:grid;grid-template-columns:40% 60%;align-items:center;min-height:76vh}
-section{padding:30px 0}
-h1{font:normal clamp(48px,5.8vw,84px)/1 Georgia,serif;letter-spacing:-.06em;margin:18px 0}
-p{font-size:19px;max-width:36ch;min-height:4.5em;margin:0 0 34px}
-nav{align-items:stretch;flex-direction:column;gap:0;max-width:370px}
-nav a{padding:14px 12px;display:flex;align-items:center;gap:18px;border-top:1px solid #19181460;font-weight:bold}
-nav a:last-child{border-bottom:1px solid #19181460}
-nav a:before{content:attr(data-key);font:14px monospace}
-nav a:hover{background:#ffffff24}
-nav a[aria-current]{background:#191814;color:#fff9ea;border-radius:4px}
-nav a[aria-current]:after{content:"→";margin-left:auto}
-figure{margin:0;min-width:0;padding:12px 0}
-svg.machine{width:100%;display:block;max-height:70vh}
-.cell{fill:url(#face);stroke:#77736c;color:#181714}
+#preview{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;padding:16px;background:#fffbf1;font:13px/1.5 monospace}
+#preview a,#preview button{font:inherit;color:inherit;padding:6px;border:none;background:transparent;cursor:pointer;text-decoration:none}
+#preview a[aria-current]{background:#191814;color:#fff9ea;border-radius:4px}
+#preview input{width:min(25vw,240px);accent-color:#191814;cursor:pointer}
+#preview button:hover,#preview a:hover{text-decoration:underline}
+@media(max-width:600px){#preview{gap:4px;padding:8px}#preview input{width:40vw}}
 .cell.on{fill:var(--tone);stroke:#fff6; color:#fff9d8}
 .cell.hot{fill:#fff5cd;stroke:white;color:var(--tone)}
-.flags text{font:bold 21px monospace;fill:currentColor;text-anchor:middle}
-.readout,.controls{margin:auto;width:min(94%,495px)}
-.readout{background:#191814;border-radius:5px;color:#fffbef;padding:12px 16px;justify-content:space-between}
-output{color:#ff955e;white-space:nowrap}
-.controls{padding:14px 0;gap:12px}
-input{min-width:0;flex:1;accent-color:#191814;cursor:pointer}
-button{background:none;border:none;cursor:pointer;font:inherit;color:inherit;padding:4px}
-button:hover{text-decoration:underline}
-#play{width:6ch}
-@media(max-width:800px){
-  .stage{display:flex;flex-direction:column;align-items:stretch}
-  section{padding:18px 0 0}h1{font-size:42px;margin:6px 0 12px}
-  p{font-size:16px;max-width:none;min-height:3em;margin-bottom:16px}
-  nav{flex-direction:row;max-width:none}nav a{flex:1;padding:10px 4px;font-size:14px;justify-content:center;border-bottom:1px solid #19181460}
-  nav a:before,nav a[aria-current]:after{display:none}
-  header{padding:12px 0}.readout{font-size:12px;gap:6px;padding:10px;width:100%}
-  .controls{width:100%}
-}
+.flags text{text-anchor:middle}
 </style>
 </head>
-<body>
-<main>
-  <header><a href="/"><img src="/favicon.svg" width="30" alt="">flintvm</a><span>FLEET / MOTION STUDIES</span></header>
-  <div class="stage">
-    <section>
-      <div class="eyebrow">04 TIERS &nbsp; / &nbsp; 128 VMs</div>
-      <h1></h1><p></p>
-      <nav aria-label="Choose a fork animation">
-        <a href="#burst" data-key="01">Big bang</a>
-        <a href="#sweep" data-key="02">Tier sweep</a>
-        <a href="#tree" data-key="03">Chain reaction</a>
-      </nav>
-    </section>
-    <figure>
-      <div id="art"></div>
-      <div class="readout"><span id="action"></span><output></output></div>
-      <div class="controls">
+<body id="top">
+<div id="preview" role="group" aria-label="Animation preview">
+        <a href="#burst">A · Burst</a>
+        <a href="#sweep">B · Sweep</a>
+        <a href="#tree">C · Chain</a>
         <button id="play">Pause</button>
         <input type="range" min="0" max="14000" step="10" value="0" aria-label="Animation time">
         <button id="slow" aria-pressed="false">1×</button>
         <button id="reset">↺ Replay</button>
-      </div>
-    </figure>
-  </div>
-</main>
+</div>
 <script type="module">
 const $ = s => document.querySelector(s)
-const studies = {
-  burst: ['Big bang.', 'One warm VM seeds four tiers. Watch the same snapshot fan out across the entire machine in three expanding waves.'],
-  sweep: ['Tier sweep.', 'Each workspace takes a turn. Follow 31 copies from a single parent before the next tier starts its own fork.'],
-  tree: ['Chain reaction.', 'Each new VM becomes a parent. Four independent trees double in size with every generation until all 128 slots are full.'],
-}
-// Reuse the real homepage illustration without executing the homepage scripts.
+// Reuse the homepage verbatim, but leave its animation driver inactive.
 const html = await (await fetch('../')).text()
-const machine = new DOMParser().parseFromString(html,'text/html').querySelector('.machine')
-machine.removeAttribute('aria-labelledby')
-machine.querySelector('.ring').remove()
-machine.setAttribute('aria-label','Illustration of virtual machines forking into four tiers')
-$('#art').append(machine)
+const home = new DOMParser().parseFromString(html,'text/html')
+home.querySelectorAll('script').forEach(el=>el.remove())
+home.querySelectorAll('a[href]').forEach(a=>{
+  if(!a.getAttribute('href').startsWith('#')) a.href=new URL(a.getAttribute('href'),location.origin)
+})
+document.head.prepend(...home.querySelectorAll('style'))
+document.body.prepend(...home.body.children)
+$('.hero').after($('#preview'))
+document.querySelectorAll('.cmd button').forEach(button=>{
+  button.onclick=async()=>{
+    await navigator.clipboard.writeText(button.previousElementSibling.textContent)
+    button.classList.add('done')
+    setTimeout(()=>button.classList.remove('done'),1800)
+  }
+})
+const machine = $('.machine')
 const tiles = [...machine.querySelectorAll('.cell')].map(el => ({
   el, x:+el.getAttribute('x'), y:+el.getAttribute('y')
 }))
@@ -154,9 +112,8 @@ function fork(p,from,at,duration,color,height) {
   }
 }
 function setup(){
-  mode = Object.hasOwn(studies,location.hash.slice(1)) ? location.hash.slice(1) : 'burst'
-  ;[$('h1').textContent,$('p').textContent]=studies[mode]
-  document.querySelectorAll('nav a').forEach(el=>{
+  mode = ['burst','sweep','tree'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'burst'
+  document.querySelectorAll('#preview a').forEach(el=>{
     if(el.hash==='#'+mode) el.setAttribute('aria-current','page')
     else el.removeAttribute('aria-current')
   })
@@ -219,10 +176,12 @@ function draw(){
     }
   }
   const action=cues.findLast(([at])=>time>=at)[1]
-  if($('#action').textContent!==action) $('#action').textContent=action
-  const label=`${total} VM${total===1?'':'s'}`
-  if($('output').value!==label) $('output').value=label
-  $('input').value=time
+  const command=action.startsWith('$ ') ? action.slice(2) : time<1000 ? 'flintvm workspace create web' : time<9360 ? 'flintvm workspace fork web -n 3' : 'flintvm ls'
+  if($('#fleet-cmd').textContent!==command) $('#fleet-cmd').textContent=command
+  const op=action.startsWith('$ ') ? 'fork 31 workers' : action
+  if($('#fleet-op').textContent!==op) $('#fleet-op').textContent=op
+  if(+$('#count').textContent!==total) $('#count').textContent=total
+  $('#preview input').value=time
   $('#play').textContent=running?'Pause':'Play'
 }
 function frame(now){
@@ -235,13 +194,15 @@ function frame(now){
 }
 $('#play').onclick=()=>{running=!running;draw()}
 $('#reset').onclick=()=>{running=true;time=0;draw()}
-$('input').oninput=e=>{running=false;time=+e.target.value;draw()}
+$('#preview input').oninput=e=>{running=false;time=+e.target.value;draw()}
 $('#slow').onclick=e=>{
   speed=speed===1 ? .5 : 1
   e.target.textContent=`${speed}×`
   e.target.setAttribute('aria-pressed',speed!==1)
 }
-window.addEventListener('hashchange',setup)
+window.addEventListener('hashchange',()=>{
+  if([...document.querySelectorAll('#preview a')].some(a=>a.hash===location.hash)) setup()
+})
 setup()
 requestAnimationFrame(frame)
 </script>
