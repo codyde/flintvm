@@ -38,7 +38,7 @@ Accepted license identifiers in `about.toml`:
 
 ## Results
 
-- **266 third-party crates** across the two workspaces (deduplicated). Full
+- **267 third-party crates** across the two workspaces (deduplicated). Full
   list: [third_party/dependency-licenses.tsv](../third_party/dependency-licenses.tsv).
 - **No GPL, AGPL or LGPL-only crate is linked.** Every dual/triple-licensed
   crate offers a permissive option that flintvm relies on.
@@ -74,6 +74,7 @@ Accepted license identifiers in `about.toml`:
 | `r-efi` | 5.3.0, 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | We rely on the MIT/Apache option; no LGPL code is linked under LGPL terms. |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Unicode data license notice required (preserved in crate sources). |
 | `zlib-rs`, `miniz_oxide`, `ryu`, `dunce`, `zstd-sys` | — | Zlib / BSL-1.0 / CC0-1.0 / BSD-2-Clause / BSD-3-Clause | Permissive, attribution preserved in `third_party/dependency-licenses.tsv` and crate sources. |
+| `sha2-asm` | 0.6.4 | MIT | Enabled through `sha2`'s `asm` feature: SHA-256 with the ARMv8 crypto instructions (runtime-detected), for hashing multi-GiB plugin guest images. RustCrypto. |
 | `minisign-verify` | 0.3.2 | MIT | Plugin manifest/index signature verification in `crates/flintvm-plugin` (linked into `flintvm`). No dependencies. |
 | `plist`, `quick-xml`, `time`, `toml`, `semver` | 1.10.5, 0.42.0, 0.3.55, 1.2.3, 1.0.28 | MIT / MIT OR Apache-2.0 | Plugin plans: LaunchAgent property lists, manifest parsing, version checks (`crates/flintvm-plugin`). |
 | `minisign` (+ `scrypt`, `salsa20`, `pbkdf2`, `hmac`, `ct-codecs`, `rpassword`, `rtoolbox`) | 0.11.0 | MIT / Apache-2.0 / MIT OR Apache-2.0 | **Test and publisher tooling only** (`flintvm-plugin` feature `fixtures`: key generation and signing for fixtures). Not linked into shipped binaries. |
