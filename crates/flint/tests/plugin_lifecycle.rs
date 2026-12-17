@@ -1912,7 +1912,7 @@ fn end_stress_daemon(external: Option<std::process::Child>, log_path: &Path) {
 /// instead of downloading it again.
 fn compressed_file_artifacts_resume_and_are_reused() {
     // The manifest needs flintvm 0.3.8 or newer (the floor, not this tree's // set-version: keep
-    // version, which a release in preparation may not have reached). // set-version: keep
+    // version, which a release in preparation may not have reached).
     // SAFETY: the harness runs tests one at a time.
     unsafe {
         std::env::set_var(
