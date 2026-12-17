@@ -96,6 +96,7 @@ grants nothing".
 | `Remote` | host network destinations the programs declare, where flintvm downloads from, loopback listeners. Declarations, not a firewall |
 | `Reports` / `Config` | what the plugin reports to its service and which config documents its service may push |
 | `Downloads` | every artifact: kind, installed size and SHA-256, mode for `file` artifacts (and whether that makes it executable on this Mac), and for compressed ones the download's size and SHA-256 as well; the summary shows the total download and installed sizes |
+| `Internet` | shown only when the plugin is granted `full` egress: "boxes this plugin creates can reach the whole internet (not your LAN or this Mac)" |
 | `VMs` | the flintvmd operations granted, VM/CPU/memory ceilings, images by digest, guest ports, egress presets |
 | `Keys` | each Keychain item, who writes it and who may read it |
 | `Settings` | each setting's value and where it came from (default, local hostname, `--set`) |
@@ -316,6 +317,23 @@ plan says "boxes can reach host port 11435 on this Mac", and an upgrade that
 adds or changes a port asks again. If an upgrade drops a port, boxes and
 snapshots created with it are refused at start and fork until the plugin
 recreates them. Needs flintvm 0.3.2 or newer (`min_flintvm = "0.3.2"`).
+
+By default a plugin's boxes reach only the `dev` allowlist (package
+registries and git hosts) or `llm`, or nothing. A plugin whose boxes need the
+open internet (a browser in the box, say) declares `egress = ["full", …]`
+under `[flintvmd]`. That is a grant you consent to: the plan shows an
+`Internet` row, "boxes this plugin creates can reach the whole internet (not
+your LAN or this Mac)", and an upgrade that adds it asks again (or needs
+`--accept-plan-digest`). `full` covers the other presets, so its boxes may
+also be created with `dev`, `llm` or `none`. It is the internet only: the
+LAN, link-local, metadata and loopback ranges stay blocked, and this Mac is
+reachable only on the plugin's declared `host_ports` (flintvmd gives these
+boxes the policy `full,host:none`; your own VMs' `full` is unchanged). If an
+upgrade drops the grant, boxes and snapshots the plugin made with it are
+refused at start and fork; boxes you adopted into the plugin are not
+affected. Needs flintvm and flintvmd 0.3.9 or newer (`min_flintvm =
+"0.3.9"`); restart flintvmd after upgrading (`flintvm daemon restart`), or an
+older one refuses the plugin's session. <!-- set-version: keep -->
 
 * `flintvm plugin rm NAME` ends the plugin's daemon access at once and lists
   the VMs it leaves behind; they stay until you remove them.
@@ -553,7 +571,7 @@ uses every table. The rules:
 | `[auth]` | `kind = "delegated-device-v1"`, `artifact`, `login_args`, `revoke_args`, `origin` (bare https origin, also listed in `host_outbound`), `scopes`, `timeout_seconds` (30-1800), `outputs` (`slug` or `sha256-list`) |
 | `[[credentials]]` | `id`, `writer` (`"auth"` or a service), `readers` (services; `[]` means stored only) |
 | `[permissions]` | `host_outbound` (`host:port`), `inbound` (`127.0.0.1:PORT` only), `reports`, `remote_config`, `reload` (services) |
-| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (1-64), `max_cpus_per_vm` (1-16), `max_total_mem_mib` (128-1048576), optional `max_disk_gib` (1-4096: the largest disk a create may ask for), each an integer or `"${config.KEY}"` (see References), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`; never `full`), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
+| `[flintvmd]` | `service`, `scope = "owned"`, `operations` (closed list, see below), `events`, `guest_vsock_ports` (never 5252), `guest_tcp_ports`, `forward` (`127.0.0.1:auto\|PORT:GUEST`), `max_vms` (1-64), `max_cpus_per_vm` (1-16), `max_total_mem_mib` (128-1048576), optional `max_disk_gib` (1-4096: the largest disk a create may ask for), each an integer or `"${config.KEY}"` (see References), optional `host_ports` (up to 16 TCP ports on the Mac's loopback that boxes may reach as `10.0.2.2:PORT`), `images` (guest-ext4 artifact IDs), `egress` (`none`, `dev`, `llm`, and from 0.3.9 `full`: the whole internet, not the LAN or this Mac, a consented grant that covers the others; see "VMs a plugin manages"), optional `[flintvmd.defaults]` (`image`, `egress`, `env`, `disk_gib`: the disk size for creates that don't say; without `max_disk_gib` it is also the cap) |
 | `[[files]]` | `path` under `config/` (no `..`, hidden or empty segments), `format` (`toml` or `json`), `mode` (`0600` default; no execute or group/other write), `data` (a table; flintvm serializes it) |
 | `[[services]]` | `id`, `artifact` (an executable), `after`, `args` (≤64), `env` (≤32 uppercase keys), `restart`, `throttle_seconds`, `health` |
 | `[upgrade]` | `strategy` (`drain-and-replace` or `stop-and-replace`), `drain_seconds`, `retain_previous` (0-3), `state_schema` |
@@ -582,8 +600,9 @@ environment lookup and no nesting.
 hostnames (use punycode), control or invisible characters in anything that
 reaches argv, env or files, env keys such as `PATH`, `HOME`, `DYLD_*`,
 `LD_*`, `FLINTVM_*` or `*_SOCKET`, files outside `config/`, non-loopback
-listeners or forwards, raw access to the guest agent port, `full` guest
-egress, install hooks.
+listeners or forwards, raw access to the guest agent port, guest access to
+the LAN or to this Mac beyond declared `host_ports` (even with `full`
+egress), custom egress allowlists, install hooks.
 
 Check it locally before signing:
 

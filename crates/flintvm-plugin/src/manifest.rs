@@ -108,8 +108,13 @@ pub const EVENTS: &[&str] = &[
     "vm.error",
 ];
 
-/// Guest egress presets a plugin may use. `full` is never grantable.
-pub const EGRESS: &[&str] = &["none", "dev", "llm"];
+/// Guest egress presets a plugin may use. `full` (the whole internet, not
+/// the LAN or this Mac) is an explicit grant users consent to, and covers
+/// the others.
+pub const EGRESS: &[&str] = &["none", "dev", "llm", "full"];
+
+/// The first flintvm (and flintvmd) that grants `full` egress to plugins.
+pub const FULL_EGRESS_SINCE: &str = "0.3.9"; // set-version: keep
 
 /// The guest agent's control port; granting it would bypass every operation check.
 pub const AGENT_VSOCK_PORT: u32 = 5252;
@@ -833,13 +838,21 @@ pub fn validate(m: &Manifest) -> Result<()> {
         }
     }
     // Last, so a mistake in what needs it is reported first.
-    if let Some(why) = artifact_features(m) {
-        let since = semver::Version::parse(ARTIFACT_FEATURES_SINCE).expect("static");
-        if semver("min_flintvm", &m.min_flintvm)? < since {
+    let full_egress = m
+        .flintvmd
+        .as_ref()
+        .is_some_and(|d| d.egress.iter().any(|e| e == "full"));
+    let needs = [
+        (full_egress.then_some("\"full\" egress"), FULL_EGRESS_SINCE),
+        (artifact_features(m), ARTIFACT_FEATURES_SINCE),
+    ];
+    for (why, since) in needs {
+        let Some(why) = why else { continue };
+        if semver("min_flintvm", &m.min_flintvm)? < semver::Version::parse(since).expect("static") {
             return Err(Error::field(
                 "min_flintvm",
                 format!(
-                    "must be at least \"{ARTIFACT_FEATURES_SINCE}\": {why} needs flintvm {ARTIFACT_FEATURES_SINCE} (older flintvm refuses this manifest)"
+                    "must be at least \"{since}\": {why} needs flintvm {since} (older flintvm refuses this manifest)"
                 ),
             ));
         }
@@ -1536,10 +1549,10 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
         }
     }
     for (i, e) in d.egress.iter().enumerate() {
-        if e == "full" {
+        if e == "user" {
             return Err(Error::field(
                 &format!("flintvmd.egress[{i}]"),
-                "\"full\" egress is never grantable to a plugin; use dev, llm or none",
+                "write \"full\" (the whole internet) rather than \"user\"",
             ));
         }
         if !EGRESS.contains(&e.as_str()) {
@@ -1562,8 +1575,10 @@ fn validate_flintvmd(m: &Manifest, d: &Flintvmd) -> Result<()> {
                 "must be one of flintvmd.images",
             ));
         }
+        // `full` covers every preset.
         if let Some(e) = &def.egress
             && !d.egress.contains(e)
+            && !(d.egress.iter().any(|g| g == "full") && EGRESS.contains(&e.as_str()))
         {
             return Err(Error::field(
                 "flintvmd.defaults.egress",
@@ -2019,11 +2034,34 @@ mod tests {
 
     #[test]
     fn grants_are_closed_sets() {
-        let e = err(&HATCHWAY.replace(
+        // full egress is a grant from flintvm 0.3.9 on; "user" is refused
+        // (write "full"); custom allowlists are not presets.
+        let full = HATCHWAY.replace(
             "egress = [\"dev\", \"none\"]",
             "egress = [\"dev\", \"full\"]",
+        );
+        let e = err(&with_min(&full, "0.3.8")); // set-version: keep
+        assert!(
+            e.message.contains("\"full\" egress needs flintvm 0.3.9"),
+            "{e}"
+        ); // set-version: keep
+        check(&with_min(&full, FULL_EGRESS_SINCE)).unwrap();
+        // full covers the lesser presets: a default of "llm" is fine.
+        check(&with_min(
+            &full.replace("egress = \"dev\"", "egress = \"llm\""),
+            FULL_EGRESS_SINCE,
+        ))
+        .unwrap();
+        let e = err(&with_min(
+            &HATCHWAY.replace("egress = [\"dev\", \"none\"]", "egress = [\"user\"]"),
+            FULL_EGRESS_SINCE,
         ));
-        assert!(e.message.contains("never grantable"), "{e}");
+        assert!(e.message.contains("write \"full\""), "{e}");
+        let e = err(&HATCHWAY.replace(
+            "egress = [\"dev\", \"none\"]",
+            "egress = [\"allow:evil.example\"]",
+        ));
+        assert!(e.message.contains("is not a preset"), "{e}");
         let e = err(&HATCHWAY.replace("guest_vsock_ports = [1024]", "guest_vsock_ports = [5252]"));
         assert!(e.message.contains("flint-agent"), "{e}");
         let e =

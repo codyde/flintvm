@@ -588,13 +588,15 @@ impl Daemon {
         let m = mode.trim();
         // `{...}` is a policy object (e.g. to set allow_lan); `@path` reads one.
         let json = m.starts_with('{') && serde_json::from_str::<serde_json::Value>(m).is_ok();
-        // `MODE,host:PORT...`: a mode plus host-loopback TCP ports.
+        // `MODE,host:PORT...`: a mode plus host-loopback TCP ports;
+        // `host:none` keeps the host closed in full mode (a plugin's grant).
         let with_host_ports = m.split_once(',').is_some_and(|(mode, rest)| {
             matches!(mode, "full" | "none" | "dev" | "llm")
                 && rest.split(',').all(|i| {
-                    i.strip_prefix("host:")
-                        .and_then(|p| p.parse::<u16>().ok())
-                        .is_some_and(|p| p != 0)
+                    i == "host:none"
+                        || i.strip_prefix("host:")
+                            .and_then(|p| p.parse::<u16>().ok())
+                            .is_some_and(|p| p != 0)
                 })
         });
         let ok = matches!(m, "user" | "full" | "socket_vmnet" | "none" | "dev" | "llm")

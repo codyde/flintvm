@@ -13,6 +13,10 @@
 //!
 //! Any mode can also carry `host_ports` (`dev,host:11435`): TCP to the gateway
 //! (`10.0.2.2`, the host's loopback) on exactly those ports, on top of the mode.
+//! `host:none` closes the gateway in `full` mode too (it is open there by
+//! default): the internet, but nothing on the host beyond its `host_ports`
+//! (a plugin's `full` egress grant is `full,host:none[,host:PORT…]`). DNS
+//! through the gateway's resolver alias keeps working.
 //!
 //! The allowed set is evaluated per connection (and re-evaluated when the policy
 //! changes: `PolicyHandle::generation` bumps and the stack drops what is no
@@ -225,6 +229,9 @@ pub struct Policy {
     /// Host-loopback TCP ports reachable at the gateway in any mode (a plugin's
     /// declared `host_ports`). Nothing else on the host is opened by them.
     pub host_ports: Vec<u16>,
+    /// `host:none`: in `full` mode, the gateway (the host's loopback) is
+    /// closed except for `host_ports`. Other modes never open it anyway.
+    pub close_host: bool,
 }
 
 impl Default for Policy {
@@ -243,6 +250,7 @@ impl Policy {
             allow_lan: false,
             max_ttl_s: DEFAULT_MAX_TTL_S,
             host_ports: Vec::new(),
+            close_host: false,
         }
     }
 
@@ -347,6 +355,9 @@ impl Policy {
         if let Some(b) = obj.get("allow_lan").and_then(|b| b.as_bool()) {
             p.allow_lan = b;
         }
+        if let Some(b) = obj.get("close_host").and_then(|b| b.as_bool()) {
+            p.close_host = b;
+        }
         if let Some(t) = obj.get("max_ttl_s").and_then(|t| t.as_u64()) {
             p.max_ttl_s = t.clamp(1, 86_400) as u32;
         }
@@ -398,6 +409,9 @@ impl Policy {
         if !self.host_ports.is_empty() {
             v["host_ports"] = json!(self.host_ports);
         }
+        if self.close_host {
+            v["close_host"] = json!(true);
+        }
         v
     }
 
@@ -413,6 +427,10 @@ impl Policy {
                 .filter(|p| *p != 0)
                 .ok_or_else(|| format!("bad port in network policy: {item:?}"))?;
             self.ports.push(p);
+            return Ok(());
+        }
+        if item == "host:none" {
+            self.close_host = true;
             return Ok(());
         }
         if let Some(port) = item.strip_prefix("host:") {
@@ -476,13 +494,11 @@ impl Policy {
 
     fn mode_summary(&self) -> String {
         match self.mode {
-            Mode::Full => {
-                if self.allow_lan {
-                    "full (LAN allowed)".to_string()
-                } else {
-                    "full".to_string()
-                }
-            }
+            Mode::Full => match (self.allow_lan, self.close_host) {
+                (true, _) => "full (LAN allowed)".to_string(),
+                (false, true) => "full (host closed)".to_string(),
+                (false, false) => "full".to_string(),
+            },
             Mode::None => "none".to_string(),
             Mode::Allow => {
                 let mut parts = Vec::new();
@@ -713,7 +729,7 @@ impl PolicyHandle {
     /// Check a UDP/ICMP destination (port 0 = any-port probe, e.g. ICMP).
     pub fn check_ip_port(&self, ip: Ipv4Addr, port: u16, now_ms: u64) -> Decision {
         let st = self.inner.lock().unwrap();
-        st.check(&self.virtual_net, ip, port, now_ms)
+        st.check(&self.virtual_net, self.gateway, ip, port, now_ms)
     }
 
     /// Check a TCP destination: like `check_ip_port`, plus the policy's
@@ -723,7 +739,7 @@ impl PolicyHandle {
         if ip == self.gateway && port != 0 && st.policy.host_ports.contains(&port) {
             return Decision::allow("host port");
         }
-        st.check(&self.virtual_net, ip, port, now_ms)
+        st.check(&self.virtual_net, self.gateway, ip, port, now_ms)
     }
 
     /// Check a DNS name (the query's QNAME).
@@ -813,10 +829,19 @@ impl PolicyHandle {
 }
 
 impl PolicyState {
-    fn check(&self, vnet: &Cidr, ip: Ipv4Addr, port: u16, now_ms: u64) -> Decision {
+    fn check(
+        &self,
+        vnet: &Cidr,
+        gateway: Ipv4Addr,
+        ip: Ipv4Addr,
+        port: u16,
+        now_ms: u64,
+    ) -> Decision {
         match self.policy.mode {
             Mode::Full => {
-                if is_blocked_lan(ip, *vnet) && !self.policy.allow_lan {
+                if self.policy.close_host && ip == gateway {
+                    Decision::deny("host closed (declared host ports only)")
+                } else if is_blocked_lan(ip, *vnet) && !self.policy.allow_lan {
                     Decision::deny("lan/metadata range blocked")
                 } else {
                     Decision::allow("full")
@@ -907,6 +932,44 @@ mod tests {
         // Non-canonical network bits are masked.
         let m = Cidr::parse("10.1.3.3/8").unwrap();
         assert_eq!(m.to_string(), "10.0.0.0/8");
+    }
+
+    #[test]
+    /// What a plugin's `full` egress grant opens (flintvmd builds
+    /// `full,host:none,host:PORT`): the internet and any DNS name, the host only on its
+    /// declared ports, never the LAN, metadata, link-local or loopback.
+    fn full_with_host_ports_never_opens_the_lan() {
+        let gw = v4("10.0.2.2");
+        // Plain full: the gateway (the host's loopback) is open, as for your
+        // own VMs.
+        let h = PolicyHandle::new(Policy::from_spec("full").unwrap(), gw, 24);
+        assert!(h.check_tcp(gw, 22, 0).allow);
+        let p = Policy::from_spec("full,host:none,host:11435").unwrap();
+        assert_eq!(
+            (p.mode, p.allow_lan, p.close_host, p.host_ports.clone()),
+            (Mode::Full, false, true, vec![11435])
+        );
+        assert_eq!(p.summary(), "full (host closed) + host port 11435");
+        let back = Policy::from_json(&p.to_json()).unwrap();
+        assert!(back.close_host, "survives the JSON form");
+        let h = PolicyHandle::new(p, gw, 24);
+        assert!(h.check_dns("example.com").allow);
+        assert!(
+            h.check_tcp(v4("93.184.216.34"), 443, 0).allow,
+            "the internet"
+        );
+        assert!(h.check_tcp(gw, 11435, 0).allow, "declared host port");
+        assert!(h.check_ip_port(v4("10.0.2.3"), 53, 0).allow, "dns alias");
+        for (ip, port, what) in [
+            ("10.0.2.2", 22, "host ssh"),
+            ("10.0.2.2", 11436, "undeclared host port"),
+            ("192.168.1.10", 445, "lan"),
+            ("10.1.2.3", 80, "private range"),
+            ("169.254.169.254", 80, "metadata"),
+            ("127.0.0.1", 80, "loopback"),
+        ] {
+            assert!(!h.check_tcp(v4(ip), port, 0).allow, "{what}");
+        }
     }
 
     #[test]

@@ -1335,3 +1335,78 @@ fn a_request_arriving_after_the_session_expired_is_answered() {
     assert!(out.starts_with("HTTP/1.1 200"), "answered: {out:?}");
     assert!(a.connect().is_err(), "a new handshake needs a live session");
 }
+
+/// `full` egress is an explicit grant. Without it, `net: "full"` is refused
+/// (above); with it, boxes may use full or any lesser preset, host ports
+/// still ride along and nothing opens the LAN or the host; and once a later
+/// grant drops it, boxes and snapshots made with it are refused instead of
+/// keeping the whole internet.
+#[test]
+fn full_egress_is_a_grant() {
+    let lab = Lab::start();
+    let sha = lab.register(A, 2);
+    let mut g = grants(&sha);
+    g.egress = vec!["full".into()];
+    g.default_egress = None;
+    g.host_ports = vec![11435];
+    let a = lab.plugin(A, g.clone(), None);
+    let vm = create(&a, json!({"name": "web", "mem_mib": 256}));
+    assert_eq!(
+        vm.net.as_deref(),
+        Some("full,host:none,host:11435"),
+        "the granted default"
+    );
+    for (net, want) in [
+        ("dev", "dev,host:11435"),
+        ("none", "none,host:11435"),
+        ("user", "full,host:none,host:11435"),
+    ] {
+        let vm = create(
+            &a,
+            json!({"name": format!("n-{net}"), "mem_mib": 256, "net": net}),
+        );
+        assert_eq!(vm.net.as_deref(), Some(want), "{net}");
+    }
+    // Still only presets: no custom allowlists, no host ports of its own.
+    for net in ["allow:evil.example", "full,host:22"] {
+        let (st, v) = a.raw("POST", "/v1/vms", Some(&json!({"name": "x", "net": net})));
+        assert_eq!(st, 403, "{net}: {v}");
+    }
+    // `host:none`: the internet, but the host's loopback only on declared
+    // ports (flint-net's full_with_host_ports_never_opens_the_lan). The
+    // provenance label is flintvmd's alone.
+    let (st, v) = a.raw(
+        "POST",
+        "/v1/vms",
+        Some(&json!({"name": "forged", "labels": {"flint.plugin_egress": "dev"}})),
+    );
+    assert_eq!(st, 403, "reserved label: {v}");
+
+    // A later release without the grant: boxes and snapshots with it are refused.
+    let (st, _) = a.raw("POST", "/v1/vms/web/stop", None);
+    assert_eq!(st, 200);
+    snapshot(&a, "n-user", "s");
+    let mut g2 = g.clone();
+    g2.egress = vec!["dev".into()];
+    let a2 = lab.plugin(A, g2, None);
+    let (st, v) = a2.raw("POST", "/v1/vms/web/start", None);
+    assert_eq!(st, 403, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("whole internet, which this plugin is no longer granted"),
+        "{v}"
+    );
+    let (st, v) = a2.raw("POST", "/v1/vms/n-user/fork", Some(&json!({})));
+    assert_eq!(st, 403, "{v}");
+    let (st, v) = a2.raw(
+        "POST",
+        "/v1/vms",
+        Some(&json!({"name": "y", "net": "full"})),
+    );
+    assert_eq!(st, 403, "{v}");
+    // Boxes with a lesser preset are unaffected.
+    let (st, v) = a2.raw("POST", "/v1/vms/n-dev/start", None);
+    assert!(st == 200 || st == 409, "{st} {v}");
+}

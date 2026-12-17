@@ -83,7 +83,15 @@ pub const EVENTS: &[&str] = &[
     "vm.error",
 ];
 
-const PRESETS: &[&str] = &["none", "dev", "llm"];
+/// Egress presets a plugin may be granted. `full` (the whole internet; never
+/// the LAN or the host beyond declared host ports) covers the others.
+const PRESETS: &[&str] = &["none", "dev", "llm", "full"];
+
+/// Set on boxes a plugin creates with `full` egress (snapshots and forks
+/// inherit it): they don't start again once the grant is gone. Reserved
+/// (`flint.*`), so a plugin can neither set nor remove it; boxes the owner
+/// adopted don't carry it and run as they did.
+const EGRESS_LABEL: &str = "flint.plugin_egress";
 
 pub struct Session {
     pub installation: String,
@@ -180,7 +188,7 @@ pub fn validate_grants(g: &PluginGrants) -> DResult<()> {
     for e in g.egress.iter().chain(g.default_egress.iter()) {
         if !PRESETS.contains(&e.as_str()) {
             return Err(DaemonError::bad_request(format!(
-                "egress {e:?} is not grantable; use none, dev or llm"
+                "egress {e:?} is not grantable; use none, dev, llm or full"
             )));
         }
     }
@@ -849,10 +857,26 @@ impl Scope {
     /// (`dev,host:11435`). The gateway enforces both.
     fn net(&self, asked: Option<String>) -> DResult<String> {
         let mut net = self.egress(asked)?;
+        if net == "full" {
+            // The internet, but the gateway (this Mac's loopback) stays
+            // closed beyond the declared host ports.
+            net.push_str(",host:none");
+        }
         for p in &self.s.grants.host_ports {
             net.push_str(&format!(",host:{p}"));
         }
         Ok(net)
+    }
+
+    /// A box or snapshot this plugin made with full egress it is no longer
+    /// granted (an upgrade dropped it): refuse to run it.
+    fn check_full_egress(&self, labels: &BTreeMap<String, String>, what: &str) -> DResult<()> {
+        if labels.get(EGRESS_LABEL).map(String::as_str) == Some("full") && !self.full_egress() {
+            return Err(forbidden(format!(
+                "{what} can reach the whole internet, which this plugin is no longer granted; create a new one"
+            )));
+        }
+        Ok(())
     }
 
     /// A box or snapshot from before an upgrade may carry host ports the
@@ -872,13 +896,24 @@ impl Scope {
         )))
     }
 
+    fn full_egress(&self) -> bool {
+        self.s.grants.egress.iter().any(|e| e == "full")
+    }
+
     fn egress(&self, net: Option<String>) -> DResult<String> {
         let net = net
             .or_else(|| self.s.grants.default_egress.clone())
             .or_else(|| self.s.grants.egress.first().cloned())
             .unwrap_or_else(|| "none".into());
+        // `user` is flintvmd's other name for `full`.
+        let net = if net == "user" {
+            "full".to_string()
+        } else {
+            net
+        };
         if !self.s.grants.egress.contains(&net)
             && !(net == "none" && self.s.grants.egress.is_empty())
+            && !(self.full_egress() && PRESETS.contains(&net.as_str()))
         {
             return Err(forbidden(format!(
                 "egress {net:?} is not granted to this plugin (granted: {})",
@@ -985,6 +1020,9 @@ async fn create_vm(
     req.cpus = Some(cpus);
     req.mem_mib = Some(mem);
     req.net = Some(sc.net(req.net.take())?);
+    if req.net.as_deref().is_some_and(|n| n.starts_with("full,")) {
+        req.labels.insert(EGRESS_LABEL.into(), "full".into());
+    }
     for (k, v) in &sc.s.grants.default_env {
         req.env.entry(k.clone()).or_insert_with(|| v.clone());
     }
@@ -1031,6 +1069,7 @@ async fn start_vm(State(sc): State<Scope>, Path(key): Path<String>) -> DResult<J
     sc.require("vm.start")?;
     let row = sc.resolve_vm(&key)?;
     sc.check_host_ports(row.info.net.as_deref(), "this box")?;
+    sc.check_full_egress(&row.info.labels, "this box")?;
     let lock = sc.d.plugins.admission(&sc.s.installation);
     let _held = lock.lock().await;
     // Starting anything that doesn't hold memory now must fit the budget.
@@ -1302,6 +1341,7 @@ async fn fork_vm(
         Err(e) => return Err(e),
     };
     sc.check_host_ports(snap.net.as_deref(), "this snapshot")?;
+    sc.check_full_egress(&snap.labels, "this snapshot")?;
     let count = req.count.unwrap_or(1).clamp(1, 32);
     if count > 1 && !req.ports.is_empty() {
         return Err(DaemonError::bad_request(
@@ -1551,8 +1591,11 @@ mod tests {
         let mut bad = g.clone();
         bad.guest_vsock_ports = vec![5252];
         assert!(validate_grants(&bad).is_err());
+        let mut full = g.clone();
+        full.egress = vec!["full".into()];
+        assert!(validate_grants(&full).is_ok(), "full egress is grantable");
         let mut bad = g.clone();
-        bad.egress = vec!["full".into()];
+        bad.egress = vec!["allow:example.com".into()];
         assert!(validate_grants(&bad).is_err());
         let mut bad = g;
         bad.operations.push("daemon.shutdown".into());
