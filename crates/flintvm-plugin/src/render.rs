@@ -179,6 +179,12 @@ fn agent_summary(p: &Plan) -> String {
     s
 }
 
+fn full_egress(p: &Plan) -> bool {
+    p.vms
+        .as_ref()
+        .is_some_and(|v| v.egress.iter().any(|e| e == "full"))
+}
+
 fn vm_summary(p: &Plan) -> Vec<String> {
     let Some(v) = &p.vms else {
         return vec!["none".into()];
@@ -317,6 +323,13 @@ pub fn summary(p: &Plan, style: &Style) -> String {
     }
     if !p.remote.reports.is_empty() {
         cont(&mut out, &format!("reports: {}", list(&p.remote.reports)));
+    }
+    if full_egress(p) {
+        row(
+            &mut out,
+            "Internet",
+            "boxes this plugin creates can reach the whole internet (full egress; not your LAN or this Mac)",
+        );
     }
     let mut vm = vm_summary(p).into_iter();
     row(&mut out, "VMs", &vm.next().unwrap_or_default());
@@ -678,6 +691,13 @@ pub fn full(p: &Plan, digest: &str, style: &Style) -> String {
 
     match &p.vms {
         Some(v) => {
+            if full_egress(p) {
+                row(
+                    &mut out,
+                    "Internet",
+                    "boxes this plugin creates can reach the whole internet (full egress; not your LAN or this Mac)",
+                );
+            }
             row(
                 &mut out,
                 "VMs",

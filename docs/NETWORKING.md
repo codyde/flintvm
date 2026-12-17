@@ -256,6 +256,11 @@ An item is one of:
   nothing else on the host. A mode may also be followed by host ports alone:
   `dev,host:11435`, `none,host:11435` (this is how a plugin's declared
   `host_ports` reach its boxes).
+* `host:none` — in `full` mode, close the gateway (`10.0.2.2`, the host's
+  loopback), which `full` otherwise leaves open, except for `host:PORT`
+  items: `full,host:none,host:11435` is the internet plus that one host
+  port. DNS through the gateway keeps working. flintvmd gives plugin boxes
+  with the `full` egress grant this policy.
 
 ```
 flintvm run --net allow:github.com,pypi.org -- pip install -r requirements.txt

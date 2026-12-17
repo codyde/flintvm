@@ -6,6 +6,22 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Added
+
+- **Plugins may be granted full egress for their VMs.** A plugin declares
+  `egress = ["full", …]` under `[flintvmd]` (`min_flintvm = "0.3.9"`);
+  without it, `net: "full"` stays refused. It is a grant users consent to:
+  the plan shows an `Internet` row ("boxes this plugin creates can reach the
+  whole internet (not your LAN or this Mac)"), and an upgrade that adds it
+  asks again. `full` covers the other presets. Plugin boxes get
+  `full,host:none`: the internet, never the LAN, metadata or loopback
+  ranges, and this Mac only on the plugin's declared host ports (plain
+  `full` leaves the gateway open, which stays so for your own VMs). If an
+  upgrade drops the grant, boxes and snapshots the plugin made with it
+  don't start or fork; boxes you adopted into the plugin are unaffected.
+- **Network policy `host:none`** closes the gateway (the host's loopback) in
+  `full` mode except for `host:PORT` items.
+
 ## [0.3.8] - 2026-12-16
 
 ### Added

@@ -250,6 +250,10 @@ pub struct PlanArtifact {
     pub mode: String,
 }
 
+/// How the `full` egress grant reads in grants, consent and upgrades.
+pub const FULL_EGRESS_GRANT: &str =
+    "boxes it creates can reach the whole internet (full egress; not your LAN or this Mac)";
+
 /// Everything besides the manifest that shapes a plan.
 pub struct Inputs<'a> {
     pub key: &'a PublicKey,
@@ -1062,8 +1066,15 @@ fn negative_capabilities(m: &Manifest, root: &str) -> Vec<String> {
             never.push(
                 "No access to the main flintvmd socket, its database, or VMs this plugin did not create".into(),
             );
-            never
-                .push("No \"full\" guest egress, host mounts or non-loopback port forwards".into());
+            let full = m
+                .flintvmd
+                .as_ref()
+                .is_some_and(|d| d.egress.iter().any(|e| e == "full"));
+            never.push(if full {
+                "No host mounts or non-loopback port forwards; boxes never reach your LAN or this Mac (beyond declared host ports), even with full egress".into()
+            } else {
+                "No \"full\" guest egress, host mounts or non-loopback port forwards".into()
+            });
         }
         None => never.push("No access to flintvmd or any VM".into()),
     }
@@ -1145,7 +1156,11 @@ pub fn grants(p: &Plan) -> std::collections::BTreeSet<String> {
             g.insert(format!("flintvmd event {e}"));
         }
         for e in &v.egress {
-            g.insert(format!("guest egress {e}"));
+            g.insert(if e == "full" {
+                FULL_EGRESS_GRANT.to_string()
+            } else {
+                format!("guest egress {e}")
+            });
         }
         for port in &v.guest_vsock_ports {
             g.insert(format!("guest vsock port {port}"));

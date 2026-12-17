@@ -2064,6 +2064,111 @@ fn compressed_file_artifacts_resume_and_are_reused() {
     unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_VERSION") };
 }
 
+/// `full` egress is a grant users consent to: an upgrade that adds it lists
+/// "boxes it creates can reach the whole internet" and needs consent (or
+/// the digest); the plan shows it prominently; the launcher's session
+/// carries it and flintvmd accepts it.
+fn full_egress_needs_consent() {
+    // SAFETY: the harness runs tests one at a time.
+    unsafe {
+        std::env::set_var(
+            "FLINTVM_PLUGIN_TEST_VERSION",
+            flintvm_plugin::manifest::FULL_EGRESS_SINCE,
+        )
+    };
+    let mut lab = Lab::new();
+    start_daemon(&mut lab);
+    let manifest = |release: u32, egress: &'static str| {
+        move |t: &str| {
+            t.lines()
+                .map(|l| {
+                    if l.starts_with("min_flintvm = ") {
+                        format!(
+                            "min_flintvm = \"{}\"",
+                            flintvm_plugin::manifest::FULL_EGRESS_SINCE
+                        )
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace("release = 3", &format!("release = {release}"))
+                .replace(
+                    "HELLO_LOG = \"info\"",
+                    "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+                )
+                .replace(
+                    "[[files]]",
+                    &format!("[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\negress = {egress}\n\n[[files]]"),
+                )
+        }
+    };
+    lab.publish(manifest(3, "[\"dev\"]"));
+    lab.install();
+    wait_page(&lab, "a daemon connection", |p| {
+        p["daemon"]["status"] == "200"
+    });
+
+    lab.publish(manifest(4, "[\"dev\", \"full\"]"));
+    lab.fails(&["plugin", "upgrade", "hello-agent"], "consent_required");
+    let plan: Value =
+        serde_json::from_str(&lab.ok(&["plugin", "upgrade", "hello-agent", "--plan", "--json"]))
+            .unwrap();
+    assert_eq!(
+        plan["new_grants"],
+        serde_json::json!([flintvm_plugin::plan::FULL_EGRESS_GRANT]),
+        "{plan}"
+    );
+    let key = lab.key();
+    let full = lab.ok(&[
+        "plugin",
+        "install",
+        HELLO_URL,
+        "--publisher-key",
+        &key,
+        "--plan",
+    ]);
+    assert!(
+        full.contains("Internet") && full.contains("can reach the whole internet"),
+        "{full}"
+    );
+    lab.fails(
+        &[
+            "plugin",
+            "upgrade",
+            "hello-agent",
+            "--accept-plan-digest",
+            "sha256:0",
+        ],
+        "digest_mismatch",
+    );
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    lab.ok(&[
+        "plugin",
+        "upgrade",
+        "hello-agent",
+        "--accept-plan-digest",
+        &digest,
+    ]);
+    let st = lab.status();
+    assert!(
+        st["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == flintvm_plugin::plan::FULL_EGRESS_GRANT),
+        "{st}"
+    );
+    // The launcher's new session carries the grant; flintvmd accepts it.
+    wait_page(&lab, "a daemon connection under the grant", |p| {
+        p["daemon"]["status"] == "200"
+    });
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+    unsafe { std::env::remove_var("FLINTVM_PLUGIN_TEST_VERSION") };
+}
+
 /// Brokered connections used the way vmd-flint uses them: several threads
 /// share the plugin channel, each taking a fresh connection per request and
 /// closing it after the answer. On macOS, closing the launcher's copy right
@@ -2686,6 +2791,7 @@ fn main() {
             "compressed_file_artifacts_resume_and_are_reused",
             compressed_file_artifacts_resume_and_are_reused,
         ),
+        ("full_egress_needs_consent", full_egress_needs_consent),
         (
             "brokered_connections_survive_churn",
             brokered_connections_survive_churn,
