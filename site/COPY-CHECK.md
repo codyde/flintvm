@@ -293,3 +293,4 @@ verified-by-running: 17 · verified-in-benchmark-data: 35 · changed: 30 · remo
 - v0.3.7 version labels.
 - v0.3.8 version labels.
 - v0.3.9 version labels.
+- v0.3.10 version labels. MCP FAQ: plain-VM tools (CHANGELOG 0.3.10, docs/CLI.md mcp). New FAQ on the Hatchway plugin (docs/plugins.md: preview, consent plan, per-user LaunchAgents, no sudo; hatchway repo packaging/flintvm-plugin/README.md). Download 29,086,161 bytes ≈ 28 MiB.

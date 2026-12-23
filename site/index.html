@@ -1119,7 +1119,7 @@
   ><body id="top"
     ><header class="wrap"
       ><a class="logo" href="#top"
-        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.3.9</small></a
+        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.3.10</small></a
       ><nav
         ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
         ><a class="repo" href="https://github.com/codyde/flintvm" target="_blank" rel="noopener">GitHub ↗</a
@@ -1744,12 +1744,12 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             ><details
               ><summary>What do I need to install?</summary
               ><p
-                >You need Apple silicon, macOS 15 or newer and internet access. The v0.3.9 download is about 27 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
+                >You need Apple silicon, macOS 15 or newer and internet access. The v0.3.10 download is about 28 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
               ></details
             ><details
               ><summary>Can my agent drive flintvm directly?</summary
               ><p
-                >Yes. With <code>flintvm mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.3 test.</p
+                >Yes. With <code>flintvm mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can also create, start, stop and run commands in plain VMs, so connect only agents you trust. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.3 test.</p
               ></details
             ><details
               ><summary>Can I come back to a running process?</summary
@@ -1765,6 +1765,11 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
               ><summary>Can I use Docker images?</summary
               ><p
                 >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. <code>flintvm run -d -e POSTGRES_PASSWORD=flint postgres:17-alpine</code> runs the image’s own command in the background.</p
+              ></details
+            ><details
+              ><summary>Can I use my Mac from Hatchway?</summary
+              ><p
+                >Yes, with a preview plugin. <code>flintvm plugin install hatchway</code> links this Mac to your <a href="https://hatchway.run/">Hatchway</a> account, so you can run its sandboxes here. You review what it installs and may access first, then approve the sign-in in your browser. No sudo needed. Remove it with <code>flintvm plugin rm hatchway</code>.</p
               ></details
             ><details
               ><summary>Upgrading from flint 0.1?</summary
