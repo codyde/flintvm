@@ -70,6 +70,19 @@ pub fn size() -> (u16, u16) {
     }
 }
 
+/// Columns of the terminal on stderr, defaulting to 80.
+pub fn stderr_cols() -> usize {
+    // SAFETY: an all-zero winsize is valid, and the ioctl only writes to it.
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
+            usize::from(ws.ws_col)
+        } else {
+            80
+        }
+    }
+}
+
 fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(tag);

@@ -16,6 +16,7 @@ mod doctor;
 mod error;
 mod mcp;
 mod migrate;
+mod progress;
 mod publish;
 mod term;
 mod ui;

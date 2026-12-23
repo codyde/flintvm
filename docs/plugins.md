@@ -153,7 +153,7 @@ flintvm verifies everything as above, shows the consent summary and asks
 
 1. downloads and verifies the programs into `~/.flintvm/plugins/NAME/releases/<release>/`;
 2. runs the publisher's login program, if any: you see
-   `Open https://…/device and confirm code ABCD-EFGH` (the browser opens on a
+   its page and a code to compare (the browser opens on a
    Mac desktop session) and approve once. The program hands its secrets to
    flintvm, which stores them in your login Keychain;
 3. writes config files and one LaunchAgent per service
@@ -161,9 +161,24 @@ flintvm verifies everything as above, shows the consent summary and asks
 4. starts the services in order and waits for each to report ready.
 
 ```text
-✓ Installed hello-agent 0.1.0 · enrolled as studio-1 · web ready
+Downloading
+  ✓ hello-agent  verified · 5.2 MiB
+
+Signing in
+  Approve this Mac in the browser page that just opened
+    https://example.com/device
+  Check that it shows this code (expires in 10 min)
+    ABCD-EFGH
+  ✓ Approved
+
+Starting services
+  ✓ web          ready
+
+✓ Installed hello-agent plugin 0.1.0 · enrolled as studio-1
   flintvm plugin status hello-agent
 ```
+
+Without a terminal (a pipe, a CI log) each step is one plain line instead.
 
 The services start again at every login. Running the same install again
 verifies and repairs; it never enrols twice.

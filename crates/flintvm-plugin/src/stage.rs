@@ -59,8 +59,24 @@ pub enum Progress<'a> {
         index: usize,
         total: usize,
     },
+    /// Bytes so far, for a live display; sent for every chunk.
+    Bytes {
+        artifact: &'a Artifact,
+        phase: Phase,
+        done: u64,
+        total: Option<u64>,
+    },
     Verified(&'a Verified),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Download,
+    Unpack,
+}
+
+/// Receives `(phase, bytes so far, total when known)`.
+type Tick<'a> = &'a dyn Fn(Phase, u64, Option<u64>);
 
 /// Where staging may find bytes it already has.
 #[derive(Default)]
@@ -97,12 +113,13 @@ struct Sink<'a> {
     sparse: bool,
     hasher: Sha256,
     over: bool,
+    tick: &'a dyn Fn(u64),
 }
 
 const BLOCK: u64 = 4096;
 
 impl<'a> Sink<'a> {
-    fn new(file: &'a File, limit: u64, sparse: bool) -> Self {
+    fn new(file: &'a File, limit: u64, sparse: bool, tick: &'a dyn Fn(u64)) -> Self {
         Self {
             file,
             pos: 0,
@@ -110,6 +127,7 @@ impl<'a> Sink<'a> {
             sparse,
             hasher: Sha256::new(),
             over: false,
+            tick,
         }
     }
 
@@ -151,6 +169,7 @@ impl Write for Sink<'_> {
             done += piece.len();
         }
         self.pos += buf.len() as u64;
+        (self.tick)(self.pos);
         Ok(buf.len())
     }
 
@@ -170,14 +189,22 @@ pub fn stage_all(
     progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<Vec<Verified>> {
     let mut out = Vec::new();
+    let progress = std::cell::RefCell::new(progress);
     for (i, a) in artifacts.iter().enumerate() {
-        progress(Progress::Downloading {
+        (progress.borrow_mut())(Progress::Downloading {
             artifact: a,
             index: i + 1,
             total: artifacts.len(),
         });
-        let v = stage_one(a, fetcher, dir, sources)?;
-        progress(Progress::Verified(&v));
+        let v = stage_with(a, fetcher, dir, sources, &|phase, done, total| {
+            (progress.borrow_mut())(Progress::Bytes {
+                artifact: a,
+                phase,
+                done,
+                total,
+            })
+        })?;
+        (progress.borrow_mut())(Progress::Verified(&v));
         out.push(v);
     }
     Ok(out)
@@ -198,11 +225,21 @@ pub fn stage_one(
     dir: &Path,
     sources: &Sources<'_>,
 ) -> Result<Verified> {
+    stage_with(a, fetcher, dir, sources, &|_, _, _| {})
+}
+
+fn stage_with(
+    a: &Artifact,
+    fetcher: &dyn Fetch,
+    dir: &Path,
+    sources: &Sources<'_>,
+    tick: Tick<'_>,
+) -> Result<Verified> {
     let final_path = dir.join(&a.id);
     if let Some(v) = reuse(a, &final_path, sources)? {
         return Ok(v);
     }
-    let (download, source, downloaded) = fetch_verified(a, fetcher, dir, sources)?;
+    let (download, source, downloaded) = fetch_verified(a, fetcher, dir, sources, tick)?;
     let partial: PathBuf = dir.join(format!("{}.partial", a.id));
     let (bytes, digest, file) = match a.compression {
         Some(Compression::Zstd) => {
@@ -210,7 +247,7 @@ pub fn stage_one(
                 .size
                 .expect("validated: compressed artifacts pin their size");
             let file = create_exclusive(&partial)?;
-            let (bytes, digest) = decompress(a, &download, &file, size)?;
+            let (bytes, digest) = decompress(a, &download, &file, size, tick)?;
             (bytes, digest, file)
         }
         None => {
@@ -365,6 +402,7 @@ fn fetch_verified(
     fetcher: &dyn Fetch,
     dir: &Path,
     sources: &Sources<'_>,
+    tick: Tick<'_>,
 ) -> Result<(PathBuf, String, u64)> {
     let url = HttpsUrl::field("artifact url", &a.url)?;
     let (want_sha, want_size) = a.download();
@@ -421,7 +459,8 @@ fn fetch_verified(
         .hint("wait for it to finish, then retry"));
     }
     let have = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut sink = Sink::new(&file, cap, sparse);
+    let tick = |done| tick(Phase::Download, done, want_size);
+    let mut sink = Sink::new(&file, cap, sparse, &tick);
     let mut source = "download";
     let mut fetched = None;
     if have > 0
@@ -437,7 +476,7 @@ fn fetch_verified(
         None => {
             file.set_len(0)
                 .map_err(|e| staging_error("cannot restart download", e))?;
-            sink = Sink::new(&file, cap, sparse);
+            sink = Sink::new(&file, cap, sparse, &tick);
             fetcher.fetch(&url, cap, &mut sink).map_err(|e| {
                 if (e.code == code::FETCH_TOO_LARGE || sink.over) && want_size.is_some() {
                     Error::new(
@@ -488,7 +527,13 @@ fn fetch_verified(
 
 /// Decompress the verified download into `out` (sparse), at most `size`
 /// bytes. Returns the bytes written and their sha256.
-fn decompress(a: &Artifact, download: &Path, out: &File, size: u64) -> Result<(u64, String)> {
+fn decompress(
+    a: &Artifact,
+    download: &Path,
+    out: &File,
+    size: u64,
+    tick: Tick<'_>,
+) -> Result<(u64, String)> {
     let input = File::open(download).map_err(|e| staging_error("cannot read download", e))?;
     let mut dec = zstd::stream::read::Decoder::new(input).map_err(|e| {
         Error::new(
@@ -502,7 +547,8 @@ fn decompress(a: &Artifact, download: &Path, out: &File, size: u64) -> Result<(u
         out.set_len(size)
             .map_err(|e| staging_error("cannot size the decompressed file", e))?;
     }
-    let mut sink = Sink::new(out, size, sparse);
+    let tick = |done| tick(Phase::Unpack, done, Some(size));
+    let mut sink = Sink::new(out, size, sparse, &tick);
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = match dec.read(&mut buf) {

@@ -284,6 +284,100 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 
 // ---- tests -------------------------------------------------------------------
 
+/// On a terminal: a readable consent screen, then each step drawn as it
+/// happens. (Pipes and logs keep the plain lines the other tests read.)
+fn install_on_a_terminal() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let lab = Lab::new();
+    let (mut master, mut slave) = (0, 0);
+    let mut ws = libc::winsize {
+        ws_row: 40,
+        ws_col: 72,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // `*mut` on macOS, `*const` on Linux: a `*mut` fits both.
+    let size: *mut libc::winsize = &mut ws;
+    // SAFETY: valid pointers; both descriptors are owned right below.
+    let (master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                size,
+            ),
+            0
+        );
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let key = lab.key();
+    let mut cmd = lab.cmd(&["plugin", "install", HELLO_URL, "--publisher-key", &key]);
+    cmd.env("TERM", "xterm")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    let mut child = cmd.spawn().unwrap();
+    let mut term = std::fs::File::from(master);
+    let mut reader = term.try_clone().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The services inherit this terminal, so it stays open after the install:
+    // read on a thread and stop when the command ends.
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf)
+            && n > 0
+            && tx.send(buf[..n].to_vec()).is_ok()
+        {}
+    });
+    let mut out = Vec::new();
+    let mut answered = false;
+    let status = loop {
+        let ended = child.try_wait().unwrap();
+        while let Ok(b) = rx.recv_timeout(Duration::from_millis(100)) {
+            out.extend(b);
+            if !answered && text(&out).contains("[y/N] ") {
+                answered = true;
+                term.write_all(b"y\n").unwrap();
+            }
+        }
+        if let Some(s) = ended {
+            break s;
+        }
+    };
+    let out = text(&out);
+    assert!(status.success(), "{out}");
+    // What stays on screen: the last thing drawn on each line.
+    let screen: Vec<&str> = out
+        .lines()
+        .map(|l| {
+            let l = l.trim_end_matches('\r');
+            l.rsplit("\r\x1b[2K").next().unwrap_or(l)
+        })
+        .collect();
+    let shown = screen.join("\n");
+    if std::env::var_os("FLINTVM_PLUGIN_TEST_SHOW").is_some() {
+        eprintln!("{shown}");
+    }
+    for want in [
+        "hello-agent plugin 0.1.0 (release ",
+        "Native software runs as you, at login.",
+        "\nDownloading\n",
+        "\nSigning in\n",
+        "Check that it shows this code",
+        "✓ Approved",
+        "\nStarting services\n",
+        "✓ web          ready",
+        "✓ Installed hello-agent plugin 0.1.0 · enrolled as",
+    ] {
+        assert!(shown.contains(want), "missing {want:?} in:\n{shown}");
+    }
+    for spinner in ["⠋", "Getting ", "installation i_"] {
+        assert!(!shown.contains(spinner), "{spinner:?} left in:\n{shown}");
+    }
+}
+
 fn install_runs_and_rm_removes_everything() {
     let lab = Lab::new();
     let out = lab.install();
@@ -2835,6 +2929,7 @@ fn main() {
             "publishing_with_sign_and_index_add",
             publishing_with_sign_and_index_add,
         ),
+        ("install_on_a_terminal", install_on_a_terminal),
         ("contract_transcripts", contract_transcripts),
         ("real_hatchway_host_helper", real_hatchway_host_helper),
     ];
