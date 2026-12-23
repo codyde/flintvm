@@ -7,14 +7,16 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use flintvm_plugin::fetch::{FetchOptions, HttpsFetcher};
-use flintvm_plugin::lifecycle::{self, Machine, Ui};
+use flintvm_plugin::lifecycle::{self, Event, Machine, Ui};
 use flintvm_plugin::plan::Plan;
-use flintvm_plugin::render::{self, Style};
+use flintvm_plugin::render::{self, Style, Tone};
+use flintvm_plugin::stage::{Phase, Progress};
 use flintvm_plugin::text::escape;
 use flintvm_plugin::{IndexSource, Request};
 
 use crate::Ctx;
 use crate::error::CliError;
+use crate::progress::Live;
 
 #[derive(Args, Debug)]
 #[command(after_help = "Examples:\n  \
@@ -355,14 +357,129 @@ fn fetcher(ctx: &Ctx) -> Result<HttpsFetcher, CliError> {
 
 struct CliUi<'a> {
     ctx: &'a Ctx,
+    /// Steps drawn live, on a terminal. `None`: plain lines.
+    live: Option<Live>,
+    /// What `plugin install` was given, to repeat in hints.
+    source: Option<&'a str>,
 }
 
-impl CliUi<'_> {
+impl<'a> CliUi<'a> {
+    fn new(ctx: &'a Ctx) -> Self {
+        let live = !ctx.json
+            && !ctx.quiet
+            && std::io::stderr().is_terminal()
+            && std::env::var("TERM").is_ok_and(|t| t != "dumb");
+        Self {
+            ctx,
+            live: live.then(|| Live::new(ctx.ui)),
+            source: None,
+        }
+    }
+
+    /// Take the live line away before printing or asking something.
+    fn settle(&self) {
+        if let Some(l) = &self.live {
+            l.clear();
+        }
+    }
+
+    fn plan_summary(&self, plan: &Plan) -> String {
+        let ui = &self.ctx.ui;
+        render::summary_styled(
+            plan,
+            &Style::from_env(),
+            crate::term::stderr_cols(),
+            &|tone, s| match tone {
+                Tone::Heading => ui.bold(s),
+                Tone::Text => s.to_string(),
+                Tone::Warn => ui.yellow(s),
+                Tone::Dim => ui.dim(s),
+            },
+        )
+    }
+
+    fn draw(&self, live: &Live, e: Event<'_>) {
+        let ui = &self.ctx.ui;
+        let head = |s: &str| {
+            live.clear();
+            live.print(&format!("\n{}", ui.bold(s)));
+        };
+        let done = |name: &str, what: &str| {
+            live.clear();
+            live.print(&format!(
+                "  {} {:<12} {}",
+                ui.green("✓"),
+                escape(name),
+                ui.dim(&escape(what))
+            ));
+        };
+        match e {
+            // Its result heads the consent screen.
+            Event::Checking(_) => live.spin("Checking the plugin's signature"),
+            Event::Staging(Progress::Downloading {
+                artifact,
+                index,
+                total,
+            }) => {
+                if index == 1 {
+                    head("Downloading");
+                }
+                live.spin(format!("{} ({index}/{total})", escape(&artifact.id)));
+            }
+            Event::Staging(Progress::Bytes {
+                artifact,
+                phase,
+                done,
+                total,
+            }) => live.bytes(
+                &format!(
+                    "{}{}",
+                    match phase {
+                        Phase::Download => "",
+                        Phase::Unpack => "unpacking ",
+                    },
+                    escape(&artifact.id)
+                ),
+                done,
+                total,
+            ),
+            Event::Staging(Progress::Verified(v)) => done(
+                &v.id,
+                &match (v.source.as_str(), v.downloaded) {
+                    (_, n) if n > 0 && n != v.bytes => format!(
+                        "verified · {} (downloaded {})",
+                        render::size(v.bytes),
+                        render::size(n)
+                    ),
+                    (_, n) if n > 0 => format!("verified · {}", render::size(v.bytes)),
+                    (from, _) => {
+                        format!("verified · {} (from {from})", render::size(v.bytes))
+                    }
+                },
+            ),
+            Event::LoggingIn { .. } => {
+                head("Signing in");
+                live.spin("Starting the login");
+            }
+            Event::LoggedIn => {
+                live.clear();
+                live.print(&format!("  {} Approved", ui.green("✓")));
+            }
+            Event::RegisteringImage(id) => {
+                live.spin(format!("Preparing the {} VM image", escape(id)));
+            }
+            Event::StartingServices => head("Starting services"),
+            Event::ServiceStarting(s) => live.spin(format!("Starting {}", escape(s))),
+            Event::ServiceReady(s) => done(s, "ready"),
+        }
+    }
+
     fn interactive(&self) -> bool {
         !self.ctx.json && std::io::stdin().is_terminal()
     }
 
     fn ask(&self, question: &str) -> bool {
+        self.settle();
         eprint!("{question} [y/N] ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
@@ -379,6 +496,7 @@ impl Ui for CliUi<'_> {
         if !self.interactive() {
             return Ok(None);
         }
+        self.settle();
         eprintln!("Guest images (publisher-declared capabilities):");
         let choices = v.images.iter().chain(&v.alternatives).collect::<Vec<_>>();
         for (n, image) in choices.iter().enumerate() {
@@ -421,8 +539,22 @@ impl Ui for CliUi<'_> {
     }
 
     fn say(&mut self, msg: &str) {
-        if !self.ctx.json && !self.ctx.quiet {
-            eprintln!("{}", self.ctx.ui.dim(&escape(msg)));
+        let line = self.ctx.ui.dim(&escape(msg));
+        match &self.live {
+            Some(l) => l.print(&line),
+            None if !self.ctx.json && !self.ctx.quiet => eprintln!("{line}"),
+            None => {}
+        }
+    }
+
+    fn event(&mut self, e: Event<'_>) {
+        match &self.live {
+            Some(l) => self.draw(l, e),
+            None => {
+                if let Some(line) = e.line() {
+                    self.say(&line);
+                }
+            }
         }
     }
 
@@ -444,11 +576,17 @@ impl Ui for CliUi<'_> {
                 "review the plan with --plan, then rerun with --accept-plan-digest {digest}"
             )));
         }
-        let style = Style::from_env();
+        self.settle();
         match new_grants {
             None => {
-                eprint!("{}", render::summary(plan, &style));
-                eprintln!("Plan digest {digest} (details: --plan)");
+                eprint!("{}", self.plan_summary(plan));
+                eprintln!(
+                    "{}",
+                    self.ctx.ui.dim(&format!(
+                        "Every path, program and permission: flintvm plugin install {} --plan\nPlan digest {digest}",
+                        escape(self.source.unwrap_or(&plan.plugin.name))
+                    ))
+                );
                 Ok(
                     self.ask(if plan.vms.as_ref().is_some_and(|v| !v.images.is_empty()) {
                         "Prepare images, install and enable at login?"
@@ -464,7 +602,7 @@ impl Ui for CliUi<'_> {
                     escape(&plan.plugin.version)
                 );
                 if plan.vms.as_ref().is_some_and(|v| !v.images.is_empty()) {
-                    eprint!("{}", render::summary(plan, &style));
+                    eprint!("{}", self.plan_summary(plan));
                 }
                 for g in grants {
                     eprintln!("  + {}", escape(g));
@@ -486,6 +624,22 @@ impl Ui for CliUi<'_> {
                 .status()
                 .is_ok_and(|s| s.success());
         let mins = expires_in.div_ceil(60).max(1);
+        if let Some(l) = &self.live {
+            let ui = &self.ctx.ui;
+            l.clear();
+            l.print(&format!(
+                "  {}\n    {}\n  Check that it shows this code (expires in {mins} min)\n    {}",
+                if opened {
+                    "Approve this Mac in the browser page that just opened"
+                } else {
+                    "Open this page and approve this Mac"
+                },
+                ui.cyan(&escape(uri)),
+                ui.bold(&escape(code))
+            ));
+            l.spin("Waiting for your approval");
+            return;
+        }
         if opened {
             eprintln!(
                 "Opening {} — confirm code {} (expires in {mins} min)",
@@ -1122,7 +1276,8 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
         return Ok(0);
     }
     let mc = machine()?;
-    let mut ui = CliUi { ctx };
+    let mut ui = CliUi::new(ctx);
+    ui.source = Some(&a.source);
     let s = lifecycle::install(
         &mc,
         &req,
@@ -1131,6 +1286,8 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
         &mut ui,
     )
     .map_err(plugin_error)?;
+    let live = ui.live.is_some();
+    drop(ui);
     if ctx.json {
         return ctx.by_json(&s);
     }
@@ -1145,6 +1302,18 @@ fn install(ctx: &Ctx, a: InstallArgs) -> Result<i32, CliError> {
         "resumed" => "Resumed and installed",
         _ => "Installed",
     };
+    if live && s.outcome != "repaired" {
+        // The services were each shown becoming ready.
+        println!(
+            "\n{} {} {} plugin {}{label}",
+            ctx.ui.green("✓"),
+            ctx.ui.bold(verb),
+            escape(&s.name),
+            escape(&s.version)
+        );
+        println!("  flintvm plugin status {}", escape(&s.name));
+        return Ok(0);
+    }
     println!(
         "{} {verb} {} {}{label} · {} ready",
         ctx.ui.green("✓"),
@@ -1485,10 +1654,11 @@ fn logs(ctx: &Ctx, a: LogsArgs) -> Result<i32, CliError> {
 
 fn auth(ctx: &Ctx, name: &str, action: AuthAction) -> Result<i32, CliError> {
     let mc = machine()?;
-    let mut ui = CliUi { ctx };
+    let mut ui = CliUi::new(ctx);
     match action {
         AuthAction::Login => {
             let outputs = lifecycle::auth_login(&mc, name, &mut ui).map_err(plugin_error)?;
+            drop(ui);
             if ctx.json {
                 return ctx.by_json(&outputs);
             }
@@ -1521,6 +1691,7 @@ fn auth(ctx: &Ctx, name: &str, action: AuthAction) -> Result<i32, CliError> {
         }
         AuthAction::Logout => {
             let remote = lifecycle::auth_logout(&mc, name, &mut ui).map_err(plugin_error)?;
+            drop(ui);
             if ctx.json {
                 return ctx.by_json(&serde_json::json!({ "remote": remote }));
             }
@@ -1541,7 +1712,7 @@ fn auth(ctx: &Ctx, name: &str, action: AuthAction) -> Result<i32, CliError> {
 fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
     let mc = machine()?;
     let fetcher = fetcher(ctx)?;
-    let mut ui = CliUi { ctx };
+    let mut ui = CliUi::new(ctx);
     let sets = flintvm_plugin::plan::parse_sets(&a.sets).map_err(plugin_error)?;
     let s = lifecycle::upgrade(
         &mc,
@@ -1553,6 +1724,7 @@ fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
         &mut ui,
     )
     .map_err(plugin_error)?;
+    drop(ui);
     if ctx.json {
         return ctx.by_json(&s);
     }
@@ -1594,7 +1766,7 @@ fn upgrade(ctx: &Ctx, a: UpgradeArgs) -> Result<i32, CliError> {
 
 fn set(ctx: &Ctx, a: SetArgs) -> Result<i32, CliError> {
     let mc = machine()?;
-    let mut ui = CliUi { ctx };
+    let mut ui = CliUi::new(ctx);
     let sets = flintvm_plugin::plan::parse_sets(&a.settings).map_err(plugin_error)?;
     let s = lifecycle::set(
         &mc,
@@ -1605,6 +1777,7 @@ fn set(ctx: &Ctx, a: SetArgs) -> Result<i32, CliError> {
         &mut ui,
     )
     .map_err(plugin_error)?;
+    drop(ui);
     if ctx.json {
         return ctx.by_json(&s);
     }
@@ -1686,7 +1859,7 @@ fn remove(ctx: &Ctx, a: RmArgs) -> Result<i32, CliError> {
                 .code("consent_required")
                 .hint("add --yes to confirm"));
         }
-        let ui = CliUi { ctx };
+        let ui = CliUi::new(ctx);
         if !ui.ask(&format!(
             "Delete {}'s retained data as well?",
             escape(&a.name)
@@ -1695,7 +1868,7 @@ fn remove(ctx: &Ctx, a: RmArgs) -> Result<i32, CliError> {
         }
     }
     let mc = machine()?;
-    let mut ui = CliUi { ctx };
+    let mut ui = CliUi::new(ctx);
     let s = match lifecycle::remove(&mc, &a.name, a.purge, &mut ui) {
         Ok(s) => s,
         // Already removed, but a remote revoke is pending: retry or abandon.

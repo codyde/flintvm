@@ -466,6 +466,7 @@ pub fn resolve(
                         text::escape(&artifact.url)
                     ));
                 }
+                Progress::Bytes { .. } => {}
                 Progress::Verified(v) => {
                     say(&crate::lifecycle::verified_line(v));
                 }

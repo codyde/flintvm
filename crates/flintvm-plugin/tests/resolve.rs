@@ -255,7 +255,7 @@ fn hatchway_shaped_plugin_plans_by_url() {
         "{consent}"
     );
     assert!(
-        consent.contains("boxes can reach host port 11435 on this Mac"),
+        consent.contains("they can reach port 11435 on this Mac"),
         "{consent}"
     );
     assert_eq!(vms.images[0].id, "runner");
@@ -1257,9 +1257,7 @@ fn compressed_file_artifacts_in_the_plan() {
     let summary = flintvm_plugin::render::summary(&out.plan, &style);
     assert!(summary.contains("once installed"), "{summary}");
     assert!(
-        summary.contains("tool: file, 200000 bytes, sha256 ")
-            && summary.contains("mode 0555 (executable on this Mac)")
-            && summary.contains("zstd"),
+        summary.contains("tool: a file that is executable on this Mac (mode 0555)"),
         "{summary}"
     );
     env.assert_nothing_staged();

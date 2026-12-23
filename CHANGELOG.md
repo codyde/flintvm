@@ -6,6 +6,15 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Changed
+
+- **`plugin install` is easier to follow on a terminal.** The consent screen
+  groups what the plugin installs, stores, connects to and may do with VMs, in
+  words, and marks full internet access. Downloads and unpacking show a
+  progress bar with rate and time left, the login shows its page and code on
+  lines of their own, and each service is ticked off as it becomes ready.
+  Pipes, logs, `--quiet` and `--json` are unchanged, and so is `--plan`.
+
 ## [0.3.9] - 2026-12-16
 
 ### Added

@@ -149,36 +149,6 @@ fn header(p: &Plan) -> String {
     )
 }
 
-fn agent_summary(p: &Plan) -> String {
-    if p.agents.is_empty() {
-        return "none".into();
-    }
-    let chain = p
-        .agents
-        .iter()
-        .map(|a| escape(&a.service))
-        .collect::<Vec<_>>()
-        .join(" → ");
-    let mut policies: Vec<&str> = p.agents.iter().map(|a| a.restart).collect();
-    policies.dedup();
-    let mut s = format!(
-        "{chain}; restart {}",
-        policies
-            .iter()
-            .map(|r| if *r == "on-failure" {
-                "on failure"
-            } else {
-                "always"
-            })
-            .collect::<Vec<_>>()
-            .join(" or ")
-    );
-    if p.vms.is_some() {
-        s.push_str("; reuse flintvmd");
-    }
-    s
-}
-
 fn full_egress(p: &Plan) -> bool {
     p.vms
         .as_ref()
@@ -234,7 +204,7 @@ fn vm_summary(p: &Plan) -> Vec<String> {
     lines
 }
 
-/// The consent screen: what `flintvm plugin install NAME` shows before asking.
+/// The steps an install takes, for `--plan`.
 fn setup(out: &mut String, p: &Plan) {
     let Some(v) = &p.vms else { return };
     if v.images.is_empty() {
@@ -279,143 +249,334 @@ fn setup(out: &mut String, p: &Plan) {
     }
 }
 
-pub fn summary(p: &Plan, style: &Style) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{}", header(p));
-    let _ = writeln!(out, "{TRUST_LINE}");
-    setup(&mut out, p);
-    let programs = p.files.iter().filter(|f| f.kind == "executable").count();
-    let configs = p.files.iter().filter(|f| f.kind == "config").count();
-    row(
-        &mut out,
-        "Files",
-        &format!(
-            "{}/ ({} program{}, {} config file{}, {} LaunchAgent{}, state, logs)",
-            style.path(&p.root),
-            programs,
-            if programs == 1 { "" } else { "s" },
-            configs,
-            if configs == 1 { "" } else { "s" },
-            p.agents.len(),
-            if p.agents.len() == 1 { "" } else { "s" },
-        ),
-    );
-    if let Some(a) = &p.auth {
-        let prog = a.program.rsplit('/').next().unwrap_or_default();
-        row(
-            &mut out,
-            "Run",
-            &format!(
-                "{} login via {} ({}){}",
-                escape(prog),
-                escape(&a.origin),
-                list(&a.scopes),
-                if a.revoke_argv.is_empty() {
-                    ""
-                } else {
-                    "; revoke on removal"
-                }
-            ),
-        );
+/// How a piece of the consent screen is meant to look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Heading,
+    Text,
+    /// A grant worth a second look.
+    Warn,
+    Dim,
+}
+
+/// The consent screen, laid out for one terminal.
+struct Screen<'a> {
+    out: String,
+    width: usize,
+    paint: &'a dyn Fn(Tone, &str) -> String,
+}
+
+impl Screen<'_> {
+    fn blank(&mut self) {
+        self.out.push('\n');
     }
-    if !p.artifacts.is_empty() {
-        let download: u64 = p
-            .artifacts
-            .iter()
-            .map(|a| a.download_size.or(a.size).unwrap_or(0))
-            .sum();
-        let installed: u64 = p.artifacts.iter().map(|a| a.size.unwrap_or(0)).sum();
-        let pinned = p.artifacts.iter().all(|a| a.size.is_some());
-        row(
-            &mut out,
-            "Downloads",
-            &if !pinned {
-                format!("{} artifacts (sizes not all pinned)", p.artifacts.len())
-            } else if download == installed {
-                format!("{} ({} artifacts)", size(download), p.artifacts.len())
-            } else {
-                format!(
-                    "{} ({} artifacts), {} once installed",
-                    size(download),
-                    p.artifacts.len(),
-                    size(installed)
-                )
-            },
-        );
-        for a in p
-            .artifacts
-            .iter()
-            .filter(|a| a.kind == "file" || a.compression.is_some())
-        {
-            cont(
-                &mut out,
-                &format!("{}: {}", escape(&a.id), artifact_line(a, false)),
-            );
+
+    /// Wrap already escaped `text` at word boundaries, `indent` spaces in and
+    /// continuation lines two more.
+    fn text(&mut self, indent: usize, tone: Tone, text: &str) {
+        let mut lines = vec![String::new()];
+        let mut len = 0;
+        for word in text.split(' ') {
+            let w = word.chars().count();
+            let room = self
+                .width
+                .saturating_sub(indent + if lines.len() > 1 { 2 } else { 0 });
+            if len > 0 && len + 1 + w > room {
+                lines.push(String::new());
+                len = 0;
+            }
+            let line = lines.last_mut().expect("never empty");
+            if len > 0 {
+                line.push(' ');
+                len += 1;
+            }
+            line.push_str(word);
+            len += w;
+        }
+        for (i, l) in lines.iter().enumerate() {
+            let pad = indent + if i > 0 { 2 } else { 0 };
+            let _ = writeln!(self.out, "{:pad$}{}", "", (self.paint)(tone, l));
         }
     }
-    row(&mut out, "Agents", &agent_summary(p));
-    let remote = if p.network.host_outbound.is_empty() {
-        "none declared".to_string()
+
+    fn section(&mut self, title: &str) {
+        self.blank();
+        self.text(2, Tone::Heading, title);
+    }
+
+    fn line(&mut self, text: &str) {
+        self.text(4, Tone::Text, text);
+    }
+
+    fn warn(&mut self, text: &str) {
+        self.text(4, Tone::Warn, &format!("! {text}"));
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// `12 GiB`, `4.5 GiB`, `512 MiB`.
+fn mib(n: u32) -> String {
+    if n >= 1024 && n.is_multiple_of(1024) {
+        format!("{} GiB", n / 1024)
     } else {
-        list(&p.network.host_outbound)
-    };
-    row(&mut out, "Remote", &remote);
-    if !p.network.inbound.is_empty() {
-        cont(
-            &mut out,
-            &format!("listens on {} (loopback only)", list(&p.network.inbound)),
-        );
+        size(u64::from(n) * 1024 * 1024)
     }
-    if !p.remote.reports.is_empty() {
-        cont(&mut out, &format!("reports: {}", list(&p.remote.reports)));
-    }
-    if full_egress(p) {
-        row(
-            &mut out,
-            "Internet",
-            "boxes this plugin creates can reach the whole internet (full egress; not your LAN or this Mac)",
-        );
-    }
-    let mut vm = vm_summary(p).into_iter();
-    row(&mut out, "VMs", &vm.next().unwrap_or_default());
-    for l in vm {
-        cont(&mut out, &l);
-    }
-    if p.keychain.is_empty() {
-        row(&mut out, "Keys", "none");
-    } else {
-        row(
-            &mut out,
-            "Keys",
-            &format!(
-                "Keychain: {}",
-                p.keychain
-                    .iter()
-                    .map(|k| escape(&k.id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-    }
-    if !p.remote.remote_config.is_empty() {
-        row(
-            &mut out,
-            "Config",
-            &format!(
-                "remote may set {}{}",
-                list(&p.remote.remote_config),
-                if p.remote.reload.is_empty() {
-                    String::new()
-                } else {
-                    format!("; reload {}", list(&p.remote.reload))
+}
+
+/// The granted daemon operations in words. One this doesn't know is shown by
+/// name: a grant is never left out.
+fn operations(ops: &[String]) -> Vec<String> {
+    let mut manage = Vec::new();
+    let mut other = Vec::new();
+    let mut see = false;
+    for op in ops {
+        match op.as_str() {
+            "vm.create" => manage.push("create"),
+            "vm.start" => manage.push("start"),
+            "vm.stop" => manage.push("stop"),
+            "vm.remove" => manage.push("delete"),
+            "vm.fork" => manage.push("fork"),
+            "vm.exec" => other.push("run commands".to_string()),
+            "vm.files.read" => other.push("read files".to_string()),
+            "vm.files.write" => other.push("write files".to_string()),
+            "vm.logs" => other.push("read logs".to_string()),
+            "snapshot.create" => other.push("take snapshots".to_string()),
+            "snapshot.remove" => other.push("delete snapshots".to_string()),
+            "guest.connect" | "guest.tcp" => {
+                let s = "connect to services inside".to_string();
+                if !other.contains(&s) {
+                    other.push(s);
                 }
-            ),
-        );
+            }
+            "health" | "vm.list" | "vm.inspect" | "snapshot.list" | "events.read" => see = true,
+            o => other.push(escape(o)),
+        }
     }
-    if !p.network.host_outbound.is_empty() {
-        let _ = writeln!(out, "{FIREWALL_LINE}");
+    let mut out = Vec::new();
+    if !manage.is_empty() {
+        out.push(format!("{} VMs", manage.join(", ")));
+    }
+    out.extend(other);
+    if see {
+        out.push("see their status".into());
     }
     out
+}
+
+/// The consent screen: what `flintvm plugin install NAME` shows before
+/// asking. Plain text, 80 columns.
+pub fn summary(p: &Plan, style: &Style) -> String {
+    summary_styled(p, style, 80, &|_, s| s.to_string())
+}
+
+/// [`summary`] for a terminal `width` columns wide, painted by `paint`.
+/// Every kind of grant in the plan is here in words; exact argv, hashes and
+/// paths are in `--plan`.
+pub fn summary_styled(
+    p: &Plan,
+    style: &Style,
+    width: usize,
+    paint: &dyn Fn(Tone, &str) -> String,
+) -> String {
+    let mut s = Screen {
+        out: String::new(),
+        width: width.clamp(40, 100),
+        paint,
+    };
+    s.blank();
+    s.text(
+        0,
+        Tone::Heading,
+        &format!(
+            "{} plugin {} (release {})",
+            escape(&p.plugin.name),
+            escape(&p.plugin.version),
+            p.plugin.release
+        ),
+    );
+    s.text(
+        0,
+        Tone::Dim,
+        &format!(
+            "from {} · verified publisher key {} ({})",
+            escape(&p.publisher.id),
+            p.publisher.key.key_id,
+            short_fingerprint(&p.publisher.key.fingerprint),
+        ),
+    );
+    s.blank();
+    s.text(0, Tone::Warn, TRUST_LINE);
+
+    s.section("Installs");
+    install_lines(&mut s, p, style);
+    if let Some(a) = &p.auth {
+        s.section("Signs in");
+        s.line(&format!(
+            "in your browser at {} ({})",
+            escape(&a.origin),
+            list(&a.scopes)
+        ));
+        if !a.revoke_argv.is_empty() {
+            s.line("revoked when you remove the plugin");
+        }
+    }
+    if !p.keychain.is_empty() {
+        s.section("Stores in your Keychain");
+        s.line(&list(
+            &p.keychain.iter().map(|k| k.id.clone()).collect::<Vec<_>>(),
+        ));
+    }
+    s.section("Network");
+    if p.network.host_outbound.is_empty() {
+        s.line("connects to: none declared");
+    } else {
+        s.line(&format!("connects to {}", list(&p.network.host_outbound)));
+    }
+    if !p.network.inbound.is_empty() {
+        s.line(&format!(
+            "listens on {} (this Mac only)",
+            list(&p.network.inbound)
+        ));
+    }
+    if !p.remote.reports.is_empty() {
+        s.line(&format!("reports {}", list(&p.remote.reports)));
+    }
+    if !p.remote.remote_config.is_empty() {
+        s.line(&format!(
+            "its service may change {}{}",
+            list(&p.remote.remote_config),
+            if p.remote.reload.is_empty() {
+                String::new()
+            } else {
+                format!(", and reload {}", list(&p.remote.reload))
+            }
+        ));
+    }
+    if !p.network.host_outbound.is_empty() {
+        s.text(4, Tone::Dim, FIREWALL_LINE);
+    }
+    vm_section(&mut s, p);
+    s.blank();
+    s.out
+}
+
+fn install_lines(s: &mut Screen<'_>, p: &Plan, style: &Style) {
+    let count = |kind: &str| p.artifacts.iter().filter(|a| a.kind == kind).count();
+    let mut what = Vec::new();
+    for (kind, name) in [
+        ("executable", "program"),
+        ("guest-ext4", "VM image"),
+        ("file", "file"),
+    ] {
+        if count(kind) > 0 {
+            what.push(plural(count(kind), name));
+        }
+    }
+    if !what.is_empty() {
+        let download = |a: &PlanArtifact| a.download_size.or(a.size);
+        let bytes: u64 = p.artifacts.iter().filter_map(download).sum();
+        let installed: u64 = p.artifacts.iter().filter_map(|a| a.size).sum();
+        let pinned = p.artifacts.iter().all(|a| download(a).is_some());
+        let mut l = what.join(", ");
+        if bytes > 0 {
+            l.push_str(&format!(
+                " · {}{} to download",
+                if pinned { "" } else { "at least " },
+                size(bytes)
+            ));
+        }
+        if installed > bytes {
+            l.push_str(&format!(", {} once installed", size(installed)));
+        }
+        s.line(&l);
+    }
+    s.line(&format!("into {}/", style.path(&p.root)));
+    for a in p.artifacts.iter().filter(|a| {
+        a.kind == "file"
+            && a.mode
+                .bytes()
+                .any(|c| matches!(c, b'1' | b'3' | b'5' | b'7'))
+    }) {
+        s.warn(&format!(
+            "{}: a file that is executable on this Mac (mode {})",
+            escape(&a.id),
+            a.mode
+        ));
+    }
+    if !p.agents.is_empty() {
+        let names = p
+            .agents
+            .iter()
+            .map(|a| escape(&a.service))
+            .collect::<Vec<_>>();
+        let always = p.agents.iter().any(|a| a.restart == "always");
+        s.line(&format!(
+            "starts at login: {} (restarted {})",
+            names.join(" → "),
+            if always {
+                "whenever they exit"
+            } else {
+                "if they fail"
+            }
+        ));
+    }
+}
+
+fn vm_section(s: &mut Screen<'_>, p: &Plan) {
+    let Some(v) = &p.vms else { return };
+    s.section("VMs it creates");
+    s.line(&format!(
+        "up to {} · {} CPUs each · {} memory in total",
+        v.max_vms,
+        v.max_cpus_per_vm,
+        mib(v.max_total_mem_mib)
+    ));
+    if let Some(d) = v.max_disk_gib {
+        s.line(&match v.default_disk_gib {
+            Some(def) => format!("disks up to {d} GiB each (default {def} GiB)"),
+            None => format!("disks up to {d} GiB each"),
+        });
+    }
+    for i in &v.images {
+        s.line(&format!("image {}", escape(&i.id)));
+        if !i.capabilities.is_empty() {
+            s.line(&format!("Publisher declares: {}", list(&i.capabilities)));
+        }
+    }
+    if let Some(key) = &v.image_setting {
+        for i in &v.alternatives {
+            let caps = if i.capabilities.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", list(&i.capabilities))
+            };
+            s.line(&format!(
+                "not selected: --set {}={}{caps}",
+                escape(key),
+                escape(&i.id)
+            ));
+        }
+    }
+    if full_egress(p) {
+        s.warn("they can reach the whole internet, but not your LAN");
+    } else if !v.egress.is_empty() {
+        s.line(&format!("network access: {}", list(&v.egress)));
+    }
+    if !v.host_ports.is_empty() {
+        let ports: Vec<String> = v.host_ports.iter().map(u16::to_string).collect();
+        s.line(&format!(
+            "they can reach port{} {} on this Mac",
+            if ports.len() == 1 { "" } else { "s" },
+            ports.join(", ")
+        ));
+    }
+    let ops = operations(&v.operations);
+    if !ops.is_empty() {
+        s.line(&format!("the plugin can {}", ops.join(", ")));
+    }
 }
 
 fn agent_block(out: &mut String, a: &PlanAgent, style: &Style) {

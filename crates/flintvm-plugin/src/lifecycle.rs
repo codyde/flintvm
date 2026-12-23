@@ -79,7 +79,57 @@ impl Machine {
 }
 
 /// How the lifecycle talks to the person running it.
+/// A step of an install or upgrade. [`Event::line`] is its plain text (logs,
+/// pipes, CI); a terminal may draw it live instead.
+pub enum Event<'a> {
+    /// Finding, fetching and verifying the signed manifest.
+    Checking(&'a str),
+    Staging(stage::Progress<'a>),
+    LoggingIn {
+        origin: &'a str,
+        installation: &'a str,
+    },
+    LoggedIn,
+    RegisteringImage(&'a str),
+    StartingServices,
+    ServiceStarting(&'a str),
+    ServiceReady(&'a str),
+}
+
+impl Event<'_> {
+    pub fn line(&self) -> Option<String> {
+        use stage::Progress;
+        match self {
+            Event::Checking(s) => Some(s.to_string()),
+            Event::Staging(Progress::Downloading {
+                artifact,
+                index,
+                total,
+            }) => Some(format!("Getting {} ({index}/{total})", artifact.id)),
+            Event::Staging(Progress::Verified(v)) => Some(verified_line(v)),
+            Event::LoggingIn {
+                origin,
+                installation,
+            } => Some(format!(
+                "Logging in to {origin} (installation {installation})"
+            )),
+            Event::RegisteringImage(id) => Some(format!("Registering verified guest image {id}")),
+            Event::StartingServices => Some("Starting services".into()),
+            Event::Staging(Progress::Bytes { .. })
+            | Event::LoggedIn
+            | Event::ServiceStarting(_)
+            | Event::ServiceReady(_) => None,
+        }
+    }
+}
+
 pub trait Ui {
+    /// Progress. The default says the event's plain line.
+    fn event(&mut self, e: Event<'_>) {
+        if let Some(l) = e.line() {
+            self.say(&l);
+        }
+    }
     /// A profile choice is not consent. Rebuild the complete plan before asking.
     fn choose_image(&mut self, _vms: &plan::PlanVms) -> Result<Option<String>> {
         Ok(None)
@@ -243,20 +293,9 @@ fn stage_release(
         cache: Some(&cache),
         releases: Some(&releases),
     };
-    stage::stage_all(
-        &artifacts,
-        fetcher,
-        &staging,
-        &sources,
-        &mut |p| match p {
-            stage::Progress::Downloading {
-                artifact,
-                index,
-                total,
-            } => ui.say(&format!("Getting {} ({index}/{total})", artifact.id)),
-            stage::Progress::Verified(v) => ui.say(&verified_line(v)),
-        },
-    )?;
+    stage::stage_all(&artifacts, fetcher, &staging, &sources, &mut |p| {
+        ui.event(Event::Staging(p))
+    })?;
     use std::os::unix::fs::PermissionsExt;
     for a in &artifacts {
         std::fs::set_permissions(
@@ -322,7 +361,7 @@ fn register_images(
 ) -> Result<()> {
     let Some(v) = &p.vms else { return Ok(()) };
     for img in &v.images {
-        ui.say(&format!("Registering verified guest image {}", img.id));
+        ui.event(Event::RegisteringImage(&img.id));
         let path = layout.release(p.plugin.release).join(&img.id);
         daemon(mc)
             .plugin_image(&flint_api::PluginImageRequest {
@@ -490,8 +529,9 @@ fn unready(a: &plan::PlanAgent, state: &str, detail: Option<&str>) -> Error {
 }
 
 /// Start jobs in order, each after the previous one is healthy.
-fn activate(mc: &Machine, layout: &Layout, p: &Plan) -> Result<()> {
+fn activate(mc: &Machine, layout: &Layout, p: &Plan, ui: &mut dyn Ui) -> Result<()> {
     for (i, a) in p.agents.iter().enumerate() {
+        ui.event(Event::ServiceStarting(&a.service));
         mc.launchd.bootout(&a.label)?;
         let since = launcher::now_ms();
         mc.launchd.bootstrap(&a.label, Path::new(&a.plist_path))?;
@@ -499,6 +539,7 @@ fn activate(mc: &Machine, layout: &Layout, p: &Plan) -> Result<()> {
             crash_at("started");
         }
         wait_ready(layout, a, since)?;
+        ui.event(Event::ServiceReady(&a.service));
     }
     Ok(())
 }
@@ -606,7 +647,9 @@ fn run_login(
         log: &log,
         on_verify: &mut on_verify,
     };
-    crate::auth::login(&mut session, login_config(p))
+    let outputs = crate::auth::login(&mut session, login_config(p))?;
+    ui.event(Event::LoggedIn);
+    Ok(outputs)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -630,7 +673,7 @@ pub fn install(
     fetcher: &dyn Fetch,
     ui: &mut dyn Ui,
 ) -> Result<InstallSummary> {
-    let r = resolve::verify_manifest(req, fetcher, &mut |s| ui.say(s))?;
+    let r = resolve::verify_manifest(req, fetcher, &mut |s| ui.event(Event::Checking(s)))?;
     let m = &r.manifest;
     let store = mc.store();
     let layout = store.layout(&m.name);
@@ -859,10 +902,10 @@ fn install_locked(
     if let Some(a) = &m.auth
         && outputs.is_empty()
     {
-        ui.say(&format!(
-            "Logging in to {} (installation {installation})",
-            a.origin
-        ));
+        ui.event(Event::LoggingIn {
+            origin: &a.origin,
+            installation: &installation,
+        });
         outputs = run_login(mc, layout, m, &installation, &p, ui)?;
         j.outputs = outputs.clone();
         p = plan_for(
@@ -910,8 +953,8 @@ fn install_locked(
     if let Some(info) = &r.index {
         store.note_index_version(info.version)?;
     }
-    ui.say("Starting services");
-    if let Err(e) = activate(mc, layout, &p) {
+    ui.event(Event::StartingServices);
+    if let Err(e) = activate(mc, layout, &p, ui) {
         let _ = stop_all(mc, &p);
         revoke_daemon(mc, &p, &installation);
         rc.state = InstallState::Failed;
@@ -1078,7 +1121,7 @@ pub fn upgrade(
         stage: false,
         staging_parent: None,
     };
-    let r = resolve::verify_manifest(&req, fetcher, &mut |s| ui.say(s))?;
+    let r = resolve::verify_manifest(&req, fetcher, &mut |s| ui.event(Event::Checking(s)))?;
     let m = &r.manifest;
     if m.name != name {
         return Err(Error::new(
@@ -1228,7 +1271,7 @@ pub fn upgrade(
         rc.updated_at = fsx::now();
         store.write_receipt(&rc)?;
         crash_at("upgrade-switched");
-        activate(mc, &layout, &p)?;
+        activate(mc, &layout, &p, ui)?;
         Ok(rc)
     })();
     let mut rc = match applied {
@@ -1245,7 +1288,7 @@ pub fn upgrade(
                 configure(mc, &layout, &old.plan)?;
                 register_images(mc, &layout, &old.plan, &inst, ui)?;
                 store.write_receipt(&back)?;
-                activate(mc, &layout, &old.plan)
+                activate(mc, &layout, &old.plan, ui)
             })();
             back.last_failure = Some(crate::state::Failure {
                 version: m.version.clone(),
@@ -1866,7 +1909,7 @@ pub fn auth_login(mc: &Machine, name: &str, ui: &mut dyn Ui) -> Result<BTreeMap<
     store.write_receipt(&rc)?;
     let inst = load_installed(mc, &rc)?;
     configure(mc, &layout, &inst.plan)?;
-    match activate(mc, &layout, &inst.plan) {
+    match activate(mc, &layout, &inst.plan, ui) {
         Ok(()) => rc.state = InstallState::Active,
         Err(e) => {
             let _ = stop_all(mc, &inst.plan);
