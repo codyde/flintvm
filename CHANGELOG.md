@@ -6,6 +6,21 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-23
+
+### Added
+
+- **VM tools in `flintvm mcp`.** Besides workspaces, agents can create, list,
+  inspect, update, start, stop, pause, resume, run commands in and remove
+  plain VMs (`vm_create`, `vm_exec`, …). Workspace VMs stay out of these
+  tools, and summaries leave out environment values and host paths. Connect
+  trusted agents only. `vm_update` changes the CPUs, memory and labels of a
+  stopped VM without replacing its disk.
+- **Plugins may offer a choice of guest images.** A publisher declares image
+  profiles (`image_setting`) and what each contains (`capabilities`); you
+  pick one before consenting, or with `--set`, and only that image is
+  downloaded and granted.
+
 ### Changed
 
 - **`plugin install` is easier to follow on a terminal.** The consent screen
@@ -1020,6 +1035,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.3.10]: https://github.com/codyde/flintvm/releases/tag/v0.3.10
 [0.3.9]: https://github.com/codyde/flintvm/releases/tag/v0.3.9
 [0.3.8]: https://github.com/codyde/flintvm/releases/tag/v0.3.8
 [0.3.7]: https://github.com/codyde/flintvm/releases/tag/v0.3.7

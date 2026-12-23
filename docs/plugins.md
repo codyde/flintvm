@@ -547,7 +547,7 @@ schema = 1
 name = "acme-agent"                 # [a-z][a-z0-9-]{0,31}
 version = "1.0.0"                   # semver, shown to users
 release = 1                         # increase on EVERY published change
-min_flintvm = "0.3.9"
+min_flintvm = "0.3.10"
 plugin_api = 1
 description = "Keep this Mac in sync with Acme"   # display only, ≤280 chars
 

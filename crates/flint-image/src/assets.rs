@@ -4,7 +4,7 @@
 //! needs it on first run, so this module downloads a pinned asset by URL and
 //! sha256 into `~/.flintvm/kernels/`, verifies it, and installs it atomically.
 //!
-//! The default URL points to the kernel bundled with flintvm 0.3.9. It can be
+//! The default URL points to the kernel bundled with flintvm 0.3.10. It can be
 //! overridden with `FLINTVM_KERNEL_URL` (and `FLINTVM_KERNEL_SHA256`,
 //! `FLINTVM_KERNEL_VERSION`, `FLINTVM_KERNEL_ASSET`), or a locally built kernel can
 //! be installed with [`install_from_file`] / `flint-image kernel fetch --from`.
@@ -28,7 +28,7 @@ pub const KERNEL_SHA256: &str = "128a279a921cf965b9542b6ce9c84125687a837acc45b33
 /// Pinned separately from the host version; change together with KERNEL_SHA256.
 pub const KERNEL_URL: &str = concat!(
     "https://github.com/codyde/flintvm/releases/download/",
-    "v0.3.9/flint-kernel-6.18.67-arm64"
+    "v0.3.10/flint-kernel-6.18.67-arm64"
 );
 
 /// A downloadable guest kernel image.

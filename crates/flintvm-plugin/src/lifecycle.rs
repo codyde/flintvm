@@ -2234,7 +2234,7 @@ pub fn stale_plugins(mc: &Machine) -> Result<Vec<(String, Vec<String>)>> {
     Ok(out)
 }
 
-/// `0.3.10` > `0.3.9`; a pre-release (`0.3.6-dev`) sorts with its release.
+/// `0.3.10` > `0.3.9`; a pre-release (`0.3.6-dev`) sorts with its release. (set-version: keep)
 fn version_key(v: &str) -> Vec<u64> {
     v.split(['-', '+'])
         .next()

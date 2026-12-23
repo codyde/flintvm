@@ -6,7 +6,7 @@ schema = 1
 name = "hatchway"
 version = "1.2.0"
 release = 12
-min_flintvm = "0.3.9"
+min_flintvm = "0.3.10"
 plugin_api = 1
 description = "Connect this Mac as a personal host"
 

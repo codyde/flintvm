@@ -1765,7 +1765,7 @@ pub fn check_compat(m: &Manifest, flintvm_version: &str) -> Result<()> {
             format!("cannot parse this flintvm's version: {e}"),
         )
     })?;
-    // Compare release numbers only: a 0.3.9-dev build satisfies min 0.3.9.
+    // Compare release numbers only: a 0.3.10-dev build satisfies min 0.3.10.
     let have_release = semver::Version::new(have.major, have.minor, have.patch);
     if have_release < need {
         return Err(Error::new(
@@ -1946,15 +1946,15 @@ mod tests {
             "kind = \"guest-ext4\"\nsome_future_field = 1",
         );
         assert!(parse(future.as_bytes()).is_err(), "strict parse fails");
-        let e = require_flintvm(future.as_bytes(), "0.3.9").unwrap_err();
+        let e = require_flintvm(future.as_bytes(), "0.3.10").unwrap_err();
         assert_eq!(e.code, code::FLINTVM_TOO_OLD);
         assert!(
             e.message
-                .contains("needs flintvm 0.9.0 or newer; this is flintvm 0.3.9"),
+                .contains("needs flintvm 0.9.0 or newer; this is flintvm 0.3.10"),
             "{e}"
         );
         require_flintvm(future.as_bytes(), "0.9.0").unwrap();
-        require_flintvm(HATCHWAY.as_bytes(), "0.3.9-dev").unwrap();
+        require_flintvm(HATCHWAY.as_bytes(), "0.3.10-dev").unwrap();
     }
 
     #[test]
@@ -1963,8 +1963,8 @@ mod tests {
         let order: Vec<&str> = m.start_order().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(order, ["configd", "vmd-flint", "vmlink"]);
         check(&hello()).unwrap();
-        check_compat(&m, "0.3.9").unwrap();
-        check_compat(&m, "0.3.9-dev").unwrap();
+        check_compat(&m, "0.3.10").unwrap();
+        check_compat(&m, "0.3.10-dev").unwrap();
         assert_eq!(
             check_compat(&m, "0.1.9").unwrap_err().code,
             code::FLINTVM_TOO_OLD
@@ -2068,7 +2068,7 @@ mod tests {
 
     #[test]
     fn grants_are_closed_sets() {
-        // full egress is a grant from flintvm 0.3.9 on; "user" is refused
+        // full egress is a grant from flintvm 0.3.9 on; "user" is refused (set-version: keep)
         // (write "full"); custom allowlists are not presets.
         let full = HATCHWAY.replace(
             "egress = [\"dev\", \"none\"]",
