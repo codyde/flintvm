@@ -7,7 +7,7 @@ schema = 1
 name = "hello-agent"
 version = "0.1.0"
 release = 3
-min_flintvm = "0.3.10"
+min_flintvm = "0.3.11"
 plugin_api = 1
 description = "Serve a small status page for this Mac on 127.0.0.1:47800"
 

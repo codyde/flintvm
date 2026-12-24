@@ -6,6 +6,8 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-23
+
 ### Fixed
 
 - **A plugin upgrade no longer takes a VM plugin down when flintvmd isn't
@@ -1043,6 +1045,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.3.11]: https://github.com/codyde/flintvm/releases/tag/v0.3.11
 [0.3.10]: https://github.com/codyde/flintvm/releases/tag/v0.3.10
 [0.3.9]: https://github.com/codyde/flintvm/releases/tag/v0.3.9
 [0.3.8]: https://github.com/codyde/flintvm/releases/tag/v0.3.8
