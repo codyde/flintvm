@@ -327,13 +327,37 @@ pub(crate) fn machine() -> Result<Machine, CliError> {
         .code("data_dir_unsupported")
         .hint("unset FLINTVM_DATA_DIR for flintvm plugin commands"));
     }
-    Machine::new(
+    let mut mc = Machine::new(
         flint_api::data_dir(),
         launcher_path(),
         local_hostname(),
         flintvm_version(),
     )
-    .map_err(plugin_error)
+    .map_err(plugin_error)?;
+    mc.start_daemon = Some(Box::new(start_daemon));
+    Ok(mc)
+}
+
+/// Start flintvmd for a plugin that manages VMs, unless it already answers.
+fn start_daemon(socket: &std::path::Path) -> flintvm_plugin::Result<Option<String>> {
+    use crate::daemon;
+    if daemon::connect_if_running(socket).is_some() {
+        return Ok(None);
+    }
+    daemon::connect(socket, &crate::ui::Ui::new(true, true)).map_err(|e| {
+        let mut err = flintvm_plugin::Error::new(
+            flintvm_plugin::error::code::DAEMON_UNAVAILABLE,
+            format!("this plugin manages VMs and needs flintvmd: {}", e.message),
+        );
+        err.hint = e.hint;
+        err
+    })?;
+    Ok(Some(if daemon::agent_serves(socket) {
+        "flintvmd was not running; started it".into()
+    } else {
+        "flintvmd was not running; started it (`flintvm daemon install` starts it at every login)"
+            .into()
+    }))
 }
 
 /// This flintvm's version, as plugin compatibility checks see it.

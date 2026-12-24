@@ -1207,25 +1207,32 @@ fn real_hatchway_host_helper() {
     }
 }
 
-/// Start an in-process flintvmd (fake VMM) for this lab.
-fn start_daemon(lab: &mut Lab) -> flint_client::Client {
-    let dir = lab.home.path().join("d");
+/// A flintvmd config with a fake VMM, for the store at `dir`.
+fn fake_daemon(dir: &Path) -> flintd::Config {
     let assets = dir.join("assets");
     std::fs::create_dir_all(&assets).unwrap();
     std::fs::write(assets.join("vmlinux"), b"fake-kernel").unwrap();
     std::fs::write(assets.join("alpine.ext4"), vec![0u8; 16 * 1024]).unwrap();
-    let mut cfg = flintd::Config::resolve(true, Some(dir.clone()));
+    let mut cfg = flintd::Config::resolve(true, Some(dir.to_path_buf()));
     cfg.socket = dir.join("flintvmd.sock");
     cfg.fake_boot_ms = 5;
     cfg.boot_timeout = Duration::from_secs(5);
+    cfg
+}
+
+fn serve_daemon(cfg: flintd::Config) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _ = rt.block_on(flintd::server::serve(cfg));
+}
+
+/// Start an in-process flintvmd (fake VMM) for this lab.
+fn start_daemon(lab: &mut Lab) -> flint_client::Client {
+    let cfg = fake_daemon(&lab.home.path().join("d"));
     let socket = cfg.socket.clone();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _ = rt.block_on(flintd::server::serve(cfg));
-    });
+    std::thread::spawn(move || serve_daemon(cfg));
     flint_client::wait_for_daemon(&socket, Duration::from_secs(10)).expect("flintvmd");
     lab.daemon = Some(socket.clone());
     flint_client::Client::new(socket)
@@ -1623,6 +1630,112 @@ fn launcher_waits_for_flintvmd_and_survives_restarts() {
     let st = lab.status();
     assert_eq!(st["services"][0]["health"]["state"], "ready", "{st}");
     assert!(st["problems"].as_array().unwrap().is_empty(), "{st}");
+    lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
+    stop_daemon(&lab);
+}
+
+/// Commands that (re)start a VM plugin start a stopped flintvmd first. When
+/// they can't, they stop before downloading anything or touching the running
+/// release (an upgrade used to take it down and then fail to roll back).
+fn vm_plugin_commands_start_flintvmd() {
+    let mut lab = Lab::new();
+    let release = |n: u32| {
+        move |t: &str| {
+            t.replace("release = 3", &format!("release = {n}"))
+                .replace(
+                    "HELLO_LOG = \"info\"",
+                    "HELLO_LOG = \"info\", HELLO_DAEMON = \"1\"",
+                )
+                .replace(
+                    "[[files]]",
+                    "[flintvmd]\nservice = \"web\"\nscope = \"owned\"\noperations = [\"health\", \"vm.list\"]\nmax_vms = 1\nmax_cpus_per_vm = 1\nmax_total_mem_mib = 512\n\n[[files]]",
+                )
+        }
+    };
+    let connected = |p: &Value| p["daemon"]["status"] == "200";
+    // The store's own socket: the only one the CLI may start a daemon on.
+    let socket = lab.data().join("flintvmd.sock");
+    lab.daemon = Some(socket.clone());
+    let missing = lab.home.path().join("no-flintvmd");
+    std::fs::write(&missing, "#!/bin/sh\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let me = std::env::current_exe().unwrap();
+    let with = |daemon: &Path, args: &[&str]| -> (bool, String) {
+        let o = lab.cmd(args).env("FLINTVMD", daemon).output().unwrap();
+        (o.status.success(), text(&o.stdout) + &text(&o.stderr))
+    };
+
+    // Install starts it.
+    lab.publish(release(3));
+    let (_, plan) = with(
+        &me,
+        &[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &lab.key(),
+            "--plan",
+            "--json",
+        ],
+    );
+    let digest = serde_json::from_str::<Value>(&plan).unwrap()["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!socket.exists(), "--plan starts nothing");
+    let (ok, out) = with(
+        &me,
+        &[
+            "plugin",
+            "install",
+            HELLO_URL,
+            "--publisher-key",
+            &lab.key(),
+            "--accept-plan-digest",
+            &digest,
+        ],
+    );
+    assert!(
+        ok && out.contains("flintvmd was not running; started it"),
+        "{out}"
+    );
+    wait_page(&lab, "the installed release", connected);
+
+    // flintvmd can't start: nothing changes, and the old release still runs.
+    stop_daemon(&lab);
+    lab.publish(release(4));
+    let pid = lab.page().unwrap()["pid"].clone();
+    for args in [
+        &["plugin", "upgrade", "hello-agent"][..],
+        &["plugin", "set", "hello-agent", "greeting=howdy"],
+        &["plugin", "restart", "hello-agent"],
+    ] {
+        let (ok, out) = with(&missing, args);
+        assert!(
+            !ok && out.contains("error[daemon_unavailable]"),
+            "{args:?}: {out}"
+        );
+        assert!(!out.contains("Stopping"), "{args:?}: {out}");
+        let st = lab.status();
+        assert_eq!(
+            (st["release"].as_u64(), st["state"].as_str()),
+            (Some(3), Some("active")),
+            "{args:?}: {st}"
+        );
+        assert_eq!(lab.page().unwrap()["pid"], pid, "{args:?}: still running");
+        assert!(!lab.root().join("releases/4").exists(), "nothing staged");
+    }
+
+    // It can: the upgrade goes through.
+    let (ok, out) = with(&me, &["plugin", "upgrade", "hello-agent"]);
+    assert!(
+        ok && out.contains("flintvmd was not running; started it"),
+        "{out}"
+    );
+    wait_page(&lab, "the upgraded release", connected);
+    assert_eq!(lab.status()["release"], 4);
     lab.ok(&["plugin", "rm", "hello-agent", "--purge", "--yes"]);
     stop_daemon(&lab);
 }
@@ -2843,6 +2956,12 @@ fn text_of(o: &Output) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Started by the CLI as flintvmd (`FLINTVMD`)?
+    if let [serve, flag, socket, ..] = &args[..]
+        && (serve.as_str(), flag.as_str()) == ("serve", "--socket")
+    {
+        return serve_daemon(fake_daemon(Path::new(socket).parent().unwrap()));
+    }
     // Running as the hello-agent fixture program?
     if matches!(
         args.first().map(String::as_str),
@@ -2923,6 +3042,10 @@ fn main() {
         (
             "launcher_waits_for_flintvmd_and_survives_restarts",
             launcher_waits_for_flintvmd_and_survives_restarts,
+        ),
+        (
+            "vm_plugin_commands_start_flintvmd",
+            vm_plugin_commands_start_flintvmd,
         ),
         ("adopt_from_another_store", adopt_from_another_store),
         (

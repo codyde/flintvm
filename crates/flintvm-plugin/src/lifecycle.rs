@@ -52,7 +52,12 @@ pub struct Machine {
     pub launchd: Box<dyn Launchd>,
     /// The main flintvmd socket (image registration, session revocation).
     pub daemon_socket: PathBuf,
+    /// Starts the main flintvmd unless it is running; returns a line to show
+    /// when it did. The CLI sets it; `None` only reports it isn't running.
+    pub start_daemon: Option<StartDaemon>,
 }
+
+pub type StartDaemon = Box<dyn Fn(&Path) -> Result<Option<String>>>;
 
 impl Machine {
     pub fn new(
@@ -70,6 +75,7 @@ impl Machine {
             keychain: keychain::default_store()?,
             launchd: launchd::default_launchd(),
             daemon_socket: crate::daemon::main_socket(),
+            start_daemon: None,
         })
     }
 
@@ -350,6 +356,38 @@ fn daemon(mc: &Machine) -> flint_client::Client {
     flint_client::Client::new(&mc.daemon_socket)
 }
 
+fn daemon_needed(p: &Plan) -> Error {
+    Error::new(
+        code::DAEMON_UNAVAILABLE,
+        format!(
+            "{} manages VMs and needs flintvmd, which is not running",
+            p.plugin.name
+        ),
+    )
+    .hint("start it with `flintvm daemon start` (or `flintvm daemon install` to start it at login), then retry")
+}
+
+/// A plugin that manages VMs can't start without flintvmd. Bring it up (or
+/// fail) before anything is downloaded, and before the running generation is
+/// stopped: a rollback needs flintvmd as well.
+fn need_daemon(mc: &Machine, p: &Plan) -> Result<Option<String>> {
+    if p.vms.is_none() {
+        return Ok(None);
+    }
+    match &mc.start_daemon {
+        Some(start) => start(&mc.daemon_socket),
+        None if daemon(mc).info().is_ok() => Ok(None),
+        None => Err(daemon_needed(p)),
+    }
+}
+
+fn need_daemon_ui(mc: &Machine, p: &Plan, ui: &mut dyn Ui) -> Result<()> {
+    if let Some(line) = need_daemon(mc, p)? {
+        ui.say(&line);
+    }
+    Ok(())
+}
+
 /// Register the plan's guest images with flintvmd by digest, for this
 /// installation. Only the manager does this; plugins can't import images.
 fn register_images(
@@ -371,12 +409,11 @@ fn register_images(
                 sha256: img.sha256.clone(),
             })
             .map_err(|e| match e.status() {
-                Some(_) => Error::new(code::DAEMON_FAILED, format!("flintvmd refused image {}: {e}", img.id)),
-                None => Error::new(
-                    code::DAEMON_UNAVAILABLE,
-                    format!("{} manages VMs and needs flintvmd, which is not running", p.plugin.name),
-                )
-                .hint("start it with `flintvm daemon start` (or `flintvm daemon install` to start it at login), then retry"),
+                Some(_) => Error::new(
+                    code::DAEMON_FAILED,
+                    format!("flintvmd refused image {}: {e}", img.id),
+                ),
+                None => daemon_needed(p),
             })?;
     }
     Ok(())
@@ -872,6 +909,7 @@ fn install_locked(
             .filter(|s| *s >= Step::Staged)
             .or(Some(Step::Consented));
     }
+    need_daemon_ui(mc, &p, ui)?;
     let now = fsx::now();
     let mut j = Journal {
         schema: 1,
@@ -994,6 +1032,7 @@ fn install_locked(
 fn repair(mc: &Machine, rc: &Receipt, ui: &mut dyn Ui) -> Result<InstallSummary> {
     let inst = load_installed(mc, rc)?;
     let layout = mc.store().layout(&rc.name);
+    need_daemon_ui(mc, &inst.plan, ui)?;
     register_images(mc, &layout, &inst.plan, &rc.installation, ui)?;
     configure(mc, &layout, &inst.plan)?;
     let mut started = Vec::new();
@@ -1209,6 +1248,7 @@ pub fn upgrade(
             old_receipt.version, m.version
         ));
     }
+    need_daemon_ui(mc, &p, ui)?;
     let now = fsx::now();
     let mut j = Journal {
         schema: 1,
@@ -1505,6 +1545,7 @@ fn set_locked(
             }
         }
     }
+    need_daemon_ui(mc, &p, ui)?;
     let inst = rc.installation.clone();
     let by_service = |p: &Plan| -> Vec<plan::PlanAgent> {
         p.agents
@@ -2476,6 +2517,7 @@ pub fn restart(mc: &Machine, name: &str, service: Option<&str>) -> Result<Vec<St
             format!("{name} has no service {}", service.unwrap_or("")),
         ));
     }
+    need_daemon(mc, &inst.plan)?;
     let mut out = Vec::new();
     for a in agents {
         restart_job(mc, &layout, a)?;
