@@ -224,6 +224,10 @@ URL the bytes were served from are not part of it.
 | `flintvm plugin rm NAME [--purge]` | stops and unloads the jobs, revokes the remote identity (if the plugin says to), deletes its Keychain items, plists, programs, config and registered guest images. Data the plugin declares as retained stays unless `--purge` (asks first; `--yes` to skip). If the publisher's hub is unreachable, everything local is removed anyway and the revoke is kept pending (see below) |
 | `flintvm plugin reconcile` | makes the LaunchAgents match what is installed: restarts missing jobs, stops logged-out ones, removes plists of plugins that are gone, and retries pending remote revokes. A small `org.flintvm.plugins.reconcile` agent runs it at login (and every 15 minutes while a revoke is pending) |
 
+For a plugin that manages VMs, `install`, `upgrade`, `set` and `restart` start
+flintvmd when it isn't running. If it can't start, they stop there: nothing is
+downloaded and the running release is left alone.
+
 ### Upgrades and running services
 
 A plugin's services keep running the flintvm they started with until they

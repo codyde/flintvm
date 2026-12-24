@@ -6,6 +6,14 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Fixed
+
+- **A plugin upgrade no longer takes a VM plugin down when flintvmd isn't
+  running.** `plugin install`, `upgrade`, `set` and `restart` start flintvmd
+  first, like other flintvm commands. If it can't start, they stop before
+  downloading anything and leave the running release alone; before, an
+  upgrade stopped it and then couldn't roll back.
+
 ## [0.3.10] - 2026-12-23
 
 ### Added
