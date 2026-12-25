@@ -781,7 +781,10 @@ fn reconcile_restores_jobs_and_removes_orphans() {
         .trim()
         .parse()
         .unwrap();
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    // SIGKILL can't be forwarded, so a kill of the launcher alone would orphan
+    // the program, and Lab::drop can't find it without the pid file. The fake
+    // launchd makes each launcher a group leader: kill the whole group.
+    assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
     std::fs::remove_file(&pid_file).unwrap();
     std::fs::write(
         lab.agents().join("org.flintvm.plugin.ghost.web.plist"),
