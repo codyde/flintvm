@@ -3,7 +3,26 @@ name: CI
 on:
   push:
     branches: [main]
+    paths:
+      # Nothing here reads the website, feed, Homebrew formula or docs, except
+      # docs/license-audit.md (scripts/check-attribution.sh). paths-ignore can't
+      # re-include a file, so negate; order matters. Keep both lists the same.
+      # Skipped runs report no status: don't make these jobs required checks
+      # without a fallback, or docs-only PRs can't merge.
+      - "**"
+      - "!site/**"
+      - "!feed/**"
+      - "!packaging/homebrew/**"
+      - "!docs/**"
+      - "docs/license-audit.md"
   pull_request:
+    paths:
+      - "**"
+      - "!site/**"
+      - "!feed/**"
+      - "!packaging/homebrew/**"
+      - "!docs/**"
+      - "docs/license-audit.md"
   workflow_dispatch:
 
 concurrency:
