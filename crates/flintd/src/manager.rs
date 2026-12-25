@@ -5742,9 +5742,13 @@ mod tests {
         let info = d.remove_vm_port("ports", p1).await.unwrap();
         assert_eq!(info.ports.len(), 1);
         assert_eq!(info.ports[0].host, p2);
-        // The host port is free again after removal.
-        let probe = std::net::TcpListener::bind(("127.0.0.1", p1)).unwrap();
-        drop(probe);
+        // The host port is free again after removal. The forwarder's task drops
+        // its listener when it is next polled, so allow it a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Err(e) = std::net::TcpListener::bind(("127.0.0.1", p1)) {
+            assert!(std::time::Instant::now() < deadline, "port {p1} is still taken: {e}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let missing = d.remove_vm_port("ports", p1).await.unwrap_err();
         assert_eq!(missing.status, axum::http::StatusCode::NOT_FOUND);
         assert!(
