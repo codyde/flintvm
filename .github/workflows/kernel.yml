@@ -1,0 +1,158 @@
+name: Kernel
+
+# Called by the release workflow. It also runs on main, when the kernel's inputs
+# change, to cache the Image where every later tag can restore it.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "ref to build"
+        required: true
+        type: string
+    outputs:
+      pinned:
+        description: "true if the Image is the one pinned in kernel.env"
+        value: ${{ jobs.kernel.outputs.pinned }}
+  push:
+    branches: [main]
+    paths:
+      - "images/kernel/**"
+      - "!images/kernel/*.md"
+      - ".github/workflows/kernel.yml"
+  # GitHub drops caches nobody has read for 7 days. A restore takes seconds and
+  # keeps the Image; if it is gone, this builds it again.
+  schedule:
+    - cron: "17 4 */5 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: Build guest kernel
+    # The kernel is a Linux build; build it once on Linux and hand the arm64
+    # Image to the macOS job. `images/kernel/build.sh` verifies the tarball and
+    # pins the config. The toolchain is pinned to the reference build (Ubuntu
+    # 24.04 clang/lld/llvm 18.1.3, no rustc/pahole) so the Image should be
+    # byte-identical to the authoritative Mac-built sha; if it is not, this job
+    # still serves as a build check and the release job is skipped.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LLVM: "-18"
+      RUSTC: /bin/false
+      HOSTRUSTC: /bin/false
+      RUSTDOC: /bin/false
+      BINDGEN: /bin/false
+      PAHOLE: /bin/false
+    outputs:
+      pinned: ${{ steps.pin.outputs.pinned }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-18 lld-18 llvm-18 flex bison bc \
+            libssl-dev libelf-dev cpio xz-utils curl
+
+      - name: Show pinned toolchain
+        run: |
+          clang-18 --version | head -1
+          ld.lld-18 --version | head -1
+          command -v rustc || echo "rustc hidden (RUSTC=/bin/false)"
+          command -v pahole || echo "pahole hidden (PAHOLE=/bin/false)"
+
+      - name: Unit-test the config drift filter
+        run: images/kernel/test-drift-filter.sh
+
+      - name: Cache key for the Image
+        id: key
+        env:
+          INPUTS: ${{ hashFiles('images/kernel/**', '!images/kernel/*.md', '.github/workflows/kernel.yml') }}
+        run: |
+          test -n "$INPUTS"
+          toolchain=$(dpkg-query -W clang-18 lld-18 llvm-18 | sha256sum | cut -c1-16)
+          echo "key=kernel-image-$toolchain-$INPUTS" >> "$GITHUB_OUTPUT"
+
+      # A manual run is a build check, so it always builds.
+      - name: Restore the Image
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@v4
+        with:
+          path: images/kernel/out/flint-kernel-*-arm64
+          key: ${{ steps.key.outputs.key }}
+
+      # Caches aren't signed: only the exact pinned bytes are ever reused.
+      - name: Check the restored Image
+        id: reuse
+        run: |
+          . images/kernel/kernel.env
+          image="images/kernel/out/$KERNEL_ASSET"
+          if [ -f "$image" ] && echo "$KERNEL_IMAGE_SHA256  $image" | sha256sum -c -; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf images/kernel/out
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the pinned kernel
+        if: steps.reuse.outputs.hit != 'true'
+        run: |
+          chmod +x images/kernel/build.sh
+          JOBS="$(nproc)" ./images/kernel/build.sh
+          ls -l images/kernel/out/
+
+      - name: Verify the Image against the Mac-built pin
+        id: pin
+        run: |
+          expected=$(sed -n 's/^KERNEL_IMAGE_SHA256=//p' images/kernel/kernel.env)
+          got=$(sha256sum images/kernel/out/flint-kernel-* | awk '{print $1}')
+          echo "expected Mac-built sha256: $expected"
+          echo "CI-built sha256:           $got"
+          if [ "$got" = "$expected" ]; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+            echo "==> byte-identical to the authoritative Mac build"
+          else
+            echo "pinned=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CI-built kernel differs from the authoritative Mac build; this is a build check only and the release job will be skipped."
+          fi
+
+      # Tags can't read each other's caches, only main's: save there. An Image
+      # that misses the pin would never be reused, so don't keep it.
+      - name: Save the Image
+        if: >
+          github.ref == 'refs/heads/main' && github.event_name != 'workflow_dispatch' &&
+          steps.reuse.outputs.hit != 'true' && steps.pin.outputs.pinned == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: images/kernel/out/flint-kernel-*-arm64
+          key: ${{ steps.key.outputs.key }}
+
+      # The rest is for the calling release workflow; runs on main only cache.
+      - name: Build corresponding-source bundles
+        if: inputs.ref != ''
+        run: |
+          chmod +x images/kernel/source-bundle.sh
+          ./images/kernel/source-bundle.sh
+          ./images/kernel/source-bundle.sh --metadata-only
+          ls -l images/kernel/out/
+
+      - name: Upload the Image
+        if: inputs.ref != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flint-kernel
+          path: images/kernel/out/flint-kernel-*-arm64
+          if-no-files-found: error
+
+      - name: Upload the kernel corresponding-source bundles
+        if: inputs.ref != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: flint-kernel-source
+          path: images/kernel/out/flint-kernel-*-source*.tar.xz
+          if-no-files-found: error

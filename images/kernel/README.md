@@ -82,7 +82,7 @@ changes.
 
 ## CI and release
 
-The release kernel job (`.github/workflows/release.yml`) installs
+The release kernel job (`.github/workflows/kernel.yml`) installs
 `clang-18 lld-18 llvm-18` explicitly and builds with the pinned env above. It
 runs `filter-drift.awk` before failing on config drift: compiler-derived symbols
 (`CC_*`, `CLANG_VERSION`, `LLVM_VERSION`, `GCC_VERSION`, `RUSTC_*`, `*_RUSTC`,
@@ -97,6 +97,11 @@ different Image, the job reports the difference as a build check and the
 release job is skipped; the Mac-built tarball remains authoritative.
 `workflow_dispatch` (input `tag`) runs the kernel build only, with no release
 upload.
+
+An Image that matches the pin is cached on `main`, keyed on this directory, the
+workflow and the toolchain packages. Tag builds reuse it after checking its
+sha256 again, and build from source when it is missing or differs.
+`workflow_dispatch` on the release workflow always builds.
 
 ## Verification (M1 Pro, flintvm-vmm from main)
 
