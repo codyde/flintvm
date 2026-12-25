@@ -85,7 +85,12 @@ jobs:
             -p flintvm-plugin -p flint-net \
             -- -D warnings
 
+      # The plugin_lifecycle tests run one at a time and take most of this step.
+      # The macOS job runs all of them, so run only the one with Linux-only
+      # (/proc) checks here. Other test targets ignore this variable.
       - name: Test, pure crates
+        env:
+          FLINTVM_PLUGIN_TEST_ONLY: credentials_never_leak
         run: |
           cargo test --locked \
             -p flint-api -p flint-client -p flintd -p flint \
