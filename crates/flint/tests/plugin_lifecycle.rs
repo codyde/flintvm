@@ -3056,7 +3056,10 @@ fn main() {
         ("contract_transcripts", contract_transcripts),
         ("real_hatchway_host_helper", real_hatchway_host_helper),
     ];
-    let filter = args.iter().find(|a| !a.starts_with('-'));
+    // Environment form of the filter, for a `cargo test` over many targets
+    // (arguments after `--` would reach all of them). CI's Linux job sets it.
+    let only = std::env::var("FLINTVM_PLUGIN_TEST_ONLY").ok();
+    let filter = args.iter().find(|a| !a.starts_with('-')).or(only.as_ref());
     let mut failed = Vec::new();
     let mut ran = 0;
     for (name, f) in tests {
@@ -3074,6 +3077,8 @@ fn main() {
             }
         }
     }
+    // A renamed test must not turn a filtered run into a silent pass.
+    assert!(only.is_none() || ran > 0, "no test matches {filter:?}");
     eprintln!(
         "\ntest result: {}. {} passed; {} failed",
         if failed.is_empty() { "ok" } else { "FAILED" },
