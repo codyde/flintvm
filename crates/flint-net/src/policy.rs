@@ -229,8 +229,8 @@ pub struct Policy {
     /// Host-loopback TCP ports reachable at the gateway in any mode (a plugin's
     /// declared `host_ports`). Nothing else on the host is opened by them.
     pub host_ports: Vec<u16>,
-    /// `host:none`: in `full` mode, the gateway (the host's loopback) is
-    /// closed except for `host_ports`. Other modes never open it anyway.
+    /// `host:none`: the gateway (the host's loopback) is closed except for
+    /// `host_ports`, whatever the mode or the CIDRs say.
     pub close_host: bool,
 }
 
@@ -842,11 +842,17 @@ impl PolicyState {
         port: u16,
         now_ms: u64,
     ) -> Decision {
+        // The gateway is the host's loopback. Connecting to a loopback address would reach
+        // the same services past the rules for the gateway, and no guest needs to.
+        if is_loopback(ip) {
+            return Decision::deny("lan/metadata range blocked");
+        }
+        if self.policy.close_host && ip == gateway {
+            return Decision::deny("host closed (declared host ports only)");
+        }
         match self.policy.mode {
             Mode::Full => {
-                if self.policy.close_host && ip == gateway {
-                    Decision::deny("host closed (declared host ports only)")
-                } else if is_blocked_lan(ip, *vnet) && !self.policy.allow_lan {
+                if is_blocked_lan(ip, *vnet) && !self.policy.allow_lan {
                     Decision::deny("lan/metadata range blocked")
                 } else {
                     Decision::allow("full")
@@ -858,7 +864,10 @@ impl PolicyState {
                 {
                     return Decision::deny("port not allowed");
                 }
-                if self.policy.cidrs.iter().any(|c| c.contains(ip)) {
+                // A range opens addresses on the network, not the host that happens to be
+                // in it: that takes the gateway's exact address.
+                let covers = |c: &Cidr| c.contains(ip) && (ip != gateway || c.prefix == 32);
+                if self.policy.cidrs.iter().any(covers) {
                     return Decision::allow("cidr");
                 }
                 if is_known_resolver(ip) {
@@ -872,7 +881,7 @@ impl PolicyState {
                 {
                     // An allowed name may resolve to any address its owner likes, so an
                     // answer never opens the host itself, whatever `allow_lan` says.
-                    if vnet.contains(ip) || is_loopback(ip) {
+                    if vnet.contains(ip) {
                         return Decision::deny("host address not opened by dns");
                     }
                     return Decision::allow("dns");
@@ -1267,6 +1276,61 @@ mod tests {
         );
         assert!(h3.check_ip_port(v4("10.0.2.2"), 8080, 0).allow);
         assert!(h3.check_ip_port(v4("10.0.2.2"), 22, 0).allow);
+    }
+
+    #[test]
+    fn host_none_closes_the_host_in_every_mode() {
+        let gw = v4("10.0.2.2");
+        for spec in [
+            "full,host:none",
+            "none,host:none",
+            "dev,host:none",
+            "llm,host:none",
+            "allow:10.0.2.2/32,host:none",
+            "allow:0.0.0.0/0,host:none",
+        ] {
+            let h = PolicyHandle::new(Policy::from_spec(spec).unwrap(), gw, 24);
+            assert!(!h.check_tcp(gw, 22, 0).allow, "{spec}: tcp");
+            assert!(!h.check_ip_port(gw, 53, 0).allow, "{spec}: udp");
+            assert!(!h.check_ip_port(gw, 0, 0).allow, "{spec}: icmp");
+            // A declared port is still an exception to it.
+            let spec = format!("{spec},host:11435");
+            let h = PolicyHandle::new(Policy::from_spec(&spec).unwrap(), gw, 24);
+            assert!(h.check_tcp(gw, 11435, 0).allow, "{spec}");
+            assert!(!h.check_tcp(gw, 22, 0).allow, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_range_that_happens_to_cover_the_host_does_not_open_it() {
+        let gw = v4("10.0.2.2");
+        for cidr in ["0.0.0.0/0", "10.0.0.0/8", "10.0.2.0/24", "10.0.2.2/31"] {
+            let h = PolicyHandle::new(Policy::from_spec(&format!("allow:{cidr}")).unwrap(), gw, 24);
+            assert!(!h.check_tcp(gw, 22, 0).allow, "{cidr}");
+            assert!(!h.check_ip_port(gw, 0, 0).allow, "{cidr}: icmp");
+            // The rest of the range is what the user asked for.
+            assert!(h.check_tcp(v4("10.0.2.3"), 80, 0).allow, "{cidr}");
+        }
+        let h = PolicyHandle::new(
+            Policy::from_spec("allow:0.0.0.0/0,10.0.2.2").unwrap(),
+            gw,
+            24,
+        );
+        assert!(h.check_tcp(gw, 22, 0).allow, "the exact address does");
+
+        // 127.0.0.1 would be the same services by another name.
+        let mut lan = Policy::from_spec("full,host:none").unwrap();
+        lan.allow_lan = true;
+        for p in [
+            Policy::from_spec("allow:0.0.0.0/0").unwrap(),
+            Policy::from_spec("allow:127.0.0.0/8").unwrap(),
+            lan,
+        ] {
+            let h = PolicyHandle::new(p, gw, 24);
+            for ip in ["127.0.0.1", "127.1.2.3", "0.0.0.0"] {
+                assert!(!h.check_tcp(v4(ip), 22, 0).allow, "{ip}");
+            }
+        }
     }
 
     #[test]
