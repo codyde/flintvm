@@ -25,8 +25,8 @@ fn start_daemon(dir: &Path, budget_mib: Option<u64>) -> (PathBuf, JoinHandle<()>
     cfg.socket = dir.join("flintvmd.sock");
     cfg.fake_boot_ms = 5;
     cfg.boot_timeout = Duration::from_secs(5);
-    // The production default; make the API-default test independent of FLINTVM_NET.
-    cfg.net = "user".into();
+    // The default, whatever FLINTVM_NET or a config file says.
+    cfg.net = DEFAULT_NET.into();
     if let Some(b) = budget_mib {
         cfg.budget_mib = b;
     }
@@ -65,7 +65,7 @@ fn exec_capture(client: &Client, vm: &str, argv: &[&str]) -> (Vec<u8>, Vec<u8>, 
 }
 
 #[test]
-fn api_create_defaults_to_net_user_like_the_cli() {
+fn a_new_vm_does_not_reach_the_host_unless_asked() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
@@ -78,9 +78,28 @@ fn api_create_defaults_to_net_user_like_the_cli() {
         .unwrap();
     assert_eq!(
         vm.net.as_deref(),
-        Some("user"),
+        Some("full,host:none"),
         "an API create without `net` must get the same default as `flintvm run`"
     );
+    let ws = c
+        .create_workspace(&WorkspaceCreateRequest {
+            name: "ws-net".into(),
+            image: Some("alpine".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ws.net, "full,host:none");
+    // Asking for it still works, and so does a single port.
+    for net in ["user", "full", "full,host:none,host:11435"] {
+        let vm = c
+            .create_vm(&CreateVmRequest {
+                net: Some(net.into()),
+                start: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(vm.net.as_deref(), Some(net));
+    }
     let off = c
         .create_vm(&CreateVmRequest {
             name: Some("api-nonet".into()),

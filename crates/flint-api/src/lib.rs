@@ -1014,6 +1014,10 @@ impl Volume {
     }
 }
 
+/// The network of a new VM that asks for nothing else: the internet, but not the host's own
+/// loopback services, which `host:PORT` opens one by one.
+pub const DEFAULT_NET: &str = "full,host:none";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateVmRequest {
@@ -1056,7 +1060,9 @@ pub struct CreateVmRequest {
     /// Fork from this snapshot id/name instead of a cold boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Network mode ("user" is the default; "none" disables the NIC).
+    /// Network mode or egress policy ([`DEFAULT_NET`] unless flintvmd is configured
+    /// otherwise; "none" disables the NIC). An explicit "full", or its older name "user",
+    /// also opens the host's loopback at 10.0.2.2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<String>,
     /// Attach to a named network (created with `flintvm network create`).

@@ -267,6 +267,7 @@ flintvm (CLI) ──HTTP/JSON over ~/.flintvm/flintvmd.sock──▶ flintvmd (d
 - **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
   filters DNS by name (denied names get `REFUSED`, allowed answers become
   allowed IPs for their TTL), blocks raw IPs, the host LAN and cloud metadata,
+  keeps your Mac's `localhost` closed unless you add `host:PORT`,
   and resets denied TCP/UDP with RST / ICMP. Policies change live
   (`flintvm net policy NAME …`), and every decision lands in a bounded audit log
   (`flintvm net log NAME`, `net.denied` events).

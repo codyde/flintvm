@@ -20,7 +20,7 @@ binaries, on an M5 Max with macOS 27.2, in a separate data directory.
 | H36 | changed | An agent can work in each fork by name. | Run: MCP `workspace_exec` on a fork returned its file. |
 | H15, B-restore | changed | Cold-cache figure removed from `/`; `/benchmarks/` gives 25–34 ms with its conditions and keeps the older 0.2–1.2 s. | `docs/benchmarks.md`, Cold-cache restore. |
 | Edit files live | changed | The `agent` user can read a mount but not write to it. | Run: `touch` in a mounted `/work` was denied. |
-| Network access | added | Guests can reach the Mac's `localhost` in `full`; `full,host:none` closes it. | Run: both modes against a loopback-only server. |
+| Network access | changed | The default is `full,host:none`: no access to the Mac's `localhost`. `host:PORT` opens one port at `10.0.2.2`. **Needs the first release after 0.3.11.** | `DEFAULT_NET`; run: default, `host:PORT` and `full` against a loopback-only server. |
 
 ## flintvm 0.2.0 · 14 December 2026
 

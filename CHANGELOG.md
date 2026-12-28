@@ -6,6 +6,37 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: a new VM no longer reaches your Mac's `localhost` by default.**
+  The default network is `full,host:none` instead of `full`, for `run`,
+  workspaces, image builds, the API and `flintvm mcp`. Before, `10.0.2.2` in a
+  VM reached every service on the Mac's loopback, including ports that other
+  VMs publish. To open one port, use `--net full,host:none,host:PORT`; to
+  connect VMs, use a named network; `--net full` brings back the old
+  behaviour. Existing VMs, forks of existing snapshots and a `net` set in the
+  daemon config or passed explicitly (`user`, `full`) are unchanged.
+- **`host:none` applies in every mode**, not only in `full`. A CIDR in an
+  allowlist that covers `10.0.2.2` among others (`10.0.0.0/8`, `0.0.0.0/0`) no
+  longer opens the Mac's `localhost`: use `host:PORT` or `10.0.2.2/32`.
+- Restoring a snapshot fails if a shared file that was open in it is no longer
+  inside the shared folder.
+- VMs on a named network that were started by an older flintvmd reach newly
+  started peers again after a restart.
+
+### Security
+
+- A guest with a modified kernel could reach files outside a shared folder
+  (`--mount`), with the rights of your user, through `..` in a name or through
+  a symlink.
+- Restoring a snapshot reopened shared files before the VMM entered its
+  sandbox, and without checking that they were still in the shared folder.
+- A VMM that was taken over could replace its log, pid or disk files with
+  links that flintvmd then followed, and could connect to any Unix socket of
+  your user, including flintvmd's.
+- In an allowlist policy, whoever runs the DNS of an allowed name could answer
+  with `10.0.2.2` and open the Mac's `localhost` to the guest.
+
 ## [0.3.11] - 2026-12-23
 
 ### Fixed

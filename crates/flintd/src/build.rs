@@ -175,7 +175,7 @@ impl Daemon {
                 cpus: req.cpus.or(Some(2)),
                 mem_mib: req.mem_mib.or(Some(2048)),
                 labels: BTreeMap::from([("flint.build".into(), req.tag.clone())]),
-                net: Some("user".into()),
+                net: Some(flint_api::DEFAULT_NET.into()),
                 start: Some(true),
                 no_cmd: true,
                 ..CreateVmRequest::default()

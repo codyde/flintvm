@@ -1731,7 +1731,7 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             ><div
               ><h3>Network access</h3
               ><p
-                >The default <code>full</code> allows public internet access but blocks LAN and cloud metadata addresses. Guests can also reach services on your Mac’s <code>localhost</code>; use <code>--net full,host:none</code> to close that. Domain allowlists use IP addresses learned from DNS, so services sharing an IP can be reachable too.</p
+                >By default a VM reaches the public internet, but not your LAN, cloud metadata addresses or services on your Mac’s <code>localhost</code>. To open one port, such as a local model server, use <code>--net full,host:none,host:11434</code>; the VM finds it at <code>10.0.2.2:11434</code>. Domain allowlists use IP addresses learned from DNS, so services sharing an IP can be reachable too.</p
               ><p
                 >Use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound traffic. Configured host-to-guest forwards still work. Try <code>--net allow:github.com,pypi.org</code> for a custom list. Check demo with <code>flintvm net log demo</code>.</p
               ><p

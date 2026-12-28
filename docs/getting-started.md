@@ -197,7 +197,9 @@ flintvm run -d --name web -p 8080:80 nginx
 curl http://127.0.0.1:8080/
 ```
 
-Egress is a policy, per VM. `--net full` (the default) is everything public,
+Egress is a policy, per VM. The default (`--net full,host:none`) is everything
+public but not your Mac's `localhost`: add `host:PORT` for one port, or use
+`--net full` for all of them (`10.0.2.2` in the VM).
 `--net none` blocks all egress while keeping host→guest forwards, and an
 allowlist covers the interesting case:
 

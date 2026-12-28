@@ -204,7 +204,7 @@ impl Config {
         let net = flint_api::env::var("NET")
             .filter(|s| !s.is_empty())
             .or(file.net.clone())
-            .unwrap_or_else(|| "user".to_string());
+            .unwrap_or_else(|| flint_api::DEFAULT_NET.to_string());
         let idle_pause_secs = env_u64("IDLE_PAUSE_SECS")
             .or(file.idle_pause_secs)
             .unwrap_or(0);

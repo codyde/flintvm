@@ -14,7 +14,12 @@ when a feature changes what the VMM or the guest can reach.
 * denies `file-write*` except the VM-state store, the temp dir and the vsock
   socket's parent, plus any `--console-log` parent;
 * denies reads of host secrets (`~/.ssh`, keychains, `~/.aws`, `~/.gnupg`) with
-  a rule that wins over any allow.
+  a rule that wins over any allow;
+* in every network mode, allows connecting only to the VM's own Unix sockets
+  and those of its named network;
+* denies replacing the files that `flintvmd` or the VM's next start open by name
+  (disk, `console.log`, `vmm.log`, `pid`, `net.json`). Both also refuse to open
+  them through a symlink or a hard link.
 
 `--no-sandbox` disables all of it and is logged loudly; it exists for debugging.
 
@@ -27,8 +32,8 @@ denies** and allows `network-outbound network-inbound network-bind` instead.
 
 Consequences, stated plainly:
 
-* **A compromised VMM in this mode can reach anything the host can reach** —
-  exactly like a compromised qemu+slirp or gvproxy. The guest already has that
+* **A compromised VMM in this mode can reach anything the host can reach over
+  IP** (Unix sockets stay restricted, see above) — exactly like a compromised qemu+slirp or gvproxy. The guest already has that
   reach by design, so the sandbox no longer adds a boundary *for network
   traffic* in this mode.
 * SBPL does not let a later allow override the filtered network deny (verified
@@ -58,8 +63,9 @@ is the security boundary.
 Host-mediated VM-to-VM access uses this same path: a VM connects to its gateway
 alias `10.0.2.2:<published HOST port>`, which is the host's loopback, and the
 flintvmd forwarder connects to the target guest's `127.0.0.1:<GUEST port>` over the
-agent vsock. Any VM with a userspace NIC can reach any published port on the
-host (subject to that VM's egress policy for `10.0.2.2`); an unpublished guest
+agent vsock. A VM's egress policy decides whether it may use `10.0.2.2`: the
+default (`full,host:none`) and the presets do not allow it, `host:PORT` allows
+one port, and plain `full` allows all of them. An unpublished guest
 service has no inbound path. A plain `--net none` VM has **no network device at
 all**, so it cannot dial host ports (host→guest published forwards still work
 over the agent vsock). Forked VMs start without forwards. See
@@ -99,9 +105,11 @@ Named networks are explicit trust groups of VMs on the same Mac user:
   destination is itself); UDP is a framed AF_UNIX datagram to the target's
   `udp.sock` (source validated against the target's directory; max 1472-byte
   payload due to guest MTU/no fragmentation and macOS's 2048-byte unix-dgram
-  default). No `flintvmd` data-plane relay, no host IP sockets, no root, no extra
-  Seatbelt network permission (the `--net user` allow-network path already
-  covers AF_UNIX in the 0700 run directory). There is no TLS/auth/encryption
+  default). No `flintvmd` data-plane relay, no host IP sockets, no root. The
+  sockets of a network's VMs are in one directory (`net-N/VM/` in the 0700 run
+  directory), and the Seatbelt profile lets a VMM connect to that directory and
+  to the VM's own sockets, not to those of other networks, of `flintvmd` or of
+  other programs. There is no TLS/auth/encryption
   within a network; local same-user processes can spoof a peer's overlay source
   IP in the handshake, which is inside the existing same-user threat boundary
   (same user can already use the API socket or snapshots).

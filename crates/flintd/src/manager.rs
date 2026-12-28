@@ -609,7 +609,7 @@ impl Daemon {
         }
         Err(
             DaemonError::bad_request(format!("unknown network mode {m:?}")).with_hint(
-                "use --net full (default), --net none, --net dev, --net llm, \
+                "use --net full,host:none (default), --net full, --net none, --net dev, --net llm, \
                  --net allow:<domains|cidrs|port:N> (or a JSON policy), \
                  or --net socket_vmnet",
             ),
@@ -3811,7 +3811,7 @@ impl Daemon {
                 "choose clone mode (--repo PATH|URL) or live mode (--mount HOST:/work), not both",
             ));
         }
-        let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
+        let net_policy = (req.net.clone()).unwrap_or_else(|| flint_api::DEFAULT_NET.to_string());
         // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
         // JSON/@file. The VM's `net` carries the policy straight through to
         // the VMM's `--net-policy`.

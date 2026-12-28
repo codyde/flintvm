@@ -347,7 +347,7 @@ your LAN or this Mac)", and an upgrade that adds it asks again (or needs
 also be created with `dev`, `llm` or `none`. It is the internet only: the
 LAN, link-local, metadata and loopback ranges stay blocked, and this Mac is
 reachable only on the plugin's declared `host_ports` (flintvmd gives these
-boxes the policy `full,host:none`; your own VMs' `full` is unchanged). If an
+boxes the policy `full,host:none`, which is also the default for your own VMs). If an
 upgrade drops the grant, boxes and snapshots the plugin made with it are
 refused at start and fork; boxes you adopted into the plugin are not
 affected. Needs flintvm and flintvmd 0.3.9 or newer (`min_flintvm = <!-- set-version: keep -->
