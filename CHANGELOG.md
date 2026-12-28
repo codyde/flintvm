@@ -4,7 +4,7 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-28
 
 ### Changed
 
@@ -1076,6 +1076,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.4.0]: https://github.com/codyde/flintvm/releases/tag/v0.4.0
 [0.3.11]: https://github.com/codyde/flintvm/releases/tag/v0.3.11
 [0.3.10]: https://github.com/codyde/flintvm/releases/tag/v0.3.10
 [0.3.9]: https://github.com/codyde/flintvm/releases/tag/v0.3.9
