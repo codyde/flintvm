@@ -60,10 +60,9 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
   + sha + NOTICE, `RELEASE_NOTES.md`). The tag workflow does this automatically;
   when a Mac-built tarball is already attached it still uploads/refreshes the
   corresponding-source assets.
-- **Self-hosted distribution:** copy the same files plus `install.sh` to
-  `dist/v<version>/` (the installer reads `/dist/latest` for the version and
-  `/dist/v<version>/<tarball>` + `.sha256`). The website lives at
-  <https://flint.hatchway.run/>.
+- **Website:** `https://flint.hatchway.run/dist/v<version>/` redirects to the
+  GitHub release, so there is nothing to upload. Once the GitHub release is
+  public, put the version in `site/latest` and merge it.
 
 ## Release checklist
 
@@ -79,16 +78,11 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
 - [ ] `tests/ftue-mac.sh <tarball>` and `tests/e2e-mac.sh` pass against the
       installed binaries; `flintvm licenses` prints the component list.
 
-## Publishing to the self-hosted distribution
+## The old distribution server
 
-After `scripts/release.sh` and verification, copy the artifacts off the build
-Mac **before** syncing anything else there (`tools/m1-sync` wipes everything but
-`target/`), then:
+Until `flint.hatchway.run` points at Railway, the `flint-feed` box still serves
+it. After `scripts/release.sh` and verification, also run:
 
 ```sh
 scripts/publish-dist.sh 0.X.Y ~/projects/flint-dist/0.X.Y
 ```
-
-It uploads every file with retries and switches `latest` and the top-level
-`install.sh` only after the server holds every file and
-`sha256sum -c --strict` passes. A failed upload leaves `latest` untouched.

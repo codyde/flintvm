@@ -4,24 +4,22 @@
 at the web root with `python3 -m http.server 8000` for local review. No build is required.
 `concepts/` is the design archive.
 
-From `site/`, publish only these four files:
+Railway builds the `Dockerfile` in the repository root and deploys every merge to
+`main`. `Caddyfile` serves only the files the `Dockerfile` copies:
 
-```sh
-hatchway cp favicon.svg flint-feed:/srv/site/favicon.svg
-hatchway cp og.png flint-feed:/srv/site/og.png
-hatchway cp benchmarks/index.html flint-feed:/srv/site/benchmarks/index.html
-hatchway cp index.html flint-feed:/srv/site/index.html
-```
+| Path | Source |
+|---|---|
+| `/`, `/benchmarks/`, `/fleet-preview/`, images | this directory |
+| `/install.sh` | `install.sh` in the repository root |
+| `/plugins/index.toml` and `.minisig` | `plugins/`, copied as signed; never edit by hand |
+| `/dist/latest` | `latest` |
+| `/dist/v<version>/<file>` | redirect to the GitHub release |
+
+The plugin index must be served directly: flintvm refuses redirects for it.
 
 Check `/`, `/benchmarks/`, `/og.png` and `/favicon.svg` at https://flint.hatchway.run/.
 On both pages, **Copy** should put `curl -fsSL https://flint.hatchway.run/install.sh | sh`
-on the clipboard. The release process owns `/install.sh` and `/dist/`; do not sync the
-whole directory.
+on the clipboard.
 
-`/dist/v<version>/` must carry the complete release set from `scripts/release.sh`:
-the binary tarball + `.sha256`, the kernel GPL source bundle
-(`flint-kernel-<kernel>-source.tar.xz`) and metadata bundle
-(`flint-kernel-<kernel>-source-metadata.tar.xz`) with their `.sha256` files, the
-e2fsprogs source tarball + `.sha256` + `e2fsprogs-NOTICE`, `RELEASE_NOTES.md`
-(linking all corresponding-source files), and `install.sh`. See
-`docs/RELEASING.md`.
+Every GitHub release must carry the complete set from `scripts/release.sh`, since
+`/dist/v<version>/` points there. See `docs/RELEASING.md`.

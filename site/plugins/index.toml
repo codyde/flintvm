@@ -1,0 +1,11 @@
+# flintvm plugin index. Signed by `flintvm plugin index add`; edits
+# by hand invalidate the signature.
+schema = 1
+version = 1
+expires = 2027-03-16T01:20:20Z
+
+[[plugins]]
+name = "hatchway"
+url = "https://hatchway.run/flintvm-plugin/plugin.toml"
+publisher_key = "RWQAU80TPBowA/w1ZIcdt4WFhjHRy5MZompV3t/B2HTX25PpV8yslwLn"
+min_release = 1
