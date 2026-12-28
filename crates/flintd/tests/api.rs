@@ -184,6 +184,28 @@ fn named_networks_attach_alias_fork_and_isolation() {
     assert_ne!(o_ip.octets()[2], d_ip.octets()[2], "different subnets");
 
     // Network ls reports members.
+    // The peer sockets of a network's VMs share a directory that other networks' VMs do not
+    // have: the VMM's sandbox allows that directory only.
+    let net_dir = |vm: &VmInfo| {
+        let json = std::fs::read(Path::new(&vm.vm_dir).join("net.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let sock = PathBuf::from(v["peer_sock"].as_str().unwrap());
+        assert_eq!(
+            sock.parent(),
+            Path::new(v["udp_sock"].as_str().unwrap()).parent()
+        );
+        let own = sock.parent().unwrap();
+        assert!(own.ends_with(&vm.id), "{own:?}");
+        own.parent().unwrap().to_path_buf()
+    };
+    let octet = |vm: &VmInfo| {
+        let ip: std::net::Ipv4Addr = vm.network_ip.as_deref().unwrap().parse().unwrap();
+        ip.octets()[2]
+    };
+    assert!(net_dir(&db).ends_with(format!("net-{}", octet(&db))));
+    assert_eq!(net_dir(&db), net_dir(&client));
+    assert_ne!(net_dir(&db), net_dir(&out));
+
     let nets = c.list_networks().unwrap();
     let app_listed = nets.iter().find(|n| n.name == "app").unwrap();
     assert_eq!(app_listed.vms, vec!["client", "db"]);

@@ -742,6 +742,35 @@ fn spawn_control_listener(path: PathBuf, ctx: Arc<ControlCtx>) {
     });
 }
 
+/// Where this VM's own sockets are: flintvmd's end of a guest's vsock port, and its control socket.
+fn own_socket_dirs(vsock_uds: Option<&Path>, control_sock: Option<&Path>) -> Vec<PathBuf> {
+    [vsock_uds, control_sock]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.parent().map(PathBuf::from))
+        .collect()
+}
+
+/// flintvmd puts the sockets of a named network's VMs in `net-N/VM/`: this VM binds in its own
+/// directory, and connects anywhere in `net-N`. In any other layout, stay in the own directory.
+fn overlay_socket_dirs(peer_sock: &Path) -> (Option<PathBuf>, PathBuf) {
+    let own = peer_sock.parent().unwrap_or(Path::new("/var/empty"));
+    let network = own.parent().filter(|dir| {
+        dir.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("net-"))
+    });
+    match network {
+        Some(network) => (Some(own.to_path_buf()), network.to_path_buf()),
+        None => {
+            log::warn!(
+                "peer socket {} is not in a net- directory",
+                peer_sock.display()
+            );
+            (None, own.to_path_buf())
+        }
+    }
+}
+
 /// The files next to the console log that flintvmd, or the next start of this VM, opens by name.
 fn protected_files(console_log: Option<&Path>, disk: Option<&Path>) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = disk.map(PathBuf::from).into_iter().collect();
@@ -2540,12 +2569,19 @@ fn main() {
             sb_writable.push(sh.host_path.clone());
         }
     }
+    let mut sb_sockets = own_socket_dirs(vsock_uds.as_deref(), control_sock.as_deref());
+    if let Some(ov) = user_net_cfg.as_ref().and_then(|c| c.overlay.as_ref()) {
+        let (own, network) = overlay_socket_dirs(&ov.peer_sock);
+        sb_writable.extend(own);
+        sb_sockets.push(network);
+    }
     let sb_paths = flint_sandbox::SandboxPaths {
         readable: sb_readable,
         writable: sb_writable,
         protected: sb_protected,
         // The userspace NAT gateway necessarily opens host sockets (that is the
         // feature); every other mode keeps the VMM off the network.
+        unix_sockets: sb_sockets,
         allow_network: user_net_cfg.is_some(),
     };
     apply_or_exit(&sb_paths, no_sandbox);
@@ -3062,10 +3098,21 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
             sb_writable.push(sh.host_path.clone());
         }
     }
+    let mut sb_sockets = own_socket_dirs(vsock_uds.as_deref(), control_sock.as_deref());
+    if let Some(ov) = user_net_cfg.as_ref().and_then(|c| c.overlay.as_ref()) {
+        let (own, network) = overlay_socket_dirs(&ov.peer_sock);
+        sb_writable.extend(own);
+        sb_sockets.push(network);
+    }
+    if let NetMode::Vmnet(path) = &ctx.net {
+        // Connected to below, after the sandbox applies.
+        sb_sockets.push(path.clone().unwrap_or_else(default_socket_path));
+    }
     let sb_paths = flint_sandbox::SandboxPaths {
         readable: sb_readable,
         writable: sb_writable,
         protected: sb_protected,
+        unix_sockets: sb_sockets,
         allow_network: user_net_cfg.is_some(),
     };
     if let Some(cfg) = &mut ctx.user_net_cfg

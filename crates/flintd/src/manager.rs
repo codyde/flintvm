@@ -807,22 +807,35 @@ impl Daemon {
         Ok((Some(network), Some(ip), clean_aliases))
     }
 
-    fn peer_sock_path(&self, vm_id: &str) -> PathBuf {
-        self.cfg.run_dir.join(vm_id).join("peer.sock")
+    /// Where a VM on a named network has its peer sockets: `run_dir/net-N/VM/`. The VMM's sandbox
+    /// allows `net-N`, so a VM reaches the VMs of its own network and no others.
+    fn peer_dir(&self, info: &VmInfo) -> PathBuf {
+        let octet = (info.network_ip.as_deref())
+            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            .map_or(0, |ip| ip.octets()[2]);
+        self.cfg.run_dir.join(format!("net-{octet}")).join(&info.id)
     }
 
-    fn peer_udp_path(&self, vm_id: &str) -> PathBuf {
-        self.cfg.run_dir.join(vm_id).join("udp.sock")
+    /// The same for a peer. One that an older flintvmd started keeps its sockets in its own
+    /// directory until it restarts.
+    fn running_peer_dir(&self, info: &VmInfo) -> PathBuf {
+        let dir = self.peer_dir(info);
+        let old = self.cfg.run_dir.join(&info.id);
+        if !dir.join("peer.sock").exists() && old.join("peer.sock").exists() {
+            return old;
+        }
+        dir
     }
 
     fn network_member_json(&self, info: &VmInfo) -> Option<serde_json::Value> {
         let ip = info.network_ip.clone()?;
+        let dir = self.running_peer_dir(info);
         Some(serde_json::json!({
             "name": info.name,
             "aliases": info.aliases,
             "ip": ip,
-            "peer_sock": self.peer_sock_path(&info.id).display().to_string(),
-            "udp_sock": self.peer_udp_path(&info.id).display().to_string(),
+            "peer_sock": dir.join("peer.sock").display().to_string(),
+            "udp_sock": dir.join("udp.sock").display().to_string(),
         }))
     }
 
@@ -852,14 +865,17 @@ impl Daemon {
             )));
         };
         let members = self.running_network_members(&network)?;
+        let sockets = self.peer_dir(&row.info);
+        // Left by an older flintvmd; peers would be sent there if this start failed.
+        let _ = std::fs::remove_file(self.cfg.run_dir.join(&row.info.id).join("peer.sock"));
         let cfg = serde_json::json!({
             "network": network,
             "name": row.info.name,
             "aliases": row.info.aliases,
             "ip": ip,
             "prefix_len": 24,
-            "peer_sock": self.peer_sock_path(&row.info.id).display().to_string(),
-            "udp_sock": self.peer_udp_path(&row.info.id).display().to_string(),
+            "peer_sock": sockets.join("peer.sock").display().to_string(),
+            "udp_sock": sockets.join("udp.sock").display().to_string(),
             "members": members,
         });
         let dir = PathBuf::from(&row.info.vm_dir);
@@ -2129,6 +2145,9 @@ impl Daemon {
         }
         if dir.starts_with(&self.cfg.vms_dir) {
             let _ = std::fs::remove_dir_all(&dir);
+        }
+        if row.info.network_ip.is_some() {
+            let _ = std::fs::remove_dir_all(self.peer_dir(&row.info));
         }
         self.store.delete_vm(&id)?;
         self.vm_activity.lock().unwrap().remove(&id);

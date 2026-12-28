@@ -21,6 +21,9 @@ pub struct SandboxPaths {
     /// VMM that was taken over could put a link in their place for flintvmd, or its
     /// own next start, to open.
     pub protected: Vec<PathBuf>,
+    /// Directories with (or paths of) the only Unix sockets the VMM may connect to. Every other one is
+    /// refused in every network mode: flintvmd's, other VMs', Docker's, an SSH agent's.
+    pub unix_sockets: Vec<PathBuf>,
     /// The userspace NAT gateway (`--net user`) opens host sockets by design, so
     /// the profile must allow the network. Leave false for every other mode: the
     /// VMM then opens no IP sockets at all.
@@ -71,6 +74,17 @@ pub fn build_profile(paths: &SandboxPaths) -> String {
         out.push_str("(deny network-outbound (remote ip))\n");
         out.push_str("(deny network-inbound  (remote ip))\n\n");
     }
+
+    // Here the later allow does override the deny (verified on macOS 27).
+    out.push_str(";; unix sockets: the VM's own, and its named network's\n");
+    out.push_str("(deny network-outbound (remote unix-socket))\n");
+    for dir in &paths.unix_sockets {
+        out.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (subpath \"{}\")))\n",
+            sbpl_escape(&dir.to_string_lossy())
+        ));
+    }
+    out.push('\n');
 
     out.push_str(";; no spawning helpers out of a compromised VMM\n");
     out.push_str("(deny process-exec*)\n");
@@ -158,6 +172,7 @@ pub fn apply(paths: &SandboxPaths) -> Result<(), SandboxError> {
         readable: Vec::new(),
         writable: Vec::new(),
         protected: Vec::new(),
+        unix_sockets: Vec::new(),
         allow_network: paths.allow_network,
     };
     for w in &paths.writable {
@@ -165,6 +180,14 @@ pub fn apply(paths: &SandboxPaths) -> Result<(), SandboxError> {
         canonical
             .writable
             .push(std::fs::canonicalize(w).map_err(SandboxError::Path)?);
+    }
+    for dir in &paths.unix_sockets {
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(SandboxError::Path)?;
+        }
+        canonical
+            .unix_sockets
+            .push(std::fs::canonicalize(dir).map_err(SandboxError::Path)?);
     }
     for r in &paths.readable {
         canonical
@@ -235,6 +258,7 @@ mod tests {
             readable: vec![],
             writable: vec![std::env::temp_dir()],
             protected: vec![],
+            unix_sockets: vec![],
             allow_network: false,
         }
     }
@@ -279,6 +303,45 @@ mod tests {
             allowed && denied_blocked
         });
         assert!(ok, "temp write allowed, $HOME write denied");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_declared_unix_sockets_are_reachable() {
+        use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+        // Short: a socket path has at most 103 bytes.
+        let base = PathBuf::from(format!("/tmp/fvsb-{}", std::process::id()));
+        let (own, net, other) = (base.join("own"), base.join("net"), base.join("other"));
+        for dir in [&own, &net, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _listeners = [&own, &net, &other].map(|d| UnixListener::bind(d.join("s")).unwrap());
+        let _dgrams = [&own, &net, &other].map(|d| UnixDatagram::bind(d.join("d")).unwrap());
+        let mut results = Vec::new();
+        for allow_network in [false, true] {
+            let mut paths = minimal_paths();
+            paths.writable.push(own.clone());
+            paths.unix_sockets = vec![own.clone(), net.clone()];
+            paths.allow_network = allow_network;
+            results.push(in_sandboxed_child(&paths, || {
+                let sender = UnixDatagram::unbound().unwrap();
+                let stream = |d: &PathBuf| UnixStream::connect(d.join("s")).map(|_| ());
+                let dgram = |d: &PathBuf| sender.send_to(b"x", d.join("d")).map(|_| ());
+                let refused = |r: std::io::Result<()>| {
+                    r.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                };
+                stream(&own).is_ok()
+                    && stream(&net).is_ok()
+                    && dgram(&own).is_ok()
+                    && dgram(&net).is_ok()
+                    && refused(stream(&other))
+                    && refused(dgram(&other))
+                    // Listening is not connecting: flintvmd still reaches this VM.
+                    && UnixListener::bind(own.join(format!("new{allow_network}"))).is_ok()
+            }));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(results, [true, true], "[no network, user network]");
     }
 
     #[test]
@@ -328,6 +391,7 @@ mod tests {
             readable: vec![PathBuf::from("/tmp/kern/Image")],
             writable: vec![PathBuf::from("/tmp/store"), PathBuf::from("/tmp/snaps")],
             protected: vec![],
+            unix_sockets: vec![],
             allow_network: false,
         };
         let p = build_profile(&paths);
@@ -354,7 +418,7 @@ mod tests {
         let allowed = build_profile(&paths);
         // A later allow cannot override the network deny (SBPL semantics), so the
         // deny must not be emitted at all when the NAT gateway needs the network.
-        assert!(!allowed.contains("(deny network-outbound"));
+        assert!(!allowed.contains("(deny network-outbound (remote ip))"));
         assert!(!allowed.contains("(deny network-inbound"));
         assert!(allowed.contains("(allow network-outbound network-inbound network-bind)"));
     }
@@ -375,6 +439,7 @@ mod tests {
             readable: vec![],
             writable: vec![PathBuf::from("/Users/x/.ssh/snaps")],
             protected: vec![],
+            unix_sockets: vec![],
             allow_network: false,
         };
         let p = build_profile(&paths);
