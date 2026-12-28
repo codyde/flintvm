@@ -3033,6 +3033,48 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
             .as_ref()
             .map(|t| std::sync::Arc::new(t.clone()) as std::sync::Arc<dyn DirtySink>),
     };
+    // The device state comes from the snapshot, and restoring it reopens files of the shares:
+    // confine this process first.
+    // The private copy of the disk is not protected: nothing else opens it, and it is removed
+    // on exit.
+    let sb_protected = protected_files(console_log.as_deref(), None);
+    let console_parent = console_log
+        .as_ref()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let mut sb_readable: Vec<PathBuf> = vec![store.to_path_buf()];
+    let mut sb_writable: Vec<PathBuf> = [
+        Some(store.to_path_buf()),
+        Some(std::env::temp_dir()),
+        vsock_uds
+            .as_ref()
+            .and_then(|u| u.parent().map(PathBuf::from)),
+        console_parent,
+        control_sock
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for sh in &ctx.shares {
+        sb_readable.push(sh.host_path.clone());
+        if !sh.read_only {
+            sb_writable.push(sh.host_path.clone());
+        }
+    }
+    let sb_paths = flint_sandbox::SandboxPaths {
+        readable: sb_readable,
+        writable: sb_writable,
+        protected: sb_protected,
+        allow_network: user_net_cfg.is_some(),
+    };
+    if let Some(cfg) = &mut ctx.user_net_cfg
+        && cfg.dns_server.is_none()
+    {
+        // Runs scutil, which the sandbox would refuse.
+        cfg.host_resolvers = Some(flint_net::resolver::host_resolvers());
+    }
+    apply_or_exit(&sb_paths, no_sandbox);
     setup_devices(&mut mgr, &mut ctx, Mode::Restore(&snap.devices))?;
     // Match the boot-time SPI allocation order: VMGenID's IRQ is allocated after
     // all recorded devices. The FDT is already in the restored RAM; only the
@@ -3244,41 +3286,11 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     eprintln!("--- guest console (stdout) ---");
     io::stderr().flush().ok();
 
-    // Not the private copy of the disk: nothing else opens it, and it is removed on exit.
-    let sb_protected = protected_files(console_log.as_deref(), None);
-    let console_parent = console_log
-        .as_ref()
-        .and_then(|p| p.parent().map(PathBuf::from));
-    let mut sb_readable: Vec<PathBuf> = vec![store.to_path_buf()];
-    let mut sb_writable: Vec<PathBuf> = [
-        Some(store.to_path_buf()),
-        Some(std::env::temp_dir()),
-        vsock_uds
-            .as_ref()
-            .and_then(|u| u.parent().map(PathBuf::from)),
-        console_parent,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for sh in &ctx.shares {
-        sb_readable.push(sh.host_path.clone());
-        if !sh.read_only {
-            sb_writable.push(sh.host_path.clone());
-        }
-    }
-    let sb_paths = flint_sandbox::SandboxPaths {
-        readable: sb_readable,
-        writable: sb_writable,
-        protected: sb_protected,
-        allow_network: user_net_cfg.is_some(),
-    };
     // 8. Run. Headless: the VMM owns the main thread. The restored scanout is
     //    repainted once up front so a legacy GUI snapshot's frame is coherent.
     if let Some(gpu) = &gpu_handle {
         gpu.lock().unwrap().present_scanout();
     }
-    apply_or_exit(&sb_paths, no_sandbox);
 
     spawn_running_event(manager.clone(), true, process_start);
 

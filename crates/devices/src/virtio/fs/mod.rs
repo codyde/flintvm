@@ -277,8 +277,8 @@ impl VirtioFs {
 
     pub fn import_state(&self, v: &serde_json::Value) -> std::result::Result<(), String> {
         match &self.server {
-            ServerKind::Rw(s) => s.fs().import_state(v),
-            ServerKind::Ro(s) => s.fs().inner().import_state(v),
+            ServerKind::Rw(s) => s.fs().import_state(v, false),
+            ServerKind::Ro(s) => s.fs().inner().import_state(v, true),
         }
     }
 }

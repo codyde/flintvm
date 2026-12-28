@@ -37,7 +37,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::linux_errno::{
-    LINUX_EACCES, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ETXTBSY, linux_error,
+    LINUX_EACCES, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ESTALE, LINUX_ETXTBSY, linux_error,
 };
 use super::super::multikey::MultikeyBTreeMap;
 pub use super::super::{CachePolicy, PermissionSemantics};
@@ -67,6 +67,12 @@ struct InodeData {
     // Set once the host confirmed that this inode is a directory. The type of an inode never
     // changes, so names are only ever resolved below something that is not a symlink.
     is_dir: AtomicBool,
+    // False for an inode that came out of a snapshot, until the host confirmed that it is still
+    // inside the share. The snapshot may be old, and the file moved since, or tampered with.
+    in_share: AtomicBool,
+    // A name of a file that has several: the host reports only one of them, which may be outside
+    // the share. Used to find the file again after a restore.
+    link_name: Mutex<Option<(Inode, CString)>>,
     // Each guest process that maps a file keeps its own handle open, so the read-only handles of
     // an inode share one host file instead of holding one descriptor each.
     read_only_file: Mutex<Weak<RwLock<File>>>,
@@ -563,6 +569,53 @@ fn host_type(path: &CStr) -> io::Result<libc::mode_t> {
     Ok(unsafe { st.assume_init() }.st_mode & libc::S_IFMT)
 }
 
+/// The device and inode number on the host, of a symlink itself.
+fn host_ids(path: &CStr) -> io::Result<(i32, u64)> {
+    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+    // Safe because the kernel will only write data in `st` and we check the return value.
+    if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0 {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    // Safe because the kernel guarantees that the struct is now fully initialized.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_dev, st.st_ino))
+}
+
+/// The full path the host has for a file. Needs no access to the file, unlike F_GETPATH.
+fn host_path(path: &CStr) -> Option<Vec<u8>> {
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // The total length, then the offset (from itself) and length of the path, then the path.
+    const HEADER: usize = 12;
+    let mut buf = vec![0u8; HEADER + libc::PATH_MAX as usize * 2];
+    // Safe because the kernel writes at most `buf.len()` bytes and we check the return value.
+    let res = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if res != 0 {
+        return None;
+    }
+    let word = |at: usize| u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+    let start = word(4).checked_add(4)?;
+    // The length counts the NUL.
+    let end = start.checked_add(word(8))?.checked_sub(1)?;
+    let found = buf.get(start..end)?;
+    (found.first() == Some(&b'/')).then(|| found.to_vec())
+}
+
 fn istat(
     ctx: &Context,
     ownership: Ownership,
@@ -744,6 +797,7 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        self.check_in_share(&data)?;
         let cstr = data.volfs_path()?;
         debug!("inode_to_handle: path={}", cstr.to_string_lossy());
 
@@ -755,6 +809,51 @@ impl PassthroughFs {
         }
 
         Ok(InodeHandle::Path(cstr))
+    }
+
+    /// Refuse a restored inode that is not in the share anymore. ESTALE makes a Linux guest look
+    /// the name up again.
+    fn check_in_share(&self, data: &InodeData) -> io::Result<()> {
+        if data.in_share.load(Ordering::Acquire) || data.unlinked_fd.load(Ordering::Acquire) >= 0 {
+            return Ok(());
+        }
+        if !self.find_in_share(data) {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ESTALE)));
+        }
+        data.in_share.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn find_in_share(&self, data: &InodeData) -> bool {
+        let root = self.inodes.read().unwrap().get(&fuse::ROOT_ID).cloned();
+        let below_root = |data: &InodeData| {
+            let root = root.as_ref()?.volfs_path().ok()?;
+            let (root, path) = (host_path(&root)?, host_path(&data.volfs_path().ok()?)?);
+            let rest = path.strip_prefix(root.as_slice())?;
+            (rest.is_empty() || rest[0] == b'/' || root == b"/").then_some(())
+        };
+        if below_root(data).is_some() {
+            return true;
+        }
+        // The host may know the file by another of its names. Is the one the guest used still
+        // there, in a directory of the share?
+        let link = data.link_name.lock().unwrap().clone();
+        let Some((parent, name)) = link else {
+            return false;
+        };
+        let Some(parent) = self.inodes.read().unwrap().get(&parent).cloned() else {
+            return false;
+        };
+        if check_name(&name).is_err()
+            || !(parent.in_share.load(Ordering::Acquire) || below_root(&parent).is_some())
+            || self.check_is_dir(&parent).is_err()
+        {
+            return false;
+        }
+        let mut path = format!("/.vol/{}/{}/", parent.dev, parent.ino).into_bytes();
+        path.extend_from_slice(name.to_bytes());
+        CString::new(path)
+            .is_ok_and(|path| host_ids(&path).is_ok_and(|id| id == (data.dev, data.ino)))
     }
 
     /// Refuse to resolve names below anything but a directory. The guest may send any inode it
@@ -785,6 +884,7 @@ impl PassthroughFs {
             .get(&parent)
             .cloned()
             .ok_or_else(ebadf)?;
+        self.check_in_share(&data)?;
         self.check_is_dir(&data)?;
 
         // Keep the raw name bytes: Linux filenames are arbitrary bytes except
@@ -1269,6 +1369,8 @@ impl PassthroughFs {
             ino: u64,
             dev: i32,
             refcount: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            link: Option<(u64, Vec<u8>)>,
         }
         #[derive(Serialize)]
         struct DirEntrySnap {
@@ -1304,6 +1406,8 @@ impl PassthroughFs {
                 ino: d.ino,
                 dev: d.dev,
                 refcount: d.refcount.load(Ordering::Relaxed),
+                link: (d.link_name.lock().unwrap().as_ref())
+                    .map(|(parent, name)| (*parent, name.to_bytes().to_vec())),
             })
             .collect();
         let handles = self
@@ -1343,7 +1447,14 @@ impl PassthroughFs {
         .unwrap_or(serde_json::Value::Null)
     }
 
-    pub fn import_state(&self, v: &serde_json::Value) -> std::result::Result<(), String> {
+    /// Take over the tables of a snapshot. The share may have changed since, and the snapshot is a
+    /// file the VMM wrote, so nothing in it is trusted: an open file that is not in the share
+    /// anymore fails the restore, and other inodes are checked when the guest uses them.
+    pub fn import_state(
+        &self,
+        v: &serde_json::Value,
+        read_only: bool,
+    ) -> std::result::Result<(), String> {
         if v.is_null() {
             return Ok(());
         }
@@ -1353,6 +1464,8 @@ impl PassthroughFs {
             ino: u64,
             dev: i32,
             refcount: u64,
+            #[serde(default)]
+            link: Option<(u64, Vec<u8>)>,
         }
         #[derive(Deserialize)]
         struct DirEntrySnap {
@@ -1380,11 +1493,20 @@ impl PassthroughFs {
         }
         let st: State =
             serde_json::from_value(v.clone()).map_err(|e| format!("bad virtio-fs state: {e}"))?;
+        // The root is the configured directory, whatever the snapshot says.
+        let root_dir = CString::new(self.cfg.root_dir.as_str()).map_err(|e| e.to_string())?;
+        let root = host_ids(&root_dir).map_err(|e| format!("{}: {e}", self.cfg.root_dir))?;
         self.handles.write().unwrap().clear();
         {
             let mut inodes = self.inodes.write().unwrap();
             inodes.clear();
-            for i in st.inodes {
+            for mut i in st.inodes {
+                let is_root = i.inode == fuse::ROOT_ID;
+                if is_root {
+                    (i.dev, i.ino) = root;
+                } else if (i.dev, i.ino) == root {
+                    continue;
+                }
                 self.inode_alloc.bump_past(i.inode);
                 inodes.insert(
                     i.inode,
@@ -1399,6 +1521,12 @@ impl PassthroughFs {
                         refcount: AtomicU64::new(i.refcount),
                         unlinked_fd: AtomicI64::new(-1),
                         is_dir: AtomicBool::new(false),
+                        in_share: AtomicBool::new(is_root),
+                        link_name: Mutex::new(
+                            i.link.and_then(|(parent, name)| {
+                                Some((parent, CString::new(name).ok()?))
+                            }),
+                        ),
                         read_only_file: Mutex::new(Weak::new()),
                     }),
                 );
@@ -1407,9 +1535,22 @@ impl PassthroughFs {
         let mut handles = self.handles.write().unwrap();
         for h in st.handles {
             let flags = h.flags & (libc::O_ACCMODE | libc::O_APPEND | libc::O_NONBLOCK);
-            let file = self
-                .open_inode(h.inode, flags)
-                .map_err(|e| format!("reopen handle {} for inode {}: {e}", h.handle, h.inode))?;
+            if read_only && flags & libc::O_ACCMODE != libc::O_RDONLY {
+                return Err(format!(
+                    "handle {} for inode {} is writable, but the share is read-only",
+                    h.handle, h.inode
+                ));
+            }
+            let file = self.open_inode(h.inode, flags).map_err(|e| {
+                if e.raw_os_error() == Some(LINUX_ESTALE) {
+                    format!(
+                        "a file that was open in the snapshot (inode {}) is not in {} anymore",
+                        h.inode, self.cfg.root_dir
+                    )
+                } else {
+                    format!("reopen handle {} for inode {}: {e}", h.handle, h.inode)
+                }
+            })?;
             let entries = h
                 .dirstream
                 .entries
@@ -1659,6 +1800,8 @@ impl FileSystem for PassthroughFs {
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
                 is_dir: AtomicBool::new(false),
+                in_share: AtomicBool::new(true),
+                link_name: Mutex::new(None),
                 read_only_file: Mutex::new(Weak::new()),
             }),
         );
@@ -1743,9 +1886,15 @@ impl FileSystem for PassthroughFs {
         };
         let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
 
+        let link_name = (st.st_nlink > 1 && st.st_mode & libc::S_IFMT != libc::S_IFDIR)
+            .then(|| (parent, name.to_owned()));
+
         let inode = if let Some(data) = data {
             // Matches with the release store in `forget`.
             data.refcount.fetch_add(1, Ordering::Acquire);
+            // It was just found by a name in the share.
+            data.in_share.store(true, Ordering::Release);
+            *data.link_name.lock().unwrap() = link_name;
             data.inode
         } else {
             // There is a possible race here where 2 threads end up adding the same file
@@ -1765,6 +1914,8 @@ impl FileSystem for PassthroughFs {
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
                     is_dir: AtomicBool::new(false),
+                    in_share: AtomicBool::new(true),
+                    link_name: Mutex::new(link_name),
                     read_only_file: Mutex::new(Weak::new()),
                 }),
             );
