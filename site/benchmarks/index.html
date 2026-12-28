@@ -1818,7 +1818,9 @@
             ><p
               >With 2 vCPUs and 512 MiB, the median time to a guest-agent reply was <strong>18.9 ms</strong>
               with the snapshot in the Mac’s page cache, versus 151 ms for a cold boot.
-              With a cold page cache, the first restore took <strong>0.2–1.2 s</strong> in separate tests.
+              A newer build took <strong>25–34 ms</strong> with the snapshot files evicted from the cache
+              (medians of 20 restores, with six idle VMs also running). Older first restores after idle took
+              0.2–1.2 s and haven’t been measured again.
               The chart shows 50 warm restores from one snapshot.</p
             ><p class="source"
               >n = 50 ·

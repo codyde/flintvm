@@ -92,9 +92,8 @@ pull is cached in `~/.flintvm/images`, so later runs need no network.
 ### Can I share folders with the host?
 
 `flintvm cp SRC DST` copies files and directories between host and guest
-(`NAME:/path`; directories use tar over exec). There is no virtiofs/shared-folder
-mount yet. For a live project directory, copy it in or serve it over the
-network.
+(`NAME:/path`; directories use tar over exec). For a live project directory, use
+`--mount HOST:/work`; see [virtio-fs.md](virtio-fs.md).
 
 ### Can I run Docker inside flintvm?
 
@@ -137,8 +136,8 @@ a version with `--version`.
 
 ### Why "flintvm"?
 
-A flintvm is small, sharp and starts a spark. Also, `flintvm` is short enough to
-type.
+Flint makes the spark: the VMM is built on ignition and modelled on Firecracker.
+The `vm` keeps it apart from the many other projects called flint.
 
 ### How can I contribute?
 
