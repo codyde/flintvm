@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use super::bindings;
 use super::fuse;
+use super::linux_errno::linux_error;
 
 pub use super::fuse::FsOptions;
 pub use fuse::OpenOptions;
@@ -366,6 +367,17 @@ impl From<fuse::InHeader> for Context {
             pid: source.pid as i32,
         }
     }
+}
+
+/// Check that a name sent by the guest is one path component. A Linux guest never sends anything
+/// else, but the guest kernel is not trusted: `..` or a `/` would name a file outside the share.
+pub fn check_name(name: &CStr) -> io::Result<()> {
+    match name.to_bytes() {
+        b"" | b"." | b".." => {}
+        n if n.contains(&b'/') => {}
+        _ => return Ok(()),
+    }
+    Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)))
 }
 
 /// Request extensions

@@ -372,6 +372,23 @@ fn fuse_ops_roundtrip_on_temp_dir() {
     assert_eq!(OutHeader::from_slice(&rep).unwrap().error, 0);
 }
 
+#[test]
+fn a_name_with_a_path_in_it_gets_an_error_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("share")).unwrap();
+    std::fs::write(dir.path().join("secret"), b"host").unwrap();
+    let server = passthrough(&dir.path().join("share"));
+    let mut h = Harness::new();
+    init(&mut h, &server);
+    for name in ["../secret", "..", ".", "", "a/b"] {
+        for op in [Opcode::Lookup, Opcode::Unlink, Opcode::Rmdir] {
+            let rep = h.call(&server, op, ROOT_ID, &cstr(name));
+            assert_err(&rep, libc::EINVAL);
+        }
+    }
+    assert!(dir.path().join("secret").exists());
+}
+
 fn parse_dirent_names(data: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut off = 0usize;
