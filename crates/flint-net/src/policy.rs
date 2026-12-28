@@ -615,6 +615,11 @@ pub fn is_blocked_lan(ip: Ipv4Addr, virtual_net: Cidr) -> bool {
     blocked_ranges().iter().any(|c| c.contains(ip))
 }
 
+/// An address that means "this host" when the host connects to it.
+fn is_loopback(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.octets()[0] == 0
+}
+
 pub fn is_known_resolver(ip: Ipv4Addr) -> bool {
     known_resolvers().contains(&ip)
 }
@@ -865,6 +870,11 @@ impl PolicyState {
                 if let Some(g) = self.dns.get(&ip)
                     && now_ms < g.expires_ms
                 {
+                    // An allowed name may resolve to any address its owner likes, so an
+                    // answer never opens the host itself, whatever `allow_lan` says.
+                    if vnet.contains(ip) || is_loopback(ip) {
+                        return Decision::deny("host address not opened by dns");
+                    }
                     return Decision::allow("dns");
                 }
                 Decision::deny("not in allowlist")
@@ -1257,6 +1267,45 @@ mod tests {
         );
         assert!(h3.check_ip_port(v4("10.0.2.2"), 8080, 0).allow);
         assert!(h3.check_ip_port(v4("10.0.2.2"), 22, 0).allow);
+    }
+
+    #[test]
+    fn a_dns_answer_never_opens_the_host_or_private_addresses() {
+        let gw = v4("10.0.2.2");
+        let internal = ["10.0.2.2", "10.0.2.3", "10.0.2.77", "127.0.0.1", "0.0.0.0"];
+        let private = ["192.168.1.5", "10.1.2.3", "169.254.169.254", "100.64.0.1"];
+        let grants: Vec<_> = internal
+            .iter()
+            .chain(&private)
+            .map(|ip| (v4(ip), 60))
+            .collect();
+
+        for spec in ["allow:github.com", "allow:github.com,host:8080", "dev"] {
+            let h = PolicyHandle::new(Policy::from_spec(spec).unwrap(), gw, 24);
+            h.grant_dns(&grants, "github.com", 0);
+            for (ip, _) in &grants {
+                assert!(!h.check_tcp(*ip, 22, 1).allow, "{spec}: tcp {ip}");
+                assert!(!h.check_ip_port(*ip, 53, 1).allow, "{spec}: udp {ip}");
+                assert!(!h.check_ip_port(*ip, 0, 1).allow, "{spec}: icmp {ip}");
+            }
+        }
+
+        // allow_lan extends DNS grants to the LAN, but not to the host itself.
+        let mut p = Policy::from_spec("allow:github.com").unwrap();
+        p.allow_lan = true;
+        let h = PolicyHandle::new(p, gw, 24);
+        h.grant_dns(&grants, "github.com", 0);
+        assert!(h.check_tcp(v4("192.168.1.5"), 443, 1).allow);
+        for ip in internal {
+            assert!(!h.check_tcp(v4(ip), 22, 1).allow, "allow_lan: {ip}");
+        }
+
+        // An address the user listed stays open, whatever DNS says.
+        let p = Policy::from_spec("allow:github.com,192.168.1.5,10.0.2.2/32").unwrap();
+        let h = PolicyHandle::new(p, gw, 24);
+        h.grant_dns(&grants, "github.com", 0);
+        assert_eq!(h.check_tcp(v4("192.168.1.5"), 443, 1).reason, "cidr");
+        assert_eq!(h.check_tcp(gw, 443, 1).reason, "cidr");
     }
 
     #[test]
