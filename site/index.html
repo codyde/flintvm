@@ -1126,9 +1126,9 @@
   ><body id="top"
     ><header class="wrap"
       ><a class="logo" href="#top"
-        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.3.11</small></a
+        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.4.0</small></a
       ><nav
-        ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
+        ><a href="#start">Quickstart</a><a href="#agents">MCP</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
         ><a class="repo" href="https://github.com/codyde/flintvm" target="_blank" rel="noopener">GitHub ↗</a
         ><a class="gh" href="#install">Install</a></nav
       ></header
@@ -1635,6 +1635,73 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
                     >
                       <rect x="8" y="8" width="13" height="13" rx="2" />
                       <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="agents"
+          ><div class="intro"><h2>Drive it yourself, or let your agent</h2></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3>From your terminal</h3
+                ><p
+                  >Every feature is a <code>flintvm</code> command. For scripts, add <code>--json</code> to the ones that read or list things.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flintvm --help</code><button aria-label="Copy flintvm --help"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>From Claude Code</h3
+                ><p
+                  ><code>flintvm mcp</code> is a built-in MCP server. Your agent can create VMs and workspaces, run commands in them, fork them and pull changes back as a branch. Run this on your Mac, not in a VM.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>claude mcp add flintvm -- flintvm mcp</code><button aria-label="Copy claude mcp add flintvm -- flintvm mcp"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>From another MCP client</h3
+                ><p
+                  >Apps that use an <code>mcpServers</code> file, such as Cursor and Claude Desktop, take this block. Replace <code>YOU</code> with your Mac username. opencode has <a href="https://github.com/codyde/flintvm/blob/main/docs/CLI.md#mcp-server">its own format</a>. Connect only agents you trust: they can share folders from your Mac with a VM.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>{
+  "mcpServers": {
+    "flintvm": {
+      "command": "/Users/YOU/.flintvm/bin/flintvm",
+      "args": ["mcp"]
+    }
+  }
+}</code><button aria-label="Copy MCP server configuration"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
         ><section id="speed"
           ><h2>From one VM to a fleet</h2
           ><div class="numbers"
@@ -1676,25 +1743,6 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
               ><div
                 ><div class="cmd"
                   ><code>flintvm workspace create web --image alpine --mount .:/work</code><button aria-label="Copy flintvm workspace create web --image alpine --mount .:/work"
-                    ><svg
-                      width="19"
-                      height="19"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                    >
-                      <rect x="8" y="8" width="13" height="13" rx="2" />
-                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
-            ><article
-              ><div
-                ><h3>Connect an agent</h3
-                ><p
-                  >With Claude Code and flintvm on your Mac’s PATH, register <code>flintvm mcp</code> as a stdio server. Run this on the Mac, not in the guest.</p
-                ></div
-              ><div
-                ><div class="cmd"
-                  ><code>claude mcp add flintvm -- flintvm mcp</code><button aria-label="Copy claude mcp add flintvm -- flintvm mcp"
                     ><svg
                       width="19"
                       height="19"
@@ -1752,7 +1800,7 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             ><details
               ><summary>What do I need to install?</summary
               ><p
-                >You need Apple silicon, macOS 15 or newer and internet access. The v0.3.11 download is about 28 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
+                >You need Apple silicon, macOS 15 or newer and internet access. The v0.4.0 download is about 28 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
               ></details
             ><details
               ><summary>Can my agent drive flintvm directly?</summary
