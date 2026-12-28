@@ -742,6 +742,19 @@ fn spawn_control_listener(path: PathBuf, ctx: Arc<ControlCtx>) {
     });
 }
 
+/// The files next to the console log that flintvmd, or the next start of this VM, opens by name.
+fn protected_files(console_log: Option<&Path>, disk: Option<&Path>) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = disk.map(PathBuf::from).into_iter().collect();
+    if let Some(log) = console_log {
+        files.push(log.to_path_buf());
+        // A restored VM runs on a private copy of the disk, but starts from this one later.
+        for name in ["disk.img", "vmm.log", "pid", "net.json"] {
+            files.push(log.with_file_name(name));
+        }
+    }
+    files
+}
+
 /// Apply the Seatbelt sandbox, or exit. Fail-closed: an apply error terminates
 /// the process (a security gate must not silently degrade open). `--no-sandbox`
 /// is the one explicit, loudly-logged way to run unconfined.
@@ -842,7 +855,8 @@ impl ConsoleOut {
         match path {
             None => Ok(ConsoleOut::Stdout),
             Some(p) => {
-                let f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+                let f =
+                    snapshot::open_private(p, fs::OpenOptions::new().create(true).append(true))?;
                 Ok(ConsoleOut::File(Mutex::new(f)))
             }
         }
@@ -1136,10 +1150,7 @@ fn setup_devices(mgr: &mut DeviceManager, ctx: &mut DeviceContext, mode: Mode) -
 
     // virtio-blk — present iff a disk source was provided (boot) or a record exists (restore).
     if let Some(disk) = ctx.disk.clone() {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&disk)
+        let file = snapshot::open_private(&disk, fs::OpenOptions::new().read(true).write(true))
             .map_err(|e| io::Error::other(format!("open disk {}: {e}", disk.display())))?;
         let blk =
             VirtioBlk::new(file).map_err(|e| io::Error::other(format!("VirtioBlk::new: {e}")))?;
@@ -1474,6 +1485,16 @@ fn absolutize_from(base: &Path, p: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Like [`path_or_exit`] for a file or socket of the VM: a symlink in its last component is not
+/// resolved here, so that opening it can refuse the symlink.
+fn keep_name_or_exit(flag: &str, p: &Path, base: &Path) -> PathBuf {
+    let abs = resolve_against(base, p);
+    match (abs.parent(), abs.file_name()) {
+        (Some(dir), Some(name)) => path_or_exit(flag, dir, base).join(name),
+        _ => path_or_exit(flag, p, base),
+    }
+}
+
 /// Make a path absolute or exit with a one-line error naming the flag and path.
 fn path_or_exit(flag: &str, p: &Path, base: &Path) -> PathBuf {
     absolutize_from(base, p).unwrap_or_else(|e| {
@@ -1492,6 +1513,12 @@ fn require_file_or_exit(flag: &str, p: &Path, base: &Path) -> PathBuf {
     abs
 }
 
+/// Like [`require_file_or_exit`], keeping the name of the VM's own disk.
+fn require_disk_or_exit(flag: &str, p: &Path, base: &Path) -> PathBuf {
+    require_file_or_exit(flag, p, base);
+    keep_name_or_exit(flag, p, base)
+}
+
 /// Create the parent directory if needed, then return the absolute path (for
 /// socket/log outputs whose leaf is created later).
 fn prepare_parent(flag: &str, p: &Path, base: &Path) -> PathBuf {
@@ -1507,7 +1534,7 @@ fn prepare_parent(flag: &str, p: &Path, base: &Path) -> PathBuf {
         );
         process::exit(2);
     }
-    path_or_exit(flag, p, base)
+    keep_name_or_exit(flag, p, base)
 }
 
 /// Create the directory itself if needed, then return the absolute path.
@@ -2107,7 +2134,7 @@ fn main() {
         .get(1)
         .map(PathBuf::from)
         .or(cfg.rootfs)
-        .map(|p| require_file_or_exit("rootfs", &p, &cwd));
+        .map(|p| require_disk_or_exit("rootfs", &p, &cwd));
 
     // Restore path: skip normal boot entirely. `restore_from` in the config and
     // `--restore` are the same thing; the CLI wins.
@@ -2488,6 +2515,7 @@ fn main() {
 
     // Jail the VMM before running guest code. Reads of kernel/rootfs are already
     // done or held; writes must stay open for snapshot-on-demand to the store.
+    let sb_protected = protected_files(console_log.as_deref(), disk_path.as_deref());
     let console_parent = console_log
         .as_ref()
         .and_then(|p| p.parent().map(PathBuf::from));
@@ -2515,6 +2543,7 @@ fn main() {
     let sb_paths = flint_sandbox::SandboxPaths {
         readable: sb_readable,
         writable: sb_writable,
+        protected: sb_protected,
         // The userspace NAT gateway necessarily opens host sockets (that is the
         // feature); every other mode keeps the VMM off the network.
         allow_network: user_net_cfg.is_some(),
@@ -2842,7 +2871,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     //    guest writes copy-on-write to anonymous pages (the base is never
     //    modified), and every restore maps the SAME base vnode, so its page
     //    cache stays warm across launches. No per-instance memory clone.
-    let basef = fs::File::open(&root_paths.memory)?;
+    let basef = snapshot::open_private(&root_paths.memory, fs::OpenOptions::new().read(true))?;
     // Discover the sparse file's allocated extents before closing the fd. We
     // prefetch these into the page cache with MADV_WILLNEED, overlapped with
     // VM/GIC/device setup, so the guest's first touches don't pay one random
@@ -3215,6 +3244,8 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     eprintln!("--- guest console (stdout) ---");
     io::stderr().flush().ok();
 
+    // Not the private copy of the disk: nothing else opens it, and it is removed on exit.
+    let sb_protected = protected_files(console_log.as_deref(), None);
     let console_parent = console_log
         .as_ref()
         .and_then(|p| p.parent().map(PathBuf::from));
@@ -3239,6 +3270,7 @@ fn run_restore(a: &RestoreArgs) -> io::Result<&'static str> {
     let sb_paths = flint_sandbox::SandboxPaths {
         readable: sb_readable,
         writable: sb_writable,
+        protected: sb_protected,
         allow_network: user_net_cfg.is_some(),
     };
     // 8. Run. Headless: the VMM owns the main thread. The restored scanout is
@@ -3584,6 +3616,23 @@ mod control_tests {
             absolutize_from(Path::new("/nope"), Path::new("/tmp")).unwrap(),
             fs::canonicalize("/tmp").unwrap()
         );
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_vm_file_is_not_resolved_and_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::write(base.join("secret"), b"host secret").unwrap();
+        for name in ["console.log", "disk.img"] {
+            std::os::unix::fs::symlink(base.join("secret"), base.join(name)).unwrap();
+        }
+        let log = prepare_parent("--console-log", &base.join("console.log"), &base);
+        assert_eq!(log, base.join("console.log"));
+        assert!(ConsoleOut::open(Some(&log)).is_err());
+        let disk = require_disk_or_exit("disk", &base.join("disk.img"), &base);
+        assert_eq!(disk, base.join("disk.img"));
+        assert!(snapshot::open_private(&disk, fs::OpenOptions::new().read(true)).is_err());
+        assert_eq!(fs::read(base.join("secret")).unwrap(), b"host secret");
     }
 
     #[test]

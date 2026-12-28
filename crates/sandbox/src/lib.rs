@@ -16,6 +16,11 @@ pub struct SandboxPaths {
     /// Dirs the VMM writes (snapshot store, temp_dir clones, solutions, metrics
     /// parent, vsock uds parent).
     pub writable: Vec<PathBuf>,
+    /// Files below `writable` that stay as they are: the VMM opened them before the
+    /// sandbox and keeps using those descriptors, or never uses them. Without this a
+    /// VMM that was taken over could put a link in their place for flintvmd, or its
+    /// own next start, to open.
+    pub protected: Vec<PathBuf>,
     /// The userspace NAT gateway (`--net user`) opens host sockets by design, so
     /// the profile must allow the network. Leave false for every other mode: the
     /// VMM then opens no IP sockets at all.
@@ -94,6 +99,27 @@ pub fn build_profile(paths: &SandboxPaths) -> String {
     }
     out.push_str(")\n\n");
 
+    if !paths.protected.is_empty() {
+        out.push_str(";; files flintvmd or the next start opens by name: no replacing them\n");
+        out.push_str("(deny file-write*\n");
+        for p in &paths.protected {
+            out.push_str(&format!(
+                "  (literal \"{}\")\n",
+                sbpl_escape(&p.to_string_lossy())
+            ));
+        }
+        out.push_str(")\n");
+        // Moving the directory away would be another way to replace them.
+        out.push_str("(deny file-write-unlink\n");
+        for dir in paths.protected.iter().filter_map(|p| p.parent()) {
+            out.push_str(&format!(
+                "  (literal \"{}\")\n",
+                sbpl_escape(&dir.to_string_lossy())
+            ));
+        }
+        out.push_str(")\n\n");
+    }
+
     out.push_str(";; host secrets: last block, denies read+write, wins over --store overlap\n");
     out.push_str("(deny file-read* file-write*\n");
     for sub in secret_subpaths() {
@@ -131,6 +157,7 @@ pub fn apply(paths: &SandboxPaths) -> Result<(), SandboxError> {
     let mut canonical = SandboxPaths {
         readable: Vec::new(),
         writable: Vec::new(),
+        protected: Vec::new(),
         allow_network: paths.allow_network,
     };
     for w in &paths.writable {
@@ -143,6 +170,15 @@ pub fn apply(paths: &SandboxPaths) -> Result<(), SandboxError> {
         canonical
             .readable
             .push(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()));
+    }
+
+    for p in &paths.protected {
+        // The file may not exist yet, and its name must not be resolved: only its directory is.
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+            continue;
+        };
+        let dir = std::fs::canonicalize(dir).map_err(SandboxError::Path)?;
+        canonical.protected.push(dir.join(name));
     }
 
     let profile = build_profile(&canonical);
@@ -198,6 +234,7 @@ mod tests {
         SandboxPaths {
             readable: vec![],
             writable: vec![std::env::temp_dir()],
+            protected: vec![],
             allow_network: false,
         }
     }
@@ -245,10 +282,52 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn protected_files_cannot_be_replaced() {
+        use std::fs;
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("flintvm-sb-prot-{}", std::process::id()));
+        let vm = base.join("vm");
+        fs::create_dir_all(&vm).unwrap();
+        fs::write(vm.join("console.log"), b"log").unwrap();
+        fs::write(vm.join("other"), b"other").unwrap();
+        let mut paths = minimal_paths();
+        // vmm.log does not exist yet and must not be created either.
+        paths.protected = vec![vm.join("console.log"), vm.join("vmm.log")];
+        let open = fs::OpenOptions::new()
+            .append(true)
+            .open(vm.join("console.log"))
+            .unwrap();
+        let (v, b) = (vm.clone(), base.clone());
+        let ok = in_sandboxed_child(&paths, move || {
+            let log = v.join("console.log");
+            let blocked = [
+                fs::remove_file(&log).is_err(),
+                fs::rename(&log, v.join("moved")).is_err(),
+                fs::rename(v.join("other"), &log).is_err(),
+                fs::write(&log, b"x").is_err(),
+                fs::write(v.join("vmm.log"), b"x").is_err(),
+                std::os::unix::fs::symlink("/etc/hosts", v.join("vmm.log")).is_err(),
+                fs::hard_link(v.join("other"), v.join("vmm.log")).is_err(),
+                fs::rename(&v, b.join("gone")).is_err(),
+            ];
+            // An open descriptor and the rest of the directory still work.
+            (&open).write_all(b" more").is_ok()
+                && fs::write(v.join("new"), b"x").is_ok()
+                && blocked.iter().all(|b| *b)
+        });
+        let log = fs::read(vm.join("console.log"));
+        let _ = fs::remove_dir_all(&base);
+        assert!(ok);
+        assert_eq!(log.unwrap(), b"log more");
+    }
+
+    #[test]
     fn profile_contains_denies_and_writable_subpaths() {
         let paths = SandboxPaths {
             readable: vec![PathBuf::from("/tmp/kern/Image")],
             writable: vec![PathBuf::from("/tmp/store"), PathBuf::from("/tmp/snaps")],
+            protected: vec![],
             allow_network: false,
         };
         let p = build_profile(&paths);
@@ -295,6 +374,7 @@ mod tests {
         let paths = SandboxPaths {
             readable: vec![],
             writable: vec![PathBuf::from("/Users/x/.ssh/snaps")],
+            protected: vec![],
             allow_network: false,
         };
         let p = build_profile(&paths);

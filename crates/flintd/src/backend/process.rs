@@ -7,6 +7,7 @@
 //! the VM is reported ready.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -469,7 +470,7 @@ impl VmmBackend for ProcessBackend {
 
         let mut cmd = Command::new(&bin);
         cmd.args(vmm_args(spec)?);
-        let vmm_log = std::fs::File::create(&spec.vmm_log)?;
+        let vmm_log = crate::fsutil::create_private(&spec.vmm_log)?;
         let vmm_err = vmm_log.try_clone()?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(vmm_log))
@@ -490,7 +491,8 @@ impl VmmBackend for ProcessBackend {
         })?;
         let pid = child.id();
         self.children.lock().unwrap().insert(pid, child);
-        let _ = std::fs::write(spec.vm_dir.join("pid"), format!("{pid}\n"));
+        let _ = crate::fsutil::create_private(&spec.vm_dir.join("pid"))
+            .and_then(|mut f| writeln!(f, "{pid}"));
         Ok(pid)
     }
 

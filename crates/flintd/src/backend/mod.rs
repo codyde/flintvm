@@ -247,7 +247,7 @@ pub(crate) fn cmd_stdout(cmd: &str, args: &[&str]) -> Option<String> {
 /// Last `max_bytes` of a file, lossily decoded.
 pub(crate) fn tail_of(path: &std::path::Path, max_bytes: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Ok(mut f) = crate::fsutil::read_private(path) else {
         return String::new();
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -279,7 +279,7 @@ impl EventWatch {
 
     fn poll(&mut self) {
         use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut f) = std::fs::File::open(&self.path) else {
+        let Ok(mut f) = crate::fsutil::read_private(&self.path) else {
             return;
         };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);

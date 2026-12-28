@@ -865,11 +865,9 @@ impl Daemon {
         let dir = PathBuf::from(&row.info.vm_dir);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("net.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec_pretty(&cfg)
-                .map_err(|e| DaemonError::internal(format!("serialize net config: {e}")))?,
-        )?;
+        let json = serde_json::to_vec_pretty(&cfg)
+            .map_err(|e| DaemonError::internal(format!("serialize net config: {e}")))?;
+        std::io::Write::write_all(&mut fsutil::create_private(&path)?, &json)?;
         Ok(path)
     }
 
@@ -3002,7 +3000,7 @@ impl Daemon {
                 if !running {
                     return;
                 }
-                let Ok(mut f) = std::fs::File::open(&path) else {
+                let Ok(mut f) = fsutil::read_private(&path) else {
                     continue;
                 };
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3374,7 +3372,7 @@ impl Daemon {
                 }
                 let dir = entry.path();
                 let pid_file = dir.join("pid");
-                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                if let Ok(text) = fsutil::read_private(&pid_file).and_then(std::io::read_to_string)
                     && let Ok(pid) = text.trim().parse::<u32>()
                     && crate::backend::process::pid_alive(pid)
                     && crate::backend::process::pid_is_flint_vmm(pid)
@@ -4108,7 +4106,7 @@ impl Daemon {
             let disk = Path::new(&row.info.vm_dir).join("disk.img");
             if snap_disk.exists() {
                 let _ = std::fs::remove_file(&disk);
-                crate::fsutil::clone_file(&snap_disk, &disk).map_err(|e| {
+                crate::fsutil::clone_private_file(&snap_disk, &disk).map_err(|e| {
                     DaemonError::internal(format!("could not keep workspace disk: {e}"))
                 })?;
                 use std::os::unix::fs::PermissionsExt;
@@ -5746,7 +5744,10 @@ mod tests {
         // its listener when it is next polled, so allow it a moment.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while let Err(e) = std::net::TcpListener::bind(("127.0.0.1", p1)) {
-            assert!(std::time::Instant::now() < deadline, "port {p1} is still taken: {e}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "port {p1} is still taken: {e}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let missing = d.remove_vm_port("ports", p1).await.unwrap_err();

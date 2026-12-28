@@ -15,11 +15,6 @@ use serde::{Deserialize, Serialize};
 
 use flint_hvf::VcpuState;
 
-// macOS APFS copy-on-write clone. `<sys/clonefile.h>`; flags are clonefile_flags_t (u32).
-unsafe extern "C" {
-    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
-}
-
 pub const SNAP_MAGIC: &str = "ignition-snapshot-v3";
 pub const SNAP_VERSION: u32 = 3;
 
@@ -252,14 +247,37 @@ pub fn resolve_chain(store: &Path, leaf: &str) -> io::Result<Vec<SnapshotManifes
     Ok(chain)
 }
 
+/// Open a file in a VM's own directory. The VMM process writes to that directory, so a VMM that
+/// was taken over could leave a link to another file of this user there: refuse symlinks, hard
+/// links and anything that is not a regular file. Truncate the result, if needed, after this check.
+pub fn open_private(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // O_NONBLOCK: do not wait for the other end of a FIFO. Regular files ignore it.
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => io::Error::other(format!("{} is a symlink", path.display())),
+            _ => e,
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() > 1 {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file with a single name",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// Copy `src` to `dst` using APFS `clonefile(2)` (O(1), copy-on-write) when
 /// possible, falling back to a byte copy on filesystems that don't support it.
 /// `dst` must not already exist. The result is always an independent file: writing
-/// to it never mutates `src`.
+/// to it never mutates `src`. `src` gets the checks of [`open_private`].
 pub fn clonefile_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let csrc = CString::new(src.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let mut from = open_private(src, fs::OpenOptions::new().read(true))?;
     let cdst = CString::new(dst.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let rc = unsafe { clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) };
+    let rc = unsafe { libc::fclonefileat(from.as_raw_fd(), libc::AT_FDCWD, cdst.as_ptr(), 0) };
     if rc == 0 {
         return Ok(());
     }
@@ -272,7 +290,13 @@ pub fn clonefile_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
                 src.display(),
                 dst.display()
             );
-            fs::copy(src, dst)?;
+            let mode = from.metadata()?.permissions();
+            let mut to = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)?;
+            io::copy(&mut from, &mut to)?;
+            to.set_permissions(mode)?;
             Ok(())
         }
         _ => Err(err),
@@ -902,6 +926,21 @@ mod tests {
             instance_dir(store, "foo", 1234),
             Path::new("/tmp/vmstore/instances/foo-1234")
         );
+    }
+
+    #[test]
+    fn files_of_a_vm_are_not_opened_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, b"host secret").unwrap();
+        let soft = dir.path().join("disk.img");
+        std::os::unix::fs::symlink(&secret, &soft).unwrap();
+        assert!(open_private(&soft, fs::OpenOptions::new().read(true).write(true)).is_err());
+        assert!(clonefile_or_copy(&soft, &dir.path().join("a")).is_err());
+        fs::remove_file(&soft).unwrap();
+        fs::hard_link(&secret, &soft).unwrap();
+        assert!(open_private(&soft, fs::OpenOptions::new().append(true)).is_err());
+        assert!(clonefile_or_copy(&soft, &dir.path().join("b")).is_err());
     }
 
     #[test]
