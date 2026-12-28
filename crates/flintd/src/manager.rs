@@ -609,7 +609,7 @@ impl Daemon {
         }
         Err(
             DaemonError::bad_request(format!("unknown network mode {m:?}")).with_hint(
-                "use --net full (default), --net none, --net dev, --net llm, \
+                "use --net full,host:none (default), --net full, --net none, --net dev, --net llm, \
                  --net allow:<domains|cidrs|port:N> (or a JSON policy), \
                  or --net socket_vmnet",
             ),
@@ -807,22 +807,35 @@ impl Daemon {
         Ok((Some(network), Some(ip), clean_aliases))
     }
 
-    fn peer_sock_path(&self, vm_id: &str) -> PathBuf {
-        self.cfg.run_dir.join(vm_id).join("peer.sock")
+    /// Where a VM on a named network has its peer sockets: `run_dir/net-N/VM/`. The VMM's sandbox
+    /// allows `net-N`, so a VM reaches the VMs of its own network and no others.
+    fn peer_dir(&self, info: &VmInfo) -> PathBuf {
+        let octet = (info.network_ip.as_deref())
+            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            .map_or(0, |ip| ip.octets()[2]);
+        self.cfg.run_dir.join(format!("net-{octet}")).join(&info.id)
     }
 
-    fn peer_udp_path(&self, vm_id: &str) -> PathBuf {
-        self.cfg.run_dir.join(vm_id).join("udp.sock")
+    /// The same for a peer. One that an older flintvmd started keeps its sockets in its own
+    /// directory until it restarts.
+    fn running_peer_dir(&self, info: &VmInfo) -> PathBuf {
+        let dir = self.peer_dir(info);
+        let old = self.cfg.run_dir.join(&info.id);
+        if !dir.join("peer.sock").exists() && old.join("peer.sock").exists() {
+            return old;
+        }
+        dir
     }
 
     fn network_member_json(&self, info: &VmInfo) -> Option<serde_json::Value> {
         let ip = info.network_ip.clone()?;
+        let dir = self.running_peer_dir(info);
         Some(serde_json::json!({
             "name": info.name,
             "aliases": info.aliases,
             "ip": ip,
-            "peer_sock": self.peer_sock_path(&info.id).display().to_string(),
-            "udp_sock": self.peer_udp_path(&info.id).display().to_string(),
+            "peer_sock": dir.join("peer.sock").display().to_string(),
+            "udp_sock": dir.join("udp.sock").display().to_string(),
         }))
     }
 
@@ -852,24 +865,25 @@ impl Daemon {
             )));
         };
         let members = self.running_network_members(&network)?;
+        let sockets = self.peer_dir(&row.info);
+        // Left by an older flintvmd; peers would be sent there if this start failed.
+        let _ = std::fs::remove_file(self.cfg.run_dir.join(&row.info.id).join("peer.sock"));
         let cfg = serde_json::json!({
             "network": network,
             "name": row.info.name,
             "aliases": row.info.aliases,
             "ip": ip,
             "prefix_len": 24,
-            "peer_sock": self.peer_sock_path(&row.info.id).display().to_string(),
-            "udp_sock": self.peer_udp_path(&row.info.id).display().to_string(),
+            "peer_sock": sockets.join("peer.sock").display().to_string(),
+            "udp_sock": sockets.join("udp.sock").display().to_string(),
             "members": members,
         });
         let dir = PathBuf::from(&row.info.vm_dir);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("net.json");
-        std::fs::write(
-            &path,
-            serde_json::to_vec_pretty(&cfg)
-                .map_err(|e| DaemonError::internal(format!("serialize net config: {e}")))?,
-        )?;
+        let json = serde_json::to_vec_pretty(&cfg)
+            .map_err(|e| DaemonError::internal(format!("serialize net config: {e}")))?;
+        std::io::Write::write_all(&mut fsutil::create_private(&path)?, &json)?;
         Ok(path)
     }
 
@@ -2132,6 +2146,9 @@ impl Daemon {
         if dir.starts_with(&self.cfg.vms_dir) {
             let _ = std::fs::remove_dir_all(&dir);
         }
+        if row.info.network_ip.is_some() {
+            let _ = std::fs::remove_dir_all(self.peer_dir(&row.info));
+        }
         self.store.delete_vm(&id)?;
         self.vm_activity.lock().unwrap().remove(&id);
         if let Some(w) = self.store.get_workspace_by_vm(&id)? {
@@ -3002,7 +3019,7 @@ impl Daemon {
                 if !running {
                     return;
                 }
-                let Ok(mut f) = std::fs::File::open(&path) else {
+                let Ok(mut f) = fsutil::read_private(&path) else {
                     continue;
                 };
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3374,7 +3391,7 @@ impl Daemon {
                 }
                 let dir = entry.path();
                 let pid_file = dir.join("pid");
-                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                if let Ok(text) = fsutil::read_private(&pid_file).and_then(std::io::read_to_string)
                     && let Ok(pid) = text.trim().parse::<u32>()
                     && crate::backend::process::pid_alive(pid)
                     && crate::backend::process::pid_is_flint_vmm(pid)
@@ -3794,7 +3811,7 @@ impl Daemon {
                 "choose clone mode (--repo PATH|URL) or live mode (--mount HOST:/work), not both",
             ));
         }
-        let net_policy = req.net.clone().unwrap_or_else(|| "full".to_string());
+        let net_policy = (req.net.clone()).unwrap_or_else(|| flint_api::DEFAULT_NET.to_string());
         // Same grammar as VM `--net`: full | none | dev | llm | allow:<...> |
         // JSON/@file. The VM's `net` carries the policy straight through to
         // the VMM's `--net-policy`.
@@ -4108,7 +4125,7 @@ impl Daemon {
             let disk = Path::new(&row.info.vm_dir).join("disk.img");
             if snap_disk.exists() {
                 let _ = std::fs::remove_file(&disk);
-                crate::fsutil::clone_file(&snap_disk, &disk).map_err(|e| {
+                crate::fsutil::clone_private_file(&snap_disk, &disk).map_err(|e| {
                     DaemonError::internal(format!("could not keep workspace disk: {e}"))
                 })?;
                 use std::os::unix::fs::PermissionsExt;
@@ -5746,7 +5763,10 @@ mod tests {
         // its listener when it is next polled, so allow it a moment.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while let Err(e) = std::net::TcpListener::bind(("127.0.0.1", p1)) {
-            assert!(std::time::Instant::now() < deadline, "port {p1} is still taken: {e}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "port {p1} is still taken: {e}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let missing = d.remove_vm_port("ports", p1).await.unwrap_err();

@@ -25,8 +25,8 @@ fn start_daemon(dir: &Path, budget_mib: Option<u64>) -> (PathBuf, JoinHandle<()>
     cfg.socket = dir.join("flintvmd.sock");
     cfg.fake_boot_ms = 5;
     cfg.boot_timeout = Duration::from_secs(5);
-    // The production default; make the API-default test independent of FLINTVM_NET.
-    cfg.net = "user".into();
+    // The default, whatever FLINTVM_NET or a config file says.
+    cfg.net = DEFAULT_NET.into();
     if let Some(b) = budget_mib {
         cfg.budget_mib = b;
     }
@@ -65,7 +65,7 @@ fn exec_capture(client: &Client, vm: &str, argv: &[&str]) -> (Vec<u8>, Vec<u8>, 
 }
 
 #[test]
-fn api_create_defaults_to_net_user_like_the_cli() {
+fn a_new_vm_does_not_reach_the_host_unless_asked() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, handle) = start_daemon(dir.path(), None);
     let c = Client::new(&socket);
@@ -78,9 +78,28 @@ fn api_create_defaults_to_net_user_like_the_cli() {
         .unwrap();
     assert_eq!(
         vm.net.as_deref(),
-        Some("user"),
+        Some("full,host:none"),
         "an API create without `net` must get the same default as `flintvm run`"
     );
+    let ws = c
+        .create_workspace(&WorkspaceCreateRequest {
+            name: "ws-net".into(),
+            image: Some("alpine".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ws.net, "full,host:none");
+    // Asking for it still works, and so does a single port.
+    for net in ["user", "full", "full,host:none,host:11435"] {
+        let vm = c
+            .create_vm(&CreateVmRequest {
+                net: Some(net.into()),
+                start: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(vm.net.as_deref(), Some(net));
+    }
     let off = c
         .create_vm(&CreateVmRequest {
             name: Some("api-nonet".into()),
@@ -184,6 +203,28 @@ fn named_networks_attach_alias_fork_and_isolation() {
     assert_ne!(o_ip.octets()[2], d_ip.octets()[2], "different subnets");
 
     // Network ls reports members.
+    // The peer sockets of a network's VMs share a directory that other networks' VMs do not
+    // have: the VMM's sandbox allows that directory only.
+    let net_dir = |vm: &VmInfo| {
+        let json = std::fs::read(Path::new(&vm.vm_dir).join("net.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let sock = PathBuf::from(v["peer_sock"].as_str().unwrap());
+        assert_eq!(
+            sock.parent(),
+            Path::new(v["udp_sock"].as_str().unwrap()).parent()
+        );
+        let own = sock.parent().unwrap();
+        assert!(own.ends_with(&vm.id), "{own:?}");
+        own.parent().unwrap().to_path_buf()
+    };
+    let octet = |vm: &VmInfo| {
+        let ip: std::net::Ipv4Addr = vm.network_ip.as_deref().unwrap().parse().unwrap();
+        ip.octets()[2]
+    };
+    assert!(net_dir(&db).ends_with(format!("net-{}", octet(&db))));
+    assert_eq!(net_dir(&db), net_dir(&client));
+    assert_ne!(net_dir(&db), net_dir(&out));
+
     let nets = c.list_networks().unwrap();
     let app_listed = nets.iter().find(|n| n.name == "app").unwrap();
     assert_eq!(app_listed.vms, vec!["client", "db"]);

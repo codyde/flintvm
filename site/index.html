@@ -555,6 +555,13 @@
         white-space: nowrap;
         overflow: hidden;
       }
+      .fleet-note {
+        color: var(--ink);
+        margin-top: 10px;
+        font-size: 13px;
+        line-height: 1.4;
+        text-align: center;
+      }
       .fleet-term span {
         color: #a69d91;
       }
@@ -1119,9 +1126,9 @@
   ><body id="top"
     ><header class="wrap"
       ><a class="logo" href="#top"
-        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.3.11</small></a
+        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.4.0</small></a
       ><nav
-        ><a href="#start">Quickstart</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
+        ><a href="#start">Quickstart</a><a href="#agents">MCP</a><a href="benchmarks/">Benchmarks</a><a href="#faq">FAQ</a
         ><a class="repo" href="https://github.com/codyde/flintvm" target="_blank" rel="noopener">GitHub ↗</a
         ><a class="gh" href="#install">Install</a></nav
       ></header
@@ -1131,8 +1138,8 @@
           ><div
             ><h1>A fleet of VMs<br />in your Mac.</h1
             ><p class="lead"
-              >Run Firecracker-style microVMs on Apple silicon. Give each agent an entire fleet of
-              computers. Create, fork and snapshot them. Build workspaces and run Docker images.</p
+              >Give your coding agent its own Linux machine. Fork it four ways, let each copy try
+              something different, and pull the best one back as a Git branch.</p
             ><div id="install" class="cmd install"
               ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
                 ><svg
@@ -1456,6 +1463,7 @@
             <div class="fleet-term" aria-hidden="true"
               ><div><span>$</span> <span id="fleet-cmd" style="color: inherit">flintvm run -d --name app --net llm agent</span></div
               ><div class="meta">vm_count: <b id="count">1</b> op: <i id="fleet-op" class="op-run">run</i></div></div
+            ><p class="fleet-note">Illustration. By default, a 16 GB Mac has room for 19 VMs at 512 MiB each.</p
             ><div id="vmcard" role="tooltip" hidden></div>
           </div>
         </div>
@@ -1543,16 +1551,6 @@ Linux demo-host 6.18.67-flint #1 SMP 2024-01-01 00:00:00 UTC aarch64 Linux
                     >
                       <rect x="8" y="8" width="13" height="13" rx="2" />
                       <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
-        ><section id="speed"
-          ><h2>From one VM to a fleet</h2
-          ><div class="numbers"
-            ><div><strong>122 ms</strong><p>Cold boot to guest reply, 1 vCPU. With 2 vCPUs: 151 ms.</p></div
-            ><div><strong>18.9 ms</strong><p>Restore to guest reply, 2 vCPUs, warm page cache. Cold cache: 0.2–1.2 s.</p></div
-            ><div><strong>~110–130 ms</strong><p>Fork 8 VMs through the CLI</p></div
-            ><div><strong>115.4 ms</strong><p>All 32 guests replied from an existing snapshot. Raw VMM, median of 3 batches.</p></div></div
-          ><p
-            >We measured one M1 Pro with 512 MiB per guest. Boot and warm restore are medians of 50 runs per configuration. The 32-guest timing excludes snapshot capture, workspace orchestration and coding-agent startup. The CLI range comes from a separate test. Across 16 idle clones sampled for two seconds, median CPU use was 0.25%. <a href="benchmarks/">Explore the measurements →</a></p
-          ></section
         ><section id="flow"
           ><div class="intro"
             ><h2>One repo, four attempts</h2
@@ -1637,6 +1635,83 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
                     >
                       <rect x="8" y="8" width="13" height="13" rx="2" />
                       <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="agents"
+          ><div class="intro"><h2>Drive it yourself, or let your agent</h2></div
+          ><div class="rows"
+            ><article
+              ><div
+                ><h3>From your terminal</h3
+                ><p
+                  >Every feature is a <code>flintvm</code> command. For scripts, add <code>--json</code> to the ones that read or list things.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>flintvm --help</code><button aria-label="Copy flintvm --help"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>From Claude Code</h3
+                ><p
+                  ><code>flintvm mcp</code> is a built-in MCP server. Your agent can create VMs and workspaces, run commands in them, fork them and pull changes back as a branch. Run this on your Mac, not in a VM.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>claude mcp add flintvm -- flintvm mcp</code><button aria-label="Copy claude mcp add flintvm -- flintvm mcp"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
+            ><article
+              ><div
+                ><h3>From another MCP client</h3
+                ><p
+                  >Apps that use an <code>mcpServers</code> file, such as Cursor and Claude Desktop, take this block. Replace <code>YOU</code> with your Mac username. opencode has <a href="https://github.com/codyde/flintvm/blob/main/docs/CLI.md#mcp-server">its own format</a>. Connect only agents you trust: they can share folders from your Mac with a VM.</p
+                ></div
+              ><div
+                ><div class="cmd"
+                  ><code>{
+  "mcpServers": {
+    "flintvm": {
+      "command": "/Users/YOU/.flintvm/bin/flintvm",
+      "args": ["mcp"]
+    }
+  }
+}</code><button aria-label="Copy MCP server configuration"
+                    ><svg
+                      width="19"
+                      height="19"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                    >
+                      <rect x="8" y="8" width="13" height="13" rx="2" />
+                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article></div></section
+        ><section id="speed"
+          ><h2>From one VM to a fleet</h2
+          ><div class="numbers"
+            ><div><strong>122 ms</strong><p>Cold boot to guest reply, 1 vCPU. With 2 vCPUs: 151 ms.</p></div
+            ><div><strong>18.9 ms</strong><p>Restore to guest reply, 2 vCPUs, warm page cache.</p></div
+            ><div><strong>~110–130 ms</strong><p>Fork 8 VMs through the CLI</p></div
+            ><div><strong>115.4 ms</strong><p>All 32 guests replied from an existing snapshot. Raw VMM, median of 3 batches.</p></div></div
+          ><p
+            >We measured one M1 Pro with 512 MiB per guest. Boot and warm restore are medians of 50 runs per configuration. The 32-guest timing excludes snapshot capture, workspace orchestration and coding-agent startup. The CLI range comes from a separate test. Across 16 idle clones sampled for two seconds, median CPU use was 0.25%. <a href="benchmarks/">Explore the measurements →</a></p
+          ></section
         ><section id="tools"
           ><div class="intro"><h2>Inside the workspace</h2></div
           ><div class="rows"
@@ -1663,30 +1738,11 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
               ><div
                 ><h3>Edit files live</h3
                 ><p
-                  >This writable <code>--mount</code> shares the current folder with Alpine through virtio-fs. That path isn’t isolated: guest writes change files on your Mac. In our test, the non-root agent user could read the folder but lacked write permission.</p
+                  >Edits show up on both sides instantly. The guest can change your real files, so use <code>--repo</code> when you want a separate copy. This example uses Alpine: the <code>agent</code> image’s user can read a mount but can’t write to it by default.</p
                 ></div
               ><div
                 ><div class="cmd"
                   ><code>flintvm workspace create web --image alpine --mount .:/work</code><button aria-label="Copy flintvm workspace create web --image alpine --mount .:/work"
-                    ><svg
-                      width="19"
-                      height="19"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                    >
-                      <rect x="8" y="8" width="13" height="13" rx="2" />
-                      <path d="M15 5V3H3V15H5" /></svg></button></div></div></article
-            ><article
-              ><div
-                ><h3>Connect an agent</h3
-                ><p
-                  >With Claude Code and flintvm on your Mac’s PATH, register <code>flintvm mcp</code> as a stdio server. Run this on the Mac, not in the guest.</p
-                ></div
-              ><div
-                ><div class="cmd"
-                  ><code>claude mcp add flintvm -- flintvm mcp</code><button aria-label="Copy claude mcp add flintvm -- flintvm mcp"
                     ><svg
                       width="19"
                       height="19"
@@ -1713,17 +1769,17 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             ><div
               ><h3>Built on ignition</h3
               ><p
-                >flintvm extends Vadim Likholetov’s ignition virtual machine monitor (VMM). Its Hypervisor.framework (HVF) backend derives from libkrun. flintvm adds its Linux kernel build, guest agent, daemon, CLI, workspaces and userspace networking.</p
+                >flintvm extends ignition, Vadim Likholetov’s virtual machine monitor (VMM). Flint makes the spark, which is where the name comes from. The Hypervisor.framework (HVF) backend derives from libkrun. flintvm adds its Linux kernel build, guest agent, daemon, CLI, workspaces and userspace networking.</p
               ></div
             ><div
-              ><h3>Upstream projects</h3
+              ><h3>Room for a fleet</h3
               ><p
-                >The kernel configuration builds on Firecracker’s ARM64 configuration. The VMM uses rust-vmm components, and smoltcp powers the network gateway. Linux and the bundled e2fsprogs tools are GPL-2.0 software.</p
+                >VMs can reserve up to 60% of your Mac’s memory, and each fork counts at full size. One command can make up to 32 forks. To raise the limit, run <code>flintvm daemon config set vm_budget 12g</code> with your own number.</p
               ></div
             ><div
               ><h3>Network access</h3
               ><p
-                >The default <code>full</code> allows public internet access but blocks LAN and cloud metadata addresses. Domain allowlists use IP addresses learned from DNS, so services sharing an IP can be reachable too.</p
+                >By default a VM reaches the public internet, but not your LAN, cloud metadata addresses or services on your Mac’s <code>localhost</code>. To open one port, such as a local model server, use <code>--net full,host:none,host:11434</code>; the VM finds it at <code>10.0.2.2:11434</code>. Domain allowlists use IP addresses learned from DNS, so services sharing an IP can be reachable too.</p
               ><p
                 >Use <code>--net dev</code> for Git hosts and registries, <code>--net llm</code> to add model APIs, or <code>--net none</code> to block outbound traffic. Configured host-to-guest forwards still work. Try <code>--net allow:github.com,pypi.org</code> for a custom list. Check demo with <code>flintvm net log demo</code>.</p
               ><p
@@ -1744,27 +1800,27 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
             ><details
               ><summary>What do I need to install?</summary
               ><p
-                >You need Apple silicon, macOS 15 or newer and internet access. The v0.3.11 download is about 28 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
+                >You need Apple silicon, macOS 15 or newer and internet access. The v0.4.0 download is about 28 MiB, plus images. It installs under <code>~/.flintvm</code> and bundles the ext4 tools. No Homebrew, sudo or Docker Desktop needed. Repo operations require Git on your Mac.</p
               ></details
             ><details
               ><summary>Can my agent drive flintvm directly?</summary
               ><p
-                >Yes. With <code>flintvm mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can also create, start, stop and run commands in plain VMs, so connect only agents you trust. It can create forks too. Use the CLI to run commands on forks: MCP execution by fork name failed in our v0.1.3 test.</p
+                >Yes. With <code>flintvm mcp</code>, an agent can create a workspace, run commands there, review diffs and pull a branch. It can also create, start, stop and run commands in plain VMs, so connect only agents you trust. It can fork a workspace and work in each fork by name.</p
               ></details
             ><details
               ><summary>Can I come back to a running process?</summary
               ><p
-                >Run <code>flintvm workspace stop demo</code>, then <code>flintvm workspace start demo</code>. A warm resume kept our running process alive. To pause after 30 idle minutes, add <code>--idle 1800</code> when creating the workspace. <code>--idle</code> works on any VM, including <code>flintvm run</code> and forks.</p
+                >Run <code>flintvm workspace stop demo</code>, then <code>flintvm workspace start demo</code>. Your processes pick up where they left off. To pause after 30 idle minutes, add <code>--idle 1800</code> when creating the workspace. <code>--idle</code> works on any VM, including <code>flintvm run</code> and forks.</p
               ></details
             ><details
               ><summary>Can a VM restore while the screen is locked?</summary
               ><p
-                >In our tests, a guest restored with the screen locked. flintvm uses its own snapshot files with Hypervisor.framework, not Virtualization.framework saves. This test didn’t cover logged-out sessions or a full coding-agent workflow.</p
+                >Yes. flintvm writes its own snapshot files, so restoring one doesn’t need an unlocked screen. Restoring while logged out is untested.</p
               ></details
             ><details
               ><summary>Can I use Docker images?</summary
               ><p
-                >Yes. We ran ARM64 images from Docker Hub and GHCR. To run containers inside a VM, we used a Docker-in-Docker image, started its Docker daemon and waited for it to be ready. <code>flintvm run -d -e POSTGRES_PASSWORD=flint postgres:17-alpine</code> runs the image’s own command in the background.</p
+                >Yes, ARM64 images from registries such as Docker Hub and GHCR. x86-64 images don’t run. To run containers inside a VM, use a Docker-in-Docker image such as <code>docker:27-dind</code> and start its Docker daemon. <code>flintvm run -d -e POSTGRES_PASSWORD=flint postgres:17-alpine</code> runs the image’s own command in the background.</p
               ></details
             ><details
               ><summary>Can I use my Mac from Hatchway?</summary
@@ -1839,7 +1895,8 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
         [5400, "create", "create ×8", "flintvm workspace create blog --idle 1800 ×8"],
         [7700, "fork", "fork -n 16", "flintvm fork store -n 16"],
         [9500, "fork", "fork -n 32", "flintvm fork store -n 32"],
-        [11100, "fork", "fork -n 64", "flintvm fork store -n 64"],
+        [11100, "fork", "fork -n 32", "flintvm fork store -n 32"],
+        [12100, "fork", "fork -n 32", "flintvm fork store -n 32"],
         [13300, "idle", "idle-pause", "flintvm ls --filter paused"],
         [15500, "rm", "rm -f ×119", "flintvm rm -f quiet-gecko brave-ibex …"],
         [17500, "rm", "workspace rm", "flintvm workspace rm blog ×8"],
@@ -1908,7 +1965,8 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
         [3400, 7, 420],
         [7800, 16, 650],
         [9600, 32, 550],
-        [11200, 64, 500],
+        [11200, 32, 500],
+        [12200, 32, 500],
       ].reduce((from, [start, count, span]) => {
         const wave = forks.slice(from, from + count);
         const near = Math.min(...wave.map((i) => dist[i]));
@@ -1929,7 +1987,7 @@ flintvm workspace diff "$trial"</code><button aria-label="Copy edit and diff com
       spread(workspaces, 5).forEach((i) => flag(i, at(i, "paused"), 15450, "idle", "paused"));
       workspaces.forEach((i) => flag(i, at(i, "gone") - 250, at(i, "gone") + 350, "rm", "rm"));
       // Fork flags sit on the leading edge of each wave until the next step.
-      [7, 16, 32, 64].reduce((from, count) => {
+      [7, 16, 32, 32, 32].reduce((from, count) => {
         const wave = forks.slice(from, from + count);
         const far = Math.max(...wave.map((i) => dist[i]));
         const edge = count > 7 ? wave.filter((i) => dist[i] >= far - 1) : wave;

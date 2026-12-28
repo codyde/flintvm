@@ -504,6 +504,18 @@ or to opencode (`opencode.json`):
 }
 ```
 
+Clients that read an `mcpServers` file, such as Cursor and Claude Desktop, take
+this block. Apps started from the Dock don't have your shell's `PATH`, so give
+the full path:
+
+```json
+{
+  "mcpServers": {
+    "flintvm": { "command": "/Users/YOU/.flintvm/bin/flintvm", "args": ["mcp"] }
+  }
+}
+```
+
 Standard VM tools return JSON as both text and structured content. Use `name`
 (a VM name or ID) to target one machine. Workspace VMs and their forks are
 excluded. Only connect trusted agents: `vm_exec` can access guest environment
@@ -547,7 +559,7 @@ macOS 15+ on Apple silicon and a signed `flintvm-vmm`.
 ## Known limits
 
 - `POST /v1/vms` and `flintvm run` share one network default: the daemon config's
-  `net` (`user` out of the box). Imported disks get the same virtio-net device as
+  `net` (`full,host:none` out of the box). Imported disks get the same virtio-net device as
   OCI images; an imported disk keeps its baked `/sbin/flint-agent`, so rebuild it
   with a current agent to pick up guest-side fixes.
 - Guest port forwards (`-p`) are implemented in flintvmd with a vsock TCP forwarder

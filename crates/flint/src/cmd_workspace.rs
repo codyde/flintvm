@@ -122,7 +122,8 @@ pub struct WorkspaceCreateArgs {
     /// Tied to the workspace lifecycle.
     #[arg(short = 'p', long = "publish", value_name = "[ADDR:]HOST:GUEST")]
     pub ports: Vec<String>,
-    /// Egress policy: full (default), none, dev, llm, or allow:<domains|cidrs|port:N>.
+    /// Egress policy: full,host:none (default), full, none, dev, llm, or
+    /// allow:<domains|cidrs|port:N>. Add host:PORT for a port on this Mac's localhost.
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
     /// Attach the workspace VM to a named network.

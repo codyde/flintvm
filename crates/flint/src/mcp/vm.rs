@@ -203,6 +203,11 @@ pub(super) fn call(ctx: &Ctx, tool: &str, args: Value) -> Result<Value, String> 
             if !matches!(net.as_deref(), None | Some("user" | "none")) {
                 return Err("net must be user or none".into());
             }
+            // "user" says "with a network", not "with access to services on this Mac".
+            let net = net.map(|n| match n.as_str() {
+                "user" => flint_api::DEFAULT_NET.to_string(),
+                _ => n,
+            });
             let req = CreateVmRequest {
                 name,
                 image,

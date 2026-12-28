@@ -48,11 +48,12 @@ There are two ways to put a project in a workspace:
 | Where `/work` lives | copy inside the VM disk | the host directory, via virtio-fs |
 | Host edits | not visible until `workspace pull` | visible immediately (and vice versa) |
 | `workspace pull` | creates a branch in the host repo | reports that the host directory is the source of truth |
-| Isolation | full: agent writes cannot touch the host | shared: the guest can modify the host directory |
-| Best for | untrusted agents, parallel attempts | fast iteration on your own tree |
+| Host files | the agent edits a copy, not your checkout | shared: the guest can modify the host directory |
+| Best for | agents working on their own, parallel attempts | fast iteration on your own tree |
 
-**Recommendation:** use clone mode for untrusted agents and for parallel
-attempts. Use live edit mode when you want to edit on the Mac while the guest
+**Recommendation:** use clone mode for agents working on their own and for
+parallel attempts. It protects your checkout from mistakes; it is not a security
+boundary, so don't run untrusted code in either mode (see [SECURITY.md](SECURITY.md)). Use live edit mode when you want to edit on the Mac while the guest
 runs tests, or when the repo is too large to copy.
 
 ```sh

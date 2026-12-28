@@ -20,23 +20,22 @@ LAN. There are two ways to connect one VM to another:
 
 * **Named networks** (preferred): join both VMs to the same network and talk by
   VM name (or `--alias`) over direct TCP/UDP — see [Named networks](#named-networks-vm-to-vm-by-name).
-* **Through the host** (works with no extra setup, one VM publishes a port and
-  the other dials `10.0.2.2:<host port>`) — see [Reaching one VM from another
+* **Through the host** (one VM publishes a port, and the other, created with
+  `host:PORT` in its `--net`, dials `10.0.2.2:<host port>`) — see [Reaching one VM from another
   via the host](#reaching-one-vm-from-another-via-the-host).
 
 ## Reaching one VM from another via the host
 
-This path needs no named network and works in every flintvm version with the
-default userspace backend. Because each guest's `10.0.2.2` is its gateway and
-maps to the **host's loopback**, a port published on the host is reachable from
-any other VM as `10.0.2.2:<published host port>`:
+This path needs no named network. Each guest's `10.0.2.2` is its gateway and
+maps to the **host's loopback**, so a port published on the host is reachable
+from a VM whose policy opens that port, as `10.0.2.2:<published host port>`:
 
 ```
 # VM "db": publish guest port 5432 as host loopback port 15432
 flintvm run -d --name db -p 15432:5432 postgres
 
-# VM "web" (with a userspace NIC, e.g. default user): connect to 10.0.2.2:15432
-flintvm run -- sh -c 'nc -zv 10.0.2.2 15432'
+# VM "web": the default policy plus that one port
+flintvm run --net full,host:none,host:15432 -- sh -c 'nc -zv 10.0.2.2 15432'
 ```
 
 `-p HOST:GUEST` binds `127.0.0.1:HOST` on the Mac by default and forwards to
@@ -55,9 +54,10 @@ Properties and limits of the host-mediated path:
 * **Traffic goes through the host.** The connection is guest → VMM gateway →
   host loopback → `flintvmd` forwarder → guest agent vsock → guest service, which
   adds a copy and two userspace round trips compared with a named network.
-* **Egress policy still applies to `10.0.2.2`.** In `full` mode the gateway maps
-  `10.0.2.2` to host loopback by design; in `allow` mode add
-  `10.0.2.2/32` (or the published path via CIDR) to reach it; with policy
+* **Egress policy applies to `10.0.2.2`.** The default, `full,host:none`, keeps
+  it closed. `host:PORT` opens one port in any mode; plain `full`, or
+  `10.0.2.2/32` in an allowlist, opens every service on the host's loopback. A
+  wider range that covers the address does not. With policy
   `none` (for example `--net none --network NAME`, or `flintvm net policy NAME
   none`) guest→`10.0.2.2` is blocked, although host→guest published forwards
   still work. A VM booted with plain `--net none` (no `--network`) has **no
@@ -222,7 +222,7 @@ loopback). With `--network NAME` it instead compiles to `--net user
 
 | `--net` | What happens |
 |---|---|
-| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. **Default for `flintvm run`.** Same as `full`. |
+| `user` (or bare `--net`) | Built-in userspace NAT gateway. Zero setup, no privileges, no daemon. As a policy, the same as `full`. **`flintvm run` uses this gateway by default**, with the policy `full,host:none`. |
 | `socket_vmnet` / `--net-socket PATH` | Talk to the socket_vmnet daemon. Kept for users who want the guest to have a real LAN address; needs the daemon installed as root. No policy engine. |
 | `none` | No NIC at all (guest has only `lo`; no `eth0`). With `--network NAME`, a userspace NIC is kept with policy `none`: same-network peers work, all other egress is blocked (see [Egress policy](#egress-policy)). Live policy `none` on an existing userspace NIC also blocks all egress. |
 | `full`, `dev`, `llm`, `allow:<…>` | Userspace gateway with that egress policy (see below). |
@@ -233,11 +233,14 @@ the policy in that path.
 ## Egress policy
 
 `--net` selects *where* the guest can go as well as how it gets there. The
-policy is enforced in the userspace gateway, per VM, with no daemon:
+policy is enforced in the userspace gateway, per VM, with no daemon. A new VM
+gets `full,host:none`: the internet, but not the services on your Mac's
+`localhost`.
 
 | `--net` / policy | Egress |
 |---|---|
-| `full` (default) | All public destinations. Host LAN, link-local, loopback and cloud-metadata ranges are blocked. |
+| `full,host:none` (default) | All public destinations. The host's loopback, its LAN, link-local and cloud-metadata ranges are blocked. |
+| `full` | The same, but `10.0.2.2` reaches every service on the host's loopback, including ports that other VMs publish. |
 | `none` (policy) | No egress at all on a userspace NIC: DNS is answered `REFUSED` in-band, TCP gets an immediate RST, UDP gets ICMP administratively-prohibited. This applies to live `flintvm net policy NAME none` / JSON `{"mode":"none"}`, and to `--net none --network NAME` (same-network peers are exempt). Plain `--net none` without `--network` has no NIC at all instead. Host→guest port forwards keep working. |
 | `dev` | Allowlist preset for development: package registries (PyPI, npm, crates.io, Go, Maven, Docker Hub), git hosts (GitHub, GitLab, Bitbucket, Codeberg) and the hosts they redirect to. |
 | `llm` | `dev` plus model APIs (Anthropic, OpenAI, Google Gemini, Mistral, Groq, OpenRouter, Hugging Face, Ollama). |
@@ -256,18 +259,18 @@ An item is one of:
   nothing else on the host. A mode may also be followed by host ports alone:
   `dev,host:11435`, `none,host:11435` (this is how a plugin's declared
   `host_ports` reach its boxes).
-* `host:none` — in `full` mode, close the gateway (`10.0.2.2`, the host's
-  loopback), which `full` otherwise leaves open, except for `host:PORT`
-  items: `full,host:none,host:11435` is the internet plus that one host
-  port. DNS through the gateway keeps working. flintvmd gives plugin boxes
-  with the `full` egress grant this policy.
+* `host:none` — close the gateway (`10.0.2.2`, the host's loopback) except for
+  `host:PORT` items, in every mode and whatever the other items say:
+  `full,host:none,host:11435` is the internet plus that one host port. DNS
+  through the gateway keeps working.
 
 ```
 flintvm run --net allow:github.com,pypi.org -- pip install -r requirements.txt
 flintvm run --net dev
 flintvm run --net none -- sh -c 'ls /sys/class/net'  # only lo: no network device
 flintvm run --net none --network app -- ...          # userspace NIC, peers only
-flintvm run --net full                               # today's behaviour
+flintvm run --net full,host:none,host:11435          # default, plus one port on the host
+flintvm run --net full                               # default, plus all of the host's localhost
 ```
 
 **How `allow` decides.** On every TCP connect and UDP flow the gateway checks,
@@ -399,8 +402,8 @@ entitlement. Neither is compatible with "install flintvm and run a VM".
 | Named-network subnet | `10.89.N.0/24` (one per created network; `N` = 1..254) |
 | Named-network member IP | `10.89.N.x` (x = 2..254), allocated by flintvmd per VM |
 
-`10.0.2.2` also makes the host's own loopback reachable from the guest, which is
-handy for local services and for tests. Named-network overlay addresses are
+`10.0.2.2` makes the host's own loopback reachable from a guest whose policy
+allows it, which is handy for local services and for tests. Named-network overlay addresses are
 gateway-side only: the guest's own interface remains `10.0.2.15/24`, and the
 gateway routes `10.89.0.0/16` to same-network peer VMMs (or resets it).
 

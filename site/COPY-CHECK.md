@@ -7,6 +7,23 @@ footers, chart labels and accessible versions share evidence. Changed means revi
 checked against the cited evidence; removed records the old claim. Instructional step
 numbers and graph axes are presentation, not additional observations.
 
+## Launch copy · 28 December 2026
+
+This section supersedes the matching rows below. "Run" means the published 0.3.11
+binaries, on an M5 Max with macOS 27.2, in a separate data directory.
+
+| Area | Status | Current copy | Evidence |
+|---|---|---|---|
+| Hero lead | changed | Fork four ways, pull the best one back as a Git branch. | Run: `workspace fork -n 4`, `diff`, `pull --branch`. |
+| Hero loop | changed | The 64-VM wave is now two `fork store -n 32` steps. | The CLI accepts `-n` 1 to 32 and rejected 64. |
+| Fleet caption, Room for a fleet | added | 60% of memory by default; 19 VMs at 512 MiB on 16 GB. | `default_budget_mib(16384)` = 9,830 MiB; 9,830 / 512 = 19. Run: forks count at full size. |
+| H36 | changed | An agent can work in each fork by name. | Run: MCP `workspace_exec` on a fork returned its file. |
+| H15, B-restore | changed | Cold-cache figure removed from `/`; `/benchmarks/` gives 25–34 ms with its conditions and keeps the older 0.2–1.2 s. | `docs/benchmarks.md`, Cold-cache restore. |
+| Edit files live | changed | The `agent` user can read a mount but not write to it. | Run: `touch` in a mounted `/work` was denied. |
+| Network access | changed | The default is `full,host:none`: no access to the Mac's `localhost`. `host:PORT` opens one port at `10.0.2.2`. **Needs 0.4.0.** | `DEFAULT_NET`; run: default, `host:PORT` and `full` against a loopback-only server. |
+| Drive it yourself, or let your agent | added | Terminal, Claude Code and `mcpServers` setup. Replaces "Connect an agent" (H29, H30). | Run: `flintvm mcp` answered `initialize` and `tools/list` with the workspace and VM tools. Not tested inside Cursor or Claude Desktop. |
+| Version labels | changed | v0.4.0 on `/` and `/benchmarks/`. The measurements are unchanged. | `Cargo.toml`. |
+
 ## flintvm 0.2.0 · 14 December 2026
 
 flint was renamed to flintvm in 0.2.0. This section supersedes the version labels,

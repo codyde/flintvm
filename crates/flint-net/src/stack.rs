@@ -141,6 +141,9 @@ pub struct NetConfig {
     /// Emit one JSON `{"event":"net.denied",...}` line to stderr per denial, so
     /// flintvmd can forward it on its event stream.
     pub emit_denial_events: bool,
+    /// The host's DNS servers, looked up ahead of time by a caller that is about to enter a
+    /// sandbox: the lookup runs a program. `None` looks them up in `NetStack::new`.
+    pub host_resolvers: Option<Vec<Ipv4Addr>>,
     /// Named-network overlay membership (None for an isolated VM).
     pub overlay: Option<OverlayConfig>,
 }
@@ -160,6 +163,7 @@ impl NetConfig {
             dhcp: true,
             policy: Policy::full(),
             emit_denial_events: false,
+            host_resolvers: None,
             overlay: None,
         }
     }
@@ -517,7 +521,8 @@ impl NetStack {
         // Resolver: explicit, or discovered from the host (port 53).
         let resolvers = match cfg.dns_server {
             Some(r) => vec![r],
-            None => crate::resolver::host_resolvers()
+            None => (cfg.host_resolvers.clone())
+                .unwrap_or_else(crate::resolver::host_resolvers)
                 .into_iter()
                 .map(|ip| SocketAddrV4::new(ip, 53))
                 .collect(),

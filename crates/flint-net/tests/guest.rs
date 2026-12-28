@@ -743,7 +743,7 @@ fn policy_none_resets_tcp_and_refuses_dns_in_band() {
 }
 
 #[test]
-fn policy_allow_filters_dns_and_grants_answer_ips_with_ttl() {
+fn policy_allow_filters_dns_and_an_answer_never_opens_the_host() {
     // Fake resolver on loopback: answers every A query with 10.0.2.2 (the
     // gateway alias that reaches the host echo server) and TTL 60.
     let resolver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -849,8 +849,32 @@ fn policy_allow_filters_dns_and_grants_answer_ips_with_ttl() {
         flint_net::dns::parse_a_answers(&answered),
         vec![(std::net::Ipv4Addr::new(10, 0, 2, 2), 60)]
     );
-    // The granted IP now allows the TCP connection, and the audit log carries
-    // the domain and the byte counters.
+    // Whoever controls the name's DNS must not reach the host's loopback with it.
+    let h1 = guest.add_tcp();
+    {
+        let cx = guest.iface.context();
+        guest
+            .sockets
+            .get_mut::<tcp::Socket>(h1)
+            .connect(cx, (smol(GATEWAY_IP), sport), 40_103)
+            .unwrap();
+    }
+    let ok = spin(
+        || {
+            guest.step(&mut net);
+            guest.sockets.get_mut::<tcp::Socket>(h1).state() == tcp::State::Closed
+        },
+        Duration::from_secs(3),
+    );
+    assert!(
+        ok,
+        "a DNS answer with the gateway's address must not open it"
+    );
+
+    // A declared host port does open it, and the audit log has the byte counters.
+    let spec = format!("allow:allowed.example,host:{sport}");
+    net.policy()
+        .set_policy(flint_net::Policy::from_spec(&spec).unwrap());
     let h2 = guest.add_tcp();
     {
         let cx = guest.iface.context();
@@ -880,7 +904,7 @@ fn policy_allow_filters_dns_and_grants_answer_ips_with_ttl() {
         },
         Duration::from_secs(3),
     );
-    assert!(ok, "granted IP must be reachable; got {got:?}");
+    assert!(ok, "declared host port must be reachable; got {got:?}");
     let log = net.policy().log_json(None, 50);
     let entries = log["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["proto"] == "dns"
@@ -890,8 +914,7 @@ fn policy_allow_filters_dns_and_grants_answer_ips_with_ttl() {
         .iter()
         .find(|e| e["proto"] == "tcp" && e["action"] == "allow" && e["port"] == sport)
         .expect("allowed tcp entry");
-    assert_eq!(tcp["reason"], "dns");
-    assert_eq!(tcp["domain"], "api.allowed.example");
+    assert_eq!(tcp["reason"], "host port");
     assert_eq!(tcp["bytes_tx"], 4);
     assert_eq!(tcp["bytes_rx"], 4);
 }

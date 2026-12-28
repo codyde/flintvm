@@ -25,7 +25,7 @@ use super::bindings;
 use super::buf::{ByteValued, Reader, Writer};
 use super::filesystem::{
     Context, DirEntry, Entry, Extensions, FileSystem, GetxattrReply, ListxattrReply, SecContext,
-    ZeroCopyReader, ZeroCopyWriter,
+    ZeroCopyReader, ZeroCopyWriter, check_name,
 };
 use super::fs_utils::einval;
 use super::fuse::*;
@@ -175,6 +175,9 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
 
         let name = bytes_to_cstr(buf.as_ref())?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         match self
             .fs
@@ -290,11 +293,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
+        let name = bytes_to_cstr(name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.symlink(
             Context::from(in_header),
             bytes_to_cstr(linkname)?,
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             extensions,
         ) {
             Ok(entry) => {
@@ -325,10 +333,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
+        let name = bytes_to_cstr(name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.mknod(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             mode,
             rdev,
             umask,
@@ -360,10 +373,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
+        let name = bytes_to_cstr(name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.mkdir(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             mode,
             umask,
             extensions,
@@ -385,11 +403,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.unlink(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name = bytes_to_cstr(&name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
+        match self
+            .fs
+            .unlink(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -403,11 +425,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.rmdir(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name = bytes_to_cstr(&name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
+        match self
+            .fs
+            .rmdir(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -439,12 +465,18 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let (oldname, newname) = buf.split_at(split_pos);
 
+        let oldname = bytes_to_cstr(oldname)?;
+        let newname = bytes_to_cstr(newname)?;
+        if let Err(e) = check_name(oldname).and_then(|()| check_name(newname)) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.rename(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(oldname)?,
+            oldname,
             newdir.into(),
-            bytes_to_cstr(newname)?,
+            newname,
             flags,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
@@ -478,11 +510,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
+        let name = bytes_to_cstr(&name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.link(
             Context::from(in_header),
             oldnodeid.into(),
             in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
+            name,
         ) {
             Ok(entry) => {
                 let out = EntryOut::from(entry);
@@ -1124,10 +1161,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
+        let name = bytes_to_cstr(name)?;
+        if let Err(e) = check_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.create(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             mode,
             kill_priv,
             flags,

@@ -1300,7 +1300,7 @@
   ><body id="top"
     ><header class="wrap"
       ><a class="logo" href="../"
-        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.3.11</small></a
+        ><svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" fill="currentColor"><path d="M20 1 39 11 20 21 1 11ZM1 17 20 27 39 17V23L20 33 1 23Z"/><path d="M1 27 20 37 39 27V30L20 40 1 30Z"/></svg>flintvm<small>v0.4.0</small></a
       ><nav
         ><a href="../#start">Quickstart</a><a href="../">Home</a><a href="../#faq">FAQ</a
         ><a class="repo" href="https://github.com/codyde/flintvm" target="_blank" rel="noopener">GitHub ↗</a
@@ -1818,7 +1818,9 @@
             ><p
               >With 2 vCPUs and 512 MiB, the median time to a guest-agent reply was <strong>18.9 ms</strong>
               with the snapshot in the Mac’s page cache, versus 151 ms for a cold boot.
-              With a cold page cache, the first restore took <strong>0.2–1.2 s</strong> in separate tests.
+              A newer build took <strong>25–34 ms</strong> with the snapshot files evicted from the cache
+              (medians of 20 restores, with six idle VMs also running). Older first restores after idle took
+              0.2–1.2 s and haven’t been measured again.
               The chart shows 50 warm restores from one snapshot.</p
             ><p class="source"
               >n = 50 ·

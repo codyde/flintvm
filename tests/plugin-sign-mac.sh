@@ -61,7 +61,7 @@ schema = 1
 name = "sign-test"
 version = "1.0.0"
 release = 1
-min_flintvm = "0.3.11"
+min_flintvm = "0.4.0"
 plugin_api = 1
 description = "flintvm plugin sign test"
 

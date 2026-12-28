@@ -188,8 +188,9 @@ pub struct RunArgs {
     /// Allocate a TTY for the command.
     #[arg(short = 't', long)]
     pub tty: bool,
-    /// Egress policy: full (default), none, dev, llm, or
+    /// Egress policy: full,host:none (default), full, none, dev, llm, or
     /// allow:<domains|cidrs|port:N> — e.g. allow:github.com,pypi.org.
+    /// Add host:PORT for a port on this Mac's localhost (10.0.2.2 in the VM).
     #[arg(long, value_name = "POLICY")]
     pub net: Option<String>,
     /// Attach to a named network: peers resolve each other by VM name.

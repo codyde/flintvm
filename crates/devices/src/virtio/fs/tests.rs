@@ -372,6 +372,23 @@ fn fuse_ops_roundtrip_on_temp_dir() {
     assert_eq!(OutHeader::from_slice(&rep).unwrap().error, 0);
 }
 
+#[test]
+fn a_name_with_a_path_in_it_gets_an_error_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("share")).unwrap();
+    std::fs::write(dir.path().join("secret"), b"host").unwrap();
+    let server = passthrough(&dir.path().join("share"));
+    let mut h = Harness::new();
+    init(&mut h, &server);
+    for name in ["../secret", "..", ".", "", "a/b"] {
+        for op in [Opcode::Lookup, Opcode::Unlink, Opcode::Rmdir] {
+            let rep = h.call(&server, op, ROOT_ID, &cstr(name));
+            assert_err(&rep, libc::EINVAL);
+        }
+    }
+    assert!(dir.path().join("secret").exists());
+}
+
 fn parse_dirent_names(data: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut off = 0usize;
@@ -463,7 +480,7 @@ fn fuse_state_survives_export_import() {
     let state = server.fs().export_state();
     let server2 = passthrough(dir.path());
     init(&mut h, &server2);
-    server2.fs().import_state(&state).unwrap();
+    server2.fs().import_state(&state, false).unwrap();
 
     // old nodeid + old handle still work on the restored server
     let rin = ReadIn {
@@ -482,6 +499,145 @@ fn fuse_state_survives_export_import() {
     let rep = h.call(&server2, Opcode::Getattr, entry.nodeid, body.as_slice());
     let aout = AttrOut::from_slice(&rep[16..]).unwrap();
     assert_eq!(aout.attr.size, 9);
+}
+
+/// A share with an open file, and the state of its server.
+fn share_with_open_file(flags: i32) -> (tempfile::TempDir, serde_json::Value, u64, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let share = dir.path().join("share");
+    std::fs::create_dir_all(share.join("sub")).unwrap();
+    std::fs::write(share.join("sub/file"), b"persisted").unwrap();
+    std::fs::write(dir.path().join("secret"), b"host secret").unwrap();
+    let server = passthrough(&share);
+    let mut h = Harness::new();
+    init(&mut h, &server);
+    let rep = h.call(&server, Opcode::Lookup, ROOT_ID, &cstr("sub"));
+    let sub = entry_rep(&rep).0.nodeid;
+    let rep = h.call(&server, Opcode::Lookup, sub, &cstr("file"));
+    let file = entry_rep(&rep).0.nodeid;
+    let open_in = OpenIn {
+        flags: flags as u32,
+        open_flags: 0,
+    };
+    let rep = h.call(&server, Opcode::Open, file, open_in.as_slice());
+    let fh = OpenOut::from_slice(&rep[16..]).unwrap().fh;
+    let state = server.fs().export_state();
+    (dir, state, file, fh)
+}
+
+fn restore_share(
+    dir: &tempfile::TempDir,
+    state: &serde_json::Value,
+    read_only: bool,
+) -> std::result::Result<(Harness, Server<PassthroughFs>), String> {
+    let server = passthrough(&dir.path().join("share"));
+    let mut h = Harness::new();
+    init(&mut h, &server);
+    server.fs().import_state(state, read_only)?;
+    Ok((h, server))
+}
+
+fn getattr_reply(h: &mut Harness, server: &Server<PassthroughFs>, nodeid: u64) -> Vec<u8> {
+    h.call(
+        server,
+        Opcode::Getattr,
+        nodeid,
+        GetattrIn::default().as_slice(),
+    )
+}
+
+#[test]
+fn restore_refuses_an_open_file_that_left_the_share() {
+    let (dir, state, _, _) = share_with_open_file(libc::O_RDWR);
+    let file = dir.path().join("share/sub/file");
+
+    // Moved within the share: still fine.
+    let moved = dir.path().join("share/moved");
+    std::fs::rename(&file, &moved).unwrap();
+    assert!(restore_share(&dir, &state, false).is_ok());
+
+    std::fs::rename(&moved, dir.path().join("out")).unwrap();
+    let err = restore_share(&dir, &state, false).err().expect("refused");
+    assert!(err.contains("not in"), "{err}");
+}
+
+#[test]
+fn restore_refuses_a_state_that_names_a_file_outside_the_share() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, mut state, file, _) = share_with_open_file(libc::O_RDONLY);
+    let secret = std::fs::metadata(dir.path().join("secret")).unwrap().ino();
+    for i in state["inodes"].as_array_mut().unwrap() {
+        if i["inode"] == file {
+            i["ino"] = secret.into();
+        }
+    }
+    assert!(restore_share(&dir, &state, false).is_err());
+
+    // Not open: the restore works, but the guest gets nothing out of the inode.
+    state["handles"] = serde_json::json!([]);
+    let (mut h, server) = restore_share(&dir, &state, false).unwrap();
+    assert_err(
+        &getattr_reply(&mut h, &server, file),
+        linux_errno::LINUX_ESTALE,
+    );
+    let open = OpenIn {
+        flags: 0,
+        open_flags: 0,
+    };
+    let rep = h.call(&server, Opcode::Open, file, open.as_slice());
+    assert_err(&rep, linux_errno::LINUX_ESTALE);
+
+    // The root is the configured directory, whatever the state says.
+    let outside = std::fs::metadata(dir.path()).unwrap().ino();
+    for i in state["inodes"].as_array_mut().unwrap() {
+        if i["inode"] == ROOT_ID {
+            i["ino"] = outside.into();
+        }
+    }
+    let (mut h, server) = restore_share(&dir, &state, false).unwrap();
+    let rep = h.call(&server, Opcode::Lookup, ROOT_ID, &cstr("secret"));
+    assert_err(&rep, libc::ENOENT);
+    let rep = h.call(&server, Opcode::Lookup, ROOT_ID, &cstr("sub"));
+    entry_rep(&rep);
+}
+
+#[test]
+fn restore_keeps_a_read_only_share_read_only() {
+    let (dir, state, _, _) = share_with_open_file(libc::O_RDWR);
+    let err = restore_share(&dir, &state, true).err().expect("refused");
+    assert!(err.contains("read-only"), "{err}");
+    let (dir, state, _, _) = share_with_open_file(libc::O_RDONLY);
+    assert!(restore_share(&dir, &state, true).is_ok());
+}
+
+#[test]
+fn restore_finds_a_file_that_also_has_a_name_outside_the_share() {
+    // As in a package store that hard links into the project.
+    let (dir, _, _, _) = share_with_open_file(libc::O_RDONLY);
+    let store = dir.path().join("store");
+    std::fs::write(&store, b"package").unwrap();
+    std::fs::hard_link(&store, dir.path().join("share/sub/linked")).unwrap();
+    let server = passthrough(&dir.path().join("share"));
+    let mut h = Harness::new();
+    init(&mut h, &server);
+    let sub = entry_rep(&h.call(&server, Opcode::Lookup, ROOT_ID, &cstr("sub")))
+        .0
+        .nodeid;
+    let linked = entry_rep(&h.call(&server, Opcode::Lookup, sub, &cstr("linked")))
+        .0
+        .nodeid;
+    let open = OpenIn {
+        flags: 0,
+        open_flags: 0,
+    };
+    h.call(&server, Opcode::Open, linked, open.as_slice());
+    let state = server.fs().export_state();
+    // Make the outside name the one the host used last.
+    std::fs::read(&store).unwrap();
+    assert!(restore_share(&dir, &state, false).is_ok());
+    std::fs::remove_file(dir.path().join("share/sub/linked")).unwrap();
+    std::fs::hard_link(&store, dir.path().join("store2")).unwrap();
+    assert!(restore_share(&dir, &state, false).is_err());
 }
 
 #[test]

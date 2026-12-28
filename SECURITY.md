@@ -75,9 +75,9 @@ private keys or personal data; redact logs.
   the API/socket and snapshots). See `docs/NETWORKING.md` and
   `docs/SECURITY.md`.
 - Cross-VM access via the host loopback (`10.0.2.2:<published port>`) is
-  available from any VM with a userspace NIC whenever a target VM publishes a
-  port; the guest-side target is reachable to any such VM (and, with
-  `0.0.0.0:HOST:GUEST`, the LAN). Publishing is deliberate; unpublished services
+  available from a VM whose policy opens that port (`host:PORT`) or the whole
+  host loopback (plain `full`), but not by default (`full,host:none`); with
+  `0.0.0.0:HOST:GUEST` the target is also reachable from the LAN. Publishing is deliberate; unpublished services
   have no inbound path. Host-mediated guest→host traffic still obeys the calling
   VM's egress policy for `10.0.2.2`. A plain `--net none` VM has no NIC and
   cannot dial host ports at all (host→guest published forwards still work via
@@ -91,7 +91,7 @@ private keys or personal data; redact logs.
   attack surface: it should treat boxes as untrusted clients. The grant is
   stored in each box's policy (`dev,host:11435`); the scoped daemon refuses to
   start or fork a box whose ports the plugin no longer declares. Local VMs
-  are not affected (`full` already maps `10.0.2.2` to host loopback).
+  are not affected.
 - Snapshot confidentiality: `memory.bin` and `disk.img` are plaintext and can
   contain credentials. There is no encryption at rest yet. Flip-side of the
   threat model: managed-secret scrubbing before snapshots is fail-closed for

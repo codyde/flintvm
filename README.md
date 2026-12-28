@@ -7,7 +7,7 @@ shared Linux VM — with Firecracker-class boot times, millisecond-scale snapsho
 restores, and copy-on-write forks. `flintvm run alpine` should feel like
 `docker run`, except `uname -a` says `aarch64 Linux` and the VM is yours.
 
-> **Status: 0.3.11.** Apple silicon and macOS 15+ only. Built for
+> **Status: 0.4.0.** Apple silicon and macOS 15+ only. Built for
 > trusted workloads — there is no security boundary between guest and Mac yet.
 > See [Status and limitations](#status-and-limitations).
 
@@ -267,6 +267,7 @@ flintvm (CLI) ──HTTP/JSON over ~/.flintvm/flintvmd.sock──▶ flintvmd (d
 - **Per-VM egress policy.** `--net full|none|dev|llm|allow:<domains,cidrs,port:N>`
   filters DNS by name (denied names get `REFUSED`, allowed answers become
   allowed IPs for their TTL), blocks raw IPs, the host LAN and cloud metadata,
+  keeps your Mac's `localhost` closed unless you add `host:PORT`,
   and resets denied TCP/UDP with RST / ICMP. Policies change live
   (`flintvm net policy NAME …`), and every decision lands in a bounded audit log
   (`flintvm net log NAME`, `net.denied` events).

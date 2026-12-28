@@ -1051,11 +1051,17 @@ pub(crate) async fn logs_vm(
         std::path::PathBuf::from(&row.info.console_log)
     };
     if !path.exists() {
-        std::fs::File::create(&path)?;
+        crate::fsutil::create_private(&path)?;
     }
+    // Checked once here: following keeps reading this file, whatever takes its name later.
+    let mut log = crate::fsutil::read_private(&path)?;
     let mut history = match q.tail {
         Some(n) => crate::fsutil::tail_lines(&path, n)?,
-        None => std::fs::read_to_string(&path).unwrap_or_default(),
+        None => {
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut log, &mut data)?;
+            String::from_utf8_lossy(&data).into_owned()
+        }
     };
     if !history.is_empty() && !history.ends_with('\n') {
         history.push('\n');
@@ -1067,7 +1073,7 @@ pub(crate) async fn logs_vm(
             .unwrap());
     }
     use tokio::io::{AsyncSeekExt, SeekFrom};
-    let mut file = tokio::fs::File::open(&path).await?;
+    let mut file = tokio::fs::File::from_std(log);
     file.seek(SeekFrom::End(0)).await?;
     let d2 = Arc::clone(&d);
     let vm_id = row.info.id.clone();
