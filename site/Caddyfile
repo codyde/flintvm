@@ -1,0 +1,25 @@
+{
+	admin off
+	auto_https off
+}
+
+:{$PORT:8080} {
+	root * {$SITE_ROOT:/srv}
+	encode
+
+	# Release files live on GitHub; install.sh and the release notes use these URLs.
+	@installer path_regexp v ^/dist/(v[0-9][0-9A-Za-z.+-]*)/install\.sh$
+	redir @installer https://raw.githubusercontent.com/codyde/flintvm/{re.v.1}/install.sh 302
+	@release path_regexp r ^/dist/(v[0-9][0-9A-Za-z.+-]*)/([0-9A-Za-z._+-]+)$
+	redir @release https://github.com/codyde/flintvm/releases/download/{re.r.1}/{re.r.2} 302
+	@listing path_regexp l ^/dist/(v[0-9][0-9A-Za-z.+-]*)/?$
+	redir @listing https://github.com/codyde/flintvm/releases/tag/{re.l.1} 302
+
+	@text path /install.sh /dist/latest /plugins/*
+	header @text Content-Type "text/plain; charset=utf-8"
+	# A release or an index change is visible immediately.
+	@fresh path / *.html */ /install.sh /dist/latest /plugins/*
+	header @fresh Cache-Control no-store
+
+	file_server
+}
