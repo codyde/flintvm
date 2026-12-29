@@ -21,7 +21,7 @@ const COMPONENTS: &[Component] = &[
     Component {
         name: "flintvm",
         license: "Apache-2.0",
-        source: "https://flint.hatchway.run/",
+        source: "https://flintvm.buildwithcode.io/",
         note: "CLI, daemon, API client, image pipeline, guest agent, workspaces, MCP server",
     },
     Component {

@@ -31,7 +31,7 @@ use crate::progress::Live;
     Plugins are native programs from a publisher you trust. They run as you, at login,\n\
     as LaunchAgents started through flintvm. `install --plan` shows exactly what would\n\
     be installed, computed from the signed manifest.\n\
-    Docs: https://flint.hatchway.run/ (docs/plugins.md)")]
+    Docs: https://flintvm.buildwithcode.io/ (docs/plugins.md)")]
 pub struct PluginArgs {
     #[command(subcommand)]
     pub cmd: PluginCmd,

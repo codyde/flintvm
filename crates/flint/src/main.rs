@@ -40,7 +40,7 @@ pub const ABOUT: &str = "MicroVMs on Apple silicon, fast enough to feel local";
                   Get started with `flintvm run` — it boots the default image and drops you\n\
                   into a shell. Run a command instead with `flintvm run alpine -- uname -a`.",
 
-    after_help = "Docs: https://flint.hatchway.run/\n\
+    after_help = "Docs: https://flintvm.buildwithcode.io/\n\
                   Examples:\n  \
                   flintvm run\n  \
                   flintvm run alpine -- uname -a\n  \

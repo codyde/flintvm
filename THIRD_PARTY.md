@@ -11,7 +11,7 @@ license texts and notices are in [NOTICE](NOTICE) and
 
 | Component | Used in flintvm | License | Source |
 |---|---|---|---|
-| **flintvm** | CLI `flintvm`, daemon `flintvmd`, libs | Apache-2.0 | https://flint.hatchway.run/ |
+| **flintvm** | CLI `flintvm`, daemon `flintvmd`, libs | Apache-2.0 | https://flintvm.buildwithcode.io/ |
 | **ignition** (commit `0282ea0f317e6fc8992acc330af797d857422888`) | Most of the VMM crates: `crates/arch`, `crates/hvf`, `crates/devices`, `crates/vmm`, `crates/vmnet`, `crates/sandbox`, launcher in `crates/flint-vmm` (modified by flint; see file headers) | Apache-2.0 (Copyright 2026 Vadim Likholetov) | https://github.com/vadika/ignition/tree/0282ea0f317e6fc8992acc330af797d857422888 |
 | **libkrun** (commit `5b6dc943c3534649b98721cbf9ce241280d817b0`) | HVF backend in `crates/hvf` (via ignition); virtio-fs device and macOS passthrough FUSE server in `crates/devices/src/virtio/fs` (modified by flint) | Apache-2.0 (Copyright the libkrun authors) | https://github.com/containers/libkrun/tree/5b6dc943c3534649b98721cbf9ce241280d817b0 |
 | **crosvm** | FUSE protocol/server code underlying the virtio-fs port (via libkrun) | BSD-3-Clause (Copyright 2019 The Chromium OS Authors) — full text in [third_party/licenses/crosvm-LICENSE.txt](third_party/licenses/crosvm-LICENSE.txt) | https://github.com/google/crosvm |

@@ -20,7 +20,7 @@ Command Line Tools), and Command Line Tools if you build from source.
 ## Install
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh
+curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh
 ```
 
 The installer:
@@ -42,13 +42,13 @@ The installer:
 Install somewhere else (for example a Homebrew prefix) with:
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --prefix /opt/homebrew
+curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh -s -- --prefix /opt/homebrew
 ```
 
 or pin a version:
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.4.0
+curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh -s -- --version 0.4.0
 ```
 
 A Homebrew tap (`codyde/flint/flintvm`) is prepared in

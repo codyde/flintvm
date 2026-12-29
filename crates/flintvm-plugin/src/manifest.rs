@@ -1742,7 +1742,7 @@ pub fn require_flintvm(bytes: &[u8], flintvm_version: &str) -> Result<()> {
                 text::escape(text("version"))
             ),
         )
-        .hint("upgrade flintvm: curl -fsSL https://flint.hatchway.run/install.sh | sh"));
+        .hint("upgrade flintvm: curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh"));
     }
     Ok(())
 }
@@ -1775,7 +1775,7 @@ pub fn check_compat(m: &Manifest, flintvm_version: &str) -> Result<()> {
                 m.name, m.version
             ),
         )
-        .hint("upgrade flintvm: curl -fsSL https://flint.hatchway.run/install.sh | sh"));
+        .hint("upgrade flintvm: curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh"));
     }
     Ok(())
 }

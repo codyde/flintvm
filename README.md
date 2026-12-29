@@ -107,7 +107,7 @@ macOS 15 (Sequoia) or newer on Apple silicon. The installer is a shell script;
 no sudo and no Homebrew required:
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh
+curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh
 ```
 
 It checks your Mac, downloads the [latest GitHub release](https://github.com/codyde/flintvm/releases/latest), verifies its SHA-256,
@@ -118,7 +118,7 @@ run `flintvm doctor` in this one. Pass `sh -s -- --no-modify-path` to opt out.
 To install elsewhere:
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --prefix /opt/homebrew
+curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh -s -- --prefix /opt/homebrew
 ```
 
 A Homebrew formula is prepared under `packaging/homebrew/flintvm.rb` for the
