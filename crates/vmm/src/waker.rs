@@ -70,11 +70,18 @@ pub fn park(timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    /// `wake_all` reaches every parked thread in the process, also those of another test.
+    fn alone() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn park_returns_on_wake_before_timeout() {
+        let _alone = alone();
         let woke = Arc::new(AtomicBool::new(false));
         let flag = woke.clone();
         let waiter = std::thread::spawn(move || {
@@ -89,6 +96,7 @@ mod tests {
 
     #[test]
     fn park_times_out_on_its_own() {
+        let _alone = alone();
         let start = std::time::Instant::now();
         park(Duration::from_millis(20));
         assert!(start.elapsed() >= Duration::from_millis(15));
@@ -96,6 +104,7 @@ mod tests {
 
     #[test]
     fn a_wake_before_park_is_not_lost() {
+        let _alone = alone();
         let seen = generation();
         wake_all();
         let start = std::time::Instant::now();
