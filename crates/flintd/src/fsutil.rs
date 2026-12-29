@@ -27,6 +27,30 @@ pub fn open_private(path: &Path, options: &mut std::fs::OpenOptions) -> io::Resu
     Ok(file)
 }
 
+/// Create a directory that only this user can enter, or check the one that is there. The default
+/// run directory is in /tmp, where another user of the Mac could have made it first.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory of this user", path.display()),
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// [`open_private`] for reading.
 pub fn read_private(path: &Path) -> io::Result<std::fs::File> {
     open_private(path, std::fs::OpenOptions::new().read(true))
@@ -248,5 +272,23 @@ mod tests {
         let p = dir.path().join("log");
         std::fs::write(&p, "1\n2\n3\n").unwrap();
         assert_eq!(tail_lines(&p, 2).unwrap(), "2\n3\n");
+    }
+
+    #[test]
+    fn a_private_dir_is_ours_and_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let dir = tmp.path().join("a/run");
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        // Owned by root.
+        assert!(ensure_private_dir(Path::new("/usr")).is_err());
     }
 }
