@@ -14,7 +14,7 @@ binaries, on an M5 Max with macOS 27.2, in a separate data directory.
 
 | Area | Status | Current copy | Evidence |
 |---|---|---|---|
-| Hero lead | changed | Fork four ways, pull the best one back as a Git branch. | Run: `workspace fork -n 4`, `diff`, `pull --branch`. |
+| Hero lead, title, descriptions | changed | Firecracker-style microVMs for agents; one Mac into many isolated Linux VMs; about 120 ms boots, millisecond forks. | "Style": flintvm does not contain Firecracker (README, comparison). `docs/benchmarks.md`; run: boots 129–151 ms, fork 20 ms on an M5 Max. |
 | Hero loop | changed | The 64-VM wave is now two `fork store -n 32` steps. | The CLI accepts `-n` 1 to 32 and rejected 64. |
 | Fleet caption, Room for a fleet | added | 60% of memory by default; 19 VMs at 512 MiB on 16 GB. | `default_budget_mib(16384)` = 9,830 MiB; 9,830 / 512 = 19. Run: forks count at full size. |
 | H36 | changed | An agent can work in each fork by name. | Run: MCP `workspace_exec` on a fork returned its file. |
