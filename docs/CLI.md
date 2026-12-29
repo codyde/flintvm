@@ -101,7 +101,7 @@ usable anywhere a pulled image is (`flintvm run NAME`, `flintvm workspace create
 FROM <oci ref or flintvm image>     # e.g. ubuntu:24.04, alpine:3.21, agent
 DISK 12G                          # optional flintvm extension; default 8G
 RUN <shell command>               # runs in the build VM as root (or current USER)
-COPY <host path> <guest path>     # relative host paths resolve against the Flintfile dir
+COPY <host path> <guest path>     # the host path must be inside the build directory
 ENV <KEY>=<VALUE> ...             # repeatable; multiple pairs per line allowed
 WORKDIR <path>                    # relative to the previous WORKDIR; created in the image
 USER <name|uid[:group|gid]>       # default exec user and user for later RUN steps

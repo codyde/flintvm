@@ -687,13 +687,7 @@ fn hash_recipe(recipe: &flint_image::Recipe, context_dir: Option<&str>) -> std::
             flint_image::Step::Cmd(argv) => parts.push(format!("CMD {argv:?}")),
             flint_image::Step::Entrypoint(argv) => parts.push(format!("ENTRYPOINT {argv:?}")),
             flint_image::Step::Copy { src, dst } => {
-                let context = context_dir.unwrap_or(".");
-                let path = if Path::new(src).is_absolute() {
-                    PathBuf::from(src)
-                } else {
-                    Path::new(context).join(src)
-                };
-                let canonical = std::fs::canonicalize(&path)?;
+                let canonical = copy_source(src, context_dir)?;
                 parts.push(format!(
                     "COPY {src} {dst} {} {:?}",
                     canonical.display(),
@@ -736,18 +730,30 @@ fn hash_tree(path: &Path) -> std::io::Result<String> {
     ))
 }
 
+/// The host file or directory a `COPY` reads. A Flintfile may come from someone else's
+/// repository, so it can only name what is in the build directory, also through symlinks.
+fn copy_source(src: &str, context_dir: Option<&str>) -> std::io::Result<PathBuf> {
+    let context = std::fs::canonicalize(context_dir.unwrap_or("."))?;
+    let host = std::fs::canonicalize(context.join(src))?;
+    if !host.starts_with(&context) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "COPY {src}: outside the build directory {}; copy it there first",
+                context.display()
+            ),
+        ));
+    }
+    Ok(host)
+}
+
 fn copy_tar(
     src: &str,
     dst: &str,
     context_dir: Option<&str>,
     workdir: &str,
 ) -> std::io::Result<(Vec<u8>, String)> {
-    let host = if Path::new(src).is_absolute() {
-        PathBuf::from(src)
-    } else {
-        Path::new(context_dir.unwrap_or(".")).join(src)
-    };
-    let host = std::fs::canonicalize(&host)?;
+    let host = copy_source(src, context_dir)?;
     let meta = std::fs::symlink_metadata(&host)?;
     let guest = if dst.starts_with('/') {
         dst.to_string()
@@ -916,6 +922,34 @@ mod tests {
             );
         }
         assert!(names.iter().any(|n| n == "opt/dir/a.txt"), "{names:?}");
+    }
+
+    #[test]
+    fn copy_stays_in_the_build_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let context = tmp.path().join("repo");
+        std::fs::create_dir(&context).unwrap();
+        std::fs::write(tmp.path().join("secret"), b"s").unwrap();
+        std::fs::write(context.join("f"), b"f").unwrap();
+        std::os::unix::fs::symlink("../secret", context.join("link")).unwrap();
+        std::os::unix::fs::symlink("f", context.join("inside")).unwrap();
+        let secret = tmp.path().join("secret");
+        let dir = context.to_str().unwrap();
+        for src in ["../secret", "link", "..", secret.to_str().unwrap()] {
+            assert!(copy_tar(src, "/x", Some(dir), "/").is_err(), "{src}");
+            let recipe =
+                flint_image::parse_recipe(&format!("FROM alpine\nCOPY {src} /x\n")).unwrap();
+            assert!(hash_recipe(&recipe, Some(dir)).is_err(), "{src}");
+        }
+        for src in [
+            "f",
+            "./f",
+            "inside",
+            ".",
+            context.join("f").to_str().unwrap(),
+        ] {
+            assert!(copy_tar(src, "/x", Some(dir), "/").is_ok(), "{src}");
+        }
     }
 
     #[test]
