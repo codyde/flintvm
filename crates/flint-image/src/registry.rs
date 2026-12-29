@@ -204,6 +204,15 @@ impl RegistryClient {
                         actual: digest,
                     });
                 }
+                // The header is the registry's own claim. A digest in the request (a pinned image,
+                // or an entry of an index) is what the content must match.
+                if tag_or_digest.contains(':') && tag_or_digest != digest {
+                    return Err(Error::Digest {
+                        what: format!("manifest {}", reference.canonical()),
+                        expected: tag_or_digest.to_string(),
+                        actual: digest,
+                    });
+                }
                 return Ok((body, media_type, digest));
             }
             if status == 404 {
@@ -598,5 +607,32 @@ mod tests {
             sha256_prefixed(b""),
             "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn a_manifest_must_match_the_digest_that_was_asked_for() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                      Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let client = RegistryClient::new().unwrap();
+        let reference = Reference::parse(&format!("localhost:{port}/a/b:latest")).unwrap();
+        let right = sha256_prefixed(b"{}");
+        assert!(client.fetch_manifest(&reference, "latest").is_ok());
+        assert!(client.fetch_manifest(&reference, &right).is_ok());
+        let error = client
+            .fetch_manifest(&reference, &sha256_prefixed(b"other"))
+            .unwrap_err();
+        assert!(matches!(error, Error::Digest { .. }), "{error}");
     }
 }
