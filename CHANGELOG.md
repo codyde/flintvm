@@ -4,6 +4,29 @@ All notable changes to flintvm (formerly flint) are documented here. The format 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and flintvm uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-28
+
+The first release with the changes of 0.4.0, which was tagged but not published.
+
+### Changed
+
+- **Breaking: `COPY` in a Flintfile only reads from the build directory.**
+  Absolute paths, `..` and symlinks that lead out of it are refused.
+- flintvmd makes its data directory (`~/.flintvm`) accessible to your user
+  only, and doesn't start if its run directory (`/tmp/flint-<uid>`) belongs to
+  another user.
+
+### Fixed
+
+- File names with a backslash or a quote are stored correctly in images.
+
+### Security
+
+- Pulling or building from a malicious image could run commands on the Mac:
+  names in the image reached the script of the tool that writes its disk. They
+  are now checked, and that tool can't start other programs.
+- An image pinned by digest is refused if the registry sends different content.
+
 ## [0.4.0] - 2026-12-28
 
 ### Changed
@@ -1076,6 +1099,7 @@ workloads — there is no security boundary between guest and host yet.
   Diff snapshots are not exposed by the CLI.
 - The built-in `agent` image contains the CLIs but no credentials; bring your
   own API keys via workspace secrets.
+[0.4.1]: https://github.com/codyde/flintvm/releases/tag/v0.4.1
 [0.4.0]: https://github.com/codyde/flintvm/releases/tag/v0.4.0
 [0.3.11]: https://github.com/codyde/flintvm/releases/tag/v0.3.11
 [0.3.10]: https://github.com/codyde/flintvm/releases/tag/v0.3.10

@@ -14,8 +14,8 @@
 class Flintvm < Formula
   desc "Linux microVMs on Apple silicon, fast enough to feel local"
   homepage "https://flintvm.buildwithcode.io/"
-  url "https://github.com/codyde/flintvm/releases/download/v0.4.0/flintvm-0.4.0-darwin-arm64.tar.gz"
-  sha256 "4aeb68060752317e5b0cefe334c5c9b112989b8f9e5a0d010fb668e3eb535634"
+  url "https://github.com/codyde/flintvm/releases/download/v0.4.1/flintvm-0.4.1-darwin-arm64.tar.gz"
+  sha256 "e6ebccc5310ba6b4d9d5b290697795e7209fa0d933b8ba2d52b2230ecc19fad3"
   license "Apache-2.0"
 
   depends_on arch: :arm64

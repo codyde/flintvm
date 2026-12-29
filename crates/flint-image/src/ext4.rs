@@ -289,7 +289,7 @@ fn populate_with_debugfs(
     fs::create_dir_all(&files_dir)?;
     fs::create_dir_all(&xattr_dir)?;
 
-    let mut script = String::new();
+    let mut script = Script::default();
     let mut created_dirs: HashSet<String> = HashSet::new();
     created_dirs.insert("/".to_string());
     let mut entries = 0usize;
@@ -324,11 +324,11 @@ fn populate_with_debugfs(
             fs::write(&host, &value)?;
             xattr_files.push((name, host));
         }
-        let q = quote_debugfs_path(&path)?;
+        let q = quote_debugfs(&path);
 
         if etype.is_dir() {
             if created_dirs.insert(path.clone()) {
-                script.push_str(&format!("mkdir {q}\n"));
+                script.line(&format!("mkdir {q}"))?;
             }
             push_meta(
                 &mut script,
@@ -344,7 +344,7 @@ fn populate_with_debugfs(
                 .link_name()?
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            script.push_str(&format!("symlink {q} {}\n", quote_debugfs_path(&target)?));
+            script.line(&format!("symlink {q} {}", quote_debugfs(&target)))?;
             push_meta(&mut script, &path, 0o120000 | mode, uid, gid, mtime, &[])?;
         } else if etype.is_hard_link() {
             let target = entry
@@ -355,7 +355,7 @@ fn populate_with_debugfs(
                 continue;
             };
             let target = format!("/{target}");
-            script.push_str(&format!("ln {} {q}\n", quote_debugfs_path(&target)?));
+            script.line(&format!("ln {} {q}", quote_debugfs(&target)))?;
         } else if etype.is_file() || etype.is_contiguous() {
             let host = files_dir.join(format!("{file_counter}"));
             file_counter += 1;
@@ -363,7 +363,7 @@ fn populate_with_debugfs(
             std::io::copy(&mut entry, &mut out)?;
             out.flush().ok();
             drop(out);
-            script.push_str(&format!("write {} {q}\n", shell_quote_path(&host)));
+            script.line(&format!("write {} {q}", quote_host_path(&host)?))?;
             push_meta(
                 &mut script,
                 &path,
@@ -374,7 +374,7 @@ fn populate_with_debugfs(
                 &xattr_files,
             )?;
         } else if etype.is_character_special() {
-            script.push_str(&format!("mknod {q} c {major} {minor}\n"));
+            script.line(&format!("mknod {q} c {major} {minor}"))?;
             push_meta(
                 &mut script,
                 &path,
@@ -385,7 +385,7 @@ fn populate_with_debugfs(
                 &xattr_files,
             )?;
         } else if etype.is_block_special() {
-            script.push_str(&format!("mknod {q} b {major} {minor}\n"));
+            script.line(&format!("mknod {q} b {major} {minor}"))?;
             push_meta(
                 &mut script,
                 &path,
@@ -402,7 +402,7 @@ fn populate_with_debugfs(
             if !host.is_file() {
                 File::create(&host)?;
             }
-            script.push_str(&format!("write {} {q}\n", shell_quote_path(&host)));
+            script.line(&format!("write {} {q}", quote_host_path(&host)?))?;
             push_meta(
                 &mut script,
                 &path,
@@ -418,19 +418,8 @@ fn populate_with_debugfs(
         }
     }
 
-    let script_path = work.join("populate.debugfs");
-    fs::write(&script_path, script)?;
-    let output = Command::new(&tools.debugfs)
-        .arg("-w")
-        .arg("-f")
-        .arg(&script_path)
-        .arg(disk)
-        .output()
-        .map_err(Error::Io)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success()
-        || stdout.contains("File exists")
+    let (stdout, stderr) = script.run(&tools.debugfs, disk, &work.join("populate.debugfs"))?;
+    if stdout.contains("File exists")
         || stdout.contains("File not found")
         || stdout.contains("Invalid argument")
         || stdout.contains("while trying to open")
@@ -443,7 +432,7 @@ fn populate_with_debugfs(
     Ok(entries)
 }
 
-fn ensure_parents(script: &mut String, created: &mut HashSet<String>, path: &str) -> Result<()> {
+fn ensure_parents(script: &mut Script, created: &mut HashSet<String>, path: &str) -> Result<()> {
     let rel = path.trim_start_matches('/');
     let parts: Vec<&str> = rel.split('/').collect();
     let mut current = String::new();
@@ -451,8 +440,8 @@ fn ensure_parents(script: &mut String, created: &mut HashSet<String>, path: &str
         current.push('/');
         current.push_str(part);
         if created.insert(current.clone()) {
-            let q = quote_debugfs_path(&current)?;
-            script.push_str(&format!("mkdir {q}\n"));
+            let q = quote_debugfs(&current);
+            script.line(&format!("mkdir {q}"))?;
             push_meta(script, &current, 0o040755, 0, 0, 0, &[])?;
         }
     }
@@ -460,7 +449,7 @@ fn ensure_parents(script: &mut String, created: &mut HashSet<String>, path: &str
 }
 
 fn push_meta(
-    script: &mut String,
+    script: &mut Script,
     path: &str,
     mode_with_type: u32,
     uid: u32,
@@ -468,17 +457,17 @@ fn push_meta(
     mtime: u64,
     xattrs: &[(String, PathBuf)],
 ) -> Result<()> {
-    let q = quote_debugfs_path(path)?;
-    script.push_str(&format!("sif {q} mode 0{mode_with_type:o}\n"));
-    script.push_str(&format!("sif {q} uid {uid}\n"));
-    script.push_str(&format!("sif {q} gid {gid}\n"));
-    script.push_str(&format!("sif {q} mtime {mtime}\n"));
+    let q = quote_debugfs(path);
+    script.line(&format!("sif {q} mode 0{mode_with_type:o}"))?;
+    script.line(&format!("sif {q} uid {uid}"))?;
+    script.line(&format!("sif {q} gid {gid}"))?;
+    script.line(&format!("sif {q} mtime {mtime}"))?;
     for (name, host) in xattrs {
-        script.push_str(&format!(
-            "ea_set -f {} {q} {}\n",
-            shell_quote_path(host),
+        script.line(&format!(
+            "ea_set -f {} {q} {}",
+            quote_host_path(host)?,
             name
-        ));
+        ))?;
     }
     Ok(())
 }
@@ -599,53 +588,36 @@ fn read_xattrs(entry: &mut tar::Entry<'_, BufReader<File>>) -> Result<Vec<(Strin
             } else {
                 continue;
             };
-            out.push((
-                String::from_utf8_lossy(name).into_owned(),
-                ext.value_bytes().to_vec(),
-            ));
+            let name = String::from_utf8_lossy(name).into_owned();
+            if keep_xattr(&name)? {
+                out.push((name, ext.value_bytes().to_vec()));
+            }
         }
     }
     Ok(out)
 }
 
 fn apply_fixups(debugfs: &Path, disk: &Path, fixups: &[Fixup], xattr_dir: &Path) -> Result<()> {
-    let script_path = xattr_dir.join("fixups.debugfs");
-    let mut script = String::new();
+    let mut script = Script::default();
     for fixup in fixups {
-        let path = quote_debugfs_path(&fixup.path)?;
-        script.push_str(&format!("sif {path} uid {}\n", fixup.uid));
-        script.push_str(&format!("sif {path} gid {}\n", fixup.gid));
+        let path = quote_debugfs(&fixup.path);
+        script.line(&format!("sif {path} uid {}", fixup.uid))?;
+        script.line(&format!("sif {path} gid {}", fixup.gid))?;
         if fixup.mtime != 0 {
-            script.push_str(&format!("sif {path} mtime {}\n", fixup.mtime));
+            script.line(&format!("sif {path} mtime {}", fixup.mtime))?;
         }
         for (name, file) in &fixup.xattrs {
-            script.push_str(&format!(
-                "ea_set -f {} {path} {}\n",
-                shell_quote_path(file),
+            script.line(&format!(
+                "ea_set -f {} {path} {}",
+                quote_host_path(file)?,
                 name
-            ));
+            ))?;
         }
         if let Some((kind, major, minor)) = fixup.device {
-            script.push_str(&format!("mknod {path} {kind} {major} {minor}\n"));
+            script.line(&format!("mknod {path} {kind} {major} {minor}"))?;
         }
     }
-    fs::write(&script_path, script)?;
-
-    let output = Command::new(debugfs)
-        .arg("-w")
-        .arg("-f")
-        .arg(&script_path)
-        .arg(disk)
-        .output()
-        .map_err(Error::Io)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(Error::Tool {
-            tool: debugfs.to_path_buf(),
-            stderr: format!("{stderr}\n{stdout}"),
-        });
-    }
+    let (stdout, stderr) = script.run(debugfs, disk, &xattr_dir.join("fixups.debugfs"))?;
     // debugfs reports per-command failures on stdout but still exits 0.
     if stdout.contains("File not found by ext2_lookup")
         || stdout.contains("while trying to open")
@@ -670,20 +642,94 @@ fn tail(text: &str, lines: usize) -> String {
         .join("\n")
 }
 
-fn quote_debugfs_path(path: &str) -> Result<String> {
-    if path.contains('\n') || path.contains('\r') {
-        return Err(Error::Other(format!(
-            "cannot represent newline in image path {path:?}"
-        )));
+/// A `debugfs` command script. debugfs can run host commands and read and write host files, and
+/// names in it come from the image, so every line goes through [`Script::line`].
+#[derive(Default)]
+struct Script(String);
+
+impl Script {
+    /// debugfs reads a script in pieces of `BUFSIZ` (1024 on macOS) bytes and takes the rest of a
+    /// longer line as another command.
+    const MAX_LINE: usize = 1000;
+
+    fn line(&mut self, line: &str) -> Result<()> {
+        if line.len() >= Self::MAX_LINE || line.contains(char::is_control) {
+            return Err(Error::Other(format!(
+                "cannot build this image: a path or link in it is too long or has control characters: {:?}",
+                line.chars().take(120).collect::<String>()
+            )));
+        }
+        self.0.push_str(line);
+        self.0.push('\n');
+        Ok(())
     }
-    Ok(format!(
-        "\"{}\"",
-        path.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
+
+    /// Run the script on `disk`. Returns stdout and stderr.
+    fn run(&self, debugfs: &Path, disk: &Path, script_path: &Path) -> Result<(String, String)> {
+        fs::write(script_path, &self.0)?;
+        let output = debugfs_command(debugfs)
+            .arg("-w")
+            .arg("-f")
+            .arg(script_path)
+            .arg(disk)
+            .output()
+            .map_err(Error::Io)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(Error::Tool {
+                tool: debugfs.to_path_buf(),
+                stderr: format!("{stderr}\n{}", tail(&stdout, 25)),
+            });
+        }
+        Ok((stdout, stderr))
+    }
 }
 
-fn shell_quote_path(path: &Path) -> String {
-    format!("\"{}\"", path.to_string_lossy().replace('\\', "\\\\"))
+/// debugfs, unable to start other programs or use the network. The checks in [`Script`] come
+/// first; this limits what a mistake in them could do.
+fn debugfs_command(debugfs: &Path) -> Command {
+    let sandbox = Path::new("/usr/bin/sandbox-exec");
+    if cfg!(target_os = "macos") && sandbox.is_file() {
+        let mut command = Command::new(sandbox);
+        command
+            .arg("-p")
+            .arg("(version 1)(allow default)(deny process-fork)(deny network*)")
+            .arg(debugfs);
+        command
+    } else {
+        Command::new(debugfs)
+    }
+}
+
+/// One argument of a debugfs command: in quotes, a quote is doubled and a backslash is itself.
+fn quote_debugfs(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+fn quote_host_path(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(quote_debugfs)
+        .ok_or_else(|| Error::Other(format!("path is not UTF-8: {}", path.display())))
+}
+
+/// Whether to write an extended attribute to the disk. Attributes that Linux has no namespace for
+/// (`com.apple.*` in an archive made on a Mac) are left out; a malformed name is an error.
+fn keep_xattr(name: &str) -> Result<bool> {
+    if name.is_empty()
+        || name.len() > 255
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:@+/".contains(&b))
+    {
+        return Err(Error::Other(format!(
+            "unsupported extended attribute name in image: {:?}",
+            name.chars().take(80).collect::<String>()
+        )));
+    }
+    Ok(["user.", "security.", "trusted.", "system."]
+        .iter()
+        .any(|namespace| name.starts_with(namespace)))
 }
 
 /// Pick the image size: content plus a little filesystem overhead and the
@@ -950,8 +996,139 @@ mod tests {
     }
 
     #[test]
-    fn debugfs_paths_are_quoted() {
-        assert_eq!(quote_debugfs_path("/a b").unwrap(), "\"/a b\"");
-        assert_eq!(quote_debugfs_path("/a\"b").unwrap(), "\"/a\\\"b\"");
+    fn debugfs_arguments_are_quoted() {
+        assert_eq!(quote_debugfs("/a b"), "\"/a b\"");
+        assert_eq!(quote_debugfs("/a\"b"), "\"/a\"\"b\"");
+        assert_eq!(quote_debugfs("/a\\x2db"), "\"/a\\x2db\"");
+    }
+
+    #[test]
+    fn a_script_line_stays_one_command() {
+        let mut script = Script::default();
+        script.line("mkdir \"/ok\"").unwrap();
+        for bad in [
+            format!("mkdir \"/{}\"", "a/".repeat(600)),
+            "mkdir \"/a\nb\"".to_string(),
+            "mkdir \"/a\rb\"".to_string(),
+            "mkdir \"/a\0b\"".to_string(),
+        ] {
+            assert!(script.line(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(script.0, "mkdir \"/ok\"\n");
+    }
+
+    #[test]
+    fn xattr_names_are_checked() {
+        assert!(keep_xattr("security.capability").unwrap());
+        assert!(keep_xattr("user.a-b:c").unwrap());
+        assert!(!keep_xattr("com.apple.provenance").unwrap());
+        for bad in ["", "user.a\nb", "user.a b", "user.a\"b", "user.\u{e9}"] {
+            assert!(keep_xattr(bad).is_err(), "{bad:?}");
+        }
+        assert!(keep_xattr(&format!("user.{}", "a".repeat(300))).is_err());
+    }
+
+    /// A tar with one empty file (or symlink) and one attribute.
+    fn hostile_tar(dir: &Path, path: &str, link: Option<&str>, xattr: &str) -> PathBuf {
+        use crate::tarwrite::{Kind, TarEntry, TarWriter};
+        let tar_path = dir.join("rootfs.tar");
+        let mut writer = TarWriter::new(File::create(&tar_path).unwrap());
+        let mut data: &[u8] = b"";
+        writer
+            .append(TarEntry {
+                path,
+                kind: if link.is_some() {
+                    Kind::Symlink
+                } else {
+                    Kind::Regular
+                },
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1_700_000_000,
+                link,
+                xattrs: &[(xattr.to_string(), b"v".to_vec())],
+                device: None,
+                data: if link.is_some() {
+                    None
+                } else {
+                    Some(&mut data)
+                },
+                size: 0,
+            })
+            .unwrap();
+        writer.finish().unwrap();
+        tar_path
+    }
+
+    /// Both backends refuse the image before debugfs starts: the tool here records that it ran.
+    #[test]
+    fn hostile_names_never_reach_debugfs() {
+        let long = "a/".repeat(600);
+        for (path, link, xattr) in [
+            ("f", None, "user.a\nmkdir /injected"),
+            ("f", None, "user.a mkdir"),
+            ("l", Some(long.as_str()), "user.ok"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ran = tmp.path().join("ran");
+            let tool = tmp.path().join("debugfs");
+            fs::write(&tool, format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            let tar_path = hostile_tar(tmp.path(), path, link, xattr);
+            let tools = ToolPaths {
+                mke2fs: tool.clone(),
+                debugfs: tool,
+            };
+            let disk = tmp.path().join("disk");
+            assert!(
+                populate_with_debugfs(&tar_path, &disk, &tmp.path().join("w"), &tools).is_err()
+            );
+            if link.is_none() {
+                let (staging, xattrs) = (tmp.path().join("s"), tmp.path().join("x"));
+                assert!(extract_flattened(&tar_path, &staging, &xattrs).is_err());
+            }
+            assert!(!ran.exists(), "debugfs ran for {path:?} {xattr:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs e2fsprogs and writes a sparse image"]
+    fn unusual_names_survive_both_backends() {
+        let tools = ToolPaths::discover().unwrap();
+        for name in ["a\\x2db", "a\"b", "a b", "!a", "\u{e9}t\u{e9}"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let tar_path = hostile_tar(tmp.path(), name, None, "user.ok");
+            for debugfs_only in [true, false] {
+                let disk = tmp.path().join(format!("disk-{debugfs_only}"));
+                File::create(&disk).unwrap().set_len(16 << 20).unwrap();
+                let work = tmp.path().join(format!("work-{debugfs_only}"));
+                if debugfs_only {
+                    run_mke2fs(&tools.mke2fs, None, &disk).unwrap();
+                    populate_with_debugfs(&tar_path, &disk, &work, &tools).unwrap();
+                } else {
+                    let xattrs = tmp.path().join("xattrs");
+                    build_ext4(&tar_path, &disk, &work, &xattrs, 16 << 20, &tools).unwrap();
+                }
+                let output = Command::new(&tools.debugfs)
+                    .arg("-R")
+                    .arg(format!("ea_list {}", quote_debugfs(&format!("/{name}"))))
+                    .arg(&disk)
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(text.contains("user.ok"), "{name:?} {debugfs_only}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn debugfs_cannot_start_programs() {
+        let output = debugfs_command(Path::new("/bin/sh"))
+            .args(["-c", "/usr/bin/true; echo status $?"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("status 0"));
     }
 }

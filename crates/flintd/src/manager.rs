@@ -315,11 +315,16 @@ impl Daemon {
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(&cfg.vms_dir)?;
         std::fs::create_dir_all(&cfg.log_dir)?;
-        std::fs::create_dir_all(&cfg.run_dir)?;
-        #[cfg(unix)]
+        crate::fsutil::ensure_private_dir(&cfg.run_dir)?;
+        // Logs, the state database and snapshot memory are for this user only. The directory can
+        // be a symlink to another disk, so follow it.
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&cfg.run_dir, std::fs::Permissions::from_mode(0o700));
+            if let Err(e) =
+                std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!("cannot make {} private: {e}", cfg.data_dir.display());
+            }
         }
         if let Some(dir) = cfg.socket.parent() {
             std::fs::create_dir_all(dir)?;
