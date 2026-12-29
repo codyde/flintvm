@@ -3,11 +3,11 @@
 # package manager.
 #
 #   curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh
-#   curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh -s -- --version 0.4.0
+#   curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh -s -- --version 0.4.1
 #
 # Installer for a local tarball (used by the release test):
 #
-#   FLINTVM_INSTALL_FROM=./dist/flintvm-0.4.0-darwin-arm64.tar.gz sh install.sh
+#   FLINTVM_INSTALL_FROM=./dist/flintvm-0.4.1-darwin-arm64.tar.gz sh install.sh
 #
 # Environment (the FLINT_* names from flint 0.1 still work as a fallback):
 #   FLINTVM_VERSION        version to install (default: the latest release)
@@ -284,7 +284,7 @@ note "installing into $PREFIX"
 for bin in flintvm flintvmd flintvm-vmm; do
   install -m 0755 "$SRC/bin/$bin" "$BIN_DIR/$bin"
 done
-# 0.1 names, until 0.4.0: a `flint` shim that prints a note and runs flintvm,
+# 0.1 names, until 0.4.1: a `flint` shim that prints a note and runs flintvm,
 # and flintd / flint-vmm symlinks so existing integrations keep working.
 if [ -f "$SRC/bin/flint" ]; then
   rm -f "$BIN_DIR/flint"
@@ -430,7 +430,7 @@ case "$PREFIX" in
 esac
 echo "flintvm ${VERSION:-unknown} installed in $DISPLAY_PREFIX"
 if [ "$MIGRATED" = 1 ] || [ -d "$HOME/.flint" ]; then
-  echo "flint is now flintvm: use the flintvm command (flint keeps working until 0.4.0)."
+  echo "flint is now flintvm: use the flintvm command (flint keeps working until 0.4.1)."
 fi
 NEXT="flintvm doctor"
 # shellcheck disable=SC2016  # Expand HOME and PATH in the user's shell.

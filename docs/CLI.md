@@ -258,7 +258,7 @@ use `--on-fork`/`--env` to restart or reconfigure them (see
 ## Environment
 
 Each variable is also read under its flint 0.1 name (`FLINT_DATA_DIR` for
-`FLINTVM_DATA_DIR`, and so on) until 0.4.0; using only the old name prints a
+`FLINTVM_DATA_DIR`, and so on) until 0.4.1; using only the old name prints a
 one-time note on stderr.
 
 | Variable | Effect |
