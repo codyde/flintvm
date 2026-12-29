@@ -15,6 +15,10 @@
 	@listing path_regexp l ^/dist/(v[0-9][0-9A-Za-z.+-]*)/?$
 	redir @listing https://github.com/codyde/flintvm/releases/tag/{re.l.1} 302
 
+	# The benchmarks page is no longer published.
+	redir /benchmarks / 302
+	redir /benchmarks/* / 302
+
 	@text path /install.sh /dist/latest /plugins/*
 	header @text Content-Type "text/plain; charset=utf-8"
 	# A release or an index change is visible immediately.
