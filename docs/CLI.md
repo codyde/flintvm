@@ -1,6 +1,6 @@
 # flintvm CLI and daemon
 
-Install: `curl -fsSL https://flint.hatchway.run/install.sh | sh` · Website: <https://flint.hatchway.run/>
+Install: `curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh` · Website: <https://flintvm.buildwithcode.io/>
 
 `flintvm` is the human interface; `flintvmd` is the daemon that owns VMs. The CLI
 auto-starts `flintvmd` on first use, so `flintvm run` works with no setup beyond a

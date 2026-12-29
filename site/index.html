@@ -5,15 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>flintvm — Linux microVMs for coding agents on your Mac</title>
     <meta name="description" content="flintvm runs each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
-    <link rel="canonical" href="https://flint.hatchway.run/" />
+    <link rel="canonical" href="https://flintvm.buildwithcode.io/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="theme-color" content="#ff5c23" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="flintvm" />
     <meta property="og:title" content="flintvm — A Fleet of VMs in your Mac" />
     <meta property="og:description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
-    <meta property="og:url" content="https://flint.hatchway.run/" />
-    <meta property="og:image" content="https://flint.hatchway.run/og.png" />
+    <meta property="og:url" content="https://flintvm.buildwithcode.io/" />
+    <meta property="og:image" content="https://flintvm.buildwithcode.io/og.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -21,7 +21,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="flintvm — A Fleet of VMs in your Mac" />
     <meta name="twitter:description" content="Run each coding agent in its own Linux microVM on your Apple silicon Mac. Fork a workspace, compare attempts and bring the best result back as a Git branch." />
-    <meta name="twitter:image" content="https://flint.hatchway.run/og.png" />
+    <meta name="twitter:image" content="https://flintvm.buildwithcode.io/og.png" />
     <meta name="twitter:image:alt" content="A fleet of VMs in your Mac. An exploded view of a compact Mac whose lid holds 64 lit VM tiles forked from a snapshot named store." />
     <style>
       * {
@@ -1116,7 +1116,11 @@
       .install code::-webkit-scrollbar {
         display: none;
       }
-      @media (max-width: 600px) {
+      /* Two columns: the icon alone leaves room for the whole command. */
+      @media (min-width: 741px) and (max-width: 1400px) {
+        .heroGrid .install button span { display: none; }
+      }
+      @media (max-width: 600px), (min-width: 741px) and (max-width: 1200px) {
         .install code {
           -webkit-mask-image: linear-gradient(90deg, #000 82%, transparent);
           mask-image: linear-gradient(90deg, #000 82%, transparent);
@@ -1141,7 +1145,7 @@
               >Give your coding agent its own Linux machine. Fork it four ways, let each copy try
               something different, and pull the best one back as a Git branch.</p
             ><div id="install" class="cmd install"
-              ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+              ><code>curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh</code><button aria-label="Copy installer"
                 ><svg
                   width="19"
                   height="19"
@@ -1478,7 +1482,7 @@
                 ><p>On Apple silicon with macOS 15+, the installer verifies the <a href="https://github.com/codyde/flintvm/releases/latest">latest GitHub release</a> and adds flintvm to your PATH. Paste the final command it prints to use this terminal.</p></div
               ><div
                 ><div class="cmd"
-                  ><code>curl -fsSL https://flint.hatchway.run/install.sh | sh</code><button aria-label="Copy installer"
+                  ><code>curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh</code><button aria-label="Copy installer"
                     ><svg
                       width="19"
                       height="19"

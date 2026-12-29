@@ -2,8 +2,8 @@
 # Install flintvm (formerly flint) on Apple silicon macOS — no sudo, no
 # package manager.
 #
-#   curl -fsSL https://flint.hatchway.run/install.sh | sh
-#   curl -fsSL https://flint.hatchway.run/install.sh | sh -s -- --version 0.4.0
+#   curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh
+#   curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh -s -- --version 0.4.0
 #
 # Installer for a local tarball (used by the release test):
 #
@@ -485,4 +485,4 @@ if [ -n "$RUNNING" ] && [ -n "$NEW_VERSION" ] && [ "$RUNNING" != "$NEW_VERSION" 
 fi
 
 printf '\nNext (in this terminal):\n  %s\n' "$NEXT"
-printf 'Docs: https://flint.hatchway.run/\n'
+printf 'Docs: https://flintvm.buildwithcode.io/\n'

@@ -22,6 +22,7 @@ binaries, on an M5 Max with macOS 27.2, in a separate data directory.
 | Edit files live | changed | The `agent` user can read a mount but not write to it. | Run: `touch` in a mounted `/work` was denied. |
 | Network access | changed | The default is `full,host:none`: no access to the Mac's `localhost`. `host:PORT` opens one port at `10.0.2.2`. **Needs 0.4.0.** | `DEFAULT_NET`; run: default, `host:PORT` and `full` against a loopback-only server. |
 | Drive it yourself, or let your agent | added | Terminal, Claude Code and `mcpServers` setup. Replaces "Connect an agent" (H29, H30). | Run: `flintvm mcp` answered `initialize` and `tools/list` with the workspace and VM tools. Not tested inside Cursor or Claude Desktop. |
+| Address | changed | `flintvm.buildwithcode.io` in the installer, canonical and preview links. | Run: pages, installer, plugin index and the 0.3.11 tarball were served from it. |
 | Version labels | changed | v0.4.0 on `/` and `/benchmarks/`. The measurements are unchanged. | `Cargo.toml`. |
 
 ## flintvm 0.2.0 · 14 December 2026

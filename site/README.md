@@ -17,8 +17,8 @@ Railway builds the `Dockerfile` in the repository root and deploys every merge t
 
 The plugin index must be served directly: flintvm refuses redirects for it.
 
-Check `/`, `/benchmarks/`, `/og.png` and `/favicon.svg` at https://flint.hatchway.run/.
-On both pages, **Copy** should put `curl -fsSL https://flint.hatchway.run/install.sh | sh`
+Check `/`, `/benchmarks/`, `/og.png` and `/favicon.svg` at https://flintvm.buildwithcode.io/.
+On both pages, **Copy** should put `curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh`
 on the clipboard.
 
 Every GitHub release must carry the complete set from `scripts/release.sh`, since

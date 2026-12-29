@@ -413,4 +413,4 @@ done | sed '$ s/ \\$//'
 echo
 echo "Self-hosted distribution: upload the same files plus install.sh to dist/v$VERSION/ so"
 echo "every channel carries the GPL corresponding source"
-echo "  https://flint.hatchway.run/dist/v$VERSION/"
+echo "  https://flintvm.buildwithcode.io/dist/v$VERSION/"

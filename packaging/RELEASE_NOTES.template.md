@@ -13,29 +13,29 @@ host yet.
 ## Install
 
 ```sh
-curl -fsSL https://flint.hatchway.run/install.sh | sh
+curl -fsSL https://flintvm.buildwithcode.io/install.sh | sh
 ```
 
-Website and distribution: <https://flint.hatchway.run/>
+Website and distribution: <https://flintvm.buildwithcode.io/>
 
 ## Corresponding source and license materials
 
 Every release carries the complete corresponding source for the GPL-2.0
 components next to the binary tarball (and the same files are served under
-`https://flint.hatchway.run/dist/v@VERSION@/`):
+`https://flintvm.buildwithcode.io/dist/v@VERSION@/`):
 
 - Guest kernel (GPL-2.0) — Linux @KERNEL_VERSION@ built from the unmodified
   upstream tarball with the pinned config:
-  [`@KERNEL_SOURCE@`](https://flint.hatchway.run/dist/v@VERSION@/@KERNEL_SOURCE@)
-  ([sha256](https://flint.hatchway.run/dist/v@VERSION@/@KERNEL_SOURCE@.sha256))
+  [`@KERNEL_SOURCE@`](https://flintvm.buildwithcode.io/dist/v@VERSION@/@KERNEL_SOURCE@)
+  ([sha256](https://flintvm.buildwithcode.io/dist/v@VERSION@/@KERNEL_SOURCE@.sha256))
   and the metadata / written-offer bundle
-  [`@KERNEL_META@`](https://flint.hatchway.run/dist/v@VERSION@/@KERNEL_META@)
-  ([sha256](https://flint.hatchway.run/dist/v@VERSION@/@KERNEL_META@.sha256)).
+  [`@KERNEL_META@`](https://flintvm.buildwithcode.io/dist/v@VERSION@/@KERNEL_META@)
+  ([sha256](https://flintvm.buildwithcode.io/dist/v@VERSION@/@KERNEL_META@.sha256)).
 - e2fsprogs @E2FS_VERSION@ (GPL-2.0 with library exceptions; bundled
   `mke2fs`/`debugfs` in the tarball's `share/flintvm/`):
-  [`@E2FS_SOURCE@`](https://flint.hatchway.run/dist/v@VERSION@/@E2FS_SOURCE@)
-  ([sha256](https://flint.hatchway.run/dist/v@VERSION@/@E2FS_SOURCE@.sha256)),
-  [`e2fsprogs-NOTICE`](https://flint.hatchway.run/dist/v@VERSION@/e2fsprogs-NOTICE),
+  [`@E2FS_SOURCE@`](https://flintvm.buildwithcode.io/dist/v@VERSION@/@E2FS_SOURCE@)
+  ([sha256](https://flintvm.buildwithcode.io/dist/v@VERSION@/@E2FS_SOURCE@.sha256)),
+  [`e2fsprogs-NOTICE`](https://flintvm.buildwithcode.io/dist/v@VERSION@/e2fsprogs-NOTICE),
   and the rebuild script `share/flintvm/build-e2fsprogs.sh` inside the tarball.
 - Notices and third-party license texts ship in the tarball (`LICENSE`,
   `NOTICE`, `THIRD_PARTY.md`, `third_party/`); the bundled Rust dependency

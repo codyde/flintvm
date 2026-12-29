@@ -11,7 +11,7 @@ is missing or fails its checksum.
 ## Release assets (one directory, two channels)
 
 Every release — the GitHub Release and the self-hosted
-`https://flint.hatchway.run/dist/v<version>/` directory — carries the same
+`https://flintvm.buildwithcode.io/dist/v<version>/` directory — carries the same
 complete set:
 
 | File | What |
@@ -23,7 +23,7 @@ complete set:
 | `e2fsprogs-<version>.tar.xz` + `.sha256` | e2fsprogs GPL-2.0 corresponding source (also inside the tarball at `share/flintvm/`) |
 | `e2fsprogs-NOTICE` | Upstream e2fsprogs NOTICE (also inside the tarball) |
 | `RELEASE_NOTES.md` | User-facing notes; **must link** every corresponding-source file above |
-| `install.sh` (self-hosted directory) | Installer matching the release (GitHub by default; `FLINTVM_DIST_URL=https://flint.hatchway.run/dist` selects the mirror) |
+| `install.sh` (self-hosted directory) | Installer matching the release (GitHub by default; `FLINTVM_DIST_URL=https://flintvm.buildwithcode.io/dist` selects the mirror) |
 
 ## Build
 
@@ -60,7 +60,7 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
   + sha + NOTICE, `RELEASE_NOTES.md`). The tag workflow does this automatically;
   when a Mac-built tarball is already attached it still uploads/refreshes the
   corresponding-source assets.
-- **Website:** `https://flint.hatchway.run/dist/v<version>/` redirects to the
+- **Website:** `https://flintvm.buildwithcode.io/dist/v<version>/` redirects to the
   GitHub release, so there is nothing to upload. Once the GitHub release is
   public, put the version in `site/latest` and merge it.
 
@@ -78,11 +78,16 @@ scripts/release.sh --kernel ~/flint/assets/vmlinux-flint --version <version> --j
 - [ ] `tests/ftue-mac.sh <tarball>` and `tests/e2e-mac.sh` pass against the
       installed binaries; `flintvm licenses` prints the component list.
 
-## The old distribution server
+## The old address
 
-Until `flint.hatchway.run` points at Railway, the `flint-feed` box still serves
-it. After `scripts/release.sh` and verification, also run:
+Installed copies of flintvm read the plugin index from
+`https://flint.hatchway.run/plugins/index.toml`, which the `flint-feed` box
+serves. Keep it up, and copy a changed `site/plugins/index.toml` and its
+`.minisig` there too:
 
 ```sh
-scripts/publish-dist.sh 0.X.Y ~/projects/flint-dist/0.X.Y
+hatchway cp site/plugins/index.toml.minisig flint-feed:/srv/site/plugins/index.toml.minisig
+hatchway cp site/plugins/index.toml flint-feed:/srv/site/plugins/index.toml
 ```
+
+`scripts/publish-dist.sh` still updates the installer and downloads on that box.
